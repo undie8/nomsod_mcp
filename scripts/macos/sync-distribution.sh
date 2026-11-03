@@ -25,7 +25,7 @@ sync_platform() {
   STAMP=$(date +%s)
   MANIFEST_TMP="$TMP/$PLATFORM.json"
 
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 \
+  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/releases/latest/$PLATFORM.json?t=$STAMP" \
     -o "$MANIFEST_TMP"
@@ -65,7 +65,7 @@ sync_platform() {
   fi
 
   ARTIFACT_TMP="$TMP/$ARTIFACT_NAME"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
+  /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
   ACTUAL=$(/usr/bin/shasum -a 256 "$ARTIFACT_TMP" | awk '{print $1}')
   if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "$PLATFORM artifact checksum mismatch. Expected $EXPECTED, got $ACTUAL" >&2
@@ -73,7 +73,7 @@ sync_platform() {
   fi
 
   INSTALLER_TMP="$TMP/$INSTALLER"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 \
+  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/install/$INSTALLER?t=$STAMP" \
     -o "$INSTALLER_TMP"

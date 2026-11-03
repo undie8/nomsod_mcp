@@ -1,0 +1,55 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+const read = (relative: string) => readFileSync(path.resolve(relative), "utf8");
+
+// A web call without a timeout hung the Windows updater for hours on 2026-11-03,
+// and IgnoreNew + PT0S then blocked every later update run.
+describe("background script safety", () => {
+  it.each([
+    "scripts/windows/update.ps1",
+    "scripts/windows/sync-distribution.ps1",
+    "scripts/windows/cloudflared-watchdog.ps1"
+  ])("bounds every PowerShell web call in %s", file => {
+    const calls = read(file).split(/\r?\n/).filter(line => /Invoke-(RestMethod|WebRequest)\b/.test(line));
+    expect(calls.length).toBeGreaterThan(0);
+    for (const line of calls) expect(line, line).toMatch(/-TimeoutSec\s+\d+/);
+  });
+
+  it.each([
+    "scripts/macos/update.sh",
+    "scripts/macos/sync-distribution.sh"
+  ])("bounds every curl in %s", file => {
+    const source = read(file).replace(/\\\r?\n/g, " ");
+    const calls = source.split(/\r?\n/).filter(line => /\bcurl\b/.test(line));
+    expect(calls.length).toBeGreaterThan(0);
+    for (const line of calls) expect(line, line).toMatch(/--max-time\s+\d+/);
+  });
+
+  it("gives periodic Windows tasks a finite execution limit", () => {
+    const install = read("scripts/windows/install.ps1");
+    expect(install).toMatch(/<ExecutionTimeLimit>\$ExecutionTimeLimit<\/ExecutionTimeLimit>/);
+    expect(install).toMatch(/ExecutionTimeLimit = "PT30M"[\s\S]*Install-Task "NomsodMCP-Updater"/);
+    expect(install).toMatch(/ExecutionTimeLimit = "PT10M"[\s\S]*Install-Task "NomsodMCP-Watchdog"/);
+    const tunnel = read("scripts/windows/install-cloudflared-background.ps1");
+    expect(tunnel).toMatch(/ExecutionTimeLimit = "PT5M"/);
+  });
+
+  it("pins the cloudflared metrics endpoint on both platforms", () => {
+    expect(read("scripts/windows/install-cloudflared-background.ps1")).toMatch(/"--metrics",\s*\r?\n\s*\("127\.0\.0\.1:" \+ \$MetricsPort\)/);
+    expect(read("scripts/macos/install-cloudflared-background.sh")).toMatch(/<string>--metrics<\/string>\s*\r?\n\s*<string>127\.0\.0\.1:\$METRICS_PORT<\/string>/);
+  });
+
+  it("never restarts the tunnel from a public health probe", () => {
+    const watchdog = read("scripts/windows/cloudflared-watchdog.ps1");
+    expect(watchdog).not.toMatch(/mcp\.nomsod\.net/);
+    expect(watchdog).not.toMatch(/NOMSOD_TUNNEL_HEALTH_URL/);
+  });
+
+  it("reclaims a stale macOS updater lock", () => {
+    const update = read("scripts/macos/update.sh");
+    expect(update).toMatch(/kill -0 "\$LOCK_PID"/);
+    expect(update).toMatch(/echo \$\$ > "\$LOCK_DIR\/pid"/);
+  });
+});

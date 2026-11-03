@@ -202,6 +202,8 @@ export class PeerListener {
     this.boundHost = desired;
     this.attempts = 0;
     this.backoffUntil = 0;
+    this.lastErrorCode = "";
+    this.lastError = "";
     this.setState("listening");
     this.log("info", `[supervisor] peer agent endpoint: ws://${desired}:${this.options.port}/agent`);
   }

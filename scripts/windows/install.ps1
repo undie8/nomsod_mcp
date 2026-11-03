@@ -108,7 +108,9 @@ function New-TaskXml {
     [string]$PrincipalXml,
     [string]$Command,
     [string]$Arguments,
-    [string]$WorkingDirectory
+    [string]$WorkingDirectory,
+    # Long-running roles keep PT0S; periodic jobs get a bound so a hung run cannot block IgnoreNew forever.
+    [string]$ExecutionTimeLimit = "PT0S"
   )
 
   $commandXml = Escape-Xml $Command
@@ -138,7 +140,7 @@ function New-TaskXml {
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>true</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <ExecutionTimeLimit>$ExecutionTimeLimit</ExecutionTimeLimit>
     <Priority>7</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
@@ -408,6 +410,7 @@ $params = @{
   Command = $backgroundExe
   Arguments = $updaterArgs
   WorkingDirectory = $Root
+  ExecutionTimeLimit = "PT30M"
 }
 Install-Task "NomsodMCP-Updater" (New-TaskXml @params)
 
@@ -454,6 +457,7 @@ if ($Mode -in @("Both", "Supervisor", "Agent")) {
     Command = $backgroundExe
     Arguments = $watchdogArgs
     WorkingDirectory = $Root
+    ExecutionTimeLimit = "PT10M"
   }
 
   Install-Task "NomsodMCP-Watchdog" (New-TaskXml @params)

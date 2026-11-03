@@ -99,6 +99,7 @@ describe("PeerListener", () => {
     expect(listener.status().lastErrorCode).toBe("EADDRINUSE");
     await new Promise<void>(resolve => blocker.close(() => resolve()));
     await until(() => listener.status().state === "listening");
+    expect(listener.status().lastErrorCode).toBe("");
     expect(await get(port)).toBe(200);
   });
 

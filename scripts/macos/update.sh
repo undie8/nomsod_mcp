@@ -24,8 +24,17 @@ CURRENT=0.0.0
 mkdir -p "$LOG_DIR"
 
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  exit 0
+  # A crash or SIGKILL leaves the lock behind; reclaim it once its owner is gone or it is stale.
+  LOCK_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  LOCK_AGE=$(( $(date +%s) - $(stat -f %m "$LOCK_DIR" 2>/dev/null || date +%s) ))
+  if { [ -n "$LOCK_PID" ] && ! kill -0 "$LOCK_PID" 2>/dev/null; } || [ "$LOCK_AGE" -gt 3600 ]; then
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
 fi
+echo $$ > "$LOCK_DIR/pid"
 
 cleanup() {
   STATUS=$?
@@ -86,7 +95,7 @@ fi
 TMP=$(mktemp -d "$ROOT/data/update.XXXXXX")
 
 MANIFEST="$TMP/manifest.json"
-/usr/bin/curl -fsSL --retry 3 --connect-timeout 10   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
+/usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
 
 read_json() {
   KEY=$1
@@ -111,7 +120,7 @@ fi
 log "updating $CURRENT -> $LATEST"
 
 ARCHIVE="$TMP/release.tar.gz"
-/usr/bin/curl -fsSL --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE"
+/usr/bin/curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$URL" -o "$ARCHIVE"
 ACTUAL=$(/usr/bin/shasum -a 256 "$ARCHIVE" | awk '{print $1}')
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   log "ERROR checksum mismatch expected=$EXPECTED actual=$ACTUAL"

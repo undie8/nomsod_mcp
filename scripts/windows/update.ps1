@@ -48,7 +48,7 @@ try {
     "Pragma" = "no-cache"
     "User-Agent" = "Nomsod-MCP-Updater/$current"
   }
-  $manifest = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $manifest = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 
   if (-not $manifest.version -or -not $manifest.url -or -not $manifest.sha256) {
     throw "Invalid Nomsod MCP update manifest."
@@ -79,7 +79,7 @@ try {
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
   try {
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri ([string]$manifest.url) -OutFile $archive
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Headers $headers -Uri ([string]$manifest.url) -OutFile $archive
     $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
     $expected = ([string]$manifest.sha256).ToLowerInvariant()
     if ($actual -ne $expected) {

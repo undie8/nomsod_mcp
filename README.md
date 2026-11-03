@@ -143,7 +143,28 @@ System DNS remains the first choice. The fallback applies only to Agent-to-Gatew
 
 If the public Gateway/network disappears temporarily, the Agent Guardian remains alive and reconnects automatically.
 
-In an active-active installation, local and Tailscale peer `ws://` Gateway routes are primary. The public `wss://` Gateway is retained as a fallback and is parked while any primary route is healthy. This prevents one device from opening both public and peer sockets to the same Gateway node and repeatedly superseding its own connection.
+In an active-active installation, local and Tailscale peer `ws://` Gateway routes are primary. The public `wss://` Gateway is a fallback.
+
+The public hostname is served by every Gateway node's Cloudflare connector, so a request can land on any node. Every hub must therefore see every device. To keep that true without a device superseding its own socket:
+
+- each hub sends `{type:"hub", hubId}` as soon as a socket opens, before authentication;
+- the Agent opens the public route as a probe and waits up to 3 s (`NOMSOD_FALLBACK_PROBE_WAIT_MS`) for that message;
+- if a primary route already reaches the announced hub, the Agent closes the probe with 4007 without sending hello and samples again later (5 s doubling to 3 min, reset when a primary route drops, a peer leaves Tailscale or the computer wakes);
+- otherwise it says hello and keeps the public route as the path to that hub.
+
+A hub that predates the announce message keeps the previous behaviour (parked while a primary route is up).
+
+### Tailscale peer endpoint
+
+Each Supervisor serves agents of other nodes on its Tailscale address (`NOMSOD_PEER_PORT`, default Gateway port + 5). The listener re-detects the Tailscale IPv4 every 15 s (`NOMSOD_PEER_RECONCILE_MS`), so it appears without a restart when Tailscale comes up after the Supervisor, rebinds when the address changes, and retries bind errors with backoff instead of crashing. Only Tailscale (100.64.0.0/10) and loopback remotes are accepted. `NOMSOD_PEER_HOST` pins the address; `NOMSOD_PEER_HOST=off` disables the listener.
+
+Public `/health` reports `peer.state` (`listening`, `waiting_for_tailscale`, `retrying`, `disabled`) without addresses; the authenticated control `/runtime` endpoint has the full status.
+
+### Cluster consistency
+
+Every 60 s (`NOMSOD_CLUSTER_CHECK_MS`) each Supervisor compares its hub's devices with its Tailscale peers' hubs and logs a warning after two inconsistent rounds. Public `/health` shows `hubId`, `deviceSetHash`, `tunnelReady` and `cluster.{consistent, missingDevices, drainRecommended}`; the Tailscale-only peer `/health` includes the device ids.
+
+`drainRecommended` becomes true only after three consecutive rounds in which a reachable peer with a ready tunnel sees every local device plus at least one more. The tunnel watchdog then stops this node's connector, so Cloudflare sends traffic to the node that sees everything, and starts it again once the gap closes. Two nodes can never both qualify.
 
 ## UTF-8 and code-editing safety
 
@@ -260,6 +281,20 @@ The roles are intentionally different:
 - Supervisor: boot task under LocalSystem
 - Agent Guardian: current user's logon task so file/process access matches that user
 - Watchdog: machine task that checks health and restarts unhealthy tasks
+- Cloudflared watchdog: user task, every minute, that keeps the tunnel connector healthy (see below)
+
+Periodic jobs have a finite Task Scheduler execution limit (Updater 30 min, Watchdog 10 min, Cloudflared watchdog 5 min) so a hung run cannot block later runs, and every web call in the updater and distribution sync has a timeout.
+
+### Cloudflare tunnel watchdog
+
+`cloudflared` runs with `--metrics 127.0.0.1:20241` (`NOMSOD_CLOUDFLARED_METRICS_PORT`). The watchdog trusts only local signals: the connector's `/ready` endpoint and the local Supervisor `/health`. It never acts on the public hostname, because that is load-balanced across every node and a failure there may belong to another node.
+
+- connector process missing: start it;
+- `/ready` reports no edge connection for 3 consecutive checks: restart, then back off 1, 2, 4 ... 30 min while it stays unhealthy;
+- local Supervisor recommends a drain: stop the connector until the recommendation clears;
+- after sleep or missed triggers (> 3 min since the last check): skip one round so connections can re-register.
+
+State is kept in `data/cloudflared-watchdog.state.json`; `data/logs/cloudflared-watchdog.log` records actions and state changes only. On macOS the Supervisor housekeeping applies the same rules (`src/supervisor/tunnel-watchdog.ts`) through `launchctl`.
 
 Validate without installing:
 
@@ -369,7 +404,7 @@ Long-lived processes use role-specific names so Activity Monitor and Task Manage
 - `Nomsod MCP Worker` — executes file, shell and device actions behind the Agent.
 - `Nomsod MCP Control` — macOS menu bar / Windows notification-area UI.
 
-On macOS each long-lived role is installed as a lightweight background app bundle with the Nomsod cat icon. The menu bar shows the transparent cat icon together with the installed version. Updater and watchdog jobs are scheduled checks, not permanent long-lived role processes.
+On macOS each long-lived role is installed as a lightweight background app bundle with the Nomsod cat icon. The menu bar shows the transparent cat icon together with the installed version. The updater, agent watchdog and tunnel watchdog run from Supervisor housekeeping every 60 seconds, not as separate long-lived role processes.
 
 ### Automatic updates
 

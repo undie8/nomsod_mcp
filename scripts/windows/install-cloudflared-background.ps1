@@ -48,7 +48,9 @@ function New-TaskXml {
     [string]$PrincipalXml,
     [string]$Command,
     [string]$Arguments,
-    [string]$WorkingDirectory
+    [string]$WorkingDirectory,
+    # Long-running roles keep PT0S; periodic jobs get a bound so a hung run cannot block IgnoreNew forever.
+    [string]$ExecutionTimeLimit = "PT0S"
   )
 
   $commandXml = Escape-Xml $Command
@@ -78,7 +80,7 @@ function New-TaskXml {
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>true</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <ExecutionTimeLimit>$ExecutionTimeLimit</ExecutionTimeLimit>
     <Priority>7</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
@@ -235,6 +237,7 @@ $watchdogParams = @{
   Command = $backgroundExe
   Arguments = $watchdogArguments
   WorkingDirectory = $Root
+  ExecutionTimeLimit = "PT5M"
 }
 
 # Stop the old visible connector before replacing its task definition.
