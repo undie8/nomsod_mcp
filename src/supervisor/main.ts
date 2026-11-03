@@ -16,6 +16,7 @@ import { createDistributionPeerResolver } from "./distribution-peers.js";
 import { EnrollmentService, type EnrollmentPlatform } from "./enrollment.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
+import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -58,6 +59,8 @@ const controlKey = loadOrCreateControlKey(root);
 const macHousekeepingIntervalMs = Number(process.env.NOMSOD_HOUSEKEEPING_INTERVAL_MS || 60_000);
 const agentHealthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 3232);
 let macHousekeepingTimers: NodeJS.Timeout[] = [];
+const cloudflaredMetricsPort = Number(process.env.NOMSOD_CLOUDFLARED_METRICS_PORT || 20241);
+let localTunnelReady = false;
 
 function launchDetached(command: string, args: string[]): void {
   try {
@@ -193,6 +196,20 @@ const runtimeManager = new RuntimeManager(
 
 await runtimeManager.initialize();
 
+const deviceIds = () => hub.listDevices().map(device => device.deviceId);
+const clusterMonitor = new ClusterMonitor({
+  resolvePeers: resolveDistributionPeers,
+  localDeviceIds: deviceIds,
+  intervalMs: Number(process.env.NOMSOD_CLUSTER_CHECK_MS || 60_000)
+});
+
+const refreshTunnelReady = async () => {
+  localTunnelReady = await isLocalTunnelReady(cloudflaredMetricsPort);
+};
+const tunnelReadyTimer = setInterval(() => void refreshTunnelReady(), 15_000);
+tunnelReadyTimer.unref();
+void refreshTunnelReady();
+
 const controlServer = http.createServer(async (req, res) => {
   if (req.headers["x-nomsod-control-key"] !== controlKey) {
     sendJson(res, 401, { error: "unauthorized" });
@@ -248,6 +265,8 @@ const controlServer = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         supervisorPid: process.pid,
         peer: peerListener.status(),
+        cluster: clusterMonitor.current(),
+        tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
       return;
@@ -299,7 +318,12 @@ const publicServer = http.createServer(async (req, res) => {
       transport: "streamable-http-stateless",
       publicBase,
       runtime: runtimeManager.status().active,
-      peer: peerListener.publicStatus()
+      hubId: hub.id,
+      deviceSetHash: deviceSetHash(deviceIds()),
+      tunnelReady: localTunnelReady,
+      peer: peerListener.publicStatus(),
+      cluster: (({ consistent, missingDevices, drainRecommended, checkedAt }) =>
+        ({ consistent, missingDevices, drainRecommended, checkedAt }))(clusterMonitor.current())
     });
     return;
   }
@@ -390,7 +414,10 @@ function createPeerServer(): http.Server {
         version,
         clusterId,
         gatewayNode: nodeName,
-        connectedDevices: hub.listDevices().length
+        connectedDevices: hub.listDevices().length,
+        hubId: hub.id,
+        deviceIds: deviceIds(),
+        tunnelReady: localTunnelReady
       });
       return;
     }
@@ -420,6 +447,7 @@ const peerListener = new PeerListener({
 });
 if (peerDisabled) console.log("[supervisor] peer listener disabled by NOMSOD_PEER_HOST");
 else peerListener.start();
+clusterMonitor.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -444,6 +472,8 @@ async function shutdown(): Promise<void> {
 
   console.log("[supervisor] shutting down");
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
+  clusterMonitor.stop();
+  clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await runtimeManager.shutdown();
 
