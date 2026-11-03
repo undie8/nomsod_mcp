@@ -1,6 +1,7 @@
 # TASK-20261103-cluster-connectivity: Stop intermittent MCP disconnects across active-active nodes
 
-- Status: In Progress (code complete on branch; release/deploy pending end-of-task choice)
+- Status: Completed (2026-11-03)
+- Authorization: user selected m+7 (merge, patch+push+deploy).
 - Area: gateway
 - Tags: tunnel, peer, routing, watchdog, reliability
 - Summary: Every hub must see every device; self-healing peer listener, hub-probe fallback routing, local-signal tunnel watchdog, timeouts.
@@ -39,7 +40,7 @@
 - [x] Slice 4: Cluster consistency (hubId/deviceSetHash on /health, peer deviceIds, checker)
 - [x] Slice 5: Tunnel watchdog on local signals (Windows script + Mac housekeeping), pinned metrics port
 - [x] Slice 6: Updater/sync timeouts, task time limits, Mac stale lock; README
-- [ ] Slice 7: Release 0.4.26 and live verification on UNDIE + Mac <- Current Focus 🎯 (needs user menu choice)
+- [x] Slice 7: Release 0.4.26 and live verification on UNDIE + Mac
 
 ## 4. Verification
 - Final: tsc --noEmit pass; npm run build pass; vitest 121/121 (27 files) on UNDIE/Windows.
@@ -50,6 +51,12 @@
 - Review: self-review only (request mode 1); no subagent review of the implementation.
 - Slices 1-2: tsc --noEmit pass; vitest 93/93 (24 files), new: peer-listener (8), agent-hub (3), guardian-fallback-probe (real Guardian over ws + wss), routing/recovery cases.
 
+- Release: main fast-forwarded to branch, checks re-run on merged result (121/121), v0.4.26 commit 564b61e pushed. publish.ps1 passed typecheck/tests/build; Windows zip SHA-256 cbce939dfad0b667cad282c5df0cdacc97c896d935ef0a06e55dafbef912cf0e, macOS tar.gz SHA-256 86f3b61e5cc3caa91e53f9de6a751133cb79363d25fbe9cebecee7f111d99475; NAS KKSM2/KKS bootstrap updated to 0.4.26.
+- Live (2026-11-03 ~15:10Z): updaters installed 0.4.26 on Mac (pid 78406) and UNDIE (pid 33436) within ~2 min. 8 public /health samples alternate both nodes; all report 2 devices, identical deviceSetHash 3e3a7476df121a53, peer=listening, tunnelReady=true, cluster consistent, drainRecommended=false.
+- Both cloudflared connectors run with --metrics 127.0.0.1:20241, /ready readyConnections=4. Task limits: Updater PT30M, Cloudflared-Watchdog PT5M. New Windows watchdog first run wrote state reason=ready, no restart.
+- Both agents: peer routes connected; public probe lands on both hubs, recognises them as covered, closes without hello and backs off 5 s -> 11 s -> 22 s (no supersede).
+- Open finding outside scope: npm audit now reports zod (high, oversized constrained collections) and @hono/node-server (moderate, transitive serveStatic) advisories published after 0.4.25.
+
 ## 5. Completion
-- Branch fix/cluster-connectivity commits 5fca4dc..HEAD. Not pushed, not released.
+- Released as 0.4.26 and verified live on UNDIE and Mac. Remaining residual risk: an abruptly dead node can still receive its share of tunnel requests until Cloudflare drops its connector.
 - Rollout notes: both nodes must run 0.4.26 for the hub announce; old hubs fall back to legacy parking. Installer re-registers the cloudflared task with --metrics, so the tunnel restarts once per node during update. Mac housekeeping takes over tunnel checks after update.
