@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -17,6 +17,7 @@ import { EnrollmentService, type EnrollmentPlatform } from "./enrollment.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
+import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -119,6 +120,37 @@ function startMacHousekeeping(): void {
     launchDetached("/bin/launchctl", ["kickstart", "-k", `${domain}/com.nomsod.mcp.agent`]);
   };
 
+  const tunnelLabel = "com.nomsod.mcp.cloudflared";
+  const tunnelPlist = path.join(os.homedir(), "Library", "LaunchAgents", `${tunnelLabel}.plist`);
+  let tunnelState = initialTunnelWatchdogState();
+  const launchctl = (args: string[]) => new Promise<string>(resolve => {
+    execFile("/bin/launchctl", args, { timeout: 10_000 }, (error, stdout) => resolve(error ? "" : String(stdout)));
+  });
+
+  const checkTunnel = async () => {
+    if (!domain || !process.env.NOMSOD_TUNNEL_ID || !existsSync(tunnelPlist)) return;
+    await refreshTunnelReady();
+    const printed = await launchctl(["print", `${domain}/${tunnelLabel}`]);
+    const decision = decideTunnelAction(tunnelState, {
+      now: Date.now(),
+      processRunning: /\bstate = running\b/.test(printed),
+      ready: localTunnelReady,
+      originHealthy: true,
+      drainRecommended: clusterMonitor.current().drainRecommended
+    });
+    tunnelState = decision.state;
+    if (decision.action === "none") return;
+    console.warn(`[supervisor] tunnel watchdog: ${decision.action} (${decision.reason})`);
+    if (decision.action === "drain") {
+      await launchctl(["bootout", `${domain}/${tunnelLabel}`]);
+    } else if (decision.action === "restart") {
+      await launchctl(["kickstart", "-k", `${domain}/${tunnelLabel}`]);
+    } else {
+      await launchctl(["bootstrap", domain, tunnelPlist]);
+      await launchctl(["kickstart", `${domain}/${tunnelLabel}`]);
+    }
+  };
+
   const cleanupLegacyJobs = () => {
     if (!domain) return;
     for (const label of ["com.nomsod.mcp.updater", "com.nomsod.mcp.watchdog"]) {
@@ -131,7 +163,10 @@ function startMacHousekeeping(): void {
     void checkAgent();
   }, 15_000);
   const updaterTimer = setInterval(runUpdater, macHousekeepingIntervalMs);
-  const watchdogTimer = setInterval(() => void checkAgent(), macHousekeepingIntervalMs);
+  const watchdogTimer = setInterval(() => {
+    void checkAgent();
+    void checkTunnel();
+  }, macHousekeepingIntervalMs);
   const cleanupTimer = setTimeout(cleanupLegacyJobs, 30_000);
 
   for (const timer of [initial, updaterTimer, watchdogTimer, cleanupTimer]) timer.unref();

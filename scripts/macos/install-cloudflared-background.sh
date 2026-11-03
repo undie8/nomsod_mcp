@@ -26,6 +26,8 @@ CLOUDFLARED=$(env_value NOMSOD_CLOUDFLARED_EXE)
 TUNNEL_ID=$(env_value NOMSOD_TUNNEL_ID)
 CREDENTIALS=$(env_value NOMSOD_TUNNEL_CREDENTIALS)
 ORIGIN=$(env_value NOMSOD_TUNNEL_ORIGIN)
+METRICS_PORT=$(env_value NOMSOD_CLOUDFLARED_METRICS_PORT)
+[ -n "$METRICS_PORT" ] || METRICS_PORT=20241
 
 if [ -z "$TUNNEL_ID" ] || [ -z "$CREDENTIALS" ] || [ -z "$ORIGIN" ]; then
   exit 0
@@ -75,6 +77,8 @@ cat > "$PLIST" <<EOF
     <string>$EXE_X</string>
     <string>tunnel</string>
     <string>--no-autoupdate</string>
+    <string>--metrics</string>
+    <string>127.0.0.1:$METRICS_PORT</string>
     <string>run</string>
     <string>--credentials-file</string>
     <string>$CREDS_X</string>

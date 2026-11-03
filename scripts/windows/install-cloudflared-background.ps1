@@ -125,6 +125,9 @@ if (-not $OriginUrl) {
 if (-not $HealthUrl) {
   $HealthUrl = Get-DotEnvValue "NOMSOD_TUNNEL_HEALTH_URL"
 }
+# Pinned so the watchdog can read connector readiness from /ready.
+$MetricsPort = Get-DotEnvValue "NOMSOD_CLOUDFLARED_METRICS_PORT"
+if (-not $MetricsPort) { $MetricsPort = "20241" }
 
 if (-not $CloudflaredExe) {
   $candidate = Get-Command cloudflared.exe -ErrorAction SilentlyContinue
@@ -204,6 +207,8 @@ $tunnelArguments = @(
   (Quote-Arg $CloudflaredExe),
   "tunnel",
   "--no-autoupdate",
+  "--metrics",
+  ("127.0.0.1:" + $MetricsPort),
   "run",
   "--credentials-file",
   (Quote-Arg $CredentialsFile),
