@@ -1,6 +1,6 @@
 # TASK-20261103-cluster-connectivity: Stop intermittent MCP disconnects across active-active nodes
 
-- Status: In Progress
+- Status: In Progress (code complete on branch; release/deploy pending end-of-task choice)
 - Area: gateway
 - Tags: tunnel, peer, routing, watchdog, reliability
 - Summary: Every hub must see every device; self-healing peer listener, hub-probe fallback routing, local-signal tunnel watchdog, timeouts.
@@ -29,17 +29,27 @@
 - Immediate ops (user-authorized): killed hung update.ps1 on UNDIE; kickstarted Mac supervisor 14:42Z -> 34104 listening, both nodes report 2 devices.
 - Baseline: 77 tests / 21 files passed on branch start.
 - Slice 1: src/supervisor/peer-listener.ts reconciles bind every 15 s (NOMSOD_PEER_RECONCILE_MS), backoff 1 s-60 s, drops non-Tailscale/non-loopback remotes, NOMSOD_PEER_HOST=off disables. Public /health exposes peer state without addresses; control /runtime has full status. Public/control server errors now exit explicitly for service restart.
+- Slices 3-6: shared async src/shared/tailscale-cli.ts (fixes agent Windows path escapes); proxyPeerFile destroys client response on mid-body stall; ClusterMonitor + drainRecommended (strict-superset peer with ready tunnel, 3 rounds); decideTunnelAction mirrored in cloudflared-watchdog.ps1; cloudflared --metrics 127.0.0.1:20241; -TimeoutSec/--max-time everywhere; Updater PT30M / Watchdog PT10M / Cloudflared watchdog PT5M; Mac update.lock reclaim by pid/age.
 - Slice 2: hub sends {type:"hub"} before auth; agent public route waits up to 3 s (NOMSOD_FALLBACK_PROBE_WAIT_MS) and closes 4007 without hello when hub is covered; covered probes re-sample 5 s doubling to 3 min; reset on primary close, peer prune, wake. Found second cause: primary ready cancelled the fallback timer, so the public route was never sampled while a primary was up.
 
 ## 3. Slices
 - [x] Slice 1: Self-healing peer listener (supervisor) + server error handlers + /health peer state
 - [x] Slice 2: Hub announce before hello + agent probe-based fallback routing + sampling backoff
-- [ ] Slice 3: Async Tailscale discovery (supervisor + agent), Windows path fix, proxyPeerFile stall fix <- Current Focus 🎯
-- [ ] Slice 4: Cluster consistency (hubId/deviceSetHash on /health, peer deviceIds, checker)
-- [ ] Slice 5: Tunnel watchdog on local signals (Windows script + Mac housekeeping), pinned metrics port
-- [ ] Slice 6: Updater/sync timeouts, task time limits, Mac stale lock; README
+- [x] Slice 3: Async Tailscale discovery (supervisor + agent), Windows path fix, proxyPeerFile stall fix
+- [x] Slice 4: Cluster consistency (hubId/deviceSetHash on /health, peer deviceIds, checker)
+- [x] Slice 5: Tunnel watchdog on local signals (Windows script + Mac housekeeping), pinned metrics port
+- [x] Slice 6: Updater/sync timeouts, task time limits, Mac stale lock; README
+- [ ] Slice 7: Release 0.4.26 and live verification on UNDIE + Mac <- Current Focus 🎯 (needs user menu choice)
 
 ## 4. Verification
+- Final: tsc --noEmit pass; npm run build pass; vitest 121/121 (27 files) on UNDIE/Windows.
+- Mac native (temp checkout over SSH, npm ci): tsc pass; 117 passed, 1 skipped (Windows-only PS test), 3 failed in tests/desktop.test.ts = pre-existing Accessibility/keystroke permission exclusions also disclosed in TASK-20261023 release; not touched by this task.
+- Regression proofs: distribution stall test times out on HEAD~ code and passes with the fix; guardian-fallback-probe would hang without the primary-ready timer fix (observed before fix).
+- Live smoke (built dist, isolated temp root): occupied peer port -> supervisor stays up, public /health peer.state=retrying EADDRINUSE; freed port -> listening within ~1 s; peer /health returns hubId + deviceIds.
+- Windows watchdog script exercised under powershell.exe 5.1 dry-run against fake /health and /ready: none, none, restart, ready, drain, drained, resume, start, ready.
+- Review: self-review only (request mode 1); no subagent review of the implementation.
 - Slices 1-2: tsc --noEmit pass; vitest 93/93 (24 files), new: peer-listener (8), agent-hub (3), guardian-fallback-probe (real Guardian over ws + wss), routing/recovery cases.
 
 ## 5. Completion
+- Branch fix/cluster-connectivity commits 5fca4dc..HEAD. Not pushed, not released.
+- Rollout notes: both nodes must run 0.4.26 for the hub announce; old hubs fall back to legacy parking. Installer re-registers the cloudflared task with --metrics, so the tunnel restarts once per node during update. Mac housekeeping takes over tunnel checks after update.
