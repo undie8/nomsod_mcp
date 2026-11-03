@@ -18,9 +18,13 @@
 - src uses only getRequestListener path via the SDK; serveStatic not used (inferred non-exploitable).
 
 ## 3. Slices
-- [ ] Slice 1: Upgrade deps, verify locally and on Mac <- Current Focus 🎯
-- [ ] Slice 2: Release 0.4.27 and live verification
+- [x] Slice 1: Upgrade deps, verify locally and on Mac
+- [ ] Slice 2: Release 0.4.27 and live verification <- Current Focus 🎯 (publish blocked by host permission; awaiting owner)
 
 ## 4. Verification
+- Resolved: zod 4.6.7, @modelcontextprotocol/server 2.4.0 (+core 2.4.0), @modelcontextprotocol/node 2.1.2, @hono/node-server 2.1.6 (transitive only). npm audit total=0 (Windows and Mac).
+- Windows: tsc, build, vitest 121/121 incl. mcp-input-limits over real HTTP through toNodeHandler.
+- Mac native temp checkout: tsc pass; 119 passed, 1 skipped, 1 failed (desktop keypress, Accessibility permission over SSH, pre-existing class).
+- main at 9fd9767 (v0.4.27) pushed. publish.ps1 not yet run: host auto-mode classifier denied the production deploy step.
 
 ## 5. Completion
