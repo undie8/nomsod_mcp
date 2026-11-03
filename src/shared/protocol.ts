@@ -30,6 +30,12 @@ export type GatewayReady = {
   hubId?: string;
 };
 
+/** Sent by the hub before authentication so an agent can avoid superseding itself. */
+export type GatewayHub = {
+  type: "hub";
+  hubId: string;
+};
+
 export type Heartbeat = {
   type: "heartbeat";
   at: number;
@@ -50,4 +56,4 @@ export type AgentResponse = {
 };
 
 export type AgentToGateway = AgentHello | Heartbeat | AgentResponse;
-export type GatewayToAgent = GatewayPaired | GatewayReady | Heartbeat | AgentRequest;
+export type GatewayToAgent = GatewayHub | GatewayPaired | GatewayReady | Heartbeat | AgentRequest;

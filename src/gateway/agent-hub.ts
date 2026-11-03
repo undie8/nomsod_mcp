@@ -36,6 +36,10 @@ export class AgentHub {
     this.heartbeatTimer.unref();
   }
 
+  get id(): string {
+    return this.hubId;
+  }
+
   handleUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void {
     this.wss.handleUpgrade(req, socket, head, ws => this.wss.emit("connection", ws, req));
   }
@@ -78,6 +82,8 @@ export class AgentHub {
   private onConnection(ws: WebSocket): void {
     let authenticatedDeviceId: string | undefined;
     let helloDeadline: NodeJS.Timeout | undefined = setTimeout(() => ws.close(4001, "hello timeout"), 10_000);
+    // Ephemeral per-process id; lets an agent decline a route that reaches a hub it already holds.
+    try { ws.send(JSON.stringify({ type: "hub", hubId: this.hubId } satisfies GatewayToAgent)); } catch {}
 
     ws.on("message", async raw => {
       let message: any;

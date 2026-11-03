@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConnectionLiveness, ReconnectScheduler } from "../src/agent/connection-recovery.js";
+import { ConnectionLiveness, ReconnectScheduler, fallbackProbeBackoffMs } from "../src/agent/connection-recovery.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -65,5 +65,21 @@ describe("connection liveness after a pause", () => {
     connection.resume(60_000);
     expect(connection.isStale(80_000)).toBe(false);
     expect(connection.isStale(90_001)).toBe(true);
+  });
+});
+
+describe("fallback probe cadence", () => {
+  it("starts at 5s, doubles and caps at 3 minutes with bounded jitter", () => {
+    for (let i = 0; i < 20; i++) {
+      const first = fallbackProbeBackoffMs(0);
+      expect(first).toBeGreaterThanOrEqual(5_000);
+      expect(first).toBeLessThan(6_000);
+      const second = fallbackProbeBackoffMs(1);
+      expect(second).toBeGreaterThanOrEqual(10_000);
+      expect(second).toBeLessThan(12_000);
+      const capped = fallbackProbeBackoffMs(50);
+      expect(capped).toBeGreaterThanOrEqual(180_000);
+      expect(capped).toBeLessThan(216_000);
+    }
   });
 });

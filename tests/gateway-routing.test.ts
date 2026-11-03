@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  decideFallbackProbe,
   hasConnectedPrimaryGateway,
+  isHubCoveredByPrimary,
   isFallbackGatewayUrl,
   isLoopbackGatewayUrl,
   shouldParkFallbackGateway
@@ -54,5 +56,31 @@ describe("gateway routing", () => {
       [fallbackUrl, "hub_A"]
     ]);
     expect(shouldParkFallbackGateway(fallbackUrl, [localUrl, peerUrl, fallbackUrl], macWithPeerMap)).toBe(true);
+  });
+
+  it("never parks a fallback whose hub is unknown, even with loopback connected (TASK-010 regression)", () => {
+    const fallbackUrl = "wss://mcp.nomsod.net/agent";
+    const localUrl = "ws://127.0.0.1:34100/agent";
+    expect(shouldParkFallbackGateway(fallbackUrl, [localUrl], new Map([[localUrl, "hub_A"]]))).toBe(false);
+    expect(shouldParkFallbackGateway(fallbackUrl, [localUrl])).toBe(false);
+  });
+
+  it("detects hub coverage through primary routes only", () => {
+    const fallbackUrl = "wss://mcp.nomsod.net/agent";
+    const localUrl = "ws://127.0.0.1:34100/agent";
+    const map = new Map([[localUrl, "hub_A"], [fallbackUrl, "hub_B"]]);
+    expect(isHubCoveredByPrimary("hub_A", [localUrl, fallbackUrl], map)).toBe(true);
+    expect(isHubCoveredByPrimary("hub_B", [localUrl, fallbackUrl], map)).toBe(false);
+    expect(isHubCoveredByPrimary("", [localUrl], map)).toBe(false);
+  });
+
+  it("decides a fallback probe from the announced hub", () => {
+    const localUrl = "ws://127.0.0.1:34100/agent";
+    const map = new Map([[localUrl, "hub_A"]]);
+    expect(decideFallbackProbe("hub_A", [localUrl], map)).toBe("covered");
+    expect(decideFallbackProbe("hub_B", [localUrl], map)).toBe("hello");
+    expect(decideFallbackProbe(undefined, [localUrl], map)).toBe("legacy-park");
+    expect(decideFallbackProbe(undefined, [], map)).toBe("hello");
+    expect(decideFallbackProbe("hub_A", [], map)).toBe("hello");
   });
 });

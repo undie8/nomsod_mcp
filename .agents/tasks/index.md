@@ -3,6 +3,7 @@
 ## ⏳ In Progress
 | ID | Title | Owner | Target |
 |---|---|---|---|
+| [TASK-20261103-cluster-connectivity](in-progress/TASK-20261103-cluster-connectivity.md) | Stop intermittent MCP disconnects across active-active nodes | Claude Code (D:\Projects) | 0.4.26 |
 
 ## 📋 Planned
 | ID | Title | Priority |

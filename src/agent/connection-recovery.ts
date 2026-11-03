@@ -3,6 +3,12 @@ function backoffMs(attempt: number): number {
   return base + Math.floor(Math.random() * Math.max(250, base * 0.25));
 }
 
+/** Cadence for re-sampling a public route whose hub was already covered: 5s doubling to 3 min. */
+export function fallbackProbeBackoffMs(attempt: number): number {
+  const base = Math.min(180_000, 5_000 * 2 ** Math.min(attempt, 6));
+  return base + Math.floor(Math.random() * base * 0.2);
+}
+
 export class ReconnectScheduler {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly attempts = new Map<string, number>();

@@ -8,10 +8,11 @@ import type { AgentRequest, AgentToGateway, GatewayToAgent } from "../shared/pro
 import { getNomsodVersion } from "../shared/version.js";
 import { AgentWorkerManager } from "./worker-manager.js";
 import { JobManager } from "./job-manager.js";
-import { ConnectionLiveness, ReconnectScheduler } from "./connection-recovery.js";
+import { ConnectionLiveness, ReconnectScheduler, fallbackProbeBackoffMs } from "./connection-recovery.js";
 import {
-  hasConnectedPrimaryGateway,
+  decideFallbackProbe,
   isFallbackGatewayUrl,
+  isHubCoveredByPrimary,
   shouldParkFallbackGateway
 } from "./gateway-routing.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
@@ -51,6 +52,9 @@ const socketByGatewayUrl = new Map<string, WebSocket>();
 const hubIdByGatewayUrl = new Map<string, string>();
 const discoveredPeerUrls = new Set<string>();
 let reconnectScheduler: ReconnectScheduler | undefined;
+let fallbackProbeScheduler: ReconnectScheduler | undefined;
+const parkedSockets = new WeakSet<WebSocket>();
+const fallbackProbeWaitMs = Number(process.env.NOMSOD_FALLBACK_PROBE_WAIT_MS || 3_000);
 const livenessBySocket = new WeakMap<WebSocket, ConnectionLiveness>();
 const connectingGateways = new Set<string>();
 let peerDiscoveryTimer: NodeJS.Timeout | undefined;
@@ -445,7 +449,8 @@ async function run(): Promise<void> {
       if (!isFallbackGatewayUrl(gatewayUrl)) continue;
       if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING) continue;
       if (!shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) continue;
-      console.log(`[agent-guardian] parking fallback gateway while a primary route to the same hub is healthy: ${gatewayUrl}`);
+      console.log(`[agent-guardian] parking fallback gateway; hub ${hubIdByGatewayUrl.get(gatewayUrl)} is covered by a primary route: ${gatewayUrl}`);
+      parkedSockets.add(socket);
       try { socket.close(4007, "primary gateway available"); }
       catch { try { socket.terminate(); } catch {} }
     }
@@ -460,6 +465,12 @@ async function run(): Promise<void> {
     }
   }
 
+  function resetFallbackProbes(): void {
+    for (const gatewayUrl of gatewayUrls) {
+      if (isFallbackGatewayUrl(gatewayUrl)) fallbackProbeScheduler?.reset(gatewayUrl);
+    }
+  }
+
   function scheduleFallbackConnections(delayMs = 1_500): void {
     if (fallbackGatewayTimer) clearTimeout(fallbackGatewayTimer);
     fallbackGatewayTimer = setTimeout(() => ensureFallbackConnections(), delayMs);
@@ -468,6 +479,7 @@ async function run(): Promise<void> {
 
   const connect = (gatewayUrl: string) => {
     if (stopping || !gatewayUrls.has(gatewayUrl) || reconnectScheduler?.hasPending(gatewayUrl)
+      || fallbackProbeScheduler?.hasPending(gatewayUrl)
       || connectingGateways.has(gatewayUrl) || connectedGateways.has(gatewayUrl)) return;
     if (isFallbackGatewayUrl(gatewayUrl) && shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) return;
     connectingGateways.add(gatewayUrl);
@@ -484,6 +496,9 @@ async function run(): Promise<void> {
     livenessBySocket.set(ws, liveness);
     let heartbeatTimer: NodeJS.Timeout | undefined;
     let staleTimer: NodeJS.Timeout | undefined;
+    let probeTimer: NodeJS.Timeout | undefined;
+    let helloSent = false;
+    const isFallback = isFallbackGatewayUrl(gatewayUrl);
 
     const send = (message: AgentToGateway) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
@@ -492,6 +507,36 @@ async function run(): Promise<void> {
     const cleanupTimers = () => {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (staleTimer) clearInterval(staleTimer);
+      if (probeTimer) clearTimeout(probeTimer);
+    };
+
+    const sendHello = () => {
+      if (helloSent || ws.readyState !== WebSocket.OPEN) return;
+      helloSent = true;
+      send({
+        type: "hello",
+        device: descriptor,
+        deviceToken: identity.deviceToken,
+        pairingToken: pairingToken || undefined
+      });
+    };
+
+    // Public route: learn which hub this socket reached before saying hello,
+    // so a hub already reached through a primary route is never superseded.
+    const resolveFallbackProbe = (announcedHubId: string | undefined) => {
+      if (helloSent || ws.readyState !== WebSocket.OPEN) return;
+      if (probeTimer) clearTimeout(probeTimer);
+      probeTimer = undefined;
+      const decision = decideFallbackProbe(announcedHubId, connectedGateways, hubIdByGatewayUrl);
+      if (decision === "hello") {
+        if (announcedHubId) hubIdByGatewayUrl.set(gatewayUrl, announcedHubId);
+        sendHello();
+        return;
+      }
+      parkedSockets.add(ws);
+      console.log(`[agent-guardian] fallback probe reached ${announcedHubId ? `covered hub ${announcedHubId}` : "a hub without announce while a primary route is up"}; parking: ${gatewayUrl}`);
+      try { ws.close(4007, "hub covered by primary route"); }
+      catch { try { ws.terminate(); } catch {} }
     };
 
     ws.on("open", () => {
@@ -504,15 +549,14 @@ async function run(): Promise<void> {
         try { netSocket.setKeepAlive(true, 10_000); } catch {}
       }
 
-      send({
-        type: "hello",
-        device: descriptor,
-        deviceToken: identity.deviceToken,
-        pairingToken: pairingToken || undefined
-      });
+      if (isFallback) {
+        probeTimer = setTimeout(() => resolveFallbackProbe(undefined), fallbackProbeWaitMs);
+      } else {
+        sendHello();
+      }
 
       heartbeatTimer = setInterval(
-        () => send({ type: "heartbeat", at: Date.now() }),
+        () => { if (helloSent) send({ type: "heartbeat", at: Date.now() }); },
         heartbeatMs
       );
 
@@ -536,6 +580,11 @@ async function run(): Promise<void> {
 
       if (message.type === "heartbeat") return;
 
+      if (message.type === "hub") {
+        if (isFallback) resolveFallbackProbe(message.hubId);
+        return;
+      }
+
       if (message.type === "paired") {
         await saveDeviceToken(message.deviceToken);
         console.log(`[agent-guardian] paired via ${gatewayUrl}; persistent device token saved`);
@@ -549,14 +598,20 @@ async function run(): Promise<void> {
           hubIdByGatewayUrl.set(gatewayUrl, message.hubId);
         }
         reconnectScheduler?.reset(gatewayUrl);
+        if (isFallback && message.hubId && isHubCoveredByPrimary(message.hubId, connectedGateways, hubIdByGatewayUrl)) {
+          // A primary reached this hub while hello was in flight.
+          parkedSockets.add(ws);
+          console.log(`[agent-guardian] fallback reached covered hub ${message.hubId} after hello; parking: ${gatewayUrl}`);
+          try { ws.close(4007, "hub covered by primary route"); } catch {}
+          return;
+        }
+        if (isFallback) fallbackProbeScheduler?.reset(gatewayUrl);
         console.log(`[agent-guardian] connected and ready: ${gatewayUrl}${message.hubId ? ` (hub=${message.hubId})` : ""}`);
 
-        if (!isFallbackGatewayUrl(gatewayUrl)) {
-          if (fallbackGatewayTimer) {
-            clearTimeout(fallbackGatewayTimer);
-            fallbackGatewayTimer = undefined;
-          }
+        if (!isFallback) {
           closeFallbackConnections();
+          // Still sample the public route: it may reach a hub no primary route covers.
+          scheduleFallbackConnections();
         }
         return;
       }
@@ -603,11 +658,16 @@ async function run(): Promise<void> {
       cleanupTimers();
       if (stopping || !gatewayUrls.has(gatewayUrl)) return;
 
+      if (!isFallback) {
+        // A primary route dropped: the public route may now be the only way to that hub.
+        resetFallbackProbes();
+      }
       scheduleFallbackConnections(250);
 
-      if (isFallbackGatewayUrl(gatewayUrl) && shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) {
+      if (isFallback && parkedSockets.has(ws)) {
         reconnectScheduler?.reset(gatewayUrl);
-        console.log(`[agent-guardian] fallback gateway parked: ${gatewayUrl}`);
+        const delay = fallbackProbeScheduler?.schedule(gatewayUrl);
+        console.log(`[agent-guardian] fallback gateway parked: ${gatewayUrl}${delay !== undefined ? `; next hub sample in ${delay}ms` : ""}`);
         return;
       }
 
@@ -621,6 +681,7 @@ async function run(): Promise<void> {
   };
 
   reconnectScheduler = new ReconnectScheduler(connect);
+  fallbackProbeScheduler = new ReconnectScheduler(connect, fallbackProbeBackoffMs);
 
   const discoverAndConnectPeers = async () => {
     const livePeerUrls = new Set(discoverTailscaleGatewayUrls());
@@ -631,6 +692,7 @@ async function run(): Promise<void> {
         discoveredPeerUrls.delete(peerUrl);
         gatewayUrls.delete(peerUrl);
         reconnectScheduler?.reset(peerUrl);
+        resetFallbackProbes();
         const ws = socketByGatewayUrl.get(peerUrl);
         if (ws) {
           console.log(`[agent-guardian] peer went offline on Tailscale; closing socket: ${peerUrl}`);
@@ -664,6 +726,7 @@ async function run(): Promise<void> {
     if (drift > 5_000) {
       console.warn(`[agent-guardian] detected event-loop pause (${drift}ms); allowing heartbeat recovery and reconnecting unavailable gateways`);
       reconnectScheduler?.clear();
+      fallbackProbeScheduler?.clear();
       for (const [url, ws] of socketByGatewayUrl) {
         if (ws.readyState === WebSocket.OPEN) {
           livenessBySocket.get(ws)?.resume(now);
@@ -679,10 +742,9 @@ async function run(): Promise<void> {
   }, sleepCheckIntervalMs);
   sleepDetectorTimer.unref();
 
+  // Primaries first; the public route is probed after they had a chance to report their hubs.
   for (const gatewayUrl of gatewayUrls) {
-    if (!isFallbackGatewayUrl(gatewayUrl) || !shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) {
-      connect(gatewayUrl);
-    }
+    if (!isFallbackGatewayUrl(gatewayUrl)) connect(gatewayUrl);
   }
 
   scheduleFallbackConnections();
@@ -702,6 +764,7 @@ async function shutdown(): Promise<void> {
   if (peerDiscoveryTimer) clearInterval(peerDiscoveryTimer);
   if (fallbackGatewayTimer) clearTimeout(fallbackGatewayTimer);
   reconnectScheduler?.clear();
+  fallbackProbeScheduler?.clear();
 
   for (const ws of sockets) {
     try { ws.close(1001, "agent shutdown"); } catch {}

@@ -15,28 +15,7 @@ import { serveDistribution } from "./distribution.js";
 import { createDistributionPeerResolver } from "./distribution-peers.js";
 import { EnrollmentService, type EnrollmentPlatform } from "./enrollment.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
-
-function isTailscaleIpv4(address: string): boolean {
-  const parts = address.split(".").map(Number);
-  return (
-    parts.length === 4 &&
-    parts.every(part => Number.isInteger(part) && part >= 0 && part <= 255) &&
-    parts[0] === 100 &&
-    parts[1] >= 64 &&
-    parts[1] <= 127
-  );
-}
-
-function detectTailscaleIpv4(): string {
-  for (const entries of Object.values(os.networkInterfaces())) {
-    for (const entry of entries || []) {
-      if (entry.family === "IPv4" && !entry.internal && isTailscaleIpv4(entry.address)) {
-        return entry.address;
-      }
-    }
-  }
-  return "";
-}
+import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -61,7 +40,8 @@ const root = process.cwd();
 const version = getNomsodVersion(root);
 const host = process.env.NOMSOD_GATEWAY_HOST || "127.0.0.1";
 const port = Number(process.env.NOMSOD_GATEWAY_PORT || 3219);
-const peerHost = (process.env.NOMSOD_PEER_HOST || detectTailscaleIpv4()).trim();
+const configuredPeerHost = (process.env.NOMSOD_PEER_HOST || "").trim();
+const peerDisabled = /^(0|false|off|disabled)$/i.test(configuredPeerHost);
 const peerPort = Number(process.env.NOMSOD_PEER_PORT || port + 5);
 const nodeName = process.env.NOMSOD_NODE_NAME || os.hostname();
 const controlPort = Number(process.env.NOMSOD_CONTROL_PORT || port + 2);
@@ -267,6 +247,7 @@ const controlServer = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/runtime") {
       sendJson(res, 200, {
         supervisorPid: process.pid,
+        peer: peerListener.status(),
         ...runtimeManager.status()
       });
       return;
@@ -280,6 +261,14 @@ const controlServer = http.createServer(async (req, res) => {
   }
 });
 
+function exitOnServerError(name: string) {
+  return (error: Error) => {
+    console.error(`[supervisor] ${name} server error: ${(error as NodeJS.ErrnoException).code || error.message}; exiting for service restart`);
+    process.exit(1);
+  };
+}
+
+controlServer.on("error", exitOnServerError("control"));
 controlServer.listen(controlPort, "127.0.0.1", () => {
   console.log(`[supervisor] internal control: http://127.0.0.1:${controlPort}`);
 });
@@ -309,7 +298,8 @@ const publicServer = http.createServer(async (req, res) => {
       connectedDevices: hub.listDevices().length,
       transport: "streamable-http-stateless",
       publicBase,
-      runtime: runtimeManager.status().active
+      runtime: runtimeManager.status().active,
+      peer: peerListener.publicStatus()
     });
     return;
   }
@@ -389,9 +379,8 @@ publicServer.on("upgrade", (req, socket, head) => {
   hub.handleUpgrade(req, socket, head);
 });
 
-let peerServer: http.Server | undefined;
-if (peerHost) {
-  peerServer = http.createServer(async (req, res) => {
+function createPeerServer(): http.Server {
+  const peerServer = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
     if (req.method === "GET" && url.pathname === "/health") {
@@ -420,10 +409,17 @@ if (peerHost) {
     hub.handleUpgrade(req, socket, head);
   });
 
-  peerServer.listen(peerPort, peerHost, () => {
-    console.log(`[supervisor] peer agent endpoint: ws://${peerHost}:${peerPort}/agent`);
-  });
+  return peerServer;
 }
+
+const peerListener = new PeerListener({
+  port: peerPort,
+  resolveHost: () => (peerDisabled ? "" : configuredPeerHost || detectTailscaleIpv4()),
+  createServer: createPeerServer,
+  intervalMs: Number(process.env.NOMSOD_PEER_RECONCILE_MS || 15_000)
+});
+if (peerDisabled) console.log("[supervisor] peer listener disabled by NOMSOD_PEER_HOST");
+else peerListener.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -431,6 +427,7 @@ publicServer.requestTimeout = 310_000;
 
 startMacHousekeeping();
 
+publicServer.on("error", exitOnServerError("public"));
 publicServer.listen(port, host, () => {
   console.log(`[supervisor] node=${nodeName}`);
   console.log(`[supervisor] cluster=${clusterId}`);
@@ -453,13 +450,7 @@ async function shutdown(): Promise<void> {
   await Promise.all([
     new Promise<void>(resolve => publicServer.close(() => resolve())),
     new Promise<void>(resolve => controlServer.close(() => resolve())),
-    new Promise<void>(resolve => {
-      if (!peerServer) {
-        resolve();
-        return;
-      }
-      peerServer.close(() => resolve());
-    })
+    peerListener.stop()
   ]);
 }
 
