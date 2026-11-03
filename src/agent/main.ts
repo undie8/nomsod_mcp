@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import dns from "node:dns";
 import http from "node:http";
 import { URL } from "node:url";
@@ -16,6 +15,7 @@ import {
   shouldParkFallbackGateway
 } from "./gateway-routing.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
+import { discoverTailscalePeerAddresses } from "../shared/tailscale-cli.js";
 
 const root = process.cwd();
 const version = getNomsodVersion(root);
@@ -51,6 +51,7 @@ const sockets = new Set<WebSocket>();
 const socketByGatewayUrl = new Map<string, WebSocket>();
 const hubIdByGatewayUrl = new Map<string, string>();
 const discoveredPeerUrls = new Set<string>();
+const unreachablePeerUrls = new Set<string>();
 let reconnectScheduler: ReconnectScheduler | undefined;
 let fallbackProbeScheduler: ReconnectScheduler | undefined;
 const parkedSockets = new WeakSet<WebSocket>();
@@ -116,54 +117,8 @@ function resilientLookup(
   });
 }
 
-function tailscaleCliCandidates(): string[] {
-  const configured = (process.env.NOMSOD_TAILSCALE_CLI || "").trim();
-  const candidates = process.platform === "win32"
-    ? [
-        configured,
-        "C:\Program Files\Tailscale\tailscale.exe",
-        "C:\Program Files (x86)\Tailscale\tailscale.exe",
-        "tailscale.exe"
-      ]
-    : [
-        configured,
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-        "tailscale"
-      ];
-
-  return [...new Set(candidates.filter(Boolean))];
-}
-
-function discoverTailscaleGatewayUrls(): string[] {
-  for (const executable of tailscaleCliCandidates()) {
-    try {
-      const raw = execFileSync(executable, ["status", "--json"], {
-        encoding: "utf8",
-        timeout: 3_000,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"]
-      });
-
-      const status = JSON.parse(raw) as {
-        Peer?: Record<string, { Online?: boolean; TailscaleIPs?: string[] }>;
-      };
-
-      const urls: string[] = [];
-      for (const peer of Object.values(status.Peer || {})) {
-        if (peer.Online !== true) continue;
-        const address = (peer.TailscaleIPs || []).find(value => /^100\./.test(value));
-        if (!address) continue;
-        urls.push("ws://" + address + ":" + peerPort + "/agent");
-      }
-      return urls;
-    } catch {
-      continue;
-    }
-  }
-
-  return [];
+async function discoverTailscaleGatewayUrls(): Promise<string[]> {
+  return (await discoverTailscalePeerAddresses()).map(address => "ws://" + address + ":" + peerPort + "/agent");
 }
 async function probeNomsodPeerGateway(gatewayUrl: string): Promise<boolean> {
   let url: URL;
@@ -684,7 +639,7 @@ async function run(): Promise<void> {
   fallbackProbeScheduler = new ReconnectScheduler(connect, fallbackProbeBackoffMs);
 
   const discoverAndConnectPeers = async () => {
-    const livePeerUrls = new Set(discoverTailscaleGatewayUrls());
+    const livePeerUrls = new Set(await discoverTailscaleGatewayUrls());
 
     // Prune discovered peers that went offline on Tailscale
     for (const peerUrl of discoveredPeerUrls) {
@@ -707,7 +662,14 @@ async function run(): Promise<void> {
         return;
       }
 
-      if (!(await probeNomsodPeerGateway(gatewayUrl))) return;
+      if (!(await probeNomsodPeerGateway(gatewayUrl))) {
+        if (!unreachablePeerUrls.has(gatewayUrl)) {
+          unreachablePeerUrls.add(gatewayUrl);
+          console.log(`[agent-guardian] Tailscale peer has no reachable Nomsod peer endpoint (will keep probing): ${gatewayUrl}`);
+        }
+        return;
+      }
+      unreachablePeerUrls.delete(gatewayUrl);
 
       discoveredPeerUrls.add(gatewayUrl);
       gatewayUrls.add(gatewayUrl);

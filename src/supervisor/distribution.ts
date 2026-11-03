@@ -205,12 +205,16 @@ async function proxyPeerFile(
         return;
       }
 
+      // A peer that stalls or drops mid-body must not leave the client waiting forever.
+      upstreamRes.on("aborted", () => res.destroy());
+      upstreamRes.on("error", () => res.destroy());
       upstreamRes.pipe(res);
       finish(true);
     });
 
     upstream.on("timeout", () => {
       upstream.destroy();
+      if (res.headersSent) res.destroy();
       finish(false);
     });
     upstream.on("error", () => finish(false));

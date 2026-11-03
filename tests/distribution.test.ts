@@ -123,4 +123,25 @@ describe("federated distribution", () => {
     const installer = await (await fetch(publicBase + "/install/windows.ps1")).text();
     expect(installer).toBe("local-new");
   });
+
+  it("fails the client response when a peer stalls mid-body instead of hanging", async () => {
+    const root = await makeRoot("0.4.4", "local-old");
+    const stalled = http.createServer((req, res) => {
+      if (req.url === "/releases/0.4.5/nomsod-mcp-windows-0.4.5.zip") {
+        res.writeHead(200, { "content-type": "application/zip", "content-length": "100" });
+        res.write("partial");
+        return; // never finishes
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const peer = await listen(stalled);
+    cleanup.push(async () => { stalled.closeAllConnections(); });
+    const publicBase = await distributionServer(root, [peer]);
+
+    const started = Date.now();
+    const response = await fetch(publicBase + "/releases/0.4.5/nomsod-mcp-windows-0.4.5.zip");
+    await expect(response.text()).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(8_000);
+  }, 15_000);
 });

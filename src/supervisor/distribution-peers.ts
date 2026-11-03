@@ -1,54 +1,5 @@
-import { execFileSync } from "node:child_process";
 import http from "node:http";
-
-function tailscaleCliCandidates(): string[] {
-  const configured = (process.env.NOMSOD_TAILSCALE_CLI || "").trim();
-  const candidates = process.platform === "win32"
-    ? [
-        configured,
-        "C:\\Program Files\\Tailscale\\tailscale.exe",
-        "C:\\Program Files (x86)\\Tailscale\\tailscale.exe",
-        "tailscale.exe"
-      ]
-    : [
-        configured,
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-        "tailscale"
-      ];
-
-  return [...new Set(candidates.filter(Boolean))];
-}
-
-function discoverTailscalePeerAddresses(): string[] {
-  for (const executable of tailscaleCliCandidates()) {
-    try {
-      const raw = execFileSync(executable, ["status", "--json"], {
-        encoding: "utf8",
-        timeout: 3_000,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"]
-      });
-
-      const status = JSON.parse(raw) as {
-        Peer?: Record<string, { Online?: boolean; TailscaleIPs?: string[] }>;
-      };
-
-      const addresses: string[] = [];
-      for (const peer of Object.values(status.Peer || {})) {
-        if (peer.Online !== true) continue;
-        const address = (peer.TailscaleIPs || []).find(value => /^100\./.test(value));
-        if (address) addresses.push(address);
-      }
-      return [...new Set(addresses)];
-    } catch {
-      continue;
-    }
-  }
-
-  return [];
-}
+import { discoverTailscalePeerAddresses } from "../shared/tailscale-cli.js";
 
 async function isClusterPeer(base: string, clusterId: string): Promise<boolean> {
   return new Promise(resolve => {
@@ -103,7 +54,7 @@ export function createDistributionPeerResolver(
     if (refreshing) return refreshing;
 
     refreshing = (async () => {
-      const bases = discoverTailscalePeerAddresses().map(
+      const bases = (await discoverTailscalePeerAddresses()).map(
         address => "http://" + address + ":" + peerPort
       );
 
