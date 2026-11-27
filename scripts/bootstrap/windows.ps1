@@ -363,6 +363,7 @@ try {
       $lines.Add("NOMSOD_TUNNEL_CREDENTIALS=$CloudflareCredentialsPath")
       $lines.Add("NOMSOD_TUNNEL_ORIGIN=http://127.0.0.1:$GatewayPort")
       $lines.Add("NOMSOD_TUNNEL_HEALTH_URL=$CloudflareHealthUrl")
+      $lines.Add("NOMSOD_CLOUDFLARED_METRICS_PORT=34106")
     }
 
     $lines.Add("NOMSOD_LOG_DIR=$logDir")

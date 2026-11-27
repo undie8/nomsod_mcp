@@ -14,6 +14,7 @@ import {
   type TunnelWatchdogInputs,
   type TunnelWatchdogState
 } from "../src/supervisor/tunnel-watchdog.js";
+import { isLocalTunnelReady } from "../src/supervisor/cluster-consistency.js";
 
 const healthy: Omit<TunnelWatchdogInputs, "now"> = {
   processRunning: true, ready: true, originHealthy: true, drainRecommended: false
@@ -142,5 +143,46 @@ describe.skipIf(process.platform !== "win32")("cloudflared-watchdog.ps1 (dry run
     health = undefined;
     ready = { readyConnections: 4 };
     expect(await tick()).toBe("ACTION=none REASON=ready");
+  }, 60_000);
+
+  it("uses dedicated default metrics port 34106 and honors NOMSOD_CLOUDFLARED_METRICS_PORT override", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-watchdog-port-"));
+    temps.push(dir);
+    const script = path.resolve("scripts/windows/cloudflared-watchdog.ps1");
+
+    const originHealthBase = await serveJson(() => ({ ok: true, cluster: { drainRecommended: false } }));
+    const customPort = await serveJson(() => ({ readyConnections: 4 }));
+
+    // Find an unused ephemeral port to verify .env override points away from any live 34106/20241 listener.
+    const unusedServer = net.createServer();
+    unusedServer.listen(0, "127.0.0.1");
+    await once(unusedServer, "listening");
+    const closedPort = (unusedServer.address() as net.AddressInfo).port;
+    await new Promise<void>(resolve => unusedServer.close(() => resolve()));
+
+    const runWithEnv = async (envText: string, stateName: string) => {
+      await fs.writeFile(path.join(dir, ".env"), envText, "utf8");
+      return (await promisify(execFile)("powershell.exe", [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+        "-Root", dir, "-DryRun", "-StatePath", path.join(dir, stateName),
+        "-OriginHealthUrl", `${originHealthBase}/health`, "-AssumeProcess", "running"
+      ], { encoding: "utf8", windowsHide: true })).stdout.trim();
+    };
+
+    const defaultIsReady = await isLocalTunnelReady(34106, 500);
+    const defaultOutput = await runWithEnv("", "default.json");
+    if (defaultIsReady) {
+      expect(defaultOutput).toBe("ACTION=none REASON=ready");
+    } else {
+      // Unset override must NOT probe 20241 even if another cloudflared binds 20241.
+      expect(defaultOutput).toMatch(/^ACTION=none REASON=connector not ready \(1\/3\)/);
+    }
+
+    expect(await runWithEnv(`NOMSOD_CLOUDFLARED_METRICS_PORT=${closedPort}\n`, "closed.json"))
+      .toMatch(/^ACTION=none REASON=connector not ready \(1\/3\)/);
+
+    const customNum = new URL(customPort).port;
+    expect(await runWithEnv(`NOMSOD_CLOUDFLARED_METRICS_PORT=${customNum}\n`, "override.json"))
+      .toBe("ACTION=none REASON=ready");
   }, 60_000);
 });

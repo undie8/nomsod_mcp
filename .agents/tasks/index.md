@@ -11,6 +11,7 @@
 ## ✅ Completed
 | ID | Title | Completed Date |
 |---|---|---|
+| [TASK-20261127-tunnel-metrics-port](completed/TASK-20261127-tunnel-metrics-port.md) | Move Nomsod cloudflared default metrics port from 20241 to 34106 (0.4.28) | 2026-11-27 |
 | [TASK-20261103-cluster-connectivity](completed/TASK-20261103-cluster-connectivity.md) | Stop intermittent MCP disconnects; self-healing peer listener, hub-probed fallback, local tunnel watchdog (0.4.26) | 2026-11-03 |
 | [TASK-20261023-release-0-4-25](completed/TASK-20261023-release-0-4-25.md) | Publish and deploy dependency hardening 0.4.25 | 2026-10-23 |
 | [TASK-20261023-dependency-hardening](completed/TASK-20261023-dependency-hardening.md) | Clear dependency advisories and verify Mac/UNDIE candidates | 2026-10-23 |

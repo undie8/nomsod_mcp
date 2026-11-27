@@ -60,7 +60,7 @@ const controlKey = loadOrCreateControlKey(root);
 const macHousekeepingIntervalMs = Number(process.env.NOMSOD_HOUSEKEEPING_INTERVAL_MS || 60_000);
 const agentHealthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 3232);
 let macHousekeepingTimers: NodeJS.Timeout[] = [];
-const cloudflaredMetricsPort = Number(process.env.NOMSOD_CLOUDFLARED_METRICS_PORT || 20241);
+const cloudflaredMetricsPort = Number(process.env.NOMSOD_CLOUDFLARED_METRICS_PORT || 34106);
 let localTunnelReady = false;
 
 function launchDetached(command: string, args: string[]): void {

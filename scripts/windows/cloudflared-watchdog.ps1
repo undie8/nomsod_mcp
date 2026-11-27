@@ -42,7 +42,7 @@ if (-not $StatePath) { $StatePath = Join-Path $Root "data\cloudflared-watchdog.s
 $gatewayPort = Get-DotEnvValue "NOMSOD_GATEWAY_PORT"
 if (-not $gatewayPort) { $gatewayPort = "3219" }
 $metricsPort = Get-DotEnvValue "NOMSOD_CLOUDFLARED_METRICS_PORT"
-if (-not $metricsPort) { $metricsPort = "20241" }
+if (-not $metricsPort) { $metricsPort = "34106" }
 if (-not $OriginHealthUrl) { $OriginHealthUrl = "http://127.0.0.1:$gatewayPort/health" }
 if (-not $ReadyUrl) { $ReadyUrl = "http://127.0.0.1:$metricsPort/ready" }
 

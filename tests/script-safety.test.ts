@@ -41,6 +41,14 @@ describe("background script safety", () => {
     expect(read("scripts/macos/install-cloudflared-background.sh")).toMatch(/<string>--metrics<\/string>\s*\r?\n\s*<string>127\.0\.0\.1:\$METRICS_PORT<\/string>/);
   });
 
+  it("defaults cloudflared metrics port away from 20241 to dedicated port 34106", () => {
+    expect(read("src/supervisor/main.ts")).toMatch(/NOMSOD_CLOUDFLARED_METRICS_PORT\s*\|\|\s*34106/);
+    expect(read("scripts/windows/install-cloudflared-background.ps1")).toMatch(/\$MetricsPort\s*=\s*"34106"/);
+    expect(read("scripts/windows/cloudflared-watchdog.ps1")).toMatch(/\$metricsPort\s*=\s*"34106"/);
+    expect(read("scripts/macos/install-cloudflared-background.sh")).toMatch(/METRICS_PORT=34106/);
+    expect(read("scripts/bootstrap/windows.ps1")).toMatch(/NOMSOD_CLOUDFLARED_METRICS_PORT=34106/);
+  });
+
   it("never restarts the tunnel from a public health probe", () => {
     const watchdog = read("scripts/windows/cloudflared-watchdog.ps1");
     expect(watchdog).not.toMatch(/mcp\.nomsod\.net/);

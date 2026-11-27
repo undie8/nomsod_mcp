@@ -127,9 +127,9 @@ if (-not $OriginUrl) {
 if (-not $HealthUrl) {
   $HealthUrl = Get-DotEnvValue "NOMSOD_TUNNEL_HEALTH_URL"
 }
-# Pinned so the watchdog can read connector readiness from /ready.
+# Pinned so the watchdog can read connector readiness from /ready (avoids cloudflared's 20241 default).
 $MetricsPort = Get-DotEnvValue "NOMSOD_CLOUDFLARED_METRICS_PORT"
-if (-not $MetricsPort) { $MetricsPort = "20241" }
+if (-not $MetricsPort) { $MetricsPort = "34106" }
 
 if (-not $CloudflaredExe) {
   $candidate = Get-Command cloudflared.exe -ErrorAction SilentlyContinue

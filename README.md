@@ -287,7 +287,7 @@ Periodic jobs have a finite Task Scheduler execution limit (Updater 30 min, Watc
 
 ### Cloudflare tunnel watchdog
 
-`cloudflared` runs with `--metrics 127.0.0.1:20241` (`NOMSOD_CLOUDFLARED_METRICS_PORT`). The watchdog trusts only local signals: the connector's `/ready` endpoint and the local Supervisor `/health`. It never acts on the public hostname, because that is load-balanced across every node and a failure there may belong to another node.
+`cloudflared` runs with `--metrics 127.0.0.1:34106` (`NOMSOD_CLOUDFLARED_METRICS_PORT`). The watchdog trusts only local signals: the connector's `/ready` endpoint and the local Supervisor `/health`. It never acts on the public hostname, because that is load-balanced across every node and a failure there may belong to another node.
 
 - connector process missing: start it;
 - `/ready` reports no edge connection for 3 consecutive checks: restart, then back off 1, 2, 4 ... 30 min while it stays unhealthy;
