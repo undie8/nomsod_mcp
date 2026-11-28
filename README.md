@@ -415,6 +415,8 @@ Each installation creates an updater that checks the platform-specific latest ma
 
 An update is applied only after its package SHA-256 matches the manifest. `.env`, device identity, `data/`, logs and the portable runtime are preserved. Windows and macOS packages are independent, so either platform can be released without replacing the other package.
 
+On Windows, the updater checks scheduled-task write permissions before stopping `Nomsod MCP Control`: if existing tasks require elevation, it logs one `BLOCKED` entry in `data/logs/updater.log` (tracked by `data/update-blocked.txt`) without closing the tray, and any failed update restarts `NomsodMCP-Control` so the tray icon stays available.
+
 Release distribution is federated across same-cluster Gateway peers over the Tailscale peer port. For `releases/latest/*.json` and installer scripts, a Gateway compares its local manifest with healthy peer manifests and serves the newest semantic version. If an immutable versioned archive is missing locally, the Gateway streams it from a same-cluster peer. Peer distribution requests are local-only, so federation cannot recurse into a proxy loop. This prevents a stale active-active node from handing a new computer an older installer or manifest.
 
 Gateway nodes also maintain a local release mirror. Bootstrap synchronizes both platform manifests, installers and SHA-verified immutable archives before a new Gateway starts serving the public tunnel. The periodic updater reconciles this mirror even when the application version is already current, so a node that was temporarily offline eventually becomes self-sufficient again instead of depending indefinitely on another peer for release files.

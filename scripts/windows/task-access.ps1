@@ -1,0 +1,95 @@
+# Decides whether the current token can re-register existing Nomsod scheduled tasks.
+# The updater checks this before stopping the tray so a non-elevated run never
+# tears down the Control UI for an install that is guaranteed to fail.
+
+function Test-TaskSddlWritable {
+  param(
+    [string]$Sddl,
+    [string[]]$Sids
+  )
+
+  if (-not $Sddl -or -not $Sids -or $Sids.Count -eq 0) { return $false }
+
+  try {
+    $descriptor = New-Object System.Security.AccessControl.RawSecurityDescriptor($Sddl)
+  } catch {
+    return $false
+  }
+
+  # FILE_WRITE_DATA (0x2) | GENERIC_ALL (0x10000000) | GENERIC_WRITE (0x40000000).
+  $writeMask = 0x2 -bor 0x10000000 -bor 0x40000000
+  $allowed = $false
+
+  if ($descriptor.DiscretionaryAcl) {
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+      if (-not ($ace -is [System.Security.AccessControl.CommonAce])) { continue }
+      # InheritOnly (0x08) ACEs do not apply to the task itself. Integer math avoids PS 5.1 enum casts.
+      if (([int]$ace.AceFlags -band 0x08) -ne 0) { continue }
+      if ($Sids -notcontains $ace.SecurityIdentifier.Value) { continue }
+      if (($ace.AccessMask -band $writeMask) -eq 0) { continue }
+
+      if ($ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessDenied) { return $false }
+      if ($ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed) { $allowed = $true }
+    }
+  }
+
+  return $allowed
+}
+
+function Get-CurrentTokenSids {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $sids = New-Object Collections.Generic.List[string]
+  $sids.Add($identity.User.Value)
+  foreach ($group in $identity.Groups) {
+    try { $sids.Add($group.Value) } catch {}
+  }
+  return ,$sids.ToArray()
+}
+
+# Returns the names of existing tasks the current token cannot overwrite.
+# Returns nothing when access is fine or cannot be determined; callers wrap with @().
+function Get-NomsodTaskWriteBlockers {
+  param(
+    [string[]]$TaskNames = @(
+      "NomsodMCP-Supervisor",
+      "NomsodMCP-Agent",
+      "NomsodMCP-Control",
+      "NomsodMCP-Updater",
+      "NomsodMCP-Watchdog",
+      "NomsodMCP-Cloudflared",
+      "NomsodMCP-Cloudflared-Watchdog"
+    )
+  )
+
+  $blocked = New-Object Collections.Generic.List[string]
+
+  try {
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $folder = $service.GetFolder("\")
+  } catch {
+    return $blocked.ToArray()
+  }
+
+  $sids = Get-CurrentTokenSids
+
+  foreach ($name in $TaskNames) {
+    try {
+      $task = $folder.GetTask($name)
+    } catch {
+      continue
+    }
+
+    try {
+      $sddl = $task.GetSecurityDescriptor(0xF)
+    } catch {
+      continue
+    }
+
+    if (-not (Test-TaskSddlWritable -Sddl $sddl -Sids $sids)) {
+      $blocked.Add($name)
+    }
+  }
+
+  return $blocked.ToArray()
+}

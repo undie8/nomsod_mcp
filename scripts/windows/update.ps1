@@ -70,6 +70,28 @@ try {
   $logDir = Join-Path $Root "data\logs"
   New-Item -ItemType Directory -Force -Path $logDir | Out-Null
   $log = Join-Path $logDir "updater.log"
+
+  # A non-elevated run cannot re-register admin-owned scheduled tasks, so the
+  # installer would fail after stopping the tray. Skip before touching anything
+  # and log once per (version, blocked task set) instead of every minute.
+  $blockedMarker = Join-Path $Root "data\update-blocked.txt"
+  $taskAccessScript = Join-Path $PSScriptRoot "task-access.ps1"
+  $blockers = @()
+  if (Test-Path $taskAccessScript) {
+    . $taskAccessScript
+    $blockers = @(Get-NomsodTaskWriteBlockers)
+  }
+  if ($blockers.Count -gt 0) {
+    $signature = "{0}|{1}" -f $manifest.version, ($blockers -join ",")
+    $previous = if (Test-Path $blockedMarker) { ([IO.File]::ReadAllText($blockedMarker)).Trim() } else { "" }
+    if ($previous -ne $signature) {
+      [IO.File]::WriteAllText($blockedMarker, $signature + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] BLOCKED update {1} -> {2}: cannot re-register scheduled tasks {3} without elevation. Run scripts\windows\update.ps1 once from an elevated PowerShell." -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version, ($blockers -join ", "))
+    }
+    exit 0
+  }
+  Remove-Item $blockedMarker -Force -ErrorAction SilentlyContinue
+
   Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] updating {1} -> {2}" -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version)
 
   $updateRoot = Join-Path $Root "data\update-staging"
@@ -181,6 +203,10 @@ try {
         Remove-Item $versionFile -Force -ErrorAction SilentlyContinue
       }
     } catch {}
+
+    # The update stopped the tray before installing; bring it back so the
+    # owner keeps the Control UI even when the update could not finish.
+    try { & schtasks.exe /Run /TN "NomsodMCP-Control" 1>$null 2>$null } catch {}
   }
 
   try {
