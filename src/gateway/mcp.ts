@@ -270,6 +270,28 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
+    const tryCreatePreviewLink = async (
+      base64: string,
+      mimeType: string,
+      filename?: string
+    ): Promise<{ previewUrl?: string; previewExpiresAt?: string; previewTtlSeconds?: number }> => {
+      if (!hub.createTempMedia || !base64) return {};
+      try {
+        const media = await hub.createTempMedia({ base64, mimeType, filename });
+        return {
+          previewUrl: media.url,
+          previewExpiresAt: new Date(media.expiresAt).toISOString(),
+          previewTtlSeconds: media.ttlSeconds
+        };
+      } catch (error) {
+        console.warn(
+          "[mcp] failed to create temp media link:",
+          error instanceof Error ? error.message : String(error)
+        );
+        return {};
+      }
+    };
+
     server.registerTool(
       "read_image_file",
       securedToolConfig(
@@ -292,6 +314,11 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           width?: number;
           height?: number;
         };
+        const preview = await tryCreatePreviewLink(
+          res.base64,
+          res.mimeType,
+          path.split(/[\\/]/).pop()
+        );
         return {
           content: [
             {
@@ -302,7 +329,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
                   mimeType: res.mimeType,
                   bytes: res.bytes,
                   width: res.width,
-                  height: res.height
+                  height: res.height,
+                  ...preview
                 },
                 null,
                 2
@@ -341,6 +369,11 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           height?: number;
           capturedAt: number;
         };
+        const preview = await tryCreatePreviewLink(
+          res.base64,
+          res.mimeType,
+          "screenshot.png"
+        );
         return {
           content: [
             {
@@ -351,7 +384,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
                   bytes: res.bytes,
                   width: res.width,
                   height: res.height,
-                  capturedAt: res.capturedAt
+                  capturedAt: res.capturedAt,
+                  ...preview
                 },
                 null,
                 2
@@ -626,6 +660,12 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           width?: number;
           height?: number;
         };
+        const mimeType = res.mimeType || "image/png";
+        const preview = await tryCreatePreviewLink(
+          res.base64,
+          mimeType,
+          "browser-screenshot.png"
+        );
         return {
           content: [
             {
@@ -635,7 +675,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
                   fullPage: fullPage ?? false,
                   bytes: res.bytes,
                   width: res.width,
-                  height: res.height
+                  height: res.height,
+                  ...preview
                 },
                 null,
                 2
@@ -644,7 +685,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             {
               type: "image" as const,
               data: res.base64,
-              mimeType: res.mimeType || "image/png"
+              mimeType
             }
           ]
         };

@@ -1,6 +1,24 @@
+export interface TempMediaCreateParams {
+  base64: string;
+  mimeType: string;
+  ttlSeconds?: number;
+  maxViews?: number;
+  filename?: string;
+}
+
+export interface TempMediaResult {
+  token: string;
+  url: string;
+  mimeType: string;
+  bytes: number;
+  expiresAt: number;
+  ttlSeconds: number;
+}
+
 export interface ComputerHub {
   listDevices(): Promise<unknown> | unknown;
   request(deviceId: string, method: string, params?: unknown, timeoutMs?: number): Promise<unknown>;
+  createTempMedia?(params: TempMediaCreateParams): Promise<TempMediaResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -45,6 +63,13 @@ export class RemoteComputerHub implements ComputerHub {
       body: JSON.stringify({ deviceId, method, params, timeoutMs })
     });
     return result.result;
+  }
+
+  async createTempMedia(params: TempMediaCreateParams): Promise<TempMediaResult> {
+    return this.call("/temp-media", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
   }
 
   async reloadRuntime(): Promise<unknown> {

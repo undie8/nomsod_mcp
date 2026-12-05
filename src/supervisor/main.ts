@@ -18,6 +18,7 @@ import { resolveClusterId } from "../shared/single-cluster.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
+import { TempMediaStore } from "./temp-media.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -210,6 +211,14 @@ const oauth = new OAuthService(publicBase, ownerKey);
 await oauth.initialize();
 
 const hub = new AgentHub(registry, pairingToken, clusterId);
+const tempMediaDefaultTtlSeconds = Number(process.env.NOMSOD_TEMP_MEDIA_TTL_SECONDS || 600);
+const tempMedia = new TempMediaStore({
+  publicBase,
+  defaultTtlSeconds:
+    Number.isFinite(tempMediaDefaultTtlSeconds) && tempMediaDefaultTtlSeconds > 0
+      ? tempMediaDefaultTtlSeconds
+      : 600
+});
 const releaseManager = new ReleaseManager(root);
 const enrollment = new EnrollmentService(
   root,
@@ -286,6 +295,19 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/temp-media") {
+      const body = await readJsonBody(req, 20 * 1024 * 1024);
+      const created = tempMedia.create({
+        base64: String(body.base64 || ""),
+        mimeType: String(body.mimeType || "image/png"),
+        ttlSeconds: typeof body.ttlSeconds === "number" ? body.ttlSeconds : undefined,
+        maxViews: typeof body.maxViews === "number" ? body.maxViews : undefined,
+        filename: typeof body.filename === "string" ? body.filename : undefined
+      });
+      sendJson(res, 200, created);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/reload") {
       sendJson(res, 200, await runtimeManager.reload());
       return;
@@ -341,6 +363,8 @@ const publicServer = http.createServer(async (req, res) => {
   }
 
   if (await serveDistribution(req, res, url, root, resolveDistributionPeers)) return;
+
+  if (tempMedia.serveHttp(req, res, url)) return;
 
   if (url.pathname === "/health") {
     sendJson(res, 200, {
@@ -506,6 +530,7 @@ async function shutdown(): Promise<void> {
   shuttingDown = true;
 
   console.log("[supervisor] shutting down");
+  tempMedia.stop();
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);

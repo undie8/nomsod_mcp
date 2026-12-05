@@ -1,0 +1,285 @@
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { URL } from "node:url";
+
+export interface TempMediaStoreOptions {
+  publicBase: string;
+  defaultTtlSeconds?: number;
+  minTtlSeconds?: number;
+  maxTtlSeconds?: number;
+  maxItems?: number;
+  maxTotalBytes?: number;
+  maxItemBytes?: number;
+  sweepIntervalMs?: number;
+  now?: () => number;
+}
+
+export interface TempMediaCreateInput {
+  base64: string;
+  mimeType: string;
+  ttlSeconds?: number;
+  maxViews?: number;
+  filename?: string;
+}
+
+export interface TempMediaCreated {
+  token: string;
+  url: string;
+  mimeType: string;
+  bytes: number;
+  expiresAt: number;
+  ttlSeconds: number;
+}
+
+interface TempMediaEntry {
+  token: string;
+  data: Buffer;
+  mimeType: string;
+  bytes: number;
+  createdAt: number;
+  expiresAt: number;
+  views: number;
+  maxViews?: number;
+  filename?: string;
+}
+
+const INLINE_IMAGE_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif"
+]);
+
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+
+function sanitizeFilename(raw?: string): string {
+  const cleaned = (raw || "image")
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^_+/, "")
+    .slice(0, 80);
+  return cleaned || "image";
+}
+
+function normalizeMimeType(raw: string): string {
+  const normalized = (raw || "").split(";")[0].trim().toLowerCase();
+  if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(normalized)) {
+    return "application/octet-stream";
+  }
+  return normalized;
+}
+
+export class TempMediaStore {
+  private readonly publicBase: string;
+  private readonly defaultTtlSeconds: number;
+  private readonly minTtlSeconds: number;
+  private readonly maxTtlSeconds: number;
+  private readonly maxItems: number;
+  private readonly maxTotalBytes: number;
+  private readonly maxItemBytes: number;
+  private readonly now: () => number;
+  private readonly entries = new Map<string, TempMediaEntry>();
+  private totalBytes = 0;
+  private sweepTimer: NodeJS.Timeout | null = null;
+
+  constructor(options: TempMediaStoreOptions) {
+    this.publicBase = options.publicBase.replace(/\/$/, "");
+    this.defaultTtlSeconds = options.defaultTtlSeconds ?? 600;
+    this.minTtlSeconds = options.minTtlSeconds ?? 10;
+    this.maxTtlSeconds = options.maxTtlSeconds ?? 3600;
+    this.maxItems = options.maxItems ?? 50;
+    this.maxTotalBytes = options.maxTotalBytes ?? 50 * 1024 * 1024;
+    this.maxItemBytes = options.maxItemBytes ?? 15 * 1024 * 1024;
+    this.now = options.now ?? (() => Date.now());
+
+    const sweepIntervalMs = options.sweepIntervalMs ?? 60_000;
+    if (sweepIntervalMs > 0) {
+      this.sweepTimer = setInterval(() => this.sweep(), sweepIntervalMs);
+      this.sweepTimer.unref();
+    }
+  }
+
+  create(input: TempMediaCreateInput): TempMediaCreated {
+    if (!input.base64 || typeof input.base64 !== "string") {
+      throw new Error("base64 image data is required");
+    }
+
+    const data = Buffer.from(input.base64, "base64");
+    if (data.length === 0) {
+      throw new Error("decoded media data is empty");
+    }
+    if (data.length > this.maxItemBytes) {
+      throw new Error(`media exceeds maximum size of ${this.maxItemBytes} bytes`);
+    }
+
+    const rawTtl =
+      typeof input.ttlSeconds === "number" && Number.isFinite(input.ttlSeconds)
+        ? Math.floor(input.ttlSeconds)
+        : this.defaultTtlSeconds;
+    const ttlSeconds = Math.max(this.minTtlSeconds, Math.min(this.maxTtlSeconds, rawTtl));
+
+    const maxViews =
+      typeof input.maxViews === "number" && Number.isFinite(input.maxViews) && input.maxViews >= 1
+        ? Math.floor(input.maxViews)
+        : undefined;
+
+    this.sweep();
+
+    while (
+      this.entries.size > 0 &&
+      (this.entries.size >= this.maxItems || this.totalBytes + data.length > this.maxTotalBytes)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (!oldestKey) break;
+      this.deleteEntry(oldestKey);
+    }
+
+    if (data.length > this.maxTotalBytes) {
+      throw new Error(`media exceeds store capacity of ${this.maxTotalBytes} bytes`);
+    }
+
+    const token = randomBytes(24).toString("base64url");
+    const createdAt = this.now();
+    const expiresAt = createdAt + ttlSeconds * 1000;
+    const mimeType = normalizeMimeType(input.mimeType);
+
+    this.entries.set(token, {
+      token,
+      data,
+      mimeType,
+      bytes: data.length,
+      createdAt,
+      expiresAt,
+      views: 0,
+      maxViews,
+      filename: input.filename ? sanitizeFilename(input.filename) : undefined
+    });
+    this.totalBytes += data.length;
+
+    return {
+      token,
+      url: `${this.publicBase}/m/${token}`,
+      mimeType,
+      bytes: data.length,
+      expiresAt,
+      ttlSeconds
+    };
+  }
+
+  get(token: string, consumeView = true): { data: Buffer; mimeType: string; bytes: number; expiresAt: number; filename?: string } | null {
+    if (!TOKEN_PATTERN.test(token)) return null;
+    const entry = this.entries.get(token);
+    if (!entry) return null;
+
+    if (this.now() >= entry.expiresAt) {
+      this.deleteEntry(token);
+      return null;
+    }
+
+    if (consumeView) {
+      entry.views += 1;
+      if (entry.maxViews !== undefined && entry.views >= entry.maxViews) {
+        this.deleteEntry(token);
+      }
+    }
+
+    return {
+      data: entry.data,
+      mimeType: entry.mimeType,
+      bytes: entry.bytes,
+      expiresAt: entry.expiresAt,
+      filename: entry.filename
+    };
+  }
+
+  serveHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+    if (!url.pathname.startsWith("/m/")) return false;
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+        allow: "GET, HEAD"
+      });
+      res.end(JSON.stringify({ error: "method_not_allowed" }));
+      return true;
+    }
+
+    const token = url.pathname.slice(3);
+    const isHead = req.method === "HEAD";
+    const item = this.get(token, !isHead);
+
+    if (!item) {
+      res.writeHead(404, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff",
+        "x-robots-tag": "noindex, nofollow"
+      });
+      if (!isHead) {
+        res.end(JSON.stringify({ error: "media_not_found_or_expired" }));
+      } else {
+        res.end();
+      }
+      return true;
+    }
+
+    const isInlineSafe = INLINE_IMAGE_MIME_TYPES.has(item.mimeType);
+    const headers: Record<string, string> = {
+      "content-type": item.mimeType,
+      "content-length": String(item.bytes),
+      "cache-control": "private, no-store, max-age=0",
+      "x-content-type-options": "nosniff",
+      "x-robots-tag": "noindex, nofollow",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'; sandbox"
+    };
+
+    if (!isInlineSafe) {
+      const filename = item.filename || "download";
+      headers["content-disposition"] = `attachment; filename="${filename}"`;
+    }
+
+    res.writeHead(200, headers);
+    if (isHead) {
+      res.end();
+    } else {
+      res.end(item.data);
+    }
+    return true;
+  }
+
+  sweep(): number {
+    const current = this.now();
+    let removed = 0;
+    for (const [token, entry] of this.entries) {
+      if (current >= entry.expiresAt) {
+        this.deleteEntry(token);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  stats(): { items: number; totalBytes: number } {
+    return {
+      items: this.entries.size,
+      totalBytes: this.totalBytes
+    };
+  }
+
+  stop(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  private deleteEntry(token: string): void {
+    const existing = this.entries.get(token);
+    if (!existing) return;
+    this.entries.delete(token);
+    this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
+  }
+}
