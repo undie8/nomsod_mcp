@@ -7,7 +7,8 @@
 - Tags: project-context, agents-md, skills, dynamic-discovery
 - Summary: Add `get_project_context` (`project.context`) tool to Nomsod MCP for dynamic root, policy (`AGENTS.md`), and skill (`SKILL.md`) discovery, update MCP `instructions`, and forward `serverInfo.instructions` in Nomsod MCP Studio.
 - Owner: Antigravity (single agent, Option 1)
-- Branch: feat/dynamic-project-context (base main)
+- Authorization: user selected `7` (`patch+push+deploy`).
+- Branch: main (fast-forward merged `feat/dynamic-project-context` at `e8a6cd9` into `main`, then bumped to `0.4.30`)
 - Scope:
   - `D:\Projects\nomsod mcp`: `src/shared/project-context-types.ts`, `src/agent/project-context.ts`, `src/agent/actions.ts`, `src/gateway/mcp.ts`, `tests/mcp-annotations.test.ts`, `tests/project-context.test.ts`
   - `d:\Projects\nomsod mcp v.2`: `src/types/mcp.ts`, `src/server/mcpClient.ts`, `src/App.tsx`, `src/utils/apiClient.ts`, `server.ts`, `src/server/geminiAgent.ts`, `src/server/geminiAgent.test.ts`
