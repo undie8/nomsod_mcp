@@ -147,14 +147,17 @@ describe("MCP visual tools temporary preview links", () => {
   it("attaches previewUrl to capture_screenshot, read_image_file, and browser_screenshot responses", async () => {
     const mockToken = "tok_1234567890abcdef12345678";
     const mockUrl = `${TEST_PUBLIC_BASE}/m/${mockToken}`;
-    const createTempMedia = vi.fn(async ({ mimeType }: { mimeType: string }) => ({
-      token: mockToken,
-      url: mockUrl,
-      mimeType,
-      bytes: 4,
-      expiresAt: 1_700_000_600_000,
-      ttlSeconds: 600
-    }));
+    const createTempMedia = vi.fn(async ({ mimeType, ttlSeconds }: { mimeType: string; ttlSeconds?: number; maxViews?: number }) => {
+      const effectiveTtl = ttlSeconds ?? 600;
+      return {
+        token: mockToken,
+        url: mockUrl,
+        mimeType,
+        bytes: 4,
+        expiresAt: 1_700_000_000_000 + effectiveTtl * 1000,
+        ttlSeconds: effectiveTtl
+      };
+    });
 
     const request = vi.fn(async (_deviceId: string, method: string) => {
       if (method === "desktop.screenshot") {
@@ -200,17 +203,34 @@ describe("MCP visual tools temporary preview links", () => {
       return JSON.parse(parsed.result.content[0].text);
     };
 
-    const shot = await callTool("capture_screenshot", { deviceId: "undie" }, 1);
+    const shot = await callTool("capture_screenshot", {
+      deviceId: "undie",
+      previewTtlSeconds: 120,
+      oneTimeView: true
+    }, 1);
     expect(shot.previewUrl).toBe(mockUrl);
-    expect(shot.previewTtlSeconds).toBe(600);
-    expect(shot.previewExpiresAt).toBe(new Date(1_700_000_600_000).toISOString());
+    expect(shot.previewTtlSeconds).toBe(120);
+    expect(shot.previewMaxViews).toBe(1);
+    expect(shot.previewExpiresAt).toBe(new Date(1_700_000_120_000).toISOString());
 
-    const img = await callTool("read_image_file", { deviceId: "undie", path: "D:\\test.jpg" }, 2);
+    const img = await callTool("read_image_file", {
+      deviceId: "undie",
+      path: "D:\\test.jpg",
+      previewTtlSeconds: 300,
+      previewMaxViews: 3
+    }, 2);
     expect(img.previewUrl).toBe(mockUrl);
+    expect(img.previewTtlSeconds).toBe(300);
+    expect(img.previewMaxViews).toBe(3);
 
     const browserShot = await callTool("browser_screenshot", { deviceId: "undie" }, 3);
     expect(browserShot.previewUrl).toBe(mockUrl);
+    expect(browserShot.previewTtlSeconds).toBe(600);
+    expect(browserShot.previewMaxViews).toBeUndefined();
 
     expect(createTempMedia).toHaveBeenCalledTimes(3);
+    expect(createTempMedia).toHaveBeenNthCalledWith(1, expect.objectContaining({ ttlSeconds: 120, maxViews: 1 }));
+    expect(createTempMedia).toHaveBeenNthCalledWith(2, expect.objectContaining({ ttlSeconds: 300, maxViews: 3 }));
+    expect(createTempMedia).toHaveBeenNthCalledWith(3, expect.objectContaining({ ttlSeconds: undefined, maxViews: undefined }));
   });
 });

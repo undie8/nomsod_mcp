@@ -270,18 +270,53 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
+    const previewLinkInputFields = {
+      previewTtlSeconds: z
+        .number()
+        .int()
+        .min(10)
+        .max(3600)
+        .optional()
+        .describe("Temporary preview link lifetime in seconds (10-3600, default 600)."),
+      oneTimeView: z
+        .boolean()
+        .optional()
+        .describe("If true, delete the temporary preview link after the first view (maxViews=1)."),
+      previewMaxViews: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe("Optional maximum number of views before the temporary preview link expires.")
+    };
+
     const tryCreatePreviewLink = async (
       base64: string,
       mimeType: string,
-      filename?: string
-    ): Promise<{ previewUrl?: string; previewExpiresAt?: string; previewTtlSeconds?: number }> => {
+      filename?: string,
+      options?: { previewTtlSeconds?: number; oneTimeView?: boolean; previewMaxViews?: number }
+    ): Promise<{
+      previewUrl?: string;
+      previewExpiresAt?: string;
+      previewTtlSeconds?: number;
+      previewMaxViews?: number;
+    }> => {
       if (!hub.createTempMedia || !base64) return {};
+      const maxViews = options?.oneTimeView ? 1 : options?.previewMaxViews;
       try {
-        const media = await hub.createTempMedia({ base64, mimeType, filename });
+        const media = await hub.createTempMedia({
+          base64,
+          mimeType,
+          filename,
+          ttlSeconds: options?.previewTtlSeconds,
+          maxViews
+        });
         return {
           previewUrl: media.url,
           previewExpiresAt: new Date(media.expiresAt).toISOString(),
-          previewTtlSeconds: media.ttlSeconds
+          previewTtlSeconds: media.ttlSeconds,
+          ...(maxViews !== undefined ? { previewMaxViews: maxViews } : {})
         };
       } catch (error) {
         console.warn(
@@ -301,12 +336,13 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             "Read an image file (.png, .jpg, .webp, .svg, .gif) from a connected computer and return standard MCP image content.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            path: z.string().min(1)
+            path: z.string().min(1),
+            ...previewLinkInputFields
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, path }) => {
+      async ({ deviceId, path, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
         const res = (await hub.request(deviceId, "fs.read_image", { path })) as {
           base64: string;
           mimeType: string;
@@ -317,7 +353,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const preview = await tryCreatePreviewLink(
           res.base64,
           res.mimeType,
-          path.split(/[\\/]/).pop()
+          path.split(/[\\/]/).pop(),
+          { previewTtlSeconds, oneTimeView, previewMaxViews }
         );
         return {
           content: [
@@ -355,12 +392,13 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             "Capture a screenshot of the connected computer's screen and return standard MCP image content for visual UI review.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            screenMode: z.enum(["primary", "virtual"]).optional()
+            screenMode: z.enum(["primary", "virtual"]).optional(),
+            ...previewLinkInputFields
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, screenMode }) => {
+      async ({ deviceId, screenMode, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
         const res = (await hub.request(deviceId, "desktop.screenshot", { screenMode })) as {
           base64: string;
           mimeType: string;
@@ -372,7 +410,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const preview = await tryCreatePreviewLink(
           res.base64,
           res.mimeType,
-          "screenshot.png"
+          "screenshot.png",
+          { previewTtlSeconds, oneTimeView, previewMaxViews }
         );
         return {
           content: [
@@ -645,12 +684,13 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             "Take a screenshot of the current browser web page (viewport or full-page) and return standard MCP image content.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            fullPage: z.boolean().optional()
+            fullPage: z.boolean().optional(),
+            ...previewLinkInputFields
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, fullPage }) => {
+      async ({ deviceId, fullPage, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
         const res = (await hub.request(deviceId, "browser.screenshot", {
           fullPage: fullPage ?? false
         })) as {
@@ -664,7 +704,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const preview = await tryCreatePreviewLink(
           res.base64,
           mimeType,
-          "browser-screenshot.png"
+          "browser-screenshot.png",
+          { previewTtlSeconds, oneTimeView, previewMaxViews }
         );
         return {
           content: [
