@@ -364,7 +364,7 @@ const publicServer = http.createServer(async (req, res) => {
 
   if (await serveDistribution(req, res, url, root, resolveDistributionPeers)) return;
 
-  if (tempMedia.serveHttp(req, res, url)) return;
+  if (await tempMedia.serveHttp(req, res, url, resolveDistributionPeers)) return;
 
   if (url.pathname === "/health") {
     sendJson(res, 200, {
@@ -482,6 +482,8 @@ function createPeerServer(): http.Server {
     }
 
     if (await serveDistribution(req, res, url, root)) return;
+
+    if (await tempMedia.serveHttp(req, res, url)) return;
 
     sendJson(res, 404, { error: "not_found" });
   });

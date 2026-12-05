@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { URL } from "node:url";
+
+export type TempMediaPeerProvider = () => Promise<string[]>;
 
 export interface TempMediaStoreOptions {
   publicBase: string;
@@ -66,6 +68,84 @@ function normalizeMimeType(raw: string): string {
     return "application/octet-stream";
   }
   return normalized;
+}
+
+const MEDIA_SECURITY_HEADERS: Record<string, string> = {
+  "cache-control": "private, no-store, max-age=0",
+  "x-content-type-options": "nosniff",
+  "x-robots-tag": "noindex, nofollow",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'; sandbox"
+};
+
+function proxyPeerMedia(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+  base: string
+): Promise<boolean> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (value: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const upstream = http.request(
+      base.replace(/\/$/, "") + pathname,
+      {
+        method: req.method,
+        timeout: 2_500
+      },
+      upstreamRes => {
+        if (upstreamRes.statusCode !== 200) {
+          upstreamRes.resume();
+          finish(false);
+          return;
+        }
+
+        const contentType = normalizeMimeType(
+          String(upstreamRes.headers["content-type"] || "application/octet-stream")
+        );
+        const headers: Record<string, string> = {
+          "content-type": contentType,
+          ...MEDIA_SECURITY_HEADERS
+        };
+        const contentLength = upstreamRes.headers["content-length"];
+        if (contentLength) {
+          headers["content-length"] = String(contentLength);
+        }
+        const contentDisposition = upstreamRes.headers["content-disposition"];
+        if (contentDisposition) {
+          headers["content-disposition"] = String(contentDisposition);
+        } else if (!INLINE_IMAGE_MIME_TYPES.has(contentType)) {
+          headers["content-disposition"] = "attachment; filename=\"download\"";
+        }
+
+        res.writeHead(200, headers);
+        if (req.method === "HEAD") {
+          upstreamRes.resume();
+          res.end();
+          finish(true);
+          return;
+        }
+
+        upstreamRes.on("aborted", () => res.destroy());
+        upstreamRes.on("error", () => res.destroy());
+        upstreamRes.pipe(res);
+        finish(true);
+      }
+    );
+
+    upstream.on("timeout", () => {
+      upstream.destroy();
+      if (res.headersSent) res.destroy();
+      finish(false);
+    });
+    upstream.on("error", () => finish(false));
+    upstream.end();
+  });
 }
 
 export class TempMediaStore {
@@ -191,7 +271,12 @@ export class TempMediaStore {
     };
   }
 
-  serveHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+  async serveHttp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    peerProvider?: TempMediaPeerProvider
+  ): Promise<boolean> {
     if (!url.pathname.startsWith("/m/")) return false;
 
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -209,6 +294,15 @@ export class TempMediaStore {
     const item = this.get(token, !isHead);
 
     if (!item) {
+      if (TOKEN_PATTERN.test(token) && peerProvider) {
+        const peers = await peerProvider().catch(() => []);
+        for (const peer of peers) {
+          if (await proxyPeerMedia(req, res, url.pathname, peer)) {
+            return true;
+          }
+        }
+      }
+
       res.writeHead(404, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "private, no-store",
@@ -227,11 +321,7 @@ export class TempMediaStore {
     const headers: Record<string, string> = {
       "content-type": item.mimeType,
       "content-length": String(item.bytes),
-      "cache-control": "private, no-store, max-age=0",
-      "x-content-type-options": "nosniff",
-      "x-robots-tag": "noindex, nofollow",
-      "referrer-policy": "no-referrer",
-      "content-security-policy": "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'; sandbox"
+      ...MEDIA_SECURITY_HEADERS
     };
 
     if (!isInlineSafe) {

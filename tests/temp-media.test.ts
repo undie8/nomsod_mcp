@@ -16,10 +16,13 @@ afterEach(async () => {
   }
 });
 
-async function startTempMediaServer(store: TempMediaStore): Promise<string> {
-  const server = http.createServer((req, res) => {
+async function startTempMediaServer(
+  store: TempMediaStore,
+  peerProvider?: () => Promise<string[]>
+): Promise<string> {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `${LOCAL_SCHEME}`);
-    if (store.serveHttp(req, res, url)) return;
+    if (await store.serveHttp(req, res, url, peerProvider)) return;
     res.writeHead(404);
     res.end("not found");
   });
@@ -140,6 +143,44 @@ describe("TempMediaStore", () => {
     expect(store.get(second.token)).not.toBeNull();
     expect(store.get(third.token)).not.toBeNull();
     expect(store.stats().items).toBe(2);
+  });
+
+  it("falls back to peer gateway over HTTP when token is not in local store", async () => {
+    const peerStore = new TempMediaStore({
+      publicBase: TEST_PUBLIC_BASE,
+      sweepIntervalMs: 0
+    });
+    const localStore = new TempMediaStore({
+      publicBase: TEST_PUBLIC_BASE,
+      sweepIntervalMs: 0
+    });
+    cleanup.push(() => peerStore.stop(), () => localStore.stop());
+
+    const payload = Buffer.from("cross-node-image-bytes");
+    const created = peerStore.create({
+      base64: payload.toString("base64"),
+      mimeType: "image/png",
+      maxViews: 1
+    });
+
+    const peerBase = await startTempMediaServer(peerStore);
+    const localBase = await startTempMediaServer(localStore, async () => [peerBase]);
+
+    // HEAD should succeed via peer without consuming one-time view
+    const headRes = await fetch(`${localBase}/m/${created.token}`, { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-type")).toBe("image/png");
+
+    // First GET fetches from peer and consumes the one-time view
+    const firstGet = await fetch(`${localBase}/m/${created.token}`);
+    expect(firstGet.status).toBe(200);
+    expect(firstGet.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+    expect(firstGet.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await firstGet.arrayBuffer()).equals(payload)).toBe(true);
+
+    // Second GET returns 404 because peer consumed the one-time view
+    const secondGet = await fetch(`${localBase}/m/${created.token}`);
+    expect(secondGet.status).toBe(404);
   });
 });
 
