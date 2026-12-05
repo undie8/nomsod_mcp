@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { readUtf8TextFile, writeUtf8TextFile } from "../shared/text-codec.js";
 import { searchFiles } from "./search-helper.js";
+import { getProjectContext } from "./project-context.js";
 import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
 import {
@@ -258,6 +259,24 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         maxResults,
         isRegex,
         caseSensitive
+      });
+    }
+
+    case "project.context": {
+      const targetPath = requiredString(params, "path");
+      const maxPolicyBytes =
+        typeof params.maxPolicyBytes === "number" ? params.maxPolicyBytes : undefined;
+      const includeNestedPolicies =
+        typeof params.includeNestedPolicies === "boolean"
+          ? params.includeNestedPolicies
+          : undefined;
+      const maxSkills = typeof params.maxSkills === "number" ? params.maxSkills : undefined;
+
+      return getProjectContext({
+        path: targetPath,
+        maxPolicyBytes,
+        includeNestedPolicies,
+        maxSkills
       });
     }
 

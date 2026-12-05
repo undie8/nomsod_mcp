@@ -117,7 +117,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         capabilities: { tools: {} },
         maxToolInputElements: 10_000,
         instructions:
-          "Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
+          "Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, AGENTS.md rules, and available skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
       }
     );
 
@@ -206,6 +206,34 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             path,
             startLine,
             maxLines
+          })
+        )
+    );
+
+    server.registerTool(
+      "get_project_context",
+      securedToolConfig(
+        {
+          title: "Discover project rules and skills",
+          description:
+            "Dynamically resolve the project root from any file or directory path, read AGENTS.md policies (with fallback metadata), detect project types, and index available SKILL.md files for progressive disclosure.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            path: z.string().min(1),
+            maxPolicyBytes: z.number().int().min(1024).max(131072).optional(),
+            includeNestedPolicies: z.boolean().optional(),
+            maxSkills: z.number().int().min(1).max(200).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, path, maxPolicyBytes, includeNestedPolicies, maxSkills }) =>
+        textResult(
+          await hub.request(deviceId, "project.context", {
+            path,
+            maxPolicyBytes,
+            includeNestedPolicies,
+            maxSkills
           })
         )
     );

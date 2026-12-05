@@ -166,6 +166,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.length).toBeGreaterThanOrEqual(40);
     expect(tools.map(t => t.name)).toContain("browser_resize");
     expect(tools.map(t => t.name)).toContain("execute_command");
+    expect(tools.map(t => t.name)).toContain("get_project_context");
     for (const tool of tools) {
       expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       expect(tool.annotations.destructiveHint, tool.name).toBe(false);
@@ -181,5 +182,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("execute_command")?.readOnlyHint).toBe(false);
     expect(byName.get("execute_command")?.destructiveHint).toBe(true);
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_project_context")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_project_context")?.destructiveHint).toBe(false);
   });
 });
