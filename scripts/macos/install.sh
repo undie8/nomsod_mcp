@@ -108,6 +108,7 @@ CONTROL_BIN="$CONTROL_APP/Contents/MacOS/Nomsod MCP Control"
 ROLE_ICON="$CONTROL_APP/Contents/Resources/AppIcon.icns"
 
 mkdir -p "$ROLE_APP_DIR"
+NODE_SHA=$(/usr/bin/shasum -a 256 "$NODE" | awk '{print $1}')
 
 make_role_app() {
   ROLE_NAME=$1
@@ -117,6 +118,22 @@ make_role_app() {
   MACOS="$CONTENTS/MacOS"
   RESOURCES="$CONTENTS/Resources"
   BINARY="$MACOS/$ROLE_NAME"
+  STAMP="$ROLE_APP_DIR/.$BUNDLE_ID.node.sha256"
+
+  # Preserve the existing signed role app bundle whenever the underlying Node
+  # binary is unchanged and the signature is still valid. Rebuilding and ad-hoc
+  # re-signing changes the CDHash on every update, causing macOS TCC to revoke
+  # Screen Recording and Accessibility permissions.
+  if [ "${NOMSOD_REBUILD_ROLE_APPS:-0}" != "1" ] \
+    && [ -x "$BINARY" ] \
+    && [ -f "$CONTENTS/Info.plist" ] \
+    && [ -f "$STAMP" ] \
+    && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$NODE_SHA" ] \
+    && [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$CONTENTS/Info.plist" 2>/dev/null || true)" = "$BUNDLE_ID" ] \
+    && /usr/bin/codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
+    printf '%s' "$BINARY"
+    return
+  fi
 
   rm -rf "$APP"
   mkdir -p "$MACOS" "$RESOURCES"
@@ -128,9 +145,6 @@ make_role_app() {
   fi
   chmod +x "$BINARY"
   cp "$ROLE_ICON" "$RESOURCES/AppIcon.icns"
-
-  APP_VERSION=$(awk 'NR==1 { gsub(/[[:space:]]/, ""); print; exit }' "$ROOT/VERSION")
-  if [ -z "$APP_VERSION" ]; then APP_VERSION="0.0.0"; fi
 
   cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -150,7 +164,7 @@ make_role_app() {
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleShortVersionString</key>
-  <string>$APP_VERSION</string>
+  <string>1.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>LSBackgroundOnly</key>
@@ -160,7 +174,9 @@ make_role_app() {
 EOF
 
   /usr/bin/plutil -lint "$CONTENTS/Info.plist" >/dev/null
-  /usr/bin/codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP" >/dev/null
+  SIGN_IDENTITY="${NOMSOD_MACOS_SIGN_IDENTITY:--}"
+  /usr/bin/codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP" >/dev/null
+  printf '%s\n' "$NODE_SHA" > "$STAMP"
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   if [ -x "$LSREGISTER" ]; then "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true; fi
   printf '%s' "$BINARY"

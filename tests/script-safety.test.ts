@@ -60,4 +60,11 @@ describe("background script safety", () => {
     expect(update).toMatch(/kill -0 "\$LOCK_PID"/);
     expect(update).toMatch(/echo \$\$ > "\$LOCK_DIR\/pid"/);
   });
+
+  it("preserves macOS role app signatures across updates when Node is unchanged", () => {
+    const install = read("scripts/macos/install.sh");
+    expect(install).toMatch(/NODE_SHA=\$\(\/usr\/bin\/shasum -a 256 "\$NODE"/);
+    expect(install).toMatch(/\/usr\/bin\/codesign --verify --deep --strict "\$APP"/);
+    expect(install).not.toMatch(/<string>\$APP_VERSION<\/string>/);
+  });
 });
