@@ -21,7 +21,14 @@ import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-con
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
-import { ClusterSessionStore } from "./session-store.js";
+import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
+import {
+  HEALTH_NONCE_RE,
+  mapControlErrorStatus,
+  normalizeSocketHostPort,
+  safeEqualString,
+  signPeerHealthProof
+} from "./cluster-sync-utils.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -60,7 +67,6 @@ const ownerKey = process.env.NOMSOD_OWNER_KEY || pairingToken;
 const publicBase = (process.env.NOMSOD_PUBLIC_BASE_URL || `http://${host}:${port}`).replace(/\/$/, "");
 const clusterId = resolveClusterId();
 const clusterKey = resolveClusterKey();
-const resolveDistributionPeers = createDistributionPeerResolver(peerPort, clusterId);
 const controlKey = loadOrCreateControlKey(root);
 const macHousekeepingIntervalMs = Number(process.env.NOMSOD_HOUSEKEEPING_INTERVAL_MS || 60_000);
 const agentHealthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 3232);
@@ -198,7 +204,17 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
   }
 
   const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : {};
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Invalid JSON request body");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid request body: expected JSON object");
+  }
+  return parsed;
 }
 
 if (!pairingToken) {
@@ -215,6 +231,15 @@ const oauth = new OAuthService(publicBase, ownerKey);
 await oauth.initialize();
 
 const hub = new AgentHub(registry, pairingToken, clusterId);
+// Rolling-upgrade-tolerant resolver for distribution / tempMedia / clusterMonitor
+const resolveDistributionPeers = createDistributionPeerResolver(peerPort, clusterId, 5_000, clusterKey || undefined, {
+  localHubId: hub.id
+});
+// Strict mutually-authenticated peer resolver for profile/session sync (P0-1, P1-2, P1-7)
+const resolveAuthenticatedPeers = createDistributionPeerResolver(peerPort, clusterId, 5_000, clusterKey || undefined, {
+  requireProof: true,
+  localHubId: hub.id
+});
 const tempMediaDefaultTtlSeconds = Number(process.env.NOMSOD_TEMP_MEDIA_TTL_SECONDS || 600);
 const tempMedia = new TempMediaStore({
   publicBase,
@@ -230,7 +255,7 @@ const profileStore = new ClusterProfileStore({
   clusterId,
   clusterKey,
   profileDir: process.env.NOMSOD_PROFILE_DIR || undefined,
-  resolvePeers: resolveDistributionPeers,
+  resolvePeers: resolveAuthenticatedPeers,
   syncIntervalMs:
     Number.isFinite(profileSyncIntervalMs) && profileSyncIntervalMs >= 5_000
       ? profileSyncIntervalMs
@@ -256,7 +281,7 @@ const sessionStore = new ClusterSessionStore({
   clusterId,
   clusterKey,
   sessionsDir: process.env.NOMSOD_SESSIONS_DIR || undefined,
-  resolvePeers: resolveDistributionPeers,
+  resolvePeers: resolveAuthenticatedPeers,
   syncIntervalMs: envOptionalInt("NOMSOD_SESSION_SYNC_MS") ?? 30_000,
   maxFieldChars: envOptionalInt("NOMSOD_SESSION_MAX_FIELD_CHARS"),
   maxListItems: envOptionalInt("NOMSOD_SESSION_MAX_LIST_ITEMS"),
@@ -303,12 +328,21 @@ tunnelReadyTimer.unref();
 void refreshTunnelReady();
 
 const controlServer = http.createServer(async (req, res) => {
-  if (req.headers["x-nomsod-control-key"] !== controlKey) {
+  const providedKey = typeof req.headers["x-nomsod-control-key"] === "string"
+    ? req.headers["x-nomsod-control-key"]
+    : "";
+  if (!safeEqualString(providedKey, controlKey)) {
     sendJson(res, 401, { error: "unauthorized" });
     return;
   }
 
-  const url = new URL(req.url || "/", `http://127.0.0.1:${controlPort}`);
+  let url: URL;
+  try {
+    url = new URL(req.url || "/", `http://127.0.0.1:${controlPort}`);
+  } catch {
+    sendJson(res, 400, { error: "invalid_url" });
+    return;
+  }
 
   try {
     if (req.method === "GET" && url.pathname === "/devices") {
@@ -462,35 +496,7 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/sessions/get") {
-      const sessionId = url.searchParams.get("sessionId") || undefined;
-      const modeRaw = url.searchParams.get("mode") || undefined;
-      const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
-      const checkpointLimitParam = url.searchParams.get("checkpointLimit");
-      const checkpointOffsetParam = url.searchParams.get("checkpointOffset");
-      const checkpointLimitRaw =
-        checkpointLimitParam !== null && checkpointLimitParam.trim() !== ""
-          ? Number(checkpointLimitParam)
-          : NaN;
-      const checkpointOffsetRaw =
-        checkpointOffsetParam !== null && checkpointOffsetParam.trim() !== ""
-          ? Number(checkpointOffsetParam)
-          : NaN;
-      sendJson(
-        res,
-        200,
-        await sessionStore.getSession({
-          sessionId,
-          mode,
-          checkpointLimit:
-            Number.isFinite(checkpointLimitRaw) && checkpointLimitRaw >= 0
-              ? checkpointLimitRaw
-              : undefined,
-          checkpointOffset:
-            Number.isFinite(checkpointOffsetRaw) && checkpointOffsetRaw >= 0
-              ? checkpointOffsetRaw
-              : undefined
-        })
-      );
+      sendJson(res, 200, await sessionStore.getSession(parseSessionGetQuery(url)));
       return;
     }
 
@@ -517,7 +523,7 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/sessions/close") {
-      const body = await readJsonBody(req, 128 * 1024);
+      const body = await readJsonBody(req, 512 * 1024);
       sendJson(
         res,
         200,
@@ -551,13 +557,7 @@ const controlServer = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: "not_found" });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const status =
-      /not found/i.test(message) ? 404 :
-      /SHA-256 mismatch|collision|already done/i.test(message) ? 409 :
-      /exceeds maximum|too large/i.test(message) ? 413 :
-      /Invalid|required|nested too deeply|Unsupported/i.test(message) ? 400 :
-      500;
-    sendJson(res, status, { error: message });
+    sendJson(res, mapControlErrorStatus(error), { error: message });
   }
 });
 
@@ -574,9 +574,16 @@ controlServer.listen(controlPort, "127.0.0.1", () => {
 });
 
 const publicServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  try {
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      sendJson(res, 400, { error: "invalid_url" });
+      return;
+    }
 
-  if (req.method === "OPTIONS") {
+    if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET,POST,OPTIONS",
@@ -673,10 +680,23 @@ const publicServer = http.createServer(async (req, res) => {
   }
 
   sendJson(res, 404, { error: "not_found" });
+  } catch (error) {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : "internal_server_error" });
+    } else {
+      res.destroy();
+    }
+  }
 });
 
 publicServer.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  let url: URL;
+  try {
+    url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  } catch {
+    socket.destroy();
+    return;
+  }
 
   if (url.pathname !== "/agent") {
     socket.destroy();
@@ -692,7 +712,8 @@ function createPeerServer(): http.Server {
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
       if (req.method === "GET" && url.pathname === "/health") {
-        sendJson(res, 200, {
+        const nonce = (url.searchParams.get("nonce") || "").trim();
+        const body = JSON.stringify({
           ok: true,
           service: "nomsod-peer",
           version,
@@ -703,6 +724,25 @@ function createPeerServer(): http.Server {
           deviceIds: deviceIds(),
           tunnelReady: localTunnelReady
         });
+        const headers: Record<string, string> = {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store"
+        };
+        const responderHostPort = normalizeSocketHostPort(
+          req.socket?.localAddress,
+          req.socket?.localPort
+        );
+        if (HEALTH_NONCE_RE.test(nonce) && clusterKey && responderHostPort) {
+          headers["x-nomsod-peer-proof"] = signPeerHealthProof(
+            clusterId,
+            clusterKey,
+            nonce,
+            responderHostPort,
+            body
+          );
+        }
+        res.writeHead(200, headers);
+        res.end(body);
         return;
       }
 
@@ -715,15 +755,27 @@ function createPeerServer(): http.Server {
       if (await sessionStore.servePeerHttp(req, res, url)) return;
 
       sendJson(res, 404, { error: "not_found" });
-    } catch (error) {
+    } catch {
       if (!res.headersSent) {
-        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+        sendJson(res, 500, { error: "internal_peer_error" });
+      } else {
+        res.destroy();
       }
     }
   });
 
+  peerServer.keepAliveTimeout = 10_000;
+  peerServer.headersTimeout = 15_000;
+  peerServer.requestTimeout = 30_000;
+
   peerServer.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== "/agent") {
       socket.destroy();
       return;
@@ -769,17 +821,17 @@ async function shutdown(): Promise<void> {
 
   console.log("[supervisor] shutting down");
   tempMedia.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop()]);
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
+  await peerListener.stop();
+  await Promise.all([profileStore.stop(), sessionStore.stop()]);
   await runtimeManager.shutdown();
 
   await Promise.all([
     new Promise<void>(resolve => publicServer.close(() => resolve())),
-    new Promise<void>(resolve => controlServer.close(() => resolve())),
-    peerListener.stop()
+    new Promise<void>(resolve => controlServer.close(() => resolve()))
   ]);
 }
 

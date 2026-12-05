@@ -78,6 +78,11 @@ export class RemoteComputerHub implements ComputerHub {
     catch { body = { error: text || `HTTP ${response.status}` }; }
 
     if (!response.ok) {
+      if (response.status === 404 && body?.error === "not_found") {
+        throw new Error(
+          `Supervisor control route not found (${path}). The runtime may have reloaded ahead of an older supervisor process; restart the supervisor service and retry.`
+        );
+      }
       throw new Error(body?.error || body?.message || `Control request failed: HTTP ${response.status}`);
     }
     return body;

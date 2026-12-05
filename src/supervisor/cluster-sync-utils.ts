@@ -1,16 +1,24 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import http, { type IncomingMessage } from "node:http";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
 
 export const PEER_SYNC_TOKEN_PREFIX = "nps1";
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+export const HEALTH_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+export const MAX_FUTURE_SKEW_MS = 5 * 60_000;
 
-const WINDOWS_RESERVED_BASE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const WINDOWS_RESERVED_BASE_RE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-export function sha256Utf8(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
+export function sha256Utf8(content: string | Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+export function decodeStrictUtf8Buffer(buf: Buffer): string {
+  return strictUtf8Decoder.decode(buf);
 }
 
 export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -29,11 +37,13 @@ export function isWindowsReservedSegment(segment: string): boolean {
 export function clipTextSafe(
   raw: string,
   maxChars: number,
-  fieldName: string,
-  truncatedFields: string[]
+  fieldName?: string,
+  truncatedFields?: string[]
 ): string {
   if (raw.length <= maxChars) return raw;
-  if (!truncatedFields.includes(fieldName)) truncatedFields.push(fieldName);
+  if (fieldName && truncatedFields && !truncatedFields.includes(fieldName)) {
+    truncatedFields.push(fieldName);
+  }
   let cut = Math.max(0, maxChars - 3);
   if (cut > 0) {
     const code = raw.charCodeAt(cut - 1);
@@ -46,7 +56,61 @@ export function nullProtoRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
-/** Per-store FIFO async mutex to serialize disk RMW and sync commits. */
+/** Constant-time comparison for UTF-8 strings; never throws RangeError on length mismatch. */
+export function safeEqualString(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
+/** Constant-time comparison for 64-hex digests; never throws RangeError on non-ASCII input. */
+export function safeEqualHex(a: string, b: string): boolean {
+  if (!SHA256_HEX_RE.test(a) || !SHA256_HEX_RE.test(b)) return false;
+  return safeEqualString(a, b);
+}
+
+/** Normalize socket address + port into canonical host:port string. */
+export function normalizeSocketHostPort(
+  localAddress: string | undefined,
+  localPort: number | undefined
+): string {
+  const addr = (localAddress || "").replace(/^::ffff:/i, "").trim();
+  if (!addr || !localPort) return "";
+  const formattedHost = addr.includes(":") ? `[${addr}]` : addr;
+  return `${formattedHost}:${localPort}`;
+}
+
+/** Normalize a URL's authority into canonical host:port string matching normalizeSocketHostPort. */
+export function normalizeUrlHostPort(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/^::ffff:/i, "").trim();
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : parsed.protocol === "https:"
+        ? 443
+        : parsed.protocol === "http:"
+          ? 80
+          : 0;
+    return normalizeSocketHostPort(rawHost, Number.isFinite(port) && port > 0 ? port : undefined);
+  } catch {
+    return "";
+  }
+}
+
+/** Map control-plane store/validation errors to HTTP status codes with 400 validation prefixes first. */
+export function mapControlErrorStatus(error: unknown): number {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/^(?:Invalid|Unsupported|Missing)\b/i.test(message)) return 400;
+  if (/SHA-256 mismatch|Case-variant collision|is already done/i.test(message)) return 409;
+  if (/exceeds maximum|too large|Maximum active sessions|exceeds maximum active entries/i.test(message)) return 413;
+  if (/not found/i.test(message)) return 404;
+  if (/\brequired\b|nested too deeply|\btoo long\b/i.test(message)) return 400;
+  return 500;
+}
+
+/** Per-store FIFO async mutex (non-re-entrant; never call initialize() inside runExclusive). */
 export class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
 
@@ -65,44 +129,191 @@ export class AsyncMutex {
 export interface PeerSyncTokenPayload {
   clusterId: string;
   purpose: "peer-sync";
+  method: "GET" | "POST";
+  targetHost: string;
+  requestTarget: string;
+  reqNonce: string;
+  expAt: number;
 }
 
-export function createPeerAuthHeaders(
-  clusterId: string | undefined,
-  clusterKey: string | undefined
-): Record<string, string> {
-  if (!clusterKey || !clusterId) return {};
+/** Bounded short-lived replay cache for peer request nonces. */
+const MAX_NONCE_CACHE = 8_192;
+const seenReqNonces = new Map<string, number>();
+let lastNonceSweepMs = 0;
+
+function recordAndCheckReplay(nonce: string, nowMs: number): boolean {
+  if (seenReqNonces.size > 1024 && nowMs - lastNonceSweepMs >= 10_000) {
+    lastNonceSweepMs = nowMs;
+    for (const [k, exp] of seenReqNonces.entries()) {
+      if (exp <= nowMs) seenReqNonces.delete(k);
+    }
+  }
+  const existing = seenReqNonces.get(nonce);
+  if (existing !== undefined && existing > nowMs) {
+    return false;
+  }
+  if (seenReqNonces.size >= MAX_NONCE_CACHE) {
+    // Force one sweep; if still full, fail closed
+    lastNonceSweepMs = nowMs;
+    for (const [k, exp] of seenReqNonces.entries()) {
+      if (exp <= nowMs) seenReqNonces.delete(k);
+    }
+    if (seenReqNonces.size >= MAX_NONCE_CACHE) return false;
+  }
+  seenReqNonces.set(nonce, nowMs + 90_000);
+  return true;
+}
+
+export function createPeerRequestAuth(
+  clusterId: string,
+  clusterKey: string,
+  method: "GET" | "POST",
+  baseUrl: string,
+  requestTarget: string
+): { headers: Record<string, string>; reqNonce: string } {
+  const targetHost = normalizeUrlHostPort(baseUrl) || new URL(baseUrl).host;
+  const reqNonce = randomBytes(12).toString("base64url");
+  const ttlSeconds = 30;
   const token = signClusterToken<PeerSyncTokenPayload>(
     PEER_SYNC_TOKEN_PREFIX,
-    { clusterId, purpose: "peer-sync" },
+    {
+      clusterId,
+      purpose: "peer-sync",
+      method,
+      targetHost,
+      requestTarget,
+      reqNonce,
+      expAt: Math.floor(Date.now() / 1000) + ttlSeconds
+    },
     clusterKey,
-    60
+    ttlSeconds
   );
-  return { authorization: `Bearer ${token}` };
+  return {
+    reqNonce,
+    headers: {
+      authorization: `Bearer ${token}`,
+      "x-nomsod-req-nonce": reqNonce
+    }
+  };
 }
 
+/** Fail-closed peer request verification bound to targetHost, method, requestTarget (path+query), and replay-checked nonce. */
 export function verifyPeerAuthRequest(
   req: IncomingMessage,
+  requestTarget: string,
   clusterId: string | undefined,
   clusterKey: string | undefined
-): boolean {
-  if (!clusterKey || !clusterId) return true;
+): { ok: true; reqNonce: string } | { ok: false } {
+  if (!clusterKey || !clusterId) return { ok: false };
   const auth = String(req.headers.authorization || "");
   const match = auth.match(/^Bearer\s+(.+)$/i);
-  if (!match) return false;
+  if (!match) return { ok: false };
+  const headerNonce = String(req.headers["x-nomsod-req-nonce"] || "").trim();
+  if (!HEALTH_NONCE_RE.test(headerNonce)) return { ok: false };
+
+  const expectedHost = normalizeSocketHostPort(req.socket?.localAddress, req.socket?.localPort);
+  if (!expectedHost) return { ok: false };
+
   const payload = verifyClusterToken<PeerSyncTokenPayload>(
     match[1].trim(),
     PEER_SYNC_TOKEN_PREFIX,
     clusterKey
   );
-  return Boolean(
-    payload && payload.clusterId === clusterId && payload.purpose === "peer-sync"
+  if (!payload) return { ok: false };
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    payload.clusterId !== clusterId ||
+    payload.purpose !== "peer-sync" ||
+    payload.method !== req.method ||
+    payload.targetHost !== expectedHost ||
+    payload.requestTarget !== requestTarget ||
+    payload.reqNonce !== headerNonce ||
+    typeof payload.expAt !== "number" ||
+    !Number.isFinite(payload.expAt) ||
+    payload.expAt <= nowSec ||
+    payload.expAt > nowSec + 90
+  ) {
+    return { ok: false };
+  }
+  if (!recordAndCheckReplay(headerNonce, Date.now())) {
+    return { ok: false };
+  }
+  return { ok: true, reqNonce: headerNonce };
+}
+
+export function signPeerResponse(
+  clusterId: string,
+  clusterKey: string,
+  reqNonce: string,
+  status: number,
+  body: string | Buffer
+): string {
+  const bodyHash = sha256Utf8(body);
+  return createHmac("sha256", clusterKey)
+    .update(`nps1-res\0${clusterId}\0${reqNonce}\0${status}\0${bodyHash}`)
+    .digest("hex");
+}
+
+export function verifyPeerResponseSig(
+  clusterId: string,
+  clusterKey: string,
+  reqNonce: string,
+  status: number,
+  body: Buffer,
+  providedSig: string | undefined
+): boolean {
+  if (!clusterKey || !clusterId || !providedSig) return false;
+  const expected = signPeerResponse(clusterId, clusterKey, reqNonce, status, body);
+  return safeEqualHex(expected, providedSig.trim());
+}
+
+/** Responder-bound & body-bound health proof to prevent reflection oracle attacks (P0-1). */
+export function signPeerHealthProof(
+  clusterId: string,
+  clusterKey: string,
+  nonce: string,
+  responderHostPort: string,
+  body: string | Buffer
+): string {
+  const bodyHash = sha256Utf8(body);
+  return createHmac("sha256", clusterKey)
+    .update(`nps1-health\0${clusterId}\0${responderHostPort}\0${nonce}\0${bodyHash}`)
+    .digest("hex");
+}
+
+export function verifyPeerHealthProof(
+  clusterId: string,
+  clusterKey: string,
+  nonce: string,
+  responderHostPort: string,
+  body: string | Buffer,
+  provided: string | undefined
+): boolean {
+  if (!clusterKey || !clusterId || !HEALTH_NONCE_RE.test(nonce) || !responderHostPort || !provided) {
+    return false;
+  }
+  const expected = signPeerHealthProof(clusterId, clusterKey, nonce, responderHostPort, body);
+  return safeEqualHex(expected, provided.trim());
+}
+
+export function isValidRemoteTimestamp(ts: unknown, nowMs: number): ts is number {
+  return (
+    typeof ts === "number" &&
+    Number.isFinite(ts) &&
+    ts >= 0 &&
+    ts <= nowMs + MAX_FUTURE_SKEW_MS
   );
 }
 
+export interface HttpBufferResult {
+  status: number;
+  body: Buffer;
+  headers: http.IncomingHttpHeaders;
+}
+
 /**
- * Bounded HTTP helper with wall-clock timeout, immediate oversize abort,
- * and clean error/close settlement.
+ * Bounded HTTP helper with wall-clock timeout, content-length pre-check,
+ * immediate oversize abort, and clean error/close settlement.
  */
 export function httpRequestBuffer(
   url: string,
@@ -110,11 +321,11 @@ export function httpRequestBuffer(
   maxBytes: number,
   timeoutMs = 3_000,
   headers?: Record<string, string>
-): Promise<{ status: number; body: Buffer } | null> {
+): Promise<HttpBufferResult | null> {
   return new Promise(resolve => {
     let settled = false;
     let req: http.ClientRequest | undefined;
-    const finish = (value: { status: number; body: Buffer } | null) => {
+    const finish = (value: HttpBufferResult | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(wallTimer);
@@ -129,6 +340,14 @@ export function httpRequestBuffer(
 
     try {
       req = http.request(url, { method, timeout: timeoutMs, headers }, res => {
+        const declaredLen = Number(res.headers["content-length"] || "");
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          req?.destroy();
+          res.destroy();
+          finish(null);
+          return;
+        }
+
         const chunks: Buffer[] = [];
         let size = 0;
 
@@ -145,7 +364,11 @@ export function httpRequestBuffer(
         });
 
         res.on("end", () => {
-          finish({ status: res.statusCode || 0, body: Buffer.concat(chunks) });
+          finish({
+            status: res.statusCode || 0,
+            body: Buffer.concat(chunks),
+            headers: res.headers
+          });
         });
 
         res.on("error", () => finish(null));
@@ -166,12 +389,21 @@ export function httpRequestBuffer(
   });
 }
 
-/** Reject any symlink along the path inside rootDir. */
+/** Reject any symlink along rootDir itself or any segment inside rootDir. */
 export async function assertNoSymlinkInside(targetPath: string, rootDir: string): Promise<void> {
   const base = path.resolve(rootDir);
   const resolved = path.resolve(targetPath);
   if (resolved !== base && !resolved.startsWith(base + path.sep)) {
     throw new Error(`Path escapes root directory: ${targetPath}`);
+  }
+
+  try {
+    const baseStat = await fs.lstat(base);
+    if (baseStat.isSymbolicLink()) {
+      throw new Error("Symlinks are not permitted as synced store root directory.");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
   const rel = path.relative(base, resolved);
@@ -187,7 +419,6 @@ export async function assertNoSymlinkInside(targetPath: string, rootDir: string)
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        // Non-existent tail is safe to create
         return;
       }
       throw error;
@@ -195,17 +426,61 @@ export async function assertNoSymlinkInside(targetPath: string, rootDir: string)
   }
 }
 
+/** Bounded strict UTF-8 file read with symlink, regular-file, and size checks. */
+export async function readBoundedUtf8File(
+  absPath: string,
+  rootDir: string,
+  maxBytes: number
+): Promise<string> {
+  await assertNoSymlinkInside(absPath, rootDir);
+  const stat = await fs.lstat(absPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Not a regular file: ${path.basename(absPath)}`);
+  }
+  if (stat.size > maxBytes) {
+    throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+  }
+  const buf = await fs.readFile(absPath);
+  if (buf.length > maxBytes) {
+    throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+  }
+  return decodeStrictUtf8Buffer(buf);
+}
+
+/** Read at most prefixBytes of a UTF-8 file safely without splitting multi-byte chars. */
+export async function readUtf8Prefix(
+  absPath: string,
+  rootDir: string,
+  maxPrefixBytes: number
+): Promise<string> {
+  await assertNoSymlinkInside(absPath, rootDir);
+  const stat = await fs.lstat(absPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Not a regular file: ${path.basename(absPath)}`);
+  }
+  const toRead = Math.min(stat.size, maxPrefixBytes);
+  const handle = await fs.open(absPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, 0);
+    const decoder = new StringDecoder("utf8");
+    return decoder.write(buf.subarray(0, bytesRead));
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Windows-safe atomic UTF-8 write:
  * - Uses dot-prefixed temp file so directory scanners never index it
- * - Sets mode 0o600
+ * - Sets dir mode 0o700 and file mode 0o600
  * - Retries rename briefly on Windows EPERM/EBUSY/EACCES
  * - Cleans up temp file on any failure
  */
 export async function atomicWriteUtf8(targetPath: string, content: string): Promise<void> {
   const dir = path.dirname(targetPath);
   const base = path.basename(targetPath);
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const tempPath = path.join(dir, `.${base}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
 
   try {

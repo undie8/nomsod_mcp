@@ -3,9 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { URL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RemoteComputerHub } from "../src/gateway/hub-client.js";
-import { ClusterSessionStore, validateSessionId } from "../src/supervisor/session-store.js";
+import {
+  ClusterSessionStore,
+  parseSessionGetQuery,
+  validateSessionId
+} from "../src/supervisor/session-store.js";
+import { createPeerRequestAuth } from "../src/supervisor/cluster-sync-utils.js";
 
 const tempDirs: string[] = [];
 const servers: http.Server[] = [];
@@ -54,6 +59,24 @@ describe("Session ID validation", () => {
 });
 
 describe("ClusterSessionStore concurrency, pagination, compact caps, and reopen guard", () => {
+  it("does not deadlock when saving/closing/syncing fresh uninitialized instances (P0-1 regression)", async () => {
+    const root = await makeTempDir("nomsod-session-uninit-");
+    const s1 = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+    const saved = await s1.saveSessionCheckpoint({
+      title: "Uninitialized Session",
+      checkpointNote: "First checkpoint"
+    });
+    expect(saved.ok).toBe(true);
+
+    const s2 = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+    const closed = await s2.closeSession({ sessionId: saved.sessionId, finalNote: "Done" });
+    expect(closed.status).toBe("done");
+
+    const s3 = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+    const syncRes = await s3.syncWithPeers();
+    expect(syncRes.peersReached).toBe(0);
+  });
+
   it("serializes concurrent checkpoints without loss, supports pagination, and blocks silent reopen", async () => {
     const root = await makeTempDir("nomsod-session-local-");
     const store = new ClusterSessionStore({
@@ -143,19 +166,7 @@ describe("ClusterSessionStore concurrency, pagination, compact caps, and reopen 
       }
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/sessions/get") {
-        const sessionId = url.searchParams.get("sessionId") || undefined;
-        const modeRaw = url.searchParams.get("mode") || undefined;
-        const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
-        const limitParam = url.searchParams.get("checkpointLimit");
-        const offsetParam = url.searchParams.get("checkpointOffset");
-        const limitRaw = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : NaN;
-        const offsetRaw = offsetParam !== null && offsetParam.trim() !== "" ? Number(offsetParam) : NaN;
-        const result = await store.getSession({
-          sessionId,
-          mode,
-          checkpointLimit: Number.isFinite(limitRaw) && limitRaw >= 0 ? limitRaw : undefined,
-          checkpointOffset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : undefined
-        });
+        const result = await store.getSession(parseSessionGetQuery(url));
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(result));
         return;
@@ -244,5 +255,102 @@ describe("ClusterSessionStore signed multi-master peer sync", () => {
     const onA = await nodeA.getSession({ sessionId: saved.sessionId });
     expect(onA.session?.status).toBe("done");
     expect(onA.session?.summary).toBe("Completed on Mac");
+  });
+
+  it("isolates prune errors per session, supports immediate read-your-writes on notify, and rejects stopped notify (503)", async () => {
+    const clusterId = "nomsod-test-cluster";
+    const clusterKey = "test-cluster-secret-key-1234567890";
+
+    // 1. Prune failure isolation inside pruneOldClosedSessionsLocked
+    let nowMs = Date.now();
+    const warnLogs: string[] = [];
+    const pruneRoot = await makeTempDir("nomsod-session-prune-");
+    const store = new ClusterSessionStore({
+      rootDir: pruneRoot,
+      nodeName: "prune-node",
+      retentionDays: 1,
+      now: () => nowMs,
+      log: (level, message) => {
+        if (level === "warn") warnLogs.push(message);
+      }
+    });
+    await store.initialize();
+
+    const s1 = await store.saveSessionCheckpoint({ sessionId: "expire-one", title: "Expire One", summary: "first" });
+    await store.closeSession({ sessionId: s1.sessionId, summary: "done first" });
+    nowMs += 1_000;
+    const s2 = await store.saveSessionCheckpoint({ sessionId: "expire-two", title: "Expire Two", summary: "second" });
+    await store.closeSession({ sessionId: s2.sessionId, summary: "done second" });
+
+    // Advance clock past retentionDays (3 days)
+    nowMs += 3 * 24 * 60 * 60 * 1000;
+
+    const realUnlink = fs.unlink.bind(fs);
+    const unlinkSpy = vi.spyOn(fs, "unlink").mockImplementation(async (targetPath, ...rest) => {
+      if (String(targetPath).endsWith(`${path.sep}expire-one.json`)) {
+        throw Object.assign(new Error("EACCES simulated"), { code: "EACCES" });
+      }
+      return realUnlink(targetPath, ...(rest as []));
+    });
+    try {
+      await store.syncWithPeers();
+    } finally {
+      unlinkSpy.mockRestore();
+    }
+
+    expect(warnLogs.some(msg => msg.includes("prune failed for expire-one"))).toBe(true);
+    const reloaded = new ClusterSessionStore({ rootDir: pruneRoot, nodeName: "prune-node", now: () => nowMs, log: () => {} });
+    await reloaded.initialize();
+    const checkOne = await reloaded.getSession({ sessionId: "expire-one" });
+    const checkTwo = await reloaded.getSession({ sessionId: "expire-two" });
+    expect(checkOne.found).toBe(true);
+    expect(checkTwo.found).toBe(false);
+
+    // 2. Immediate read-your-writes on nodeB without manual nodeB.syncWithPeers() + 503 when stopped
+    let peerUrlForA = "";
+    let peerUrlForB = "";
+    const nodeA = new ClusterSessionStore({
+      rootDir: await makeTempDir("nomsod-session-ryw-a-"),
+      nodeName: "rywA",
+      clusterId,
+      clusterKey,
+      resolvePeers: async () => (peerUrlForA ? [peerUrlForA] : []),
+      log: () => {}
+    });
+    const nodeB = new ClusterSessionStore({
+      rootDir: await makeTempDir("nomsod-session-ryw-b-"),
+      nodeName: "rywB",
+      clusterId,
+      clusterKey,
+      resolvePeers: async () => (peerUrlForB ? [peerUrlForB] : []),
+      log: () => {}
+    });
+    await nodeA.initialize();
+    await nodeB.initialize();
+    const urlA = await startPeerHttpServer(nodeA);
+    const urlB = await startPeerHttpServer(nodeB);
+    peerUrlForA = urlB;
+    peerUrlForB = urlA;
+
+    const saved = await nodeA.saveSessionCheckpoint({
+      title: "Immediate Sync Session",
+      summary: "Propagated by /notify ack",
+      checkpointNote: "Checkpoint 1"
+    });
+    expect(saved.syncedPeers).toBe(1);
+
+    const immediateB = await nodeB.getSession({ sessionId: saved.sessionId });
+    expect(immediateB.found).toBe(true);
+    expect(immediateB.session?.title).toBe("Immediate Sync Session");
+    expect(immediateB.checkpointsReturned).toBe(1);
+
+    await nodeB.stop();
+    const stoppedAuth = createPeerRequestAuth(clusterId, clusterKey, "POST", urlB, "/internal/sessions/notify");
+    const stoppedRes = await fetch(`${urlB}/internal/sessions/notify`, {
+      method: "POST",
+      headers: stoppedAuth.headers
+    });
+    expect(stoppedRes.status).toBe(503);
+    expect(await nodeA.notifyPeers()).toBe(0);
   });
 });
