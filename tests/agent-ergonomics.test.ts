@@ -145,3 +145,13 @@ describe("searchFiles large-file visibility", () => {
     expect(result.maxFileSizeBytes).toBe(DEFAULT_MAX_FILE_SIZE);
   });
 });
+
+describe("agent Guardian/Worker shell routing boundary", () => {
+  it("routes shell.exec through the replaceable worker while keeping async job.* methods in Guardian", async () => {
+    const mainSource = await fs.readFile(path.resolve(process.cwd(), "src/agent/main.ts"), "utf8");
+    expect(mainSource).not.toContain('if (request.method === "shell.exec")');
+    expect(mainSource).toContain('if (request.method === "job.start")');
+    expect(mainSource).toContain('if (request.method === "job.list")');
+    expect(mainSource).toContain('workerManager.execute(request.method, request.params, workerTimeoutMs)');
+  });
+});

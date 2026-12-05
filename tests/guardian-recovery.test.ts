@@ -61,12 +61,12 @@ it("routes commands across a wake pause and an actual dropped WebSocket without 
     expect((await result).result.stdout).toContain(marker);
   }
   try {
-    // A minimal action-worker health fixture keeps this test focused on the real
-    // Guardian, WebSocket lifecycle and JobManager shell request/response chain.
+    // A minimal action-worker fixture keeps this test focused on the real
+    // Guardian, WebSocket lifecycle and Guardian -> Worker shell request/response chain.
     const release = path.join(root, "data", "agent-releases", "fixture", "dist", "agent");
     await fs.mkdir(release, { recursive: true });
     await fs.writeFile(path.join(release, "worker-main.js"),
-      `const http=require('node:http');const s=http.createServer((q,r)=>{r.setHeader('content-type','application/json');r.end('{"ok":true}');});s.listen(Number(process.env.NOMSOD_AGENT_WORKER_PORT),'127.0.0.1');process.on('disconnect',()=>s.close(()=>process.exit()));`);
+      `const http=require('node:http');const s=http.createServer((q,r)=>{r.setHeader('content-type','application/json');if(q.url==='/execute'){let b='';q.on('data',c=>b+=c);q.on('end',()=>{const p=JSON.parse(b||'{}');r.end(JSON.stringify({result:{exitCode:0,stdout:String(p.params?.command||''),stderr:''}}));});return;}r.end('{"ok":true}');});s.listen(Number(process.env.NOMSOD_AGENT_WORKER_PORT),'127.0.0.1');process.on('disconnect',()=>s.close(()=>process.exit()));`);
     await fs.writeFile(path.join(root, "data", "agent-runtime-state.json"), JSON.stringify({ lastGoodReleaseId: "fixture" }));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("NOMSOD_")));
     child = spawn(process.execPath, ["--import", pathToFileURL(path.resolve("node_modules/tsx/dist/loader.mjs")).href,

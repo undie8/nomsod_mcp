@@ -226,18 +226,6 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
     return { jobs: jobManager.listJobs(), lastAction: jobManager.getLastAction() };
   }
 
-  if (request.method === "shell.exec") {
-    const params = (request.params && typeof request.params === "object"
-      ? request.params
-      : {}) as Record<string, unknown>;
-    return jobManager.executeSync({
-      command: String(params.command || ""),
-      cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-      shell: typeof params.shell === "string" ? params.shell : undefined,
-      timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined
-    });
-  }
-
   const start = Date.now();
   const params = request.params && typeof request.params === "object"
     ? request.params as Record<string, unknown>
@@ -245,9 +233,13 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
   const timeoutMs = typeof params.timeoutMs === "number"
     ? params.timeoutMs
     : 120_000;
+  // Route shell.exec through the replaceable action worker (with slight HTTP headroom
+  // so actions.ts can return structured stdout/stderr on command timeout), while keeping
+  // long-running async jobs (job.start/status/cancel/list) in the Guardian.
+  const workerTimeoutMs = request.method === "shell.exec" ? timeoutMs + 5_000 : timeoutMs;
 
   try {
-    const result = await workerManager.execute(request.method, request.params, timeoutMs);
+    const result = await workerManager.execute(request.method, request.params, workerTimeoutMs);
     const detail = typeof params.path === "string"
       ? params.path
       : typeof params.command === "string"
