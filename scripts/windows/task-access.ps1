@@ -93,3 +93,78 @@ function Get-NomsodTaskWriteBlockers {
 
   return $blocked.ToArray()
 }
+
+# Ensures the installing user's SID has Full Access (FA) in the task's DACL so
+# later non-elevated auto-updates can re-register tasks even if install.ps1 was
+# run from an elevated PowerShell (where Windows defaults Owner=BA and user=FR).
+function Add-UserWriteAccessToTaskSddl {
+  param(
+    [string]$Sddl,
+    [string]$UserSid
+  )
+
+  if (-not $Sddl -or -not $UserSid) { return $Sddl }
+
+  $descriptor = New-Object System.Security.AccessControl.RawSecurityDescriptor($Sddl)
+  if (-not $descriptor.DiscretionaryAcl) { return $Sddl }
+
+  $sid = New-Object System.Security.Principal.SecurityIdentifier($UserSid)
+  # FILE_ALL_ACCESS (0x1f01ff) matches SDDL "FA" on scheduled tasks.
+  $fullAccessMask = 0x1f01ff
+  $updated = $false
+
+  for ($i = 0; $i -lt $descriptor.DiscretionaryAcl.Count; $i++) {
+    $ace = $descriptor.DiscretionaryAcl[$i]
+    if (-not ($ace -is [System.Security.AccessControl.CommonAce])) { continue }
+    if (([int]$ace.AceFlags -band 0x08) -ne 0) { continue }
+    if ($ace.SecurityIdentifier.Value -ne $UserSid) { continue }
+    if ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
+
+    if (($ace.AccessMask -band $fullAccessMask) -ne $fullAccessMask) {
+      $ace.AccessMask = $ace.AccessMask -bor $fullAccessMask
+    }
+    $updated = $true
+    break
+  }
+
+  if (-not $updated) {
+    $newAce = New-Object System.Security.AccessControl.CommonAce(
+      [System.Security.AccessControl.AceFlags]::None,
+      [System.Security.AccessControl.AceQualifier]::AccessAllowed,
+      $fullAccessMask,
+      $sid,
+      $false,
+      $null
+    )
+    $descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count, $newAce)
+  }
+
+  return $descriptor.GetSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+}
+
+function Grant-NomsodTaskUserAccess {
+  param(
+    [string]$TaskName,
+    [string]$UserSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+  )
+
+  if (-not $TaskName -or -not $UserSid) { return $false }
+
+  try {
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $folder = $service.GetFolder("\")
+    $task = $folder.GetTask($TaskName)
+    $currentSddl = $task.GetSecurityDescriptor(0x7)
+    if (Test-TaskSddlWritable -Sddl $currentSddl -Sids @($UserSid)) {
+      return $true
+    }
+    $newSddl = Add-UserWriteAccessToTaskSddl -Sddl $currentSddl -UserSid $UserSid
+    if ($newSddl -and $newSddl -ne $currentSddl) {
+      $task.SetSecurityDescriptor($newSddl, 0)
+    }
+    return $true
+  } catch {
+    return $false
+  }
+}

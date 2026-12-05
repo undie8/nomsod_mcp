@@ -176,6 +176,12 @@ function Install-Task {
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to install scheduled task $TaskName"
   }
+
+  $taskAccessScript = Join-Path $PSScriptRoot "task-access.ps1"
+  if (Test-Path $taskAccessScript) {
+    . $taskAccessScript
+    [void](Grant-NomsodTaskUserAccess -TaskName $TaskName -UserSid $CurrentSid)
+  }
 }
 
 

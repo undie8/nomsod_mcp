@@ -53,6 +53,17 @@ describe.skipIf(process.platform !== "win32")("task-access.ps1 Test-TaskSddlWrit
     });
     expect(stdout.trim()).toBe("0|");
   });
+
+  it("upgrades an admin-owned task SDDL to grant the installing user full write access", async () => {
+    const command = `. '${helper}'; $s = Add-UserWriteAccessToTaskSddl -Sddl '${OBSERVED}' -UserSid '${USER}'; $ok = Test-TaskSddlWritable -Sddl $s -Sids @('${USER}','S-1-1-0','S-1-5-11'); "$ok|$s"`;
+    const { stdout } = await run("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
+      encoding: "utf8",
+      windowsHide: true
+    });
+    const [ok, updatedSddl] = stdout.trim().split("|");
+    expect(ok).toBe("True");
+    expect(updatedSddl).toContain(`(A;;FA;;;${USER})`);
+  });
 }, 60_000);
 
 describe("update.ps1 tray safety", () => {
@@ -82,5 +93,10 @@ describe("update.ps1 tray safety", () => {
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     expect(update.slice(start, end)).toMatch(/schtasks\.exe \/Run \/TN "NomsodMCP-Control"/);
+  });
+
+  it("grants the installing user write access after creating scheduled tasks", () => {
+    expect(read("scripts/windows/install.ps1")).toMatch(/Grant-NomsodTaskUserAccess/);
+    expect(read("scripts/windows/install-cloudflared-background.ps1")).toMatch(/Grant-NomsodTaskUserAccess/);
   });
 });
