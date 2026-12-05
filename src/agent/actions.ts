@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { readUtf8TextFile, writeUtf8TextFile } from "../shared/text-codec.js";
 import { searchFiles } from "./search-helper.js";
+import { prepareShellInvocation } from "./shell-helper.js";
 import { getProjectContext } from "./project-context.js";
 import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
@@ -29,17 +30,6 @@ function requiredString(obj: Record<string, unknown>, key: string): string {
   const value = obj[key];
   if (typeof value !== "string" || value.length === 0) throw new Error(`${key} is required`);
   return value;
-}
-
-function encodePowerShellCommand(command: string): string {
-  const prelude = [
-    "$ProgressPreference = \"SilentlyContinue\";",
-    "$__nomsodUtf8 = New-Object System.Text.UTF8Encoding($false);",
-    "[Console]::InputEncoding = $__nomsodUtf8;",
-    "[Console]::OutputEncoding = $__nomsodUtf8;",
-    "$OutputEncoding = $__nomsodUtf8;"
-  ].join(" ");
-  return Buffer.from(`${prelude} ${command}`, "utf16le").toString("base64");
 }
 
 export async function executeAction(method: string, rawParams: unknown): Promise<unknown> {
@@ -130,6 +120,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       }
 
       let content = current.content;
+      const fileHasCrlf = content.includes("\r\n");
+      let lineEndingNormalized = false;
       const applied: Array<{ oldText: string; expectedOccurrences: number; actualOccurrences: number }> = [];
 
       for (const raw of params.replacements) {
@@ -144,15 +136,40 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
         if (expectedOccurrences < 1) throw new Error("expectedOccurrences must be >= 1");
 
-        const actualOccurrences = content.split(oldText).length - 1;
+        let effectiveOldText = oldText;
+        let effectiveNewText = newText;
+        let actualOccurrences = content.split(effectiveOldText).length - 1;
+
+        if (actualOccurrences === 0) {
+          if (fileHasCrlf && oldText.includes("\n") && !oldText.includes("\r\n")) {
+            const crlfOldText = oldText.replace(/\r?\n/g, "\r\n");
+            const crlfMatches = content.split(crlfOldText).length - 1;
+            if (crlfMatches > 0) {
+              effectiveOldText = crlfOldText;
+              effectiveNewText = newText.replace(/\r?\n/g, "\r\n");
+              actualOccurrences = crlfMatches;
+              lineEndingNormalized = true;
+            }
+          } else if (!fileHasCrlf && oldText.includes("\r\n")) {
+            const lfOldText = oldText.replace(/\r\n/g, "\n");
+            const lfMatches = content.split(lfOldText).length - 1;
+            if (lfMatches > 0) {
+              effectiveOldText = lfOldText;
+              effectiveNewText = newText.replace(/\r\n/g, "\n");
+              actualOccurrences = lfMatches;
+              lineEndingNormalized = true;
+            }
+          }
+        }
+
         if (actualOccurrences !== expectedOccurrences) {
           throw new Error(
             `Patch occurrence mismatch for ${target}: expected ${expectedOccurrences}, found ${actualOccurrences}.`
           );
         }
 
-        content = content.split(oldText).join(newText);
-        applied.push({ oldText, expectedOccurrences, actualOccurrences });
+        content = content.split(effectiveOldText).join(effectiveNewText);
+        applied.push({ oldText: effectiveOldText, expectedOccurrences, actualOccurrences });
       }
 
       const result = await writeUtf8TextFile(target, content, {
@@ -160,7 +177,11 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         preserveBom: true
       });
 
-      return { ...result, replacementsApplied: applied.length };
+      return {
+        ...result,
+        replacementsApplied: applied.length,
+        ...(lineEndingNormalized ? { lineEndingNormalized: true } : {})
+      };
     }
 
     case "fs.write": {
@@ -192,34 +213,11 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const timeoutMs = typeof params.timeoutMs === "number"
         ? Math.min(Math.max(params.timeoutMs, 1_000), 300_000)
         : 120_000;
-      const requestedShell = typeof params.shell === "string" ? params.shell.toLowerCase() : "";
-      let executable: string;
-      let args: string[];
-
-      if (process.platform === "win32") {
-        if (requestedShell === "cmd") {
-          executable = process.env.ComSpec || "cmd.exe";
-          args = ["/d", "/s", "/c", `chcp 65001>nul & ${command}`];
-        } else {
-          executable = "powershell.exe";
-          args = [
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            encodePowerShellCommand(command)
-          ];
-        }
-      } else {
-        executable = requestedShell === "bash" ? "/bin/bash" : "/bin/zsh";
-        try { await fs.access(executable); } catch { executable = "/bin/sh"; }
-        args = ["-lc", command];
-      }
+      const requestedShell = typeof params.shell === "string" ? params.shell : undefined;
+      const invocation = await prepareShellInvocation({ command, requestedShell });
 
       try {
-        const { stdout, stderr } = await execFileAsync(executable, args, {
+        const { stdout, stderr } = await execFileAsync(invocation.executable, invocation.args, {
           cwd,
           timeout: timeoutMs,
           windowsHide: true,
@@ -231,16 +229,18 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             LC_ALL: process.env.LC_ALL || "C.UTF-8"
           }
         });
-        return { exitCode: 0, stdout, stderr, shell: executable, encoding: "utf-8" };
+        return { exitCode: 0, stdout, stderr, shell: invocation.executable, encoding: "utf-8" };
       } catch (error) {
         const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string };
         return {
           exitCode: typeof err.code === "number" ? err.code : 1,
           stdout: err.stdout ?? "",
           stderr: err.stderr ?? err.message,
-          shell: executable,
+          shell: invocation.executable,
           encoding: "utf-8"
         };
+      } finally {
+        await invocation.cleanup();
       }
     }
 

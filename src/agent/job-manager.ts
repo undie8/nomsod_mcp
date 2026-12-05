@@ -8,19 +8,9 @@ import {
   StartJobResult,
   CancelJobResult
 } from "../shared/job-types.js";
+import { prepareShellInvocation } from "./shell-helper.js";
 
 const execFileAsync = promisify(execFile);
-
-function encodePowerShellCommand(command: string): string {
-  const prelude = [
-    "$ProgressPreference = \"SilentlyContinue\";",
-    "$__nomsodUtf8 = New-Object System.Text.UTF8Encoding($false);",
-    "[Console]::InputEncoding = $__nomsodUtf8;",
-    "[Console]::OutputEncoding = $__nomsodUtf8;",
-    "$OutputEncoding = $__nomsodUtf8;"
-  ].join(" ");
-  return Buffer.from(`${prelude} ${command}`, "utf16le").toString("base64");
-}
 
 export interface ActionRecord {
   action: string;
@@ -58,32 +48,14 @@ export class JobManager {
     const cwd = params.cwd;
     const shellParam = params.shell;
 
-    let shell: string;
-    let spawnArgs: string[];
     const isWin = process.platform === "win32";
-    const requestedShell = typeof shellParam === "string" ? shellParam.trim().toLowerCase() : "";
-
-    if (isWin) {
-      if (requestedShell === "cmd" || requestedShell === "cmd.exe") {
-        shell = process.env.ComSpec || "cmd.exe";
-        spawnArgs = ["/d", "/s", "/c", `chcp 65001>nul & ${command}`];
-      } else {
-        shell = "powershell.exe";
-        const encoded = encodePowerShellCommand(command);
-        spawnArgs = [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-WindowStyle",
-          "Hidden",
-          "-EncodedCommand",
-          encoded
-        ];
-      }
-    } else {
-      shell = requestedShell === "zsh" ? "/bin/zsh" : (requestedShell === "sh" ? "/bin/sh" : "/bin/bash");
-      spawnArgs = ["-c", command];
-    }
+    const invocation = await prepareShellInvocation({
+      command,
+      requestedShell: shellParam,
+      asyncMode: true
+    });
+    const shell = invocation.executable;
+    const spawnArgs = invocation.args;
 
     const child = spawn(shell, spawnArgs, {
       cwd,
@@ -140,6 +112,7 @@ export class JobManager {
     });
 
     child.on("error", (err) => {
+      void invocation.cleanup();
       if (internalJob.timeoutTimer) clearTimeout(internalJob.timeoutTimer);
       internalJob.status = "failed";
       internalJob.finishedAt = Date.now();
@@ -150,6 +123,7 @@ export class JobManager {
     });
 
     child.on("close", (code, signal) => {
+      void invocation.cleanup();
       if (internalJob.timeoutTimer) clearTimeout(internalJob.timeoutTimer);
       internalJob.finishedAt = Date.now();
       internalJob.durationMs = internalJob.finishedAt - internalJob.startedAt;

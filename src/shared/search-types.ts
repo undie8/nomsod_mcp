@@ -20,4 +20,7 @@ export interface SearchResult {
   totalFilesScanned: number;
   durationMs: number;
   truncated: boolean;
+  skippedLargeFileCount: number;
+  skippedLargeFiles?: string[];
+  maxFileSizeBytes?: number;
 }

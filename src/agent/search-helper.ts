@@ -17,7 +17,8 @@ const DEFAULT_IGNORED_DIRS = new Set([
 
 const DEFAULT_MAX_RESULTS = 50;
 const ABSOLUTE_MAX_RESULTS = 200;
-const DEFAULT_MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
+export const DEFAULT_MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+const MAX_REPORTED_SKIPPED_LARGE_FILES = 20;
 const BINARY_CHECK_BYTES = 8192; // 8KB check for null bytes
 
 function compileFileFilter(pattern?: string): (fileName: string) => boolean {
@@ -60,7 +61,13 @@ async function searchFilesWorker(
   maxResults: number,
   maxFileSize: number,
   ignoredDirs: Set<string>,
-  state: { totalFilesScanned: number; matches: SearchMatch[]; truncated: boolean }
+  state: {
+    totalFilesScanned: number;
+    matches: SearchMatch[];
+    truncated: boolean;
+    skippedLargeFileCount: number;
+    skippedLargeFiles: string[];
+  }
 ): Promise<void> {
   if (state.matches.length >= maxResults || state.truncated) return;
 
@@ -96,7 +103,13 @@ async function searchFilesWorker(
         continue;
       }
 
-      if (stats.size > maxFileSize) continue;
+      if (stats.size > maxFileSize) {
+        state.skippedLargeFileCount++;
+        if (state.skippedLargeFiles.length < MAX_REPORTED_SKIPPED_LARGE_FILES) {
+          state.skippedLargeFiles.push(normalizeFilePath(fullPath, rootPath));
+        }
+        continue;
+      }
 
       state.totalFilesScanned++;
 
@@ -181,7 +194,9 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
   const state = {
     totalFilesScanned: 0,
     matches: [] as SearchMatch[],
-    truncated: false
+    truncated: false,
+    skippedLargeFileCount: 0,
+    skippedLargeFiles: [] as string[]
   };
 
   await searchFilesWorker(
@@ -203,6 +218,13 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
     totalMatches: state.matches.length,
     totalFilesScanned: state.totalFilesScanned,
     durationMs,
-    truncated: state.truncated
+    truncated: state.truncated,
+    skippedLargeFileCount: state.skippedLargeFileCount,
+    ...(state.skippedLargeFileCount > 0
+      ? {
+          skippedLargeFiles: state.skippedLargeFiles,
+          maxFileSizeBytes: DEFAULT_MAX_FILE_SIZE
+        }
+      : {})
   };
 }
