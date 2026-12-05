@@ -1,3 +1,14 @@
+import type {
+  GlobalContextResult,
+  GlobalPolicyWriteParams,
+  GlobalPolicyWriteResult,
+  GlobalSkillDeleteParams,
+  GlobalSkillDeleteResult,
+  GlobalSkillReadResult,
+  GlobalSkillWriteParams,
+  GlobalSkillWriteResult
+} from "../shared/profile-types.js";
+
 export interface TempMediaCreateParams {
   base64: string;
   mimeType: string;
@@ -19,6 +30,12 @@ export interface ComputerHub {
   listDevices(): Promise<unknown> | unknown;
   request(deviceId: string, method: string, params?: unknown, timeoutMs?: number): Promise<unknown>;
   createTempMedia?(params: TempMediaCreateParams): Promise<TempMediaResult>;
+  getGlobalContext?(params?: { maxPolicyBytes?: number; maxSkills?: number }): Promise<GlobalContextResult>;
+  readGlobalSkill?(params: { name: string; file?: string }): Promise<GlobalSkillReadResult>;
+  saveGlobalPolicy?(params: GlobalPolicyWriteParams): Promise<GlobalPolicyWriteResult>;
+  saveGlobalSkill?(params: GlobalSkillWriteParams): Promise<GlobalSkillWriteResult>;
+  deleteGlobalSkill?(params: GlobalSkillDeleteParams): Promise<GlobalSkillDeleteResult>;
+  syncGlobalProfile?(): Promise<{ peersReached: number; applied: number }>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -70,6 +87,45 @@ export class RemoteComputerHub implements ComputerHub {
       method: "POST",
       body: JSON.stringify(params)
     });
+  }
+
+  async getGlobalContext(params?: { maxPolicyBytes?: number; maxSkills?: number }): Promise<GlobalContextResult> {
+    const query = new URLSearchParams();
+    if (params?.maxPolicyBytes !== undefined) query.set("maxPolicyBytes", String(params.maxPolicyBytes));
+    if (params?.maxSkills !== undefined) query.set("maxSkills", String(params.maxSkills));
+    const qs = query.toString();
+    return this.call(`/profile/context${qs ? `?${qs}` : ""}`);
+  }
+
+  async readGlobalSkill(params: { name: string; file?: string }): Promise<GlobalSkillReadResult> {
+    const query = new URLSearchParams({ name: params.name });
+    if (params.file) query.set("file", params.file);
+    return this.call(`/profile/skill?${query.toString()}`);
+  }
+
+  async saveGlobalPolicy(params: GlobalPolicyWriteParams): Promise<GlobalPolicyWriteResult> {
+    return this.call("/profile/policy", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async saveGlobalSkill(params: GlobalSkillWriteParams): Promise<GlobalSkillWriteResult> {
+    return this.call("/profile/skill", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteGlobalSkill(params: GlobalSkillDeleteParams): Promise<GlobalSkillDeleteResult> {
+    return this.call("/profile/skill/delete", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async syncGlobalProfile(): Promise<{ peersReached: number; applied: number }> {
+    return this.call("/profile/sync", { method: "POST", body: "{}" });
   }
 
   async reloadRuntime(): Promise<unknown> {

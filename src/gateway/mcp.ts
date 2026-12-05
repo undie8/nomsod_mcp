@@ -117,7 +117,119 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         capabilities: { tools: {} },
         maxToolInputElements: 10_000,
         instructions:
-          "Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, AGENTS.md rules, and available skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
+          "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
+      }
+    );
+
+    server.registerTool(
+      "get_global_context",
+      securedToolConfig(
+        {
+          title: "Read Nomsod global AGENTS.md and skills index",
+          description:
+            "Read Nomsod MCP's own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.",
+          inputSchema: z.object({
+            maxPolicyBytes: z.number().int().min(1024).max(131072).optional(),
+            maxSkills: z.number().int().min(1).max(200).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ maxPolicyBytes, maxSkills }) => {
+        if (!hub.getGlobalContext) {
+          throw new Error("Global profile service is not available on this gateway.");
+        }
+        return textResult(await hub.getGlobalContext({ maxPolicyBytes, maxSkills }));
+      }
+    );
+
+    server.registerTool(
+      "read_global_skill",
+      securedToolConfig(
+        {
+          title: "Read a Nomsod global skill",
+          description:
+            "Read the full SKILL.md (or a supporting file) of a cluster-synced Nomsod global skill by name.",
+          inputSchema: z.object({
+            name: z.string().min(1),
+            file: z.string().min(1).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ name, file }) => {
+        if (!hub.readGlobalSkill) {
+          throw new Error("Global profile service is not available on this gateway.");
+        }
+        return textResult(await hub.readGlobalSkill({ name, file }));
+      }
+    );
+
+    server.registerTool(
+      "save_global_policy",
+      securedToolConfig(
+        {
+          title: "Save Nomsod global AGENTS.md",
+          description:
+            "Create or update Nomsod MCP's cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. Pass expectedSha256 to guard against stale overwrites.",
+          inputSchema: z.object({
+            content: z.string(),
+            expectedSha256: z.string().length(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ content, expectedSha256 }) => {
+        if (!hub.saveGlobalPolicy) {
+          throw new Error("Global profile service is not available on this gateway.");
+        }
+        return textResult(await hub.saveGlobalPolicy({ content, expectedSha256 }));
+      }
+    );
+
+    server.registerTool(
+      "save_global_skill",
+      securedToolConfig(
+        {
+          title: "Save a Nomsod global skill",
+          description:
+            "Create or update a cluster-synced Nomsod global skill (defaults to SKILL.md, or a supporting file inside the skill) from any connected machine and immediately notify peer nodes to sync.",
+          inputSchema: z.object({
+            name: z.string().min(1),
+            content: z.string(),
+            file: z.string().min(1).optional(),
+            expectedSha256: z.string().length(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ name, content, file, expectedSha256 }) => {
+        if (!hub.saveGlobalSkill) {
+          throw new Error("Global profile service is not available on this gateway.");
+        }
+        return textResult(await hub.saveGlobalSkill({ name, content, file, expectedSha256 }));
+      }
+    );
+
+    server.registerTool(
+      "delete_global_skill",
+      securedToolConfig(
+        {
+          title: "Delete a Nomsod global skill",
+          description:
+            "Delete a cluster-synced Nomsod global skill (or a specific supporting file inside it) and propagate the deletion to peer nodes.",
+          inputSchema: z.object({
+            name: z.string().min(1),
+            file: z.string().min(1).optional()
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({ name, file }) => {
+        if (!hub.deleteGlobalSkill) {
+          throw new Error("Global profile service is not available on this gateway.");
+        }
+        return textResult(await hub.deleteGlobalSkill({ name, file }));
       }
     );
 

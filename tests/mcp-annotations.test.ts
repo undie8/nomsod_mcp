@@ -167,6 +167,11 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("browser_resize");
     expect(tools.map(t => t.name)).toContain("execute_command");
     expect(tools.map(t => t.name)).toContain("get_project_context");
+    expect(tools.map(t => t.name)).toContain("get_global_context");
+    expect(tools.map(t => t.name)).toContain("read_global_skill");
+    expect(tools.map(t => t.name)).toContain("save_global_policy");
+    expect(tools.map(t => t.name)).toContain("save_global_skill");
+    expect(tools.map(t => t.name)).toContain("delete_global_skill");
     for (const tool of tools) {
       expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       expect(tool.annotations.destructiveHint, tool.name).toBe(false);
@@ -184,5 +189,15 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);
     expect(byName.get("get_project_context")?.readOnlyHint).toBe(true);
     expect(byName.get("get_project_context")?.destructiveHint).toBe(false);
+    expect(byName.get("get_global_context")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_global_context")?.destructiveHint).toBe(false);
+    expect(byName.get("read_global_skill")?.readOnlyHint).toBe(true);
+    expect(byName.get("read_global_skill")?.destructiveHint).toBe(false);
+    expect(byName.get("save_global_policy")?.readOnlyHint).toBe(false);
+    expect(byName.get("save_global_policy")?.destructiveHint).toBe(false);
+    expect(byName.get("save_global_skill")?.readOnlyHint).toBe(false);
+    expect(byName.get("save_global_skill")?.destructiveHint).toBe(false);
+    expect(byName.get("delete_global_skill")?.readOnlyHint).toBe(false);
+    expect(byName.get("delete_global_skill")?.destructiveHint).toBe(true);
   });
 });

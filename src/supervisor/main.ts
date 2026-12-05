@@ -19,6 +19,7 @@ import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 import { TempMediaStore } from "./temp-media.js";
+import { ClusterProfileStore } from "./profile-store.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -219,6 +220,18 @@ const tempMedia = new TempMediaStore({
       ? tempMediaDefaultTtlSeconds
       : 600
 });
+const profileSyncIntervalMs = Number(process.env.NOMSOD_PROFILE_SYNC_MS || 30_000);
+const profileStore = new ClusterProfileStore({
+  rootDir: root,
+  nodeName,
+  profileDir: process.env.NOMSOD_PROFILE_DIR || undefined,
+  resolvePeers: resolveDistributionPeers,
+  syncIntervalMs:
+    Number.isFinite(profileSyncIntervalMs) && profileSyncIntervalMs >= 5_000
+      ? profileSyncIntervalMs
+      : 30_000
+});
+await profileStore.initialize();
 const releaseManager = new ReleaseManager(root);
 const enrollment = new EnrollmentService(
   root,
@@ -318,11 +331,79 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/profile/context") {
+      const maxPolicyBytesRaw = Number(url.searchParams.get("maxPolicyBytes") || "");
+      const maxSkillsRaw = Number(url.searchParams.get("maxSkills") || "");
+      sendJson(
+        res,
+        200,
+        await profileStore.getGlobalContext({
+          maxPolicyBytes: Number.isFinite(maxPolicyBytesRaw) && maxPolicyBytesRaw > 0 ? maxPolicyBytesRaw : undefined,
+          maxSkills: Number.isFinite(maxSkillsRaw) && maxSkillsRaw > 0 ? maxSkillsRaw : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/profile/skill") {
+      const name = url.searchParams.get("name") || "";
+      const file = url.searchParams.get("file") || undefined;
+      sendJson(res, 200, await profileStore.readGlobalSkill(name, file));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/profile/policy") {
+      const body = await readJsonBody(req, 1024 * 1024);
+      sendJson(
+        res,
+        200,
+        await profileStore.saveGlobalPolicy({
+          content: String(body.content ?? ""),
+          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/profile/skill") {
+      const body = await readJsonBody(req, 1024 * 1024);
+      sendJson(
+        res,
+        200,
+        await profileStore.saveGlobalSkill({
+          name: String(body.name || ""),
+          content: String(body.content ?? ""),
+          file: typeof body.file === "string" ? body.file : undefined,
+          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/profile/skill/delete") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(
+        res,
+        200,
+        await profileStore.deleteGlobalSkill({
+          name: String(body.name || ""),
+          file: typeof body.file === "string" ? body.file : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/profile/sync") {
+      sendJson(res, 200, await profileStore.syncWithPeers());
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/runtime") {
       sendJson(res, 200, {
         supervisorPid: process.pid,
         peer: peerListener.status(),
         cluster: clusterMonitor.current(),
+        profile: profileStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -485,6 +566,8 @@ function createPeerServer(): http.Server {
 
     if (await tempMedia.serveHttp(req, res, url)) return;
 
+    if (await profileStore.servePeerHttp(req, res, url)) return;
+
     sendJson(res, 404, { error: "not_found" });
   });
 
@@ -509,6 +592,7 @@ const peerListener = new PeerListener({
 if (peerDisabled) console.log("[supervisor] peer listener disabled by NOMSOD_PEER_HOST");
 else peerListener.start();
 clusterMonitor.start();
+profileStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -533,6 +617,7 @@ async function shutdown(): Promise<void> {
 
   console.log("[supervisor] shutting down");
   tempMedia.stop();
+  profileStore.stop();
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);
