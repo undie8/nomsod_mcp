@@ -20,6 +20,7 @@ import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-con
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
+import { ClusterSessionStore } from "./session-store.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -232,6 +233,28 @@ const profileStore = new ClusterProfileStore({
       : 30_000
 });
 await profileStore.initialize();
+
+const envOptionalInt = (name: string): number | undefined => {
+  const raw = Number(process.env[name] || "");
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : undefined;
+};
+const sessionStore = new ClusterSessionStore({
+  rootDir: root,
+  nodeName,
+  sessionsDir: process.env.NOMSOD_SESSIONS_DIR || undefined,
+  resolvePeers: resolveDistributionPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_SESSION_SYNC_MS") ?? 30_000,
+  maxFieldChars: envOptionalInt("NOMSOD_SESSION_MAX_FIELD_CHARS"),
+  maxListItems: envOptionalInt("NOMSOD_SESSION_MAX_LIST_ITEMS"),
+  maxItemChars: envOptionalInt("NOMSOD_SESSION_MAX_ITEM_CHARS"),
+  maxCheckpoints: envOptionalInt("NOMSOD_SESSION_MAX_CHECKPOINTS"),
+  retentionDays:
+    process.env.NOMSOD_SESSION_RETENTION_DAYS !== undefined
+      ? Number(process.env.NOMSOD_SESSION_RETENTION_DAYS)
+      : undefined,
+  maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED")
+});
+await sessionStore.initialize();
 const releaseManager = new ReleaseManager(root);
 const enrollment = new EnrollmentService(
   root,
@@ -398,12 +421,83 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/sessions") {
+      const statusRaw = url.searchParams.get("status") || undefined;
+      const status =
+        statusRaw === "active" || statusRaw === "done" || statusRaw === "all"
+          ? statusRaw
+          : undefined;
+      const tag = url.searchParams.get("tag") || undefined;
+      const limitRaw = Number(url.searchParams.get("limit") || "");
+      sendJson(
+        res,
+        200,
+        await sessionStore.listSessions({
+          status,
+          tag,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/sessions/get") {
+      const sessionId = url.searchParams.get("sessionId") || undefined;
+      const modeRaw = url.searchParams.get("mode") || undefined;
+      const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
+      const checkpointLimitRaw = Number(url.searchParams.get("checkpointLimit") || "");
+      const checkpointOffsetRaw = Number(url.searchParams.get("checkpointOffset") || "");
+      sendJson(
+        res,
+        200,
+        await sessionStore.getSession({
+          sessionId,
+          mode,
+          checkpointLimit:
+            Number.isFinite(checkpointLimitRaw) && checkpointLimitRaw >= 0
+              ? checkpointLimitRaw
+              : undefined,
+          checkpointOffset:
+            Number.isFinite(checkpointOffsetRaw) && checkpointOffsetRaw >= 0
+              ? checkpointOffsetRaw
+              : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/sessions/checkpoint") {
+      const body = await readJsonBody(req, 512 * 1024);
+      sendJson(res, 200, await sessionStore.saveSessionCheckpoint(body));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/sessions/close") {
+      const body = await readJsonBody(req, 128 * 1024);
+      sendJson(
+        res,
+        200,
+        await sessionStore.closeSession({
+          sessionId: String(body.sessionId || ""),
+          summary: typeof body.summary === "string" ? body.summary : undefined,
+          finalNote: typeof body.finalNote === "string" ? body.finalNote : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/sessions/sync") {
+      sendJson(res, 200, await sessionStore.syncWithPeers());
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/runtime") {
       sendJson(res, 200, {
         supervisorPid: process.pid,
         peer: peerListener.status(),
         cluster: clusterMonitor.current(),
         profile: profileStore.status(),
+        sessions: await sessionStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -568,6 +662,8 @@ function createPeerServer(): http.Server {
 
     if (await profileStore.servePeerHttp(req, res, url)) return;
 
+    if (await sessionStore.servePeerHttp(req, res, url)) return;
+
     sendJson(res, 404, { error: "not_found" });
   });
 
@@ -593,6 +689,7 @@ if (peerDisabled) console.log("[supervisor] peer listener disabled by NOMSOD_PEE
 else peerListener.start();
 clusterMonitor.start();
 profileStore.start();
+sessionStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -618,6 +715,7 @@ async function shutdown(): Promise<void> {
   console.log("[supervisor] shutting down");
   tempMedia.stop();
   profileStore.stop();
+  sessionStore.stop();
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);

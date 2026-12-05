@@ -172,6 +172,10 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("save_global_policy");
     expect(tools.map(t => t.name)).toContain("save_global_skill");
     expect(tools.map(t => t.name)).toContain("delete_global_skill");
+    expect(tools.map(t => t.name)).toContain("list_sessions");
+    expect(tools.map(t => t.name)).toContain("get_session");
+    expect(tools.map(t => t.name)).toContain("save_session_checkpoint");
+    expect(tools.map(t => t.name)).toContain("close_session");
     for (const tool of tools) {
       expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       expect(tool.annotations.destructiveHint, tool.name).toBe(false);
@@ -199,5 +203,13 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_global_skill")?.destructiveHint).toBe(false);
     expect(byName.get("delete_global_skill")?.readOnlyHint).toBe(false);
     expect(byName.get("delete_global_skill")?.destructiveHint).toBe(true);
+    expect(byName.get("list_sessions")?.readOnlyHint).toBe(true);
+    expect(byName.get("list_sessions")?.destructiveHint).toBe(false);
+    expect(byName.get("get_session")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_session")?.destructiveHint).toBe(false);
+    expect(byName.get("save_session_checkpoint")?.readOnlyHint).toBe(false);
+    expect(byName.get("save_session_checkpoint")?.destructiveHint).toBe(false);
+    expect(byName.get("close_session")?.readOnlyHint).toBe(false);
+    expect(byName.get("close_session")?.destructiveHint).toBe(false);
   });
 });

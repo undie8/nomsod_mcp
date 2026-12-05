@@ -8,6 +8,16 @@ import type {
   GlobalSkillWriteParams,
   GlobalSkillWriteResult
 } from "../shared/profile-types.js";
+import type {
+  SessionCloseParams,
+  SessionCloseResult,
+  SessionGetParams,
+  SessionGetResult,
+  SessionListParams,
+  SessionListResult,
+  SessionSaveParams,
+  SessionSaveResult
+} from "../shared/session-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -36,6 +46,10 @@ export interface ComputerHub {
   saveGlobalSkill?(params: GlobalSkillWriteParams): Promise<GlobalSkillWriteResult>;
   deleteGlobalSkill?(params: GlobalSkillDeleteParams): Promise<GlobalSkillDeleteResult>;
   syncGlobalProfile?(): Promise<{ peersReached: number; applied: number }>;
+  listSessions?(params?: SessionListParams): Promise<SessionListResult>;
+  getSession?(params?: SessionGetParams): Promise<SessionGetResult>;
+  saveSessionCheckpoint?(params: SessionSaveParams): Promise<SessionSaveResult>;
+  closeSession?(params: SessionCloseParams): Promise<SessionCloseResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -126,6 +140,43 @@ export class RemoteComputerHub implements ComputerHub {
 
   async syncGlobalProfile(): Promise<{ peersReached: number; applied: number }> {
     return this.call("/profile/sync", { method: "POST", body: "{}" });
+  }
+
+  async listSessions(params?: SessionListParams): Promise<SessionListResult> {
+    const query = new URLSearchParams();
+    if (params?.status) query.set("status", params.status);
+    if (params?.tag) query.set("tag", params.tag);
+    if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return this.call(`/sessions${qs ? `?${qs}` : ""}`);
+  }
+
+  async getSession(params?: SessionGetParams): Promise<SessionGetResult> {
+    const query = new URLSearchParams();
+    if (params?.sessionId) query.set("sessionId", params.sessionId);
+    if (params?.mode) query.set("mode", params.mode);
+    if (params?.checkpointLimit !== undefined) {
+      query.set("checkpointLimit", String(params.checkpointLimit));
+    }
+    if (params?.checkpointOffset !== undefined) {
+      query.set("checkpointOffset", String(params.checkpointOffset));
+    }
+    const qs = query.toString();
+    return this.call(`/sessions/get${qs ? `?${qs}` : ""}`);
+  }
+
+  async saveSessionCheckpoint(params: SessionSaveParams): Promise<SessionSaveResult> {
+    return this.call("/sessions/checkpoint", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async closeSession(params: SessionCloseParams): Promise<SessionCloseResult> {
+    return this.call("/sessions/close", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
   }
 
   async reloadRuntime(): Promise<unknown> {

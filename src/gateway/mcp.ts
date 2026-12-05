@@ -117,7 +117,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         capabilities: { tools: {} },
         maxToolInputElements: 10_000,
         instructions:
-          "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
+          "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. For cross-account or cross-chat continuity, use list_sessions and get_session when resuming prior work, and call save_session_checkpoint at key milestones (and close_session when finished) without storing secrets. Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
       }
     );
 
@@ -230,6 +230,108 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           throw new Error("Global profile service is not available on this gateway.");
         }
         return textResult(await hub.deleteGlobalSkill({ name, file }));
+      }
+    );
+
+    server.registerTool(
+      "list_sessions",
+      securedToolConfig(
+        {
+          title: "List cluster-synced work sessions",
+          description:
+            "List compact summaries of active or completed cross-account work sessions synced across Nomsod nodes so you can pick up prior work without pasting chat links.",
+          inputSchema: z.object({
+            status: z.enum(["active", "done", "all"]).optional(),
+            tag: z.string().min(1).optional(),
+            limit: z.number().int().min(1).max(50).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ status, tag, limit }) => {
+        if (!hub.listSessions) {
+          throw new Error("Session tracker service is not available on this gateway.");
+        }
+        return textResult(await hub.listSessions({ status, tag, limit }));
+      }
+    );
+
+    server.registerTool(
+      "get_session",
+      securedToolConfig(
+        {
+          title: "Read a cluster-synced work session",
+          description:
+            "Read a saved session's rolling summary, current state, decisions, next steps, and recent checkpoints. Omit sessionId to load the most recent active session. Defaults to compact mode (5 recent checkpoints) to keep context lean; pass mode='full' or checkpointLimit/checkpointOffset for large tasks.",
+          inputSchema: z.object({
+            sessionId: z.string().min(1).optional(),
+            mode: z.enum(["compact", "full"]).optional(),
+            checkpointLimit: z.number().int().min(0).max(500).optional(),
+            checkpointOffset: z.number().int().min(0).max(500).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ sessionId, mode, checkpointLimit, checkpointOffset }) => {
+        if (!hub.getSession) {
+          throw new Error("Session tracker service is not available on this gateway.");
+        }
+        return textResult(
+          await hub.getSession({ sessionId, mode, checkpointLimit, checkpointOffset })
+        );
+      }
+    );
+
+    server.registerTool(
+      "save_session_checkpoint",
+      securedToolConfig(
+        {
+          title: "Save or update a work session checkpoint",
+          description:
+            "Create a new session or update an existing session's rolling summary/state/decisions/nextSteps and append a milestone checkpoint note, syncing immediately across Nomsod nodes. Never include passwords, tokens, or secrets.",
+          inputSchema: z.object({
+            sessionId: z.string().min(1).optional(),
+            title: z.string().min(1).optional(),
+            tags: z.array(z.string()).optional(),
+            relatedRepos: z.array(z.string()).optional(),
+            devices: z.array(z.string()).optional(),
+            summary: z.string().optional(),
+            currentState: z.string().optional(),
+            decisions: z.array(z.string()).optional(),
+            nextSteps: z.array(z.string()).optional(),
+            checkpointNote: z.string().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async params => {
+        if (!hub.saveSessionCheckpoint) {
+          throw new Error("Session tracker service is not available on this gateway.");
+        }
+        return textResult(await hub.saveSessionCheckpoint(params));
+      }
+    );
+
+    server.registerTool(
+      "close_session",
+      securedToolConfig(
+        {
+          title: "Close a completed work session",
+          description:
+            "Mark a cluster-synced work session as done with an optional final summary/note and sync across nodes.",
+          inputSchema: z.object({
+            sessionId: z.string().min(1),
+            summary: z.string().optional(),
+            finalNote: z.string().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ sessionId, summary, finalNote }) => {
+        if (!hub.closeSession) {
+          throw new Error("Session tracker service is not available on this gateway.");
+        }
+        return textResult(await hub.closeSession({ sessionId, summary, finalNote }));
       }
     );
 
