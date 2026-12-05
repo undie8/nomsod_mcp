@@ -95,6 +95,7 @@ export interface SessionSaveParams {
   decisions?: string[];
   nextSteps?: string[];
   checkpointNote?: string;
+  reopen?: boolean;
 }
 
 export interface SessionSaveResult {
@@ -120,6 +121,7 @@ export interface SessionCloseResult {
   sessionId: string;
   status: "done";
   closedAtMs: number;
+  truncatedFields: string[];
   syncedPeers: number;
 }
 

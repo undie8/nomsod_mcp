@@ -1,6 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
 import type {
@@ -17,36 +16,48 @@ import type {
   ProfileManifestEntry,
   ProfileSyncStatus
 } from "../shared/profile-types.js";
+import {
+  AsyncMutex,
+  SHA256_HEX_RE,
+  assertNoSymlinkInside,
+  atomicWriteUtf8,
+  clampInt,
+  createPeerAuthHeaders,
+  httpRequestBuffer,
+  isConfirmedMissing,
+  isWindowsReservedSegment,
+  nullProtoRecord,
+  pruneEmptyDirs,
+  safeUnlink,
+  sha256Utf8,
+  verifyPeerAuthRequest
+} from "./cluster-sync-utils.js";
 
 export type ProfilePeerProvider = () => Promise<string[]>;
 
 export interface ClusterProfileStoreOptions {
   rootDir: string;
   nodeName: string;
+  clusterId?: string;
+  clusterKey?: string;
   profileDir?: string;
   resolvePeers?: ProfilePeerProvider;
   syncIntervalMs?: number;
+  tombstoneRetentionDays?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
 }
 
 const MANIFEST_FILENAME = ".profile-manifest.json";
 const MAX_PROFILE_FILE_BYTES = 512 * 1024;
-const DEFAULT_MAX_POLICY_BYTES = 32_768;
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_POLICY_BYTES = 65_536;
 const MIN_POLICY_BYTES = 1024;
-const MAX_POLICY_BYTES = 131_072;
+const MAX_POLICY_BYTES = MAX_PROFILE_FILE_BYTES;
 const DEFAULT_MAX_SKILLS = 100;
 const MAX_SKILLS_CAP = 200;
+const MAX_DESCRIPTION_CHARS = 300;
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-function sha256Utf8(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
-}
-
-function clampInt(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(Math.max(Math.trunc(value), min), max);
-}
 
 function truncateUtf8(content: string, maxBytes: number): { text: string; truncated: boolean } {
   if (Buffer.byteLength(content, "utf8") <= maxBytes) {
@@ -76,9 +87,9 @@ function truncateUtf8(content: string, maxBytes: number): { text: string; trunca
 
 export function validateSkillName(raw: string): string {
   const normalized = (raw || "").trim().toLowerCase();
-  if (!SKILL_NAME_RE.test(normalized)) {
+  if (!SKILL_NAME_RE.test(normalized) || isWindowsReservedSegment(normalized)) {
     throw new Error(
-      `Invalid skill name "${raw}". Use 1-64 lowercase letters, digits, hyphens, or underscores starting with a letter or digit.`
+      `Invalid skill name "${raw}". Use 1-64 lowercase letters, digits, hyphens, or underscores (non-reserved).`
     );
   }
   return normalized;
@@ -92,12 +103,16 @@ export function validateSkillSubpath(raw?: string): string {
     throw new Error(`Skill file path is nested too deeply: ${cleaned}`);
   }
   for (const seg of segments) {
-    if (!seg || seg === "." || seg === ".." || seg.startsWith(".")) {
+    if (!seg || seg === "." || seg === ".." || seg.startsWith(".") || isWindowsReservedSegment(seg)) {
       throw new Error(`Invalid skill file path segment: ${cleaned}`);
     }
-    if (!/^[A-Za-z0-9._-]+$/.test(seg)) {
-      throw new Error(`Unsupported characters in skill file path: ${cleaned}`);
+    if (!/^[A-Za-z0-9._-]+$/.test(seg) || seg.toLowerCase().endsWith(".tmp")) {
+      throw new Error(`Unsupported characters or extension in skill file path: ${cleaned}`);
     }
+  }
+  // Canonicalize top-level skill.md casing to SKILL.md to prevent cross-OS case collisions
+  if (segments.length === 1 && segments[0].toLowerCase() === "skill.md") {
+    return "SKILL.md";
   }
   return segments.join("/");
 }
@@ -111,7 +126,7 @@ export function validateProfileRelativePath(raw: string): string | null {
   if (slashIdx <= 0) return null;
   const skillName = rest.slice(0, slashIdx);
   const subpath = rest.slice(slashIdx + 1);
-  if (!SKILL_NAME_RE.test(skillName)) return null;
+  if (!SKILL_NAME_RE.test(skillName) || isWindowsReservedSegment(skillName)) return null;
   try {
     const validSub = validateSkillSubpath(subpath);
     return `skills/${skillName}/${validSub}`;
@@ -141,15 +156,15 @@ function extractFrontmatterAndBody(content: string): {
   fields: Record<string, string>;
   body: string;
 } {
+  const fields = nullProtoRecord<string>();
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) {
-    return { fields: {}, body: content };
+    return { fields, body: content };
   }
 
   const yamlBlock = match[1];
   const body = content.slice(match[0].length);
   const lines = yamlBlock.split(/\r?\n/);
-  const fields: Record<string, string> = {};
 
   for (let i = 0; i < lines.length; i++) {
     const keyMatch = lines[i].match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
@@ -214,86 +229,18 @@ function isRemoteEntryNewer(
   return Boolean(remote.deleted) && !local.deleted;
 }
 
-function httpRequestBuffer(
-  url: string,
-  method: "GET" | "POST",
-  timeoutMs = 2_500
-): Promise<{ status: number; body: Buffer } | null> {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = (value: { status: number; body: Buffer } | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-
-    const req = http.request(url, { method, timeout: timeoutMs }, res => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      res.on("data", chunk => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        size += buf.length;
-        if (size <= MAX_PROFILE_FILE_BYTES + 64 * 1024) {
-          chunks.push(buf);
-        }
-      });
-      res.on("end", () => {
-        if (size > MAX_PROFILE_FILE_BYTES + 64 * 1024) {
-          finish(null);
-          return;
-        }
-        finish({ status: res.statusCode || 0, body: Buffer.concat(chunks) });
-      });
-    });
-
-    req.on("timeout", () => {
-      req.destroy();
-      finish(null);
-    });
-    req.on("error", () => finish(null));
-    req.end();
-  });
-}
-
-async function atomicWriteUtf8(targetPath: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  const tempPath = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tempPath, content, "utf8");
-  await fs.rename(tempPath, targetPath);
-}
-
-async function safeUnlink(targetPath: string): Promise<void> {
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") throw error;
-  }
-}
-
-async function pruneEmptyDirs(dir: string, stopAt: string): Promise<void> {
-  let current = path.resolve(dir);
-  const boundary = path.resolve(stopAt);
-  while (current !== boundary && current.startsWith(boundary)) {
-    try {
-      const entries = await fs.readdir(current);
-      if (entries.length > 0) break;
-      await fs.rmdir(current);
-    } catch {
-      break;
-    }
-    current = path.dirname(current);
-  }
-}
-
 export class ClusterProfileStore {
   readonly profileDir: string;
   readonly nodeName: string;
+  private readonly clusterId?: string;
+  private readonly clusterKey?: string;
   private readonly resolvePeers?: ProfilePeerProvider;
   private readonly syncIntervalMs: number;
+  private readonly tombstoneRetentionDays: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
 
+  private readonly mutex = new AsyncMutex();
   private manifest: ProfileManifest;
   private initialized = false;
   private syncTimer: NodeJS.Timeout | undefined;
@@ -306,11 +253,14 @@ export class ClusterProfileStore {
 
   constructor(options: ClusterProfileStoreOptions) {
     this.nodeName = options.nodeName;
+    this.clusterId = options.clusterId;
+    this.clusterKey = options.clusterKey;
     this.profileDir = path.resolve(
       options.profileDir || path.join(options.rootDir, "data", "profile")
     );
     this.resolvePeers = options.resolvePeers;
     this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 30_000);
+    this.tombstoneRetentionDays = clampInt(options.tombstoneRetentionDays, 30, 1, 3650);
     this.now = options.now ?? (() => Date.now());
     this.log =
       options.log ??
@@ -322,7 +272,7 @@ export class ClusterProfileStore {
       version: 1,
       nodeName: this.nodeName,
       updatedAtMs: 0,
-      entries: {}
+      entries: nullProtoRecord<ProfileManifestEntry>()
     };
   }
 
@@ -343,79 +293,118 @@ export class ClusterProfileStore {
     return full;
   }
 
+  private findCaseCollision(relPath: string): string | null {
+    const lower = relPath.toLowerCase();
+    for (const [key, entry] of Object.entries(this.manifest.entries)) {
+      if (entry.deleted) continue;
+      if (key !== relPath && key.toLowerCase() === lower) {
+        return key;
+      }
+    }
+    return null;
+  }
+
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await fs.mkdir(this.profileDir, { recursive: true });
-    try {
-      const raw = await fs.readFile(this.manifestPath(), "utf8");
-      const parsed = JSON.parse(raw) as Partial<ProfileManifest>;
-      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
-        const cleanEntries: Record<string, ProfileManifestEntry> = {};
-        for (const [key, entry] of Object.entries(parsed.entries)) {
-          const validKey = validateProfileRelativePath(key);
-          if (!validKey || !entry || typeof entry !== "object") continue;
-          cleanEntries[validKey] = {
-            relativePath: validKey,
-            sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
-            bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
-            updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
-            originNode: typeof entry.originNode === "string" ? entry.originNode : this.nodeName,
-            ...(entry.deleted ? { deleted: true } : {})
+    await this.mutex.runExclusive(async () => {
+      if (this.initialized) return;
+      await fs.mkdir(this.profileDir, { recursive: true });
+      try {
+        const raw = await fs.readFile(this.manifestPath(), "utf8");
+        const parsed = JSON.parse(raw) as Partial<ProfileManifest>;
+        if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
+          const cleanEntries = nullProtoRecord<ProfileManifestEntry>();
+          for (const [key, entry] of Object.entries(parsed.entries)) {
+            const validKey = validateProfileRelativePath(key);
+            if (!validKey || !entry || typeof entry !== "object") continue;
+            cleanEntries[validKey] = {
+              relativePath: validKey,
+              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+              bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
+              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
+              originNode: typeof entry.originNode === "string" ? entry.originNode : this.nodeName,
+              ...(entry.deleted ? { deleted: true } : {})
+            };
+          }
+          this.manifest = {
+            version: 1,
+            nodeName: this.nodeName,
+            updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
+            entries: cleanEntries
           };
         }
-        this.manifest = {
-          version: 1,
-          nodeName: this.nodeName,
-          updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
-          entries: cleanEntries
-        };
+      } catch {
+        // Fresh profile directory or unreadable manifest
       }
-    } catch {
-      // Fresh profile directory or unreadable manifest: rebuild from disk
-    }
-    this.initialized = true;
-    await this.reconcileLocalDisk();
+      this.initialized = true;
+      await this.reconcileLocalDiskLocked();
+    });
   }
 
   start(): void {
-    void this.initialize().then(() => this.syncWithPeers());
+    void this.initialize()
+      .then(() => this.syncWithPeers())
+      .catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[profile-sync] startup sync failed: ${this.lastSyncError}`);
+      });
     if (this.syncTimer) return;
     this.syncTimer = setInterval(() => {
-      void this.syncWithPeers();
+      void this.syncWithPeers().catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[profile-sync] periodic sync failed: ${this.lastSyncError}`);
+      });
     }, this.syncIntervalMs);
     this.syncTimer.unref();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       this.syncTimer = undefined;
     }
+    await this.syncInFlight?.catch(() => undefined);
   }
 
-  private async saveManifest(): Promise<void> {
+  private async saveManifestLocked(): Promise<void> {
     this.manifest.nodeName = this.nodeName;
     await atomicWriteUtf8(this.manifestPath(), JSON.stringify(this.manifest, null, 2) + "\n");
   }
 
-  private async scanDiskFiles(): Promise<Map<string, { content: string; sha256: string; bytes: number; mtimeMs: number }>> {
-    const found = new Map<string, { content: string; sha256: string; bytes: number; mtimeMs: number }>();
+  private async scanDiskFiles(): Promise<{
+    files: Map<string, { sha256: string; bytes: number; mtimeMs: number }>;
+    presentPaths: Set<string>;
+  }> {
+    const files = new Map<string, { sha256: string; bytes: number; mtimeMs: number }>();
+    const presentPaths = new Set<string>();
 
     const inspectFile = async (relPath: string, absPath: string) => {
       try {
-        const stat = await fs.stat(absPath);
-        if (!stat.isFile() || stat.size > MAX_PROFILE_FILE_BYTES) return;
+        const lstat = await fs.lstat(absPath);
+        if (lstat.isSymbolicLink()) {
+          presentPaths.add(relPath);
+          return;
+        }
+        if (!lstat.isFile()) return;
+        presentPaths.add(relPath);
+        if (lstat.size > MAX_PROFILE_FILE_BYTES) {
+          this.log("warn", `[profile-sync] skipping oversize file (${lstat.size} bytes): ${relPath}`);
+          return;
+        }
         const content = await fs.readFile(absPath, "utf8");
         const bytes = Buffer.byteLength(content, "utf8");
         if (bytes > MAX_PROFILE_FILE_BYTES) return;
-        found.set(relPath, {
-          content,
+        files.set(relPath, {
           sha256: sha256Utf8(content),
           bytes,
-          mtimeMs: Math.round(stat.mtimeMs)
+          mtimeMs: Math.round(lstat.mtimeMs)
         });
-      } catch {
-        // Ignore transient or unreadable files
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") {
+          // Transient lock/permission error: preserve existing manifest entry, do not tombstone
+          presentPaths.add(relPath);
+        }
       }
     };
 
@@ -431,9 +420,10 @@ export class ClusterProfileStore {
         return;
       }
       for (const entry of entries) {
-        if (entry.name.startsWith(".")) continue;
+        if (entry.name.startsWith(".") || entry.name.toLowerCase().endsWith(".tmp")) continue;
         const abs = path.join(dir, entry.name);
         const rel = `${relPrefix}/${entry.name}`;
+        if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) {
           await walkSkills(abs, rel, depth + 1);
         } else if (entry.isFile()) {
@@ -446,17 +436,18 @@ export class ClusterProfileStore {
     };
 
     await walkSkills(skillsRoot, "skills", 1);
-    return found;
+    return { files, presentPaths };
   }
 
-  async reconcileLocalDisk(): Promise<boolean> {
-    if (!this.initialized) await this.initialize();
-    const onDisk = await this.scanDiskFiles();
+  private async reconcileLocalDiskLocked(): Promise<boolean> {
+    const { files: onDisk, presentPaths } = await this.scanDiskFiles();
     let changed = false;
     const nowMs = this.now();
 
     for (const [relPath, file] of onDisk.entries()) {
-      const existing = this.manifest.entries[relPath];
+      const existing = Object.hasOwn(this.manifest.entries, relPath)
+        ? this.manifest.entries[relPath]
+        : undefined;
       if (!existing || existing.deleted || existing.sha256 !== file.sha256) {
         const updatedAtMs = Math.max(nowMs, file.mtimeMs, (existing?.updatedAtMs ?? 0) + 1);
         this.manifest.entries[relPath] = {
@@ -472,7 +463,10 @@ export class ClusterProfileStore {
     }
 
     for (const [relPath, existing] of Object.entries(this.manifest.entries)) {
-      if (!existing.deleted && !onDisk.has(relPath)) {
+      if (!existing.deleted && !presentPaths.has(relPath)) {
+        // Confirm genuine ENOENT before issuing a cluster-wide tombstone
+        const abs = this.resolveSafePath(relPath);
+        if (!(await isConfirmedMissing(abs))) continue;
         const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[relPath] = {
           relativePath: relPath,
@@ -487,10 +481,24 @@ export class ClusterProfileStore {
       }
     }
 
+    // Compact old tombstones to prevent unbounded manifest growth
+    const tombstoneCutoff = nowMs - this.tombstoneRetentionDays * 24 * 60 * 60 * 1000;
+    for (const [relPath, existing] of Object.entries(this.manifest.entries)) {
+      if (existing.deleted && existing.updatedAtMs < tombstoneCutoff) {
+        delete this.manifest.entries[relPath];
+        changed = true;
+      }
+    }
+
     if (changed) {
-      await this.saveManifest();
+      await this.saveManifestLocked();
     }
     return changed;
+  }
+
+  async reconcileLocalDisk(): Promise<boolean> {
+    if (!this.initialized) await this.initialize();
+    return this.mutex.runExclusive(() => this.reconcileLocalDiskLocked());
   }
 
   async getManifest(): Promise<ProfileManifest> {
@@ -513,12 +521,15 @@ export class ClusterProfileStore {
     }
     if (!peers.length) return 0;
 
+    const headers = createPeerAuthHeaders(this.clusterId, this.clusterKey);
     const results = await Promise.all(
       peers.map(async base => {
         const res = await httpRequestBuffer(
           base.replace(/\/$/, "") + "/internal/profile/notify",
           "POST",
-          2_000
+          16 * 1024,
+          2_000,
+          headers
         );
         return res !== null && res.status >= 200 && res.status < 300;
       })
@@ -529,8 +540,7 @@ export class ClusterProfileStore {
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
     if (this.syncInFlight) {
       this.syncPending = true;
-      await this.syncInFlight;
-      if (this.syncInFlight) return this.syncInFlight;
+      return this.syncInFlight;
     }
 
     this.syncPending = false;
@@ -538,12 +548,17 @@ export class ClusterProfileStore {
       let totalPeersReached = 0;
       let totalApplied = 0;
 
-      do {
-        this.syncPending = false;
-        const pass = await this.syncWithPeersOnce();
-        totalPeersReached = Math.max(totalPeersReached, pass.peersReached);
-        totalApplied += pass.applied;
-      } while (this.syncPending);
+      try {
+        do {
+          this.syncPending = false;
+          const pass = await this.syncWithPeersOnce();
+          totalPeersReached = Math.max(totalPeersReached, pass.peersReached);
+          totalApplied += pass.applied;
+        } while (this.syncPending);
+      } catch (error) {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[profile-sync] sync failed: ${this.lastSyncError}`);
+      }
 
       return { peersReached: totalPeersReached, applied: totalApplied };
     })().finally(() => {
@@ -554,38 +569,52 @@ export class ClusterProfileStore {
   }
 
   private async syncWithPeersOnce(): Promise<{ peersReached: number; applied: number }> {
-      await this.reconcileLocalDisk();
-      if (!this.resolvePeers) {
-        return { peersReached: 0, applied: 0 };
+    await this.reconcileLocalDisk();
+    if (!this.resolvePeers) {
+      return { peersReached: 0, applied: 0 };
+    }
+
+    let peers: string[];
+    try {
+      peers = await this.resolvePeers();
+    } catch (error) {
+      this.lastSyncError = error instanceof Error ? error.message : String(error);
+      return { peersReached: 0, applied: 0 };
+    }
+
+    const headers = createPeerAuthHeaders(this.clusterId, this.clusterKey);
+    let peersReached = 0;
+    let applied = 0;
+    let lastErr: string | null = null;
+
+    for (const base of peers) {
+      const cleanBase = base.replace(/\/$/, "");
+      const res = await httpRequestBuffer(
+        `${cleanBase}/internal/profile/manifest`,
+        "GET",
+        MAX_MANIFEST_BYTES,
+        3_000,
+        headers
+      );
+      if (!res || res.status !== 200) {
+        lastErr = `peer ${cleanBase} returned ${res ? res.status : "unreachable"}`;
+        continue;
       }
 
-      let peers: string[];
+      let remote: ProfileManifest;
       try {
-        peers = await this.resolvePeers();
-      } catch (error) {
-        this.lastSyncError = error instanceof Error ? error.message : String(error);
-        return { peersReached: 0, applied: 0 };
+        remote = JSON.parse(res.body.toString("utf8")) as ProfileManifest;
+      } catch {
+        lastErr = `invalid manifest JSON from ${cleanBase}`;
+        continue;
       }
+      if (!remote || remote.version !== 1 || !remote.entries || typeof remote.entries !== "object") {
+        continue;
+      }
+      peersReached += 1;
 
-      let peersReached = 0;
-      let applied = 0;
-      let manifestDirty = false;
-
-      for (const base of peers) {
-        const cleanBase = base.replace(/\/$/, "");
-        const res = await httpRequestBuffer(`${cleanBase}/internal/profile/manifest`, "GET", 2_500);
-        if (!res || res.status !== 200) continue;
-
-        let remote: ProfileManifest;
+      for (const [rawKey, remoteEntry] of Object.entries(remote.entries)) {
         try {
-          remote = JSON.parse(res.body.toString("utf8")) as ProfileManifest;
-        } catch {
-          continue;
-        }
-        if (!remote || remote.version !== 1 || !remote.entries) continue;
-        peersReached += 1;
-
-        for (const [rawKey, remoteEntry] of Object.entries(remote.entries)) {
           const relPath = validateProfileRelativePath(rawKey);
           if (!relPath || !remoteEntry || typeof remoteEntry.updatedAtMs !== "number") continue;
 
@@ -594,59 +623,107 @@ export class ClusterProfileStore {
             sha256: typeof remoteEntry.sha256 === "string" ? remoteEntry.sha256 : "",
             bytes: typeof remoteEntry.bytes === "number" ? remoteEntry.bytes : 0,
             updatedAtMs: remoteEntry.updatedAtMs,
-            originNode: typeof remoteEntry.originNode === "string" ? remoteEntry.originNode : remote.nodeName || "peer",
+            originNode:
+              typeof remoteEntry.originNode === "string"
+                ? remoteEntry.originNode
+                : remote.nodeName || "peer",
             ...(remoteEntry.deleted ? { deleted: true } : {})
           };
 
-          const localEntry = this.manifest.entries[relPath];
-          if (!isRemoteEntryNewer(localEntry, normalizedRemote)) continue;
+          const localSnapshot = Object.hasOwn(this.manifest.entries, relPath)
+            ? this.manifest.entries[relPath]
+            : undefined;
+          if (!isRemoteEntryNewer(localSnapshot, normalizedRemote)) continue;
 
-          const absPath = this.resolveSafePath(relPath);
           if (normalizedRemote.deleted) {
-            await safeUnlink(absPath);
-            await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
-            this.manifest.entries[relPath] = normalizedRemote;
-            this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-            manifestDirty = true;
-            applied += 1;
+            const didApply = await this.mutex.runExclusive(async () => {
+              const current = Object.hasOwn(this.manifest.entries, relPath)
+                ? this.manifest.entries[relPath]
+                : undefined;
+              if (!isRemoteEntryNewer(current, normalizedRemote)) return false;
+
+              const absPath = this.resolveSafePath(relPath);
+              // Do not unlink if another active entry shares the same case-insensitive path
+              if (!this.findCaseCollision(relPath)) {
+                await assertNoSymlinkInside(absPath, this.profileDir);
+                await safeUnlink(absPath);
+                await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
+              }
+              this.manifest.entries[relPath] = normalizedRemote;
+              this.manifest.updatedAtMs = Math.max(
+                this.manifest.updatedAtMs,
+                normalizedRemote.updatedAtMs
+              );
+              await this.saveManifestLocked();
+              return true;
+            });
+            if (didApply) applied += 1;
+            continue;
+          }
+
+          if (!SHA256_HEX_RE.test(normalizedRemote.sha256)) {
+            this.log("warn", `[profile-sync] skipping ${relPath}: missing/invalid sha256`);
             continue;
           }
 
           const fileRes = await httpRequestBuffer(
             `${cleanBase}/internal/profile/file?path=${encodeURIComponent(relPath)}`,
             "GET",
-            3_000
+            MAX_PROFILE_FILE_BYTES,
+            3_000,
+            headers
           );
           if (!fileRes || fileRes.status !== 200) continue;
           const content = fileRes.body.toString("utf8");
           const actualSha = sha256Utf8(content);
-          if (normalizedRemote.sha256 && actualSha !== normalizedRemote.sha256) {
+          if (actualSha !== normalizedRemote.sha256) {
             this.log("warn", `[profile-sync] sha256 mismatch for ${relPath} from ${cleanBase}; skipping`);
             continue;
           }
 
-          await atomicWriteUtf8(absPath, content);
-          this.manifest.entries[relPath] = {
-            ...normalizedRemote,
-            sha256: actualSha,
-            bytes: Buffer.byteLength(content, "utf8")
-          };
-          this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-          manifestDirty = true;
-          applied += 1;
+          const didApply = await this.mutex.runExclusive(async () => {
+            const current = Object.hasOwn(this.manifest.entries, relPath)
+              ? this.manifest.entries[relPath]
+              : undefined;
+            if (!isRemoteEntryNewer(current, normalizedRemote)) return false;
+            if (this.findCaseCollision(relPath)) {
+              this.log("warn", `[profile-sync] skipping ${relPath}: case-variant collision`);
+              return false;
+            }
+            const absPath = this.resolveSafePath(relPath);
+            await assertNoSymlinkInside(absPath, this.profileDir);
+            await atomicWriteUtf8(absPath, content);
+            this.manifest.entries[relPath] = {
+              ...normalizedRemote,
+              sha256: actualSha,
+              bytes: Buffer.byteLength(content, "utf8")
+            };
+            this.manifest.updatedAtMs = Math.max(
+              this.manifest.updatedAtMs,
+              normalizedRemote.updatedAtMs
+            );
+            await this.saveManifestLocked();
+            return true;
+          });
+          if (didApply) applied += 1;
+        } catch (entryErr) {
+          this.log(
+            "warn",
+            `[profile-sync] failed applying ${rawKey}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`
+          );
         }
       }
+    }
 
-      if (manifestDirty) {
-        await this.saveManifest();
-        this.log("info", `[profile-sync] applied ${applied} profile update(s) from ${peersReached} peer(s)`);
-      }
+    if (applied > 0) {
+      this.log("info", `[profile-sync] applied ${applied} profile update(s) from ${peersReached} peer(s)`);
+    }
 
-      this.lastSyncAt = new Date(this.now()).toISOString();
-      this.lastSyncPeersReached = peersReached;
-      this.lastSyncApplied = applied;
-      this.lastSyncError = null;
-      return { peersReached, applied };
+    this.lastSyncAt = new Date(this.now()).toISOString();
+    this.lastSyncPeersReached = peersReached;
+    this.lastSyncApplied = applied;
+    this.lastSyncError = peers.length > 0 && peersReached === 0 ? lastErr : null;
+    return { peersReached, applied };
   }
 
   status(): ProfileSyncStatus {
@@ -687,7 +764,9 @@ export class ClusterProfileStore {
     );
     const maxSkills = clampInt(options?.maxSkills, DEFAULT_MAX_SKILLS, 1, MAX_SKILLS_CAP);
 
-    const policyEntry = this.manifest.entries["AGENTS.md"];
+    const policyEntry = Object.hasOwn(this.manifest.entries, "AGENTS.md")
+      ? this.manifest.entries["AGENTS.md"]
+      : undefined;
     let policyContent = "";
     let policyExists = false;
     let policySha = "";
@@ -697,7 +776,9 @@ export class ClusterProfileStore {
 
     if (policyEntry && !policyEntry.deleted) {
       try {
-        const raw = await fs.readFile(this.resolveSafePath("AGENTS.md"), "utf8");
+        const abs = this.resolveSafePath("AGENTS.md");
+        await assertNoSymlinkInside(abs, this.profileDir);
+        const raw = await fs.readFile(abs, "utf8");
         const truncated = truncateUtf8(raw, maxPolicyBytes);
         policyExists = true;
         policyContent = truncated.text;
@@ -733,25 +814,36 @@ export class ClusterProfileStore {
       }
       const files = (skillFilesMap.get(skillName) || []).sort();
       const skillMdRel = `skills/${skillName}/SKILL.md`;
-      const skillMdEntry = this.manifest.entries[skillMdRel];
-      let displayName = skillName;
+      const skillMdEntry = Object.hasOwn(this.manifest.entries, skillMdRel)
+        ? this.manifest.entries[skillMdRel]
+        : undefined;
+      let displayName: string | undefined;
       let description = "";
-      let sha256 = skillMdEntry?.sha256 || "";
-      let updatedAtMs = skillMdEntry?.updatedAtMs || 0;
+      const sha256 = skillMdEntry?.sha256 || "";
+      const updatedAtMs = skillMdEntry?.updatedAtMs || 0;
 
       if (skillMdEntry && !skillMdEntry.deleted) {
         try {
-          const raw = await fs.readFile(this.resolveSafePath(skillMdRel), "utf8");
+          const abs = this.resolveSafePath(skillMdRel);
+          await assertNoSymlinkInside(abs, this.profileDir);
+          const raw = await fs.readFile(abs, "utf8");
           const { fields, body } = extractFrontmatterAndBody(raw);
-          if (fields.name) displayName = fields.name;
-          description = fields.description || fallbackDescriptionFromBody(body);
+          if (fields.name && fields.name !== skillName) {
+            displayName = fields.name.slice(0, 120);
+          }
+          const rawDesc = fields.description || fallbackDescriptionFromBody(body);
+          description =
+            rawDesc.length > MAX_DESCRIPTION_CHARS
+              ? `${rawDesc.slice(0, MAX_DESCRIPTION_CHARS - 3)}...`
+              : rawDesc;
         } catch {
           description = "";
         }
       }
 
       skills.push({
-        name: displayName,
+        name: skillName,
+        ...(displayName ? { displayName } : {}),
         description,
         relativePath: skillMdRel,
         sha256,
@@ -777,7 +869,7 @@ export class ClusterProfileStore {
       skillsTruncated,
       sync: this.status(),
       guidance:
-        "Follow global Nomsod AGENTS.md rules across all tasks. When working inside a project, project-level AGENTS.md overrides global rules on conflict. Global skills above are index-only; call read_global_skill for relevant skills before acting."
+        "Follow global Nomsod AGENTS.md rules across all tasks. When working inside a project, project-level AGENTS.md overrides global rules on conflict. Global skills above are index-only; call read_global_skill using skills[].name before acting."
     };
   }
 
@@ -786,12 +878,16 @@ export class ClusterProfileStore {
     const skillName = validateSkillName(name);
     const subFile = validateSkillSubpath(file);
     const relPath = `skills/${skillName}/${subFile}`;
-    const entry = this.manifest.entries[relPath];
+    const entry = Object.hasOwn(this.manifest.entries, relPath)
+      ? this.manifest.entries[relPath]
+      : undefined;
     if (!entry || entry.deleted) {
       throw new Error(`Global skill file not found: ${relPath}`);
     }
 
-    const content = await fs.readFile(this.resolveSafePath(relPath), "utf8");
+    const abs = this.resolveSafePath(relPath);
+    await assertNoSymlinkInside(abs, this.profileDir);
+    const content = await fs.readFile(abs, "utf8");
     const files = Object.values(this.manifest.entries)
       .filter(e => !e.deleted && e.relativePath.startsWith(`skills/${skillName}/`))
       .map(e => e.relativePath.slice(`skills/${skillName}/`.length))
@@ -810,49 +906,69 @@ export class ClusterProfileStore {
   }
 
   async saveGlobalPolicy(params: GlobalPolicyWriteParams): Promise<GlobalPolicyWriteResult> {
-    await this.reconcileLocalDisk();
+    if (typeof params.content !== "string") {
+      throw new Error("Invalid content: expected a UTF-8 string.");
+    }
     const content = params.content;
     const bytes = Buffer.byteLength(content, "utf8");
     if (bytes > MAX_PROFILE_FILE_BYTES) {
       throw new Error(`Global AGENTS.md exceeds maximum size of ${MAX_PROFILE_FILE_BYTES} bytes.`);
     }
 
-    const existing = this.manifest.entries["AGENTS.md"];
-    if (params.expectedSha256 !== undefined) {
-      const currentSha = existing && !existing.deleted ? existing.sha256 : "";
-      if (params.expectedSha256 !== currentSha) {
+    const result = await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
+
+      const existing = Object.hasOwn(this.manifest.entries, "AGENTS.md")
+        ? this.manifest.entries["AGENTS.md"]
+        : undefined;
+      const activeExists = Boolean(existing && !existing.deleted);
+      if (activeExists && !params.expectedSha256) {
         throw new Error(
-          `SHA-256 mismatch for global AGENTS.md: expected ${params.expectedSha256}, actual ${currentSha || "(none)"}. Re-read with get_global_context first.`
+          "expectedSha256 is required to overwrite existing global AGENTS.md. Read it with get_global_context first."
         );
       }
-    }
+      if (params.expectedSha256 !== undefined) {
+        const currentSha = activeExists ? existing!.sha256 : "";
+        if (params.expectedSha256 !== currentSha) {
+          throw new Error(
+            `SHA-256 mismatch for global AGENTS.md: expected ${params.expectedSha256}, actual ${currentSha || "(none)"}. Re-read with get_global_context first.`
+          );
+        }
+      }
 
-    const sha256 = sha256Utf8(content);
-    const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
-    await atomicWriteUtf8(this.resolveSafePath("AGENTS.md"), content);
-    this.manifest.entries["AGENTS.md"] = {
-      relativePath: "AGENTS.md",
-      sha256,
-      bytes,
-      updatedAtMs,
-      originNode: this.nodeName
-    };
-    this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-    await this.saveManifest();
+      const abs = this.resolveSafePath("AGENTS.md");
+      await assertNoSymlinkInside(abs, this.profileDir);
+      const sha256 = sha256Utf8(content);
+      const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
+      await atomicWriteUtf8(abs, content);
+      this.manifest.entries["AGENTS.md"] = {
+        relativePath: "AGENTS.md",
+        sha256,
+        bytes,
+        updatedAtMs,
+        originNode: this.nodeName
+      };
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      await this.saveManifestLocked();
+      return { sha256, updatedAtMs };
+    });
 
     const syncedPeers = await this.notifyPeers();
     return {
       ok: true,
       relativePath: "AGENTS.md",
-      sha256,
+      sha256: result.sha256,
       bytes,
-      updatedAtMs,
+      updatedAtMs: result.updatedAtMs,
       syncedPeers
     };
   }
 
   async saveGlobalSkill(params: GlobalSkillWriteParams): Promise<GlobalSkillWriteResult> {
-    await this.reconcileLocalDisk();
+    if (typeof params.content !== "string") {
+      throw new Error("Invalid content: expected a UTF-8 string.");
+    }
     const skillName = validateSkillName(params.name);
     const subFile = validateSkillSubpath(params.file);
     const relPath = `skills/${skillName}/${subFile}`;
@@ -862,28 +978,51 @@ export class ClusterProfileStore {
       throw new Error(`Skill file exceeds maximum size of ${MAX_PROFILE_FILE_BYTES} bytes.`);
     }
 
-    const existing = this.manifest.entries[relPath];
-    if (params.expectedSha256 !== undefined) {
-      const currentSha = existing && !existing.deleted ? existing.sha256 : "";
-      if (params.expectedSha256 !== currentSha) {
+    const result = await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
+
+      const collision = this.findCaseCollision(relPath);
+      if (collision) {
         throw new Error(
-          `SHA-256 mismatch for ${relPath}: expected ${params.expectedSha256}, actual ${currentSha || "(none)"}. Re-read with read_global_skill first.`
+          `Case-variant collision with existing skill file "${collision}". Use the exact existing casing.`
         );
       }
-    }
 
-    const sha256 = sha256Utf8(content);
-    const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
-    await atomicWriteUtf8(this.resolveSafePath(relPath), content);
-    this.manifest.entries[relPath] = {
-      relativePath: relPath,
-      sha256,
-      bytes,
-      updatedAtMs,
-      originNode: this.nodeName
-    };
-    this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-    await this.saveManifest();
+      const existing = Object.hasOwn(this.manifest.entries, relPath)
+        ? this.manifest.entries[relPath]
+        : undefined;
+      const activeExists = Boolean(existing && !existing.deleted);
+      if (activeExists && !params.expectedSha256) {
+        throw new Error(
+          `expectedSha256 is required to overwrite existing skill file ${relPath}. Read it with read_global_skill first.`
+        );
+      }
+      if (params.expectedSha256 !== undefined) {
+        const currentSha = activeExists ? existing!.sha256 : "";
+        if (params.expectedSha256 !== currentSha) {
+          throw new Error(
+            `SHA-256 mismatch for ${relPath}: expected ${params.expectedSha256}, actual ${currentSha || "(none)"}. Re-read with read_global_skill first.`
+          );
+        }
+      }
+
+      const abs = this.resolveSafePath(relPath);
+      await assertNoSymlinkInside(abs, this.profileDir);
+      const sha256 = sha256Utf8(content);
+      const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
+      await atomicWriteUtf8(abs, content);
+      this.manifest.entries[relPath] = {
+        relativePath: relPath,
+        sha256,
+        bytes,
+        updatedAtMs,
+        originNode: this.nodeName
+      };
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      await this.saveManifestLocked();
+      return { sha256, updatedAtMs };
+    });
 
     const syncedPeers = await this.notifyPeers();
     return {
@@ -891,74 +1030,88 @@ export class ClusterProfileStore {
       name: skillName,
       file: subFile,
       relativePath: relPath,
-      sha256,
+      sha256: result.sha256,
       bytes,
-      updatedAtMs,
+      updatedAtMs: result.updatedAtMs,
       syncedPeers
     };
   }
 
   async deleteGlobalSkill(params: GlobalSkillDeleteParams): Promise<GlobalSkillDeleteResult> {
-    await this.reconcileLocalDisk();
     const skillName = validateSkillName(params.name);
-    const targets: string[] = [];
 
-    if (params.file) {
-      const subFile = validateSkillSubpath(params.file);
-      const relPath = `skills/${skillName}/${subFile}`;
-      if (this.manifest.entries[relPath] && !this.manifest.entries[relPath].deleted) {
-        targets.push(relPath);
-      }
-    } else {
-      const prefix = `skills/${skillName}/`;
-      for (const entry of Object.values(this.manifest.entries)) {
-        if (!entry.deleted && entry.relativePath.startsWith(prefix)) {
-          targets.push(entry.relativePath);
+    const result = await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
+
+      const targets: string[] = [];
+      if (params.file) {
+        const subFile = validateSkillSubpath(params.file);
+        const relPath = `skills/${skillName}/${subFile}`;
+        if (Object.hasOwn(this.manifest.entries, relPath) && !this.manifest.entries[relPath].deleted) {
+          targets.push(relPath);
+        }
+      } else {
+        const prefix = `skills/${skillName}/`;
+        for (const entry of Object.values(this.manifest.entries)) {
+          if (!entry.deleted && entry.relativePath.startsWith(prefix)) {
+            targets.push(entry.relativePath);
+          }
         }
       }
-    }
 
-    if (targets.length === 0) {
-      throw new Error(
-        params.file
-          ? `Global skill file not found: skills/${skillName}/${params.file}`
-          : `Global skill not found: ${skillName}`
-      );
-    }
+      if (targets.length === 0) {
+        throw new Error(
+          params.file
+            ? `Global skill file not found: skills/${skillName}/${params.file}`
+            : `Global skill not found: ${skillName}`
+        );
+      }
 
-    const nowMs = this.now();
-    let maxTs = nowMs;
-    for (const relPath of targets) {
-      const existing = this.manifest.entries[relPath];
-      const absPath = this.resolveSafePath(relPath);
-      await safeUnlink(absPath);
-      await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
-      const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
-      maxTs = Math.max(maxTs, updatedAtMs);
-      this.manifest.entries[relPath] = {
-        relativePath: relPath,
-        sha256: "",
-        bytes: 0,
-        updatedAtMs,
-        originNode: this.nodeName,
-        deleted: true
-      };
-    }
+      const nowMs = this.now();
+      let maxTs = nowMs;
+      for (const relPath of targets) {
+        const existing = this.manifest.entries[relPath];
+        const absPath = this.resolveSafePath(relPath);
+        await assertNoSymlinkInside(absPath, this.profileDir);
+        await safeUnlink(absPath);
+        await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
+        const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
+        maxTs = Math.max(maxTs, updatedAtMs);
+        this.manifest.entries[relPath] = {
+          relativePath: relPath,
+          sha256: "",
+          bytes: 0,
+          updatedAtMs,
+          originNode: this.nodeName,
+          deleted: true
+        };
+      }
 
-    this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, maxTs);
-    await this.saveManifest();
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, maxTs);
+      await this.saveManifestLocked();
+      return { deletedPaths: targets.sort(), updatedAtMs: maxTs };
+    });
 
     const syncedPeers = await this.notifyPeers();
     return {
       ok: true,
       name: skillName,
-      deletedPaths: targets.sort(),
-      updatedAtMs: maxTs,
+      deletedPaths: result.deletedPaths,
+      updatedAtMs: result.updatedAtMs,
       syncedPeers
     };
   }
 
   async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    if (!url.pathname.startsWith("/internal/profile/")) return false;
+
+    if (!verifyPeerAuthRequest(req, this.clusterId, this.clusterKey)) {
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "unauthorized_peer" }));
+      return true;
+    }
+
     if (req.method === "GET" && url.pathname === "/internal/profile/manifest") {
       const manifest = await this.getManifest();
       res.writeHead(200, {
@@ -978,14 +1131,18 @@ export class ClusterProfileStore {
         return true;
       }
       await this.reconcileLocalDisk();
-      const entry = this.manifest.entries[relPath];
+      const entry = Object.hasOwn(this.manifest.entries, relPath)
+        ? this.manifest.entries[relPath]
+        : undefined;
       if (!entry || entry.deleted) {
         res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "not_found" }));
         return true;
       }
       try {
-        const content = await fs.readFile(this.resolveSafePath(relPath), "utf8");
+        const abs = this.resolveSafePath(relPath);
+        await assertNoSymlinkInside(abs, this.profileDir);
+        const content = await fs.readFile(abs, "utf8");
         res.writeHead(200, {
           "content-type": "text/plain; charset=utf-8",
           "cache-control": "no-store",
@@ -1000,7 +1157,9 @@ export class ClusterProfileStore {
     }
 
     if (req.method === "POST" && url.pathname === "/internal/profile/notify") {
-      void this.syncWithPeers();
+      void this.syncWithPeers().catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+      });
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store"

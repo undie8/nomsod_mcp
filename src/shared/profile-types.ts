@@ -16,6 +16,7 @@ export interface ProfileManifest {
 
 export interface GlobalSkillSummary {
   name: string;
+  displayName?: string;
   description: string;
   relativePath: string;
   sha256: string;

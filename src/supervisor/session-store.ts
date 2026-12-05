@@ -1,6 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
 import type {
@@ -19,53 +19,59 @@ import type {
   SessionSaveResult,
   SessionSyncStatus
 } from "../shared/session-types.js";
+import {
+  AsyncMutex,
+  SHA256_HEX_RE,
+  assertNoSymlinkInside,
+  atomicWriteUtf8,
+  clampInt,
+  clipTextSafe,
+  createPeerAuthHeaders,
+  httpRequestBuffer,
+  isConfirmedMissing,
+  isWindowsReservedSegment,
+  nullProtoRecord,
+  safeUnlink,
+  sha256Utf8,
+  verifyPeerAuthRequest
+} from "./cluster-sync-utils.js";
 
 export type SessionPeerProvider = () => Promise<string[]>;
 
 export interface ClusterSessionStoreOptions {
   rootDir: string;
   nodeName: string;
+  clusterId?: string;
+  clusterKey?: string;
   sessionsDir?: string;
   resolvePeers?: SessionPeerProvider;
   syncIntervalMs?: number;
-  /** Storage ceiling for long text fields (summary, currentState). Configurable for large tasks. */
   maxFieldChars?: number;
-  /** Storage ceiling for list fields (decisions, nextSteps). Configurable for large tasks. */
   maxListItems?: number;
-  /** Storage ceiling for each list item or checkpoint note. */
   maxItemChars?: number;
-  /** Ring-buffer ceiling for stored checkpoints per session. */
   maxCheckpoints?: number;
-  /** Hard safety ceiling per session JSON file in bytes. */
   maxFileBytes?: number;
-  /** Auto-prune closed sessions older than this many days (0 disables age pruning). */
   retentionDays?: number;
-  /** Maximum number of closed sessions retained before oldest are pruned. */
   maxClosedSessions?: number;
+  tombstoneRetentionDays?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
 }
 
 const MANIFEST_FILENAME = ".sessions-manifest.json";
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const COMPACT_SUMMARY_CHARS = 1_000;
 const COMPACT_STATE_CHARS = 1_600;
 const COMPACT_DEFAULT_CHECKPOINTS = 5;
-
-function sha256Utf8(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
-}
-
-function clampInt(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(Math.max(Math.trunc(value), min), max);
-}
+const COMPACT_LIST_ITEMS = 10;
+const COMPACT_LIST_ITEM_CHARS = 240;
 
 export function validateSessionId(raw: string): string {
   const normalized = (raw || "").trim().toLowerCase();
-  if (!SESSION_ID_RE.test(normalized)) {
+  if (!SESSION_ID_RE.test(normalized) || isWindowsReservedSegment(normalized)) {
     throw new Error(
-      `Invalid sessionId "${raw}". Use 1-96 lowercase letters, digits, hyphens, or underscores.`
+      `Invalid sessionId "${raw}". Use 1-96 lowercase letters, digits, hyphens, or underscores (non-reserved).`
     );
   }
   return normalized;
@@ -81,19 +87,8 @@ function generateSessionId(title: string | undefined, nowMs: number): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 32);
-  const suffix = randomBytes(2).toString("hex");
+  const suffix = randomBytes(4).toString("hex");
   return `${y}${m}${day}-${slug || "session"}-${suffix}`;
-}
-
-function clipText(
-  raw: string,
-  maxChars: number,
-  fieldName: string,
-  truncatedFields: string[]
-): string {
-  if (raw.length <= maxChars) return raw;
-  if (!truncatedFields.includes(fieldName)) truncatedFields.push(fieldName);
-  return raw.slice(0, Math.max(0, maxChars - 3)) + "...";
 }
 
 function normalizeStringList(
@@ -101,20 +96,45 @@ function normalizeStringList(
   maxItems: number,
   maxItemChars: number,
   fieldName: string,
-  truncatedFields: string[]
+  truncatedFields: string[],
+  dedupe = false
 ): string[] {
   if (!Array.isArray(items)) return [];
   const cleaned: string[] = [];
+  const seen = new Set<string>();
   for (const item of items) {
     const trimmed = String(item ?? "").trim();
     if (!trimmed) continue;
+    if (dedupe) {
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
     if (cleaned.length >= maxItems) {
       if (!truncatedFields.includes(fieldName)) truncatedFields.push(fieldName);
       break;
     }
-    cleaned.push(clipText(trimmed, maxItemChars, fieldName, truncatedFields));
+    cleaned.push(clipTextSafe(trimmed, maxItemChars, fieldName, truncatedFields));
   }
   return cleaned;
+}
+
+function isValidSessionRecord(value: unknown, expectedId: string): value is SessionRecord {
+  if (!value || typeof value !== "object") return false;
+  const r = value as Partial<SessionRecord>;
+  return (
+    r.version === 1 &&
+    r.sessionId === expectedId &&
+    typeof r.title === "string" &&
+    (r.status === "active" || r.status === "done") &&
+    Array.isArray(r.tags) &&
+    Array.isArray(r.relatedRepos) &&
+    Array.isArray(r.devices) &&
+    Array.isArray(r.decisions) &&
+    Array.isArray(r.nextSteps) &&
+    Array.isArray(r.checkpoints) &&
+    typeof r.updatedAtMs === "number"
+  );
 }
 
 function isRemoteEntryNewer(
@@ -137,66 +157,11 @@ function isRemoteEntryNewer(
   return Boolean(remote.deleted) && !local.deleted;
 }
 
-function httpRequestBuffer(
-  url: string,
-  method: "GET" | "POST",
-  maxBytes: number,
-  timeoutMs = 2_500
-): Promise<{ status: number; body: Buffer } | null> {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = (value: { status: number; body: Buffer } | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-
-    const req = http.request(url, { method, timeout: timeoutMs }, res => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      res.on("data", chunk => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        size += buf.length;
-        if (size <= maxBytes + 64 * 1024) {
-          chunks.push(buf);
-        }
-      });
-      res.on("end", () => {
-        if (size > maxBytes + 64 * 1024) {
-          finish(null);
-          return;
-        }
-        finish({ status: res.statusCode || 0, body: Buffer.concat(chunks) });
-      });
-    });
-
-    req.on("timeout", () => {
-      req.destroy();
-      finish(null);
-    });
-    req.on("error", () => finish(null));
-    req.end();
-  });
-}
-
-async function atomicWriteUtf8(targetPath: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  const tempPath = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tempPath, content, "utf8");
-  await fs.rename(tempPath, targetPath);
-}
-
-async function safeUnlink(targetPath: string): Promise<void> {
-  try {
-    await fs.unlink(targetPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
 export class ClusterSessionStore {
   readonly sessionsDir: string;
   readonly nodeName: string;
+  private readonly clusterId?: string;
+  private readonly clusterKey?: string;
   private readonly resolvePeers?: SessionPeerProvider;
   private readonly syncIntervalMs: number;
   private readonly maxFieldChars: number;
@@ -206,10 +171,13 @@ export class ClusterSessionStore {
   private readonly maxFileBytes: number;
   private readonly retentionDays: number;
   private readonly maxClosedSessions: number;
+  private readonly tombstoneRetentionDays: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
 
+  private readonly mutex = new AsyncMutex();
   private manifest: SessionManifest;
+  private statusCache = new Map<string, "active" | "done">();
   private initialized = false;
   private syncTimer: NodeJS.Timeout | undefined;
   private syncInFlight: Promise<{ peersReached: number; applied: number }> | undefined;
@@ -221,6 +189,8 @@ export class ClusterSessionStore {
 
   constructor(options: ClusterSessionStoreOptions) {
     this.nodeName = options.nodeName;
+    this.clusterId = options.clusterId;
+    this.clusterKey = options.clusterKey;
     this.sessionsDir = path.resolve(
       options.sessionsDir || path.join(options.rootDir, "data", "sessions")
     );
@@ -233,6 +203,7 @@ export class ClusterSessionStore {
     this.maxFileBytes = clampInt(options.maxFileBytes, 256 * 1024, 16 * 1024, 2 * 1024 * 1024);
     this.retentionDays = clampInt(options.retentionDays, 30, 0, 3650);
     this.maxClosedSessions = clampInt(options.maxClosedSessions, 100, 5, 1000);
+    this.tombstoneRetentionDays = clampInt(options.tombstoneRetentionDays, 30, 1, 3650);
     this.now = options.now ?? (() => Date.now());
     this.log =
       options.log ??
@@ -244,7 +215,7 @@ export class ClusterSessionStore {
       version: 1,
       nodeName: this.nodeName,
       updatedAtMs: 0,
-      entries: {}
+      entries: nullProtoRecord<SessionManifestEntry>()
     };
   }
 
@@ -264,71 +235,85 @@ export class ClusterSessionStore {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await fs.mkdir(this.sessionsDir, { recursive: true });
-    try {
-      const raw = await fs.readFile(this.manifestPath(), "utf8");
-      const parsed = JSON.parse(raw) as Partial<SessionManifest>;
-      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
-        const cleanEntries: Record<string, SessionManifestEntry> = {};
-        for (const [key, entry] of Object.entries(parsed.entries)) {
-          if (!SESSION_ID_RE.test(key) || !entry || typeof entry !== "object") continue;
-          cleanEntries[key] = {
-            sessionId: key,
-            sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
-            bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
-            updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
-            originNode: typeof entry.originNode === "string" ? entry.originNode : this.nodeName,
-            ...(entry.deleted ? { deleted: true } : {})
+    await this.mutex.runExclusive(async () => {
+      if (this.initialized) return;
+      await fs.mkdir(this.sessionsDir, { recursive: true });
+      try {
+        const raw = await fs.readFile(this.manifestPath(), "utf8");
+        const parsed = JSON.parse(raw) as Partial<SessionManifest>;
+        if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
+          const cleanEntries = nullProtoRecord<SessionManifestEntry>();
+          for (const [key, entry] of Object.entries(parsed.entries)) {
+            if (!SESSION_ID_RE.test(key) || isWindowsReservedSegment(key) || !entry || typeof entry !== "object") {
+              continue;
+            }
+            cleanEntries[key] = {
+              sessionId: key,
+              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+              bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
+              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : 0,
+              originNode: typeof entry.originNode === "string" ? entry.originNode : this.nodeName,
+              ...(entry.deleted ? { deleted: true } : {})
+            };
+          }
+          this.manifest = {
+            version: 1,
+            nodeName: this.nodeName,
+            updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
+            entries: cleanEntries
           };
         }
-        this.manifest = {
-          version: 1,
-          nodeName: this.nodeName,
-          updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
-          entries: cleanEntries
-        };
+      } catch {
+        // Fresh directory
       }
-    } catch {
-      // Fresh directory
-    }
-    this.initialized = true;
-    await this.reconcileLocalDisk();
+      this.initialized = true;
+      await this.reconcileLocalDiskLocked();
+    });
   }
 
   start(): void {
-    void this.initialize().then(() => this.syncWithPeers());
+    void this.initialize()
+      .then(() => this.syncWithPeers())
+      .catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[session-sync] startup sync failed: ${this.lastSyncError}`);
+      });
     if (this.syncTimer) return;
     this.syncTimer = setInterval(() => {
-      void this.syncWithPeers();
+      void this.syncWithPeers().catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[session-sync] periodic sync failed: ${this.lastSyncError}`);
+      });
     }, this.syncIntervalMs);
     this.syncTimer.unref();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       this.syncTimer = undefined;
     }
+    await this.syncInFlight?.catch(() => undefined);
   }
 
-  private async saveManifest(): Promise<void> {
+  private async saveManifestLocked(): Promise<void> {
     this.manifest.nodeName = this.nodeName;
     await atomicWriteUtf8(this.manifestPath(), JSON.stringify(this.manifest, null, 2) + "\n");
   }
 
   private async readSessionRecord(sessionId: string): Promise<SessionRecord | null> {
     try {
-      const raw = await fs.readFile(this.sessionFilePath(sessionId), "utf8");
-      const parsed = JSON.parse(raw) as SessionRecord;
-      if (!parsed || parsed.version !== 1 || typeof parsed.sessionId !== "string") return null;
-      return parsed;
+      const abs = this.sessionFilePath(sessionId);
+      await assertNoSymlinkInside(abs, this.sessionsDir);
+      const raw = await fs.readFile(abs, "utf8");
+      const parsed = JSON.parse(raw);
+      return isValidSessionRecord(parsed, sessionId) ? parsed : null;
     } catch {
       return null;
     }
   }
 
-  async reconcileLocalDisk(): Promise<boolean> {
-    if (!this.initialized) await this.initialize();
+  private async reconcileLocalDiskLocked(): Promise<boolean> {
     let entries;
     try {
       entries = await fs.readdir(this.sessionsDir, { withFileTypes: true });
@@ -336,23 +321,33 @@ export class ClusterSessionStore {
       return false;
     }
 
-    const onDisk = new Map<string, { sha256: string; bytes: number; mtimeMs: number }>();
+    const onDisk = new Map<string, { sha256: string; bytes: number; mtimeMs: number; status?: "active" | "done" }>();
+    const presentIds = new Set<string>();
+
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith(".") || !entry.name.endsWith(".json")) continue;
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
       const sessionId = entry.name.slice(0, -5);
-      if (!SESSION_ID_RE.test(sessionId)) continue;
+      if (!SESSION_ID_RE.test(sessionId) || isWindowsReservedSegment(sessionId)) continue;
+      presentIds.add(sessionId);
       try {
         const abs = path.join(this.sessionsDir, entry.name);
-        const stat = await fs.stat(abs);
-        if (stat.size > this.maxFileBytes) continue;
+        const stat = await fs.lstat(abs);
+        if (stat.isSymbolicLink() || stat.size > this.maxFileBytes) continue;
         const content = await fs.readFile(abs, "utf8");
+        let parsedStatus: "active" | "done" | undefined;
+        try {
+          const parsed = JSON.parse(content);
+          if (isValidSessionRecord(parsed, sessionId)) parsedStatus = parsed.status;
+        } catch {}
         onDisk.set(sessionId, {
           sha256: sha256Utf8(content),
           bytes: Buffer.byteLength(content, "utf8"),
-          mtimeMs: Math.round(stat.mtimeMs)
+          mtimeMs: Math.round(stat.mtimeMs),
+          status: parsedStatus
         });
       } catch {
-        // Ignore transient file read errors
+        // Transient read error: presentIds prevents false tombstone
       }
     }
 
@@ -360,7 +355,10 @@ export class ClusterSessionStore {
     const nowMs = this.now();
 
     for (const [sessionId, file] of onDisk.entries()) {
-      const existing = this.manifest.entries[sessionId];
+      if (file.status) this.statusCache.set(sessionId, file.status);
+      const existing = Object.hasOwn(this.manifest.entries, sessionId)
+        ? this.manifest.entries[sessionId]
+        : undefined;
       if (!existing || existing.deleted || existing.sha256 !== file.sha256) {
         const updatedAtMs = Math.max(nowMs, file.mtimeMs, (existing?.updatedAtMs ?? 0) + 1);
         this.manifest.entries[sessionId] = {
@@ -376,7 +374,10 @@ export class ClusterSessionStore {
     }
 
     for (const [sessionId, existing] of Object.entries(this.manifest.entries)) {
-      if (!existing.deleted && !onDisk.has(sessionId)) {
+      if (!existing.deleted && !presentIds.has(sessionId)) {
+        const abs = this.sessionFilePath(sessionId);
+        if (!(await isConfirmedMissing(abs))) continue;
+        this.statusCache.delete(sessionId);
         const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[sessionId] = {
           sessionId,
@@ -391,13 +392,26 @@ export class ClusterSessionStore {
       }
     }
 
+    const tombstoneCutoff = nowMs - this.tombstoneRetentionDays * 24 * 60 * 60 * 1000;
+    for (const [sessionId, existing] of Object.entries(this.manifest.entries)) {
+      if (existing.deleted && existing.updatedAtMs < tombstoneCutoff) {
+        delete this.manifest.entries[sessionId];
+        changed = true;
+      }
+    }
+
     if (changed) {
-      await this.saveManifest();
+      await this.saveManifestLocked();
     }
     return changed;
   }
 
-  private async pruneOldClosedSessions(): Promise<boolean> {
+  async reconcileLocalDisk(): Promise<boolean> {
+    if (!this.initialized) await this.initialize();
+    return this.mutex.runExclusive(() => this.reconcileLocalDiskLocked());
+  }
+
+  private async pruneOldClosedSessionsLocked(): Promise<boolean> {
     const records: SessionRecord[] = [];
     for (const entry of Object.values(this.manifest.entries)) {
       if (entry.deleted) continue;
@@ -427,6 +441,7 @@ export class ClusterSessionStore {
     for (const rec of toDelete) {
       const existing = this.manifest.entries[rec.sessionId];
       await safeUnlink(this.sessionFilePath(rec.sessionId));
+      this.statusCache.delete(rec.sessionId);
       const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
       this.manifest.entries[rec.sessionId] = {
         sessionId: rec.sessionId,
@@ -439,7 +454,7 @@ export class ClusterSessionStore {
       this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
     }
 
-    await this.saveManifest();
+    await this.saveManifestLocked();
     return true;
   }
 
@@ -463,13 +478,15 @@ export class ClusterSessionStore {
     }
     if (!peers.length) return 0;
 
+    const headers = createPeerAuthHeaders(this.clusterId, this.clusterKey);
     const results = await Promise.all(
       peers.map(async base => {
         const res = await httpRequestBuffer(
           base.replace(/\/$/, "") + "/internal/sessions/notify",
           "POST",
           16 * 1024,
-          2_000
+          2_000,
+          headers
         );
         return res !== null && res.status >= 200 && res.status < 300;
       })
@@ -480,8 +497,7 @@ export class ClusterSessionStore {
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
     if (this.syncInFlight) {
       this.syncPending = true;
-      await this.syncInFlight;
-      if (this.syncInFlight) return this.syncInFlight;
+      return this.syncInFlight;
     }
 
     this.syncPending = false;
@@ -489,12 +505,17 @@ export class ClusterSessionStore {
       let totalPeersReached = 0;
       let totalApplied = 0;
 
-      do {
-        this.syncPending = false;
-        const pass = await this.syncWithPeersOnce();
-        totalPeersReached = Math.max(totalPeersReached, pass.peersReached);
-        totalApplied += pass.applied;
-      } while (this.syncPending);
+      try {
+        do {
+          this.syncPending = false;
+          const pass = await this.syncWithPeersOnce();
+          totalPeersReached = Math.max(totalPeersReached, pass.peersReached);
+          totalApplied += pass.applied;
+        } while (this.syncPending);
+      } catch (error) {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+        this.log("warn", `[session-sync] sync failed: ${this.lastSyncError}`);
+      }
 
       return { peersReached: totalPeersReached, applied: totalApplied };
     })().finally(() => {
@@ -505,8 +526,11 @@ export class ClusterSessionStore {
   }
 
   private async syncWithPeersOnce(): Promise<{ peersReached: number; applied: number }> {
-    await this.reconcileLocalDisk();
-    await this.pruneOldClosedSessions();
+    await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
+      await this.pruneOldClosedSessionsLocked();
+    });
 
     if (!this.resolvePeers) {
       return { peersReached: 0, applied: 0 };
@@ -520,107 +544,170 @@ export class ClusterSessionStore {
       return { peersReached: 0, applied: 0 };
     }
 
+    const headers = createPeerAuthHeaders(this.clusterId, this.clusterKey);
     let peersReached = 0;
     let applied = 0;
-    let manifestDirty = false;
+    let lastErr: string | null = null;
 
     for (const base of peers) {
       const cleanBase = base.replace(/\/$/, "");
       const res = await httpRequestBuffer(
         `${cleanBase}/internal/sessions/manifest`,
         "GET",
-        this.maxFileBytes,
-        2_500
+        MAX_MANIFEST_BYTES,
+        3_000,
+        headers
       );
-      if (!res || res.status !== 200) continue;
+      if (!res || res.status !== 200) {
+        lastErr = `peer ${cleanBase} returned ${res ? res.status : "unreachable"}`;
+        continue;
+      }
 
       let remote: SessionManifest;
       try {
         remote = JSON.parse(res.body.toString("utf8")) as SessionManifest;
       } catch {
+        lastErr = `invalid manifest JSON from ${cleanBase}`;
         continue;
       }
-      if (!remote || remote.version !== 1 || !remote.entries) continue;
+      if (!remote || remote.version !== 1 || !remote.entries || typeof remote.entries !== "object") {
+        continue;
+      }
       peersReached += 1;
 
       for (const [sessionId, remoteEntry] of Object.entries(remote.entries)) {
-        if (!SESSION_ID_RE.test(sessionId) || !remoteEntry || typeof remoteEntry.updatedAtMs !== "number") {
-          continue;
+        try {
+          if (
+            !SESSION_ID_RE.test(sessionId) ||
+            isWindowsReservedSegment(sessionId) ||
+            !remoteEntry ||
+            typeof remoteEntry.updatedAtMs !== "number"
+          ) {
+            continue;
+          }
+
+          const normalizedRemote: SessionManifestEntry = {
+            sessionId,
+            sha256: typeof remoteEntry.sha256 === "string" ? remoteEntry.sha256 : "",
+            bytes: typeof remoteEntry.bytes === "number" ? remoteEntry.bytes : 0,
+            updatedAtMs: remoteEntry.updatedAtMs,
+            originNode:
+              typeof remoteEntry.originNode === "string"
+                ? remoteEntry.originNode
+                : remote.nodeName || "peer",
+            ...(remoteEntry.deleted ? { deleted: true } : {})
+          };
+
+          const localSnapshot = Object.hasOwn(this.manifest.entries, sessionId)
+            ? this.manifest.entries[sessionId]
+            : undefined;
+          if (!isRemoteEntryNewer(localSnapshot, normalizedRemote)) continue;
+
+          if (normalizedRemote.deleted) {
+            const didApply = await this.mutex.runExclusive(async () => {
+              const current = Object.hasOwn(this.manifest.entries, sessionId)
+                ? this.manifest.entries[sessionId]
+                : undefined;
+              if (!isRemoteEntryNewer(current, normalizedRemote)) return false;
+              const absPath = this.sessionFilePath(sessionId);
+              await assertNoSymlinkInside(absPath, this.sessionsDir);
+              await safeUnlink(absPath);
+              this.statusCache.delete(sessionId);
+              this.manifest.entries[sessionId] = normalizedRemote;
+              this.manifest.updatedAtMs = Math.max(
+                this.manifest.updatedAtMs,
+                normalizedRemote.updatedAtMs
+              );
+              await this.saveManifestLocked();
+              return true;
+            });
+            if (didApply) applied += 1;
+            continue;
+          }
+
+          if (!SHA256_HEX_RE.test(normalizedRemote.sha256)) {
+            this.log("warn", `[session-sync] skipping ${sessionId}: missing/invalid sha256`);
+            continue;
+          }
+
+          const fileRes = await httpRequestBuffer(
+            `${cleanBase}/internal/sessions/file?id=${encodeURIComponent(sessionId)}`,
+            "GET",
+            this.maxFileBytes,
+            3_000,
+            headers
+          );
+          if (!fileRes || fileRes.status !== 200) continue;
+          const content = fileRes.body.toString("utf8");
+          const actualSha = sha256Utf8(content);
+          if (actualSha !== normalizedRemote.sha256) {
+            this.log("warn", `[session-sync] sha256 mismatch for ${sessionId} from ${cleanBase}; skipping`);
+            continue;
+          }
+
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(content);
+          } catch {
+            this.log("warn", `[session-sync] invalid JSON for ${sessionId}; skipping`);
+            continue;
+          }
+          if (!isValidSessionRecord(parsed, sessionId)) {
+            this.log("warn", `[session-sync] invalid session schema for ${sessionId}; skipping`);
+            continue;
+          }
+
+          const didApply = await this.mutex.runExclusive(async () => {
+            const current = Object.hasOwn(this.manifest.entries, sessionId)
+              ? this.manifest.entries[sessionId]
+              : undefined;
+            if (!isRemoteEntryNewer(current, normalizedRemote)) return false;
+            const absPath = this.sessionFilePath(sessionId);
+            await assertNoSymlinkInside(absPath, this.sessionsDir);
+            await atomicWriteUtf8(absPath, content);
+            this.statusCache.set(sessionId, parsed.status);
+            this.manifest.entries[sessionId] = {
+              ...normalizedRemote,
+              sha256: actualSha,
+              bytes: Buffer.byteLength(content, "utf8")
+            };
+            this.manifest.updatedAtMs = Math.max(
+              this.manifest.updatedAtMs,
+              normalizedRemote.updatedAtMs
+            );
+            await this.saveManifestLocked();
+            return true;
+          });
+          if (didApply) applied += 1;
+        } catch (entryErr) {
+          this.log(
+            "warn",
+            `[session-sync] failed applying ${sessionId}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`
+          );
         }
-
-        const normalizedRemote: SessionManifestEntry = {
-          sessionId,
-          sha256: typeof remoteEntry.sha256 === "string" ? remoteEntry.sha256 : "",
-          bytes: typeof remoteEntry.bytes === "number" ? remoteEntry.bytes : 0,
-          updatedAtMs: remoteEntry.updatedAtMs,
-          originNode:
-            typeof remoteEntry.originNode === "string"
-              ? remoteEntry.originNode
-              : remote.nodeName || "peer",
-          ...(remoteEntry.deleted ? { deleted: true } : {})
-        };
-
-        const localEntry = this.manifest.entries[sessionId];
-        if (!isRemoteEntryNewer(localEntry, normalizedRemote)) continue;
-
-        const absPath = this.sessionFilePath(sessionId);
-        if (normalizedRemote.deleted) {
-          await safeUnlink(absPath);
-          this.manifest.entries[sessionId] = normalizedRemote;
-          this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-          manifestDirty = true;
-          applied += 1;
-          continue;
-        }
-
-        const fileRes = await httpRequestBuffer(
-          `${cleanBase}/internal/sessions/file?id=${encodeURIComponent(sessionId)}`,
-          "GET",
-          this.maxFileBytes,
-          3_000
-        );
-        if (!fileRes || fileRes.status !== 200) continue;
-        const content = fileRes.body.toString("utf8");
-        const actualSha = sha256Utf8(content);
-        if (normalizedRemote.sha256 && actualSha !== normalizedRemote.sha256) {
-          this.log("warn", `[session-sync] sha256 mismatch for ${sessionId} from ${cleanBase}; skipping`);
-          continue;
-        }
-
-        await atomicWriteUtf8(absPath, content);
-        this.manifest.entries[sessionId] = {
-          ...normalizedRemote,
-          sha256: actualSha,
-          bytes: Buffer.byteLength(content, "utf8")
-        };
-        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-        manifestDirty = true;
-        applied += 1;
       }
     }
 
-    if (manifestDirty) {
-      await this.saveManifest();
+    if (applied > 0) {
       this.log("info", `[session-sync] applied ${applied} session update(s) from ${peersReached} peer(s)`);
     }
 
     this.lastSyncAt = new Date(this.now()).toISOString();
     this.lastSyncPeersReached = peersReached;
     this.lastSyncApplied = applied;
-    this.lastSyncError = null;
+    this.lastSyncError = peers.length > 0 && peersReached === 0 ? lastErr : null;
     return { peersReached, applied };
   }
 
-  async status(): Promise<SessionSyncStatus> {
-    await this.reconcileLocalDisk();
+  status(): SessionSyncStatus {
     let totalSessions = 0;
     let activeSessions = 0;
     for (const entry of Object.values(this.manifest.entries)) {
       if (entry.deleted) continue;
-      const rec = await this.readSessionRecord(entry.sessionId);
-      if (!rec) continue;
       totalSessions += 1;
-      if (rec.status === "active") activeSessions += 1;
+      if ((this.statusCache.get(entry.sessionId) ?? "active") === "active") {
+        activeSessions += 1;
+      }
     }
     return {
       nodeName: this.nodeName,
@@ -679,18 +766,13 @@ export class ClusterSessionStore {
   async getSession(params?: SessionGetParams): Promise<SessionGetResult> {
     await this.reconcileLocalDisk();
     const mode: "compact" | "full" = params?.mode === "full" ? "full" : "compact";
-    const checkpointLimit = clampInt(
-      params?.checkpointLimit,
-      mode === "full" ? this.maxCheckpoints : COMPACT_DEFAULT_CHECKPOINTS,
-      0,
-      this.maxCheckpoints
-    );
-    const checkpointOffset = clampInt(params?.checkpointOffset, 0, 0, this.maxCheckpoints);
 
     let record: SessionRecord | null = null;
     if (params?.sessionId) {
       const validId = validateSessionId(params.sessionId);
-      const entry = this.manifest.entries[validId];
+      const entry = Object.hasOwn(this.manifest.entries, validId)
+        ? this.manifest.entries[validId]
+        : undefined;
       if (entry && !entry.deleted) {
         record = await this.readSessionRecord(validId);
       }
@@ -716,8 +798,17 @@ export class ClusterSessionStore {
       };
     }
 
-    // Slice checkpoints from newest backwards using offset & limit, then return in chronological order
+    // Clamp against actual record length so large sessions are always fully paginatable
     const totalCheckpoints = record.checkpoints.length;
+    const paginationCap = Math.max(this.maxCheckpoints, totalCheckpoints, 1);
+    const checkpointLimit = clampInt(
+      params?.checkpointLimit,
+      mode === "full" ? paginationCap : COMPACT_DEFAULT_CHECKPOINTS,
+      0,
+      paginationCap
+    );
+    const checkpointOffset = clampInt(params?.checkpointOffset, 0, 0, paginationCap);
+
     const endIdx = Math.max(0, totalCheckpoints - checkpointOffset);
     const startIdx = Math.max(0, endIdx - checkpointLimit);
     const slicedCheckpoints = record.checkpoints.slice(startIdx, endIdx);
@@ -732,11 +823,25 @@ export class ClusterSessionStore {
           }
         : {
             ...record,
-            summary: clipText(record.summary, COMPACT_SUMMARY_CHARS, "summary", truncatedFields),
-            currentState: clipText(
+            summary: clipTextSafe(record.summary, COMPACT_SUMMARY_CHARS, "summary", truncatedFields),
+            currentState: clipTextSafe(
               record.currentState,
               COMPACT_STATE_CHARS,
               "currentState",
+              truncatedFields
+            ),
+            decisions: normalizeStringList(
+              record.decisions,
+              COMPACT_LIST_ITEMS,
+              COMPACT_LIST_ITEM_CHARS,
+              "decisions",
+              truncatedFields
+            ),
+            nextSteps: normalizeStringList(
+              record.nextSteps,
+              COMPACT_LIST_ITEMS,
+              COMPACT_LIST_ITEM_CHARS,
+              "nextSteps",
               truncatedFields
             ),
             checkpoints: slicedCheckpoints
@@ -754,211 +859,270 @@ export class ClusterSessionStore {
   }
 
   async saveSessionCheckpoint(params: SessionSaveParams): Promise<SessionSaveResult> {
-    await this.reconcileLocalDisk();
-    const nowMs = this.now();
-    const truncatedFields: string[] = [];
+    const result = await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
 
-    let sessionId: string;
-    let existing: SessionRecord | null = null;
-    if (params.sessionId) {
-      sessionId = validateSessionId(params.sessionId);
-      const entry = this.manifest.entries[sessionId];
-      if (entry && !entry.deleted) {
-        existing = await this.readSessionRecord(sessionId);
+      const nowMs = this.now();
+      const truncatedFields: string[] = [];
+
+      let sessionId: string;
+      let existing: SessionRecord | null = null;
+      if (params.sessionId) {
+        sessionId = validateSessionId(params.sessionId);
+        const entry = Object.hasOwn(this.manifest.entries, sessionId)
+          ? this.manifest.entries[sessionId]
+          : undefined;
+        if (entry && !entry.deleted) {
+          existing = await this.readSessionRecord(sessionId);
+        }
+      } else {
+        let candidate = generateSessionId(params.title, nowMs);
+        while (Object.hasOwn(this.manifest.entries, candidate)) {
+          candidate = generateSessionId(params.title, nowMs);
+        }
+        sessionId = candidate;
       }
-    } else {
-      sessionId = generateSessionId(params.title, nowMs);
-    }
 
-    const created = !existing;
-    const prevManifest = this.manifest.entries[sessionId];
-    const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
+      if (existing && existing.status === "done" && params.reopen !== true) {
+        throw new Error(
+          `Session "${sessionId}" is already done. Pass reopen: true to reopen it, or omit sessionId to start a new session.`
+        );
+      }
 
-    const title = clipText(
-      (params.title ?? existing?.title ?? sessionId).trim() || sessionId,
-      200,
-      "title",
-      truncatedFields
-    );
-    const summary =
-      params.summary !== undefined
-        ? clipText(params.summary.trim(), this.maxFieldChars, "summary", truncatedFields)
-        : existing?.summary ?? "";
-    const currentState =
-      params.currentState !== undefined
-        ? clipText(params.currentState.trim(), this.maxFieldChars, "currentState", truncatedFields)
-        : existing?.currentState ?? "";
-    const tags =
-      params.tags !== undefined
-        ? normalizeStringList(params.tags, 20, 48, "tags", truncatedFields)
-        : existing?.tags ?? [];
-    const relatedRepos =
-      params.relatedRepos !== undefined
-        ? normalizeStringList(params.relatedRepos, 20, 260, "relatedRepos", truncatedFields)
-        : existing?.relatedRepos ?? [];
-    const devices =
-      params.devices !== undefined
-        ? normalizeStringList(params.devices, 20, 64, "devices", truncatedFields)
-        : existing?.devices ?? [];
-    const decisions =
-      params.decisions !== undefined
-        ? normalizeStringList(
-            params.decisions,
-            this.maxListItems,
-            this.maxItemChars,
-            "decisions",
-            truncatedFields
-          )
-        : existing?.decisions ?? [];
-    const nextSteps =
-      params.nextSteps !== undefined
-        ? normalizeStringList(
-            params.nextSteps,
-            this.maxListItems,
-            this.maxItemChars,
-            "nextSteps",
-            truncatedFields
-          )
-        : existing?.nextSteps ?? [];
+      const created = !existing;
+      const prevManifest = Object.hasOwn(this.manifest.entries, sessionId)
+        ? this.manifest.entries[sessionId]
+        : undefined;
+      const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
-    const checkpoints: SessionCheckpoint[] = [...(existing?.checkpoints ?? [])];
-    let totalCheckpointsRecorded = existing?.totalCheckpointsRecorded ?? checkpoints.length;
-
-    if (params.checkpointNote && params.checkpointNote.trim()) {
-      const note = clipText(
-        params.checkpointNote.trim(),
-        this.maxItemChars,
-        "checkpointNote",
+      const title = clipTextSafe(
+        (params.title ?? existing?.title ?? sessionId).trim() || sessionId,
+        200,
+        "title",
         truncatedFields
       );
-      checkpoints.push({
-        id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
-        atMs: updatedAtMs,
-        note,
-        nodeName: this.nodeName
-      });
-      totalCheckpointsRecorded += 1;
-      if (checkpoints.length > this.maxCheckpoints) {
-        checkpoints.splice(0, checkpoints.length - this.maxCheckpoints);
+      const summary =
+        params.summary !== undefined
+          ? clipTextSafe(params.summary.trim(), this.maxFieldChars, "summary", truncatedFields)
+          : existing?.summary ?? "";
+      const currentState =
+        params.currentState !== undefined
+          ? clipTextSafe(
+              params.currentState.trim(),
+              this.maxFieldChars,
+              "currentState",
+              truncatedFields
+            )
+          : existing?.currentState ?? "";
+      const tags =
+        params.tags !== undefined
+          ? normalizeStringList(params.tags, 20, 48, "tags", truncatedFields, true)
+          : existing?.tags ?? [];
+      const relatedRepos =
+        params.relatedRepos !== undefined
+          ? normalizeStringList(params.relatedRepos, 20, 260, "relatedRepos", truncatedFields, true)
+          : existing?.relatedRepos ?? [];
+      const devices =
+        params.devices !== undefined
+          ? normalizeStringList(params.devices, 20, 64, "devices", truncatedFields, true)
+          : existing?.devices ?? [];
+      const decisions =
+        params.decisions !== undefined
+          ? normalizeStringList(
+              params.decisions,
+              this.maxListItems,
+              this.maxItemChars,
+              "decisions",
+              truncatedFields
+            )
+          : existing?.decisions ?? [];
+      const nextSteps =
+        params.nextSteps !== undefined
+          ? normalizeStringList(
+              params.nextSteps,
+              this.maxListItems,
+              this.maxItemChars,
+              "nextSteps",
+              truncatedFields
+            )
+          : existing?.nextSteps ?? [];
+
+      const checkpoints: SessionCheckpoint[] = [...(existing?.checkpoints ?? [])];
+      let totalCheckpointsRecorded = existing?.totalCheckpointsRecorded ?? checkpoints.length;
+
+      if (params.checkpointNote && params.checkpointNote.trim()) {
+        const note = clipTextSafe(
+          params.checkpointNote.trim(),
+          this.maxItemChars,
+          "checkpointNote",
+          truncatedFields
+        );
+        checkpoints.push({
+          id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
+          atMs: updatedAtMs,
+          note,
+          nodeName: this.nodeName
+        });
+        totalCheckpointsRecorded += 1;
+        if (checkpoints.length > this.maxCheckpoints) {
+          checkpoints.splice(0, checkpoints.length - this.maxCheckpoints);
+        }
       }
-    }
 
-    const record: SessionRecord = {
-      version: 1,
-      sessionId,
-      title,
-      status: "active",
-      tags,
-      relatedRepos,
-      devices,
-      summary,
-      currentState,
-      decisions,
-      nextSteps,
-      checkpoints,
-      totalCheckpointsRecorded,
-      createdAtMs: existing?.createdAtMs ?? updatedAtMs,
-      updatedAtMs,
-      closedAtMs: null,
-      originNode: this.nodeName
-    };
+      const record: SessionRecord = {
+        version: 1,
+        sessionId,
+        title,
+        status: "active",
+        tags,
+        relatedRepos,
+        devices,
+        summary,
+        currentState,
+        decisions,
+        nextSteps,
+        checkpoints,
+        totalCheckpointsRecorded,
+        createdAtMs: existing?.createdAtMs ?? updatedAtMs,
+        updatedAtMs,
+        closedAtMs: null,
+        originNode: this.nodeName
+      };
 
-    const serialized = JSON.stringify(record, null, 2) + "\n";
-    const bytes = Buffer.byteLength(serialized, "utf8");
-    if (bytes > this.maxFileBytes) {
-      throw new Error(`Session ${sessionId} exceeds maximum file size of ${this.maxFileBytes} bytes.`);
-    }
+      const serialized = JSON.stringify(record, null, 2) + "\n";
+      const bytes = Buffer.byteLength(serialized, "utf8");
+      if (bytes > this.maxFileBytes) {
+        throw new Error(`Session ${sessionId} exceeds maximum file size of ${this.maxFileBytes} bytes.`);
+      }
 
-    await atomicWriteUtf8(this.sessionFilePath(sessionId), serialized);
-    this.manifest.entries[sessionId] = {
-      sessionId,
-      sha256: sha256Utf8(serialized),
-      bytes,
-      updatedAtMs,
-      originNode: this.nodeName
-    };
-    this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-    await this.saveManifest();
+      const abs = this.sessionFilePath(sessionId);
+      await assertNoSymlinkInside(abs, this.sessionsDir);
+      await atomicWriteUtf8(abs, serialized);
+      this.statusCache.set(sessionId, "active");
+      this.manifest.entries[sessionId] = {
+        sessionId,
+        sha256: sha256Utf8(serialized),
+        bytes,
+        updatedAtMs,
+        originNode: this.nodeName
+      };
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      await this.saveManifestLocked();
+
+      return {
+        created,
+        sessionId,
+        title,
+        updatedAtMs,
+        checkpointCount: checkpoints.length,
+        truncatedFields
+      };
+    });
 
     const syncedPeers = await this.notifyPeers();
     return {
       ok: true,
-      created,
-      sessionId,
-      title,
+      created: result.created,
+      sessionId: result.sessionId,
+      title: result.title,
       status: "active",
-      updatedAtMs,
-      checkpointCount: checkpoints.length,
-      truncatedFields,
+      updatedAtMs: result.updatedAtMs,
+      checkpointCount: result.checkpointCount,
+      truncatedFields: result.truncatedFields,
       syncedPeers
     };
   }
 
   async closeSession(params: SessionCloseParams): Promise<SessionCloseResult> {
-    await this.reconcileLocalDisk();
-    const sessionId = validateSessionId(params.sessionId);
-    const existing = await this.readSessionRecord(sessionId);
-    if (!existing) {
-      throw new Error(`Session not found: ${sessionId}`);
-    }
+    const result = await this.mutex.runExclusive(async () => {
+      if (!this.initialized) await this.initialize();
+      await this.reconcileLocalDiskLocked();
 
-    const nowMs = this.now();
-    const prevManifest = this.manifest.entries[sessionId];
-    const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
-    const truncatedFields: string[] = [];
-
-    const checkpoints = [...existing.checkpoints];
-    let totalCheckpointsRecorded = existing.totalCheckpointsRecorded;
-    if (params.finalNote && params.finalNote.trim()) {
-      checkpoints.push({
-        id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
-        atMs: updatedAtMs,
-        note: clipText(params.finalNote.trim(), this.maxItemChars, "finalNote", truncatedFields),
-        nodeName: this.nodeName
-      });
-      totalCheckpointsRecorded += 1;
-      if (checkpoints.length > this.maxCheckpoints) {
-        checkpoints.splice(0, checkpoints.length - this.maxCheckpoints);
+      const sessionId = validateSessionId(params.sessionId);
+      const existing = await this.readSessionRecord(sessionId);
+      if (!existing) {
+        throw new Error(`Session not found: ${sessionId}`);
       }
-    }
 
-    const record: SessionRecord = {
-      ...existing,
-      status: "done",
-      summary:
-        params.summary !== undefined
-          ? clipText(params.summary.trim(), this.maxFieldChars, "summary", truncatedFields)
-          : existing.summary,
-      checkpoints,
-      totalCheckpointsRecorded,
-      updatedAtMs,
-      closedAtMs: updatedAtMs,
-      originNode: this.nodeName
-    };
+      const nowMs = this.now();
+      const prevManifest = Object.hasOwn(this.manifest.entries, sessionId)
+        ? this.manifest.entries[sessionId]
+        : undefined;
+      const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
+      const truncatedFields: string[] = [];
 
-    const serialized = JSON.stringify(record, null, 2) + "\n";
-    await atomicWriteUtf8(this.sessionFilePath(sessionId), serialized);
-    this.manifest.entries[sessionId] = {
-      sessionId,
-      sha256: sha256Utf8(serialized),
-      bytes: Buffer.byteLength(serialized, "utf8"),
-      updatedAtMs,
-      originNode: this.nodeName
-    };
-    this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-    await this.saveManifest();
+      const checkpoints = [...existing.checkpoints];
+      let totalCheckpointsRecorded = existing.totalCheckpointsRecorded;
+      if (params.finalNote && params.finalNote.trim()) {
+        checkpoints.push({
+          id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
+          atMs: updatedAtMs,
+          note: clipTextSafe(params.finalNote.trim(), this.maxItemChars, "finalNote", truncatedFields),
+          nodeName: this.nodeName
+        });
+        totalCheckpointsRecorded += 1;
+        if (checkpoints.length > this.maxCheckpoints) {
+          checkpoints.splice(0, checkpoints.length - this.maxCheckpoints);
+        }
+      }
+
+      const record: SessionRecord = {
+        ...existing,
+        status: "done",
+        summary:
+          params.summary !== undefined
+            ? clipTextSafe(params.summary.trim(), this.maxFieldChars, "summary", truncatedFields)
+            : existing.summary,
+        checkpoints,
+        totalCheckpointsRecorded,
+        updatedAtMs,
+        closedAtMs: updatedAtMs,
+        originNode: this.nodeName
+      };
+
+      const serialized = JSON.stringify(record, null, 2) + "\n";
+      const bytes = Buffer.byteLength(serialized, "utf8");
+      if (bytes > this.maxFileBytes) {
+        throw new Error(`Session ${sessionId} exceeds maximum file size of ${this.maxFileBytes} bytes.`);
+      }
+
+      const abs = this.sessionFilePath(sessionId);
+      await assertNoSymlinkInside(abs, this.sessionsDir);
+      await atomicWriteUtf8(abs, serialized);
+      this.statusCache.set(sessionId, "done");
+      this.manifest.entries[sessionId] = {
+        sessionId,
+        sha256: sha256Utf8(serialized),
+        bytes,
+        updatedAtMs,
+        originNode: this.nodeName
+      };
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      await this.saveManifestLocked();
+      return { sessionId, updatedAtMs, truncatedFields };
+    });
 
     const syncedPeers = await this.notifyPeers();
     return {
       ok: true,
-      sessionId,
+      sessionId: result.sessionId,
       status: "done",
-      closedAtMs: updatedAtMs,
+      closedAtMs: result.updatedAtMs,
+      truncatedFields: result.truncatedFields,
       syncedPeers
     };
   }
 
   async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    if (!url.pathname.startsWith("/internal/sessions/")) return false;
+
+    if (!verifyPeerAuthRequest(req, this.clusterId, this.clusterKey)) {
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "unauthorized_peer" }));
+      return true;
+    }
+
     if (req.method === "GET" && url.pathname === "/internal/sessions/manifest") {
       const manifest = await this.getManifest();
       res.writeHead(200, {
@@ -971,20 +1135,24 @@ export class ClusterSessionStore {
 
     if (req.method === "GET" && url.pathname === "/internal/sessions/file") {
       const rawId = url.searchParams.get("id") || "";
-      if (!SESSION_ID_RE.test(rawId)) {
+      if (!SESSION_ID_RE.test(rawId) || isWindowsReservedSegment(rawId)) {
         res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "invalid_session_id" }));
         return true;
       }
       await this.reconcileLocalDisk();
-      const entry = this.manifest.entries[rawId];
+      const entry = Object.hasOwn(this.manifest.entries, rawId)
+        ? this.manifest.entries[rawId]
+        : undefined;
       if (!entry || entry.deleted) {
         res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "not_found" }));
         return true;
       }
       try {
-        const content = await fs.readFile(this.sessionFilePath(rawId), "utf8");
+        const abs = this.sessionFilePath(rawId);
+        await assertNoSymlinkInside(abs, this.sessionsDir);
+        const content = await fs.readFile(abs, "utf8");
         res.writeHead(200, {
           "content-type": "application/json; charset=utf-8",
           "cache-control": "no-store",
@@ -999,7 +1167,9 @@ export class ClusterSessionStore {
     }
 
     if (req.method === "POST" && url.pathname === "/internal/sessions/notify") {
-      void this.syncWithPeers();
+      void this.syncWithPeers().catch(error => {
+        this.lastSyncError = error instanceof Error ? error.message : String(error);
+      });
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store"

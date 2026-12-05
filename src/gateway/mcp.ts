@@ -129,7 +129,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           description:
             "Read Nomsod MCP's own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.",
           inputSchema: z.object({
-            maxPolicyBytes: z.number().int().min(1024).max(131072).optional(),
+            maxPolicyBytes: z.number().int().min(1024).max(524288).optional(),
             maxSkills: z.number().int().min(1).max(200).optional()
           })
         },
@@ -171,13 +171,13 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Save Nomsod global AGENTS.md",
           description:
-            "Create or update Nomsod MCP's cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. Pass expectedSha256 to guard against stale overwrites.",
+            "Create or update Nomsod MCP's cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing policy.",
           inputSchema: z.object({
             content: z.string(),
             expectedSha256: z.string().length(64).optional()
           })
         },
-        writeAnnotations
+        destructiveAnnotations
       ),
       async ({ content, expectedSha256 }) => {
         if (!hub.saveGlobalPolicy) {
@@ -193,7 +193,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Save a Nomsod global skill",
           description:
-            "Create or update a cluster-synced Nomsod global skill (defaults to SKILL.md, or a supporting file inside the skill) from any connected machine and immediately notify peer nodes to sync.",
+            "Create or update a cluster-synced Nomsod global skill (defaults to SKILL.md, or a supporting file inside the skill) from any connected machine and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing file.",
           inputSchema: z.object({
             name: z.string().min(1),
             content: z.string(),
@@ -201,7 +201,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             expectedSha256: z.string().length(64).optional()
           })
         },
-        writeAnnotations
+        destructiveAnnotations
       ),
       async ({ name, content, file, expectedSha256 }) => {
         if (!hub.saveGlobalSkill) {
@@ -292,14 +292,15 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           inputSchema: z.object({
             sessionId: z.string().min(1).optional(),
             title: z.string().min(1).optional(),
-            tags: z.array(z.string()).optional(),
-            relatedRepos: z.array(z.string()).optional(),
-            devices: z.array(z.string()).optional(),
+            tags: z.array(z.string()).optional().describe("Replaces existing tags when provided."),
+            relatedRepos: z.array(z.string()).optional().describe("Replaces existing relatedRepos when provided."),
+            devices: z.array(z.string()).optional().describe("Replaces existing devices when provided."),
             summary: z.string().optional(),
             currentState: z.string().optional(),
-            decisions: z.array(z.string()).optional(),
-            nextSteps: z.array(z.string()).optional(),
-            checkpointNote: z.string().optional()
+            decisions: z.array(z.string()).optional().describe("Replaces existing decisions list when provided."),
+            nextSteps: z.array(z.string()).optional().describe("Replaces existing nextSteps list when provided."),
+            checkpointNote: z.string().optional().describe("Appended as a new timestamped checkpoint."),
+            reopen: z.boolean().optional().describe("Must be true to update a session already marked done.")
           })
         },
         writeAnnotations

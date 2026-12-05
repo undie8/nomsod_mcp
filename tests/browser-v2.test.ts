@@ -57,7 +57,11 @@ describe("Nomsod Browser V2", () => {
       expect(audit.viewport.width).toBe(375);
       expect(audit.missingImageAlt).toBe(1);
       expect(audit.unlabeledInputs).toBeGreaterThanOrEqual(1);
-      const network = await browserManager.networkMessages({ failuresOnly: true });
+      let network = await browserManager.networkMessages({ failuresOnly: true });
+      for (let i = 0; i < 15 && !network.requests.some(x => x.status === 404); i++) {
+        await new Promise(r => setTimeout(r, 100));
+        network = await browserManager.networkMessages({ failuresOnly: true });
+      }
       expect(network.requests.some(x => x.status === 404)).toBe(true);
       expect(JSON.stringify(network)).not.toContain("password=private");
       expect(JSON.stringify(network)).not.toContain("token=secret");

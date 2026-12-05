@@ -198,9 +198,9 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("read_global_skill")?.readOnlyHint).toBe(true);
     expect(byName.get("read_global_skill")?.destructiveHint).toBe(false);
     expect(byName.get("save_global_policy")?.readOnlyHint).toBe(false);
-    expect(byName.get("save_global_policy")?.destructiveHint).toBe(false);
+    expect(byName.get("save_global_policy")?.destructiveHint).toBe(true);
     expect(byName.get("save_global_skill")?.readOnlyHint).toBe(false);
-    expect(byName.get("save_global_skill")?.destructiveHint).toBe(false);
+    expect(byName.get("save_global_skill")?.destructiveHint).toBe(true);
     expect(byName.get("delete_global_skill")?.readOnlyHint).toBe(false);
     expect(byName.get("delete_global_skill")?.destructiveHint).toBe(true);
     expect(byName.get("list_sessions")?.readOnlyHint).toBe(true);

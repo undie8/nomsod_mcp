@@ -15,6 +15,7 @@ import { serveDistribution } from "./distribution.js";
 import { createDistributionPeerResolver } from "./distribution-peers.js";
 import { EnrollmentService, type EnrollmentPlatform } from "./enrollment.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
+import { resolveClusterKey } from "../shared/cluster-token.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
@@ -58,6 +59,7 @@ const pairingToken = process.env.NOMSOD_PAIRING_TOKEN || "";
 const ownerKey = process.env.NOMSOD_OWNER_KEY || pairingToken;
 const publicBase = (process.env.NOMSOD_PUBLIC_BASE_URL || `http://${host}:${port}`).replace(/\/$/, "");
 const clusterId = resolveClusterId();
+const clusterKey = resolveClusterKey();
 const resolveDistributionPeers = createDistributionPeerResolver(peerPort, clusterId);
 const controlKey = loadOrCreateControlKey(root);
 const macHousekeepingIntervalMs = Number(process.env.NOMSOD_HOUSEKEEPING_INTERVAL_MS || 60_000);
@@ -225,6 +227,8 @@ const profileSyncIntervalMs = Number(process.env.NOMSOD_PROFILE_SYNC_MS || 30_00
 const profileStore = new ClusterProfileStore({
   rootDir: root,
   nodeName,
+  clusterId,
+  clusterKey,
   profileDir: process.env.NOMSOD_PROFILE_DIR || undefined,
   resolvePeers: resolveDistributionPeers,
   syncIntervalMs:
@@ -235,12 +239,22 @@ const profileStore = new ClusterProfileStore({
 await profileStore.initialize();
 
 const envOptionalInt = (name: string): number | undefined => {
-  const raw = Number(process.env[name] || "");
-  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : undefined;
+  const raw = (process.env[name] || "").trim();
+  if (!raw) return undefined;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : undefined;
+};
+const envOptionalNonNegInt = (name: string): number | undefined => {
+  const raw = (process.env[name] || "").trim();
+  if (!raw) return undefined;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : undefined;
 };
 const sessionStore = new ClusterSessionStore({
   rootDir: root,
   nodeName,
+  clusterId,
+  clusterKey,
   sessionsDir: process.env.NOMSOD_SESSIONS_DIR || undefined,
   resolvePeers: resolveDistributionPeers,
   syncIntervalMs: envOptionalInt("NOMSOD_SESSION_SYNC_MS") ?? 30_000,
@@ -248,10 +262,8 @@ const sessionStore = new ClusterSessionStore({
   maxListItems: envOptionalInt("NOMSOD_SESSION_MAX_LIST_ITEMS"),
   maxItemChars: envOptionalInt("NOMSOD_SESSION_MAX_ITEM_CHARS"),
   maxCheckpoints: envOptionalInt("NOMSOD_SESSION_MAX_CHECKPOINTS"),
-  retentionDays:
-    process.env.NOMSOD_SESSION_RETENTION_DAYS !== undefined
-      ? Number(process.env.NOMSOD_SESSION_RETENTION_DAYS)
-      : undefined,
+  maxFileBytes: envOptionalInt("NOMSOD_SESSION_MAX_FILE_BYTES"),
+  retentionDays: envOptionalNonNegInt("NOMSOD_SESSION_RETENTION_DAYS"),
   maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED")
 });
 await sessionStore.initialize();
@@ -377,11 +389,15 @@ const controlServer = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/profile/policy") {
       const body = await readJsonBody(req, 1024 * 1024);
+      if (typeof body.content !== "string") {
+        sendJson(res, 400, { error: "Invalid content: expected string" });
+        return;
+      }
       sendJson(
         res,
         200,
         await profileStore.saveGlobalPolicy({
-          content: String(body.content ?? ""),
+          content: body.content,
           expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
         })
       );
@@ -390,12 +406,16 @@ const controlServer = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/profile/skill") {
       const body = await readJsonBody(req, 1024 * 1024);
+      if (typeof body.name !== "string" || typeof body.content !== "string") {
+        sendJson(res, 400, { error: "Invalid name or content: expected string" });
+        return;
+      }
       sendJson(
         res,
         200,
         await profileStore.saveGlobalSkill({
-          name: String(body.name || ""),
-          content: String(body.content ?? ""),
+          name: body.name,
+          content: body.content,
           file: typeof body.file === "string" ? body.file : undefined,
           expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
         })
@@ -445,8 +465,16 @@ const controlServer = http.createServer(async (req, res) => {
       const sessionId = url.searchParams.get("sessionId") || undefined;
       const modeRaw = url.searchParams.get("mode") || undefined;
       const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
-      const checkpointLimitRaw = Number(url.searchParams.get("checkpointLimit") || "");
-      const checkpointOffsetRaw = Number(url.searchParams.get("checkpointOffset") || "");
+      const checkpointLimitParam = url.searchParams.get("checkpointLimit");
+      const checkpointOffsetParam = url.searchParams.get("checkpointOffset");
+      const checkpointLimitRaw =
+        checkpointLimitParam !== null && checkpointLimitParam.trim() !== ""
+          ? Number(checkpointLimitParam)
+          : NaN;
+      const checkpointOffsetRaw =
+        checkpointOffsetParam !== null && checkpointOffsetParam.trim() !== ""
+          ? Number(checkpointOffsetParam)
+          : NaN;
       sendJson(
         res,
         200,
@@ -467,8 +495,24 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/sessions/checkpoint") {
-      const body = await readJsonBody(req, 512 * 1024);
-      sendJson(res, 200, await sessionStore.saveSessionCheckpoint(body));
+      const body = await readJsonBody(req, 2 * 1024 * 1024);
+      sendJson(
+        res,
+        200,
+        await sessionStore.saveSessionCheckpoint({
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          title: typeof body.title === "string" ? body.title : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+          relatedRepos: Array.isArray(body.relatedRepos) ? body.relatedRepos.map(String) : undefined,
+          devices: Array.isArray(body.devices) ? body.devices.map(String) : undefined,
+          summary: typeof body.summary === "string" ? body.summary : undefined,
+          currentState: typeof body.currentState === "string" ? body.currentState : undefined,
+          decisions: Array.isArray(body.decisions) ? body.decisions.map(String) : undefined,
+          nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
+          checkpointNote: typeof body.checkpointNote === "string" ? body.checkpointNote : undefined,
+          reopen: body.reopen === true
+        })
+      );
       return;
     }
 
@@ -497,7 +541,7 @@ const controlServer = http.createServer(async (req, res) => {
         peer: peerListener.status(),
         cluster: clusterMonitor.current(),
         profile: profileStore.status(),
-        sessions: await sessionStore.status(),
+        sessions: sessionStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -506,9 +550,14 @@ const controlServer = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { error: "not_found" });
   } catch (error) {
-    sendJson(res, 500, {
-      error: error instanceof Error ? error.message : String(error)
-    });
+    const message = error instanceof Error ? error.message : String(error);
+    const status =
+      /not found/i.test(message) ? 404 :
+      /SHA-256 mismatch|collision|already done/i.test(message) ? 409 :
+      /exceeds maximum|too large/i.test(message) ? 413 :
+      /Invalid|required|nested too deeply|Unsupported/i.test(message) ? 400 :
+      500;
+    sendJson(res, status, { error: message });
   }
 });
 
@@ -639,32 +688,38 @@ publicServer.on("upgrade", (req, socket, head) => {
 
 function createPeerServer(): http.Server {
   const peerServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
-    if (req.method === "GET" && url.pathname === "/health") {
-      sendJson(res, 200, {
-        ok: true,
-        service: "nomsod-peer",
-        version,
-        clusterId,
-        gatewayNode: nodeName,
-        connectedDevices: hub.listDevices().length,
-        hubId: hub.id,
-        deviceIds: deviceIds(),
-        tunnelReady: localTunnelReady
-      });
-      return;
+      if (req.method === "GET" && url.pathname === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          service: "nomsod-peer",
+          version,
+          clusterId,
+          gatewayNode: nodeName,
+          connectedDevices: hub.listDevices().length,
+          hubId: hub.id,
+          deviceIds: deviceIds(),
+          tunnelReady: localTunnelReady
+        });
+        return;
+      }
+
+      if (await serveDistribution(req, res, url, root)) return;
+
+      if (await tempMedia.serveHttp(req, res, url)) return;
+
+      if (await profileStore.servePeerHttp(req, res, url)) return;
+
+      if (await sessionStore.servePeerHttp(req, res, url)) return;
+
+      sendJson(res, 404, { error: "not_found" });
+    } catch (error) {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      }
     }
-
-    if (await serveDistribution(req, res, url, root)) return;
-
-    if (await tempMedia.serveHttp(req, res, url)) return;
-
-    if (await profileStore.servePeerHttp(req, res, url)) return;
-
-    if (await sessionStore.servePeerHttp(req, res, url)) return;
-
-    sendJson(res, 404, { error: "not_found" });
   });
 
   peerServer.on("upgrade", (req, socket, head) => {
@@ -714,8 +769,7 @@ async function shutdown(): Promise<void> {
 
   console.log("[supervisor] shutting down");
   tempMedia.stop();
-  profileStore.stop();
-  sessionStore.stop();
+  await Promise.all([profileStore.stop(), sessionStore.stop()]);
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);

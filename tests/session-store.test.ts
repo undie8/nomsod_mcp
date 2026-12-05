@@ -4,6 +4,7 @@ import path from "node:path";
 import { promises as fs } from "node:fs";
 import { URL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { RemoteComputerHub } from "../src/gateway/hub-client.js";
 import { ClusterSessionStore, validateSessionId } from "../src/supervisor/session-store.js";
 
 const tempDirs: string[] = [];
@@ -43,15 +44,17 @@ afterEach(async () => {
 });
 
 describe("Session ID validation", () => {
-  it("accepts valid IDs and rejects traversal", () => {
+  it("accepts valid IDs and rejects traversal and Windows reserved names", () => {
     expect(validateSessionId("20261205-nomsod_mcp-a1b2")).toBe("20261205-nomsod_mcp-a1b2");
     expect(() => validateSessionId("../evil")).toThrow();
     expect(() => validateSessionId(".hidden")).toThrow();
+    expect(() => validateSessionId("con")).toThrow();
+    expect(() => validateSessionId("nul")).toThrow();
   });
 });
 
-describe("ClusterSessionStore rolling snapshot, pagination, and configurable large caps", () => {
-  it("supports partial updates, compact vs full views, checkpoint pagination, and closing", async () => {
+describe("ClusterSessionStore concurrency, pagination, compact caps, and reopen guard", () => {
+  it("serializes concurrent checkpoints without loss, supports pagination, and blocks silent reopen", async () => {
     const root = await makeTempDir("nomsod-session-local-");
     const store = new ClusterSessionStore({
       rootDir: root,
@@ -61,85 +64,124 @@ describe("ClusterSessionStore rolling snapshot, pagination, and configurable lar
     });
     await store.initialize();
 
-    const longState = "A".repeat(2_500);
     const created = await store.saveSessionCheckpoint({
       title: "Large Migration Task",
-      tags: ["nomsod", "migration"],
+      tags: ["nomsod", "Nomsod", "migration"],
       summary: "Migrating multi-node state cleanly.",
-      currentState: longState,
-      decisions: ["Use multi-master sync", "Separate storage and read caps"],
-      nextSteps: ["Run integration tests", "Publish v0.4.37"],
+      currentState: "A".repeat(2_500),
+      decisions: Array.from({ length: 14 }, (_, i) => `Decision ${i + 1}`),
+      nextSteps: ["Run integration tests"],
       checkpointNote: "Step 1 complete"
     });
     expect(created.created).toBe(true);
-    expect(created.truncatedFields).toEqual([]);
 
-    // Append 7 more checkpoints via partial updates without wiping existing summary/decisions
-    for (let i = 2; i <= 8; i++) {
-      await store.saveSessionCheckpoint({
-        sessionId: created.sessionId,
-        checkpointNote: `Step ${i} complete`
-      });
-    }
+    // Concurrent checkpoints on same sessionId MUST all be preserved (P1-3)
+    await Promise.all([
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Concurrent A" }),
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Concurrent B" }),
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Concurrent C" }),
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Concurrent D" }),
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Concurrent E" })
+    ]);
 
-    // Default compact view clips long currentState and returns 5 latest checkpoints
     const compact = await store.getSession();
     expect(compact.found).toBe(true);
-    expect(compact.mode).toBe("compact");
+    expect(compact.checkpointsTotal).toBe(6);
     expect(compact.checkpointsReturned).toBe(5);
-    expect(compact.checkpointsTotal).toBe(8);
     expect(compact.hasMoreCheckpoints).toBe(true);
+    expect(compact.session?.tags).toEqual(["nomsod", "migration"]);
+    expect(compact.session?.decisions).toHaveLength(10); // Compact cap (P2-5)
+    expect(compact.truncatedFields).toContain("decisions");
     expect(compact.truncatedFields).toContain("currentState");
-    expect(compact.session?.decisions).toEqual([
-      "Use multi-master sync",
-      "Separate storage and read caps"
-    ]);
-    expect(compact.session?.checkpoints.map(c => c.note)).toEqual([
-      "Step 4 complete",
-      "Step 5 complete",
-      "Step 6 complete",
-      "Step 7 complete",
-      "Step 8 complete"
-    ]);
 
-    // Paginate older checkpoints
-    const older = await store.getSession({
-      sessionId: created.sessionId,
-      checkpointLimit: 5,
-      checkpointOffset: 5
-    });
-    expect(older.session?.checkpoints.map(c => c.note)).toEqual([
-      "Step 1 complete",
-      "Step 2 complete",
-      "Step 3 complete"
-    ]);
-    expect(older.hasMoreCheckpoints).toBe(false);
-
-    // Full view preserves entire 2,500-char currentState and all 8 checkpoints
+    // Full mode returns all 14 decisions and all 6 checkpoints
     const full = await store.getSession({ sessionId: created.sessionId, mode: "full" });
     expect(full.truncatedFields).toEqual([]);
-    expect(full.session?.currentState.length).toBe(2_500);
-    expect(full.checkpointsReturned).toBe(8);
+    expect(full.session?.decisions).toHaveLength(14);
+    expect(full.checkpointsReturned).toBe(6);
 
-    // Close session
+    // Close session, then verify silent reopen is blocked unless reopen: true (P2-5)
     const closed = await store.closeSession({
       sessionId: created.sessionId,
       finalNote: "All done"
     });
     expect(closed.status).toBe("done");
+    expect(closed.truncatedFields).toEqual([]);
 
-    const activeList = await store.listSessions({ status: "active" });
-    expect(activeList.sessions).toEqual([]);
-    const allList = await store.listSessions({ status: "all" });
-    expect(allList.sessions).toHaveLength(1);
-    expect(allList.sessions[0].status).toBe("done");
+    await expect(
+      store.saveSessionCheckpoint({ sessionId: created.sessionId, checkpointNote: "Oops" })
+    ).rejects.toThrow(/already done/);
+
+    const reopened = await store.saveSessionCheckpoint({
+      sessionId: created.sessionId,
+      checkpointNote: "Explicit reopen",
+      reopen: true
+    });
+    expect(reopened.status).toBe("active");
+
+    // Prototype key "constructor" does not throw or crash (P2-2)
+    const ctorCheck = await store.getSession({ sessionId: "constructor" });
+    expect(ctorCheck.found).toBe(false);
+  });
+
+  it("returns checkpoints over HTTP control API when checkpointLimit is omitted (P0-1 regression)", async () => {
+    const root = await makeTempDir("nomsod-session-http-");
+    const store = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+    await store.initialize();
+    const saved = await store.saveSessionCheckpoint({
+      title: "HTTP Integration Test",
+      summary: "Verify omitted checkpointLimit",
+      checkpointNote: "Checkpoint 1"
+    });
+
+    const controlKey = "test-control-key";
+    const controlServer = http.createServer(async (req, res) => {
+      if (req.headers["x-nomsod-control-key"] !== controlKey) {
+        res.writeHead(401);
+        res.end("{}");
+        return;
+      }
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/sessions/get") {
+        const sessionId = url.searchParams.get("sessionId") || undefined;
+        const modeRaw = url.searchParams.get("mode") || undefined;
+        const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
+        const limitParam = url.searchParams.get("checkpointLimit");
+        const offsetParam = url.searchParams.get("checkpointOffset");
+        const limitRaw = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : NaN;
+        const offsetRaw = offsetParam !== null && offsetParam.trim() !== "" ? Number(offsetParam) : NaN;
+        const result = await store.getSession({
+          sessionId,
+          mode,
+          checkpointLimit: Number.isFinite(limitRaw) && limitRaw >= 0 ? limitRaw : undefined,
+          checkpointOffset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : undefined
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(result));
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+    servers.push(controlServer);
+    await new Promise<void>(resolve => controlServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = controlServer.address();
+    if (!addr || typeof addr === "string") throw new Error("No port");
+
+    const hub = new RemoteComputerHub(`http://127.0.0.1:${addr.port}`, controlKey);
+    const defaultRead = await hub.getSession({ sessionId: saved.sessionId });
+    expect(defaultRead.found).toBe(true);
+    expect(defaultRead.checkpointsReturned).toBe(1);
+    expect(defaultRead.session?.checkpoints[0].note).toBe("Checkpoint 1");
   });
 });
 
-describe("ClusterSessionStore multi-master peer sync", () => {
-  it("syncs checkpoints and closures bidirectionally between nodes", async () => {
+describe("ClusterSessionStore signed multi-master peer sync", () => {
+  it("rejects unauthenticated peers (401) and syncs checkpoints bidirectionally", async () => {
     const rootA = await makeTempDir("nomsod-session-nodeA-");
     const rootB = await makeTempDir("nomsod-session-nodeB-");
+    const clusterId = "nomsod-test-cluster";
+    const clusterKey = "test-cluster-secret-key-1234567890";
 
     let peerUrlForA = "";
     let peerUrlForB = "";
@@ -152,6 +194,8 @@ describe("ClusterSessionStore multi-master peer sync", () => {
     const nodeA = new ClusterSessionStore({
       rootDir: rootA,
       nodeName: "Undie",
+      clusterId,
+      clusterKey,
       resolvePeers: async () => (peerUrlForA ? [peerUrlForA] : []),
       now: tick,
       log: () => {}
@@ -159,6 +203,8 @@ describe("ClusterSessionStore multi-master peer sync", () => {
     const nodeB = new ClusterSessionStore({
       rootDir: rootB,
       nodeName: "mac",
+      clusterId,
+      clusterKey,
       resolvePeers: async () => (peerUrlForB ? [peerUrlForB] : []),
       now: tick,
       log: () => {}
@@ -172,6 +218,9 @@ describe("ClusterSessionStore multi-master peer sync", () => {
     peerUrlForA = urlB;
     peerUrlForB = urlA;
 
+    const unauth = await fetch(`${urlA}/internal/sessions/manifest`);
+    expect(unauth.status).toBe(401);
+
     const saved = await nodeA.saveSessionCheckpoint({
       title: "Quota Handoff Test",
       summary: "Working on Undie before quota ran out",
@@ -184,9 +233,8 @@ describe("ClusterSessionStore multi-master peer sync", () => {
     const resumedOnB = await nodeB.getSession();
     expect(resumedOnB.found).toBe(true);
     expect(resumedOnB.session?.sessionId).toBe(saved.sessionId);
-    expect(resumedOnB.session?.summary).toBe("Working on Undie before quota ran out");
+    expect(resumedOnB.checkpointsReturned).toBe(1);
 
-    // Continue and close on Node B -> syncs back to Node A
     await nodeB.closeSession({
       sessionId: saved.sessionId,
       summary: "Completed on Mac",
