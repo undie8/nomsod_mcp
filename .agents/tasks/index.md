@@ -11,6 +11,7 @@
 ## ✅ Completed
 | ID | Title | Completed Date |
 |---|---|---|
+| [TASK-20261103-dependency-advisories](completed/TASK-20261103-dependency-advisories.md) | Clear zod, @hono/node-server, ws, and hono advisories (npm audit = 0) | 2026-12-06 |
 | [TASK-20261205-dynamic-project-context](completed/TASK-20261205-dynamic-project-context.md) | Dynamic Project Context Discovery for Nomsod MCP & Studio (0.4.30) | 2026-12-05 |
 | [TASK-20261127-updater-tray-recovery](completed/TASK-20261127-updater-tray-recovery.md) | Updater preflights task access and keeps tray alive on failed update (0.4.29) | 2026-11-28 |
 | [TASK-20261127-tunnel-metrics-port](completed/TASK-20261127-tunnel-metrics-port.md) | Move Nomsod cloudflared default metrics port from 20241 to 34106 (0.4.28) | 2026-11-27 |

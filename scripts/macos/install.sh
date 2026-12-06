@@ -272,6 +272,49 @@ validate_plist() {
   /usr/bin/plutil -lint "$PLIST"
 }
 
+stop_lingering_script() {
+  TARGET_SCRIPT=$1
+  [ -n "$TARGET_SCRIPT" ] || return 0
+  PIDS=$(/usr/bin/pgrep -f "$TARGET_SCRIPT" 2>/dev/null || true)
+  [ -n "$PIDS" ] || return 0
+
+  WAIT=0
+  while [ "$WAIT" -lt 20 ]; do
+    ALIVE=""
+    for PID in $PIDS; do
+      [ "$PID" = "$$" ] && continue
+      if kill -0 "$PID" 2>/dev/null; then
+        ALIVE="$ALIVE $PID"
+      fi
+    done
+    [ -z "$ALIVE" ] && return 0
+    WAIT=$((WAIT + 1))
+    sleep 0.25
+  done
+
+  for PID in $ALIVE; do
+    kill -TERM "$PID" 2>/dev/null || true
+  done
+  WAIT=0
+  while [ "$WAIT" -lt 12 ]; do
+    STILL=""
+    for PID in $ALIVE; do
+      if kill -0 "$PID" 2>/dev/null; then
+        STILL="$STILL $PID"
+      fi
+    done
+    [ -z "$STILL" ] && return 0
+    ALIVE="$STILL"
+    WAIT=$((WAIT + 1))
+    sleep 0.25
+  done
+
+  for PID in $ALIVE; do
+    kill -KILL "$PID" 2>/dev/null || true
+  done
+  sleep 0.5
+}
+
 install_user_agent() {
   LABEL=$1
   SCRIPT=$2
@@ -303,6 +346,10 @@ install_user_agent() {
         sleep 0.25
       done
     fi
+
+    # launchctl bootout unregisters the job asynchronously while the previous process
+    # may still hold sockets (causing EADDRINUSE restart loops on bootstrap).
+    stop_lingering_script "$SCRIPT"
 
     ATTEMPT=1
     while :; do

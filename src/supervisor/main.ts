@@ -829,10 +829,24 @@ async function shutdown(): Promise<void> {
   await Promise.all([profileStore.stop(), sessionStore.stop()]);
   await runtimeManager.shutdown();
 
+  const forceExitTimer = setTimeout(() => {
+    console.warn("[supervisor] graceful shutdown timed out; forcing exit");
+    process.exit(0);
+  }, 8_000);
+  forceExitTimer.unref();
+
+  publicServer.closeIdleConnections?.();
+  controlServer.closeIdleConnections?.();
+
   await Promise.all([
     new Promise<void>(resolve => publicServer.close(() => resolve())),
-    new Promise<void>(resolve => controlServer.close(() => resolve()))
+    new Promise<void>(resolve => controlServer.close(() => resolve())),
+    Promise.resolve().then(() => {
+      publicServer.closeAllConnections?.();
+      controlServer.closeAllConnections?.();
+    })
   ]);
+  clearTimeout(forceExitTimer);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

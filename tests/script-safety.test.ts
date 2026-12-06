@@ -67,4 +67,18 @@ describe("background script safety", () => {
     expect(install).toMatch(/\/usr\/bin\/codesign --verify --deep --strict "\$APP"/);
     expect(install).not.toMatch(/<string>\$APP_VERSION<\/string>/);
   });
+
+  it("stops lingering macOS processes after launchctl bootout to prevent EADDRINUSE loops", () => {
+    const install = read("scripts/macos/install.sh");
+    expect(install).toMatch(/stop_lingering_script "\$SCRIPT"/);
+    expect(install).toMatch(/kill -TERM "\$PID"/);
+    expect(install).toMatch(/kill -KILL "\$PID"/);
+  });
+
+  it("closes active sockets and bounds supervisor shutdown duration", () => {
+    const sup = read("src/supervisor/main.ts");
+    expect(sup).toMatch(/publicServer\.closeAllConnections\?\.\(\)/);
+    expect(sup).toMatch(/controlServer\.closeAllConnections\?\.\(\)/);
+    expect(sup).toMatch(/forceExitTimer/);
+  });
 });
