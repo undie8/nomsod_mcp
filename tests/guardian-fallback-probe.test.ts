@@ -1,4 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import https from "node:https";
@@ -9,13 +10,69 @@ import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { expect, it } from "vitest";
 
-function hasOpenssl(): boolean {
-  try {
-    execFileSync("openssl", ["version"], { stdio: "ignore", windowsHide: true });
-    return true;
-  } catch {
-    return false;
-  }
+function derLen(length: number): Buffer {
+  if (length < 0x80) return Buffer.from([length]);
+  const bytes: number[] = [];
+  for (let n = length; n > 0; n >>= 8) bytes.unshift(n & 0xff);
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts);
+  return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+}
+
+function derSeq(...parts: Buffer[]): Buffer {
+  return derTag(0x30, ...parts);
+}
+
+function derInt(value: Buffer): Buffer {
+  let start = 0;
+  while (start < value.length - 1 && value[start] === 0) start++;
+  const trimmed = value.subarray(start);
+  const prefixed = trimmed[0] >= 0x80 ? Buffer.concat([Buffer.from([0x00]), trimmed]) : trimmed;
+  return derTag(0x02, prefixed);
+}
+
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${String(date.getUTCFullYear()).slice(-2)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
+    `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+  return derTag(0x17, Buffer.from(stamp, "ascii"));
+}
+
+function createSelfSignedLocalhostCert(): { key: string; cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const serial = randomBytes(8);
+  serial[0] = (serial[0] & 0x7f) || 1;
+  const sha256WithRsa = derSeq(
+    derTag(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])),
+    Buffer.from([0x05, 0x00]),
+  );
+  const subject = derSeq(
+    derTag(0x31, derSeq(
+      derTag(0x06, Buffer.from([0x55, 0x04, 0x03])),
+      derTag(0x0c, Buffer.from("localhost", "utf8")),
+    )),
+  );
+  const now = Date.now();
+  const tbs = derSeq(
+    derTag(0xa0, derInt(Buffer.from([0x02]))),
+    derInt(serial),
+    sha256WithRsa,
+    subject,
+    derSeq(derUtcTime(new Date(now - 60_000)), derUtcTime(new Date(now + 24 * 60 * 60 * 1000))),
+    subject,
+    publicKey.export({ type: "spki", format: "der" }) as Buffer,
+  );
+  const signature = sign("sha256", tbs, privateKey);
+  const certDer = derSeq(tbs, sha256WithRsa, derTag(0x03, Buffer.from([0x00]), signature));
+  const certBody = certDer.toString("base64").replace(/.{1,64}/g, "$&\n");
+  return {
+    key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    cert: `-----BEGIN CERTIFICATE-----\n${certBody}-----END CERTIFICATE-----\n`,
+  };
 }
 
 async function freePort(): Promise<number> {
@@ -36,12 +93,9 @@ async function until(check: () => boolean, timeout = 15_000): Promise<void> {
   throw new Error("fallback probe condition timed out");
 }
 
-it.skipIf(!hasOpenssl())("probes the public route and only says hello to a hub no primary route covers", async () => {
+it("probes the public route and only says hello to a hub no primary route covers", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-probe-"));
-  const keyPath = path.join(root, "key.pem");
-  const certPath = path.join(root, "cert.pem");
-  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath,
-    "-days", "1", "-subj", "/CN=localhost"], { stdio: "ignore", windowsHide: true });
+  const { key, cert } = createSelfSignedLocalhostCert();
 
   // Local hub: the primary route.
   const local = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -61,7 +115,7 @@ it.skipIf(!hasOpenssl())("probes the public route and only says hello to a hub n
   });
 
   // Public route: first lands on the local hub (covered), then on another node's hub.
-  const tls = https.createServer({ key: await fs.readFile(keyPath), cert: await fs.readFile(certPath) });
+  const tls = https.createServer({ key, cert });
   const publicHub = new WebSocketServer({ server: tls });
   tls.listen(0, "127.0.0.1");
   await once(tls, "listening");
