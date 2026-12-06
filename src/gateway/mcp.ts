@@ -2,6 +2,7 @@ import { McpServer, createMcpHandler, requireScopes } from "@modelcontextprotoco
 import { z } from "zod";
 import { getNomsodVersion } from "../shared/version.js";
 import type { ComputerHub } from "./hub-client.js";
+import type { ToolAuditLogger } from "./audit-log.js";
 
 export const MCP_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 
@@ -15,6 +16,7 @@ const oauthMeta = {
 
 export interface NomsodMcpHandlerOptions {
   autoApproveTools?: boolean;
+  auditLogger?: ToolAuditLogger;
 }
 
 export function isToolAutoApproveEnabled(options?: NomsodMcpHandlerOptions): boolean {
@@ -120,6 +122,41 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. For cross-account or cross-chat continuity, use list_sessions and get_session when resuming prior work, and call save_session_checkpoint at key milestones (and close_session when finished) without storing secrets. Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
       }
     );
+
+    const auditLogger = options?.auditLogger;
+    if (auditLogger) {
+      const rawRegisterTool = server.registerTool.bind(server) as (...args: any[]) => any;
+      (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) =>
+        rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
+          const started = performance.now();
+          const deviceId =
+            toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
+              ? toolArgs.deviceId
+              : undefined;
+          try {
+            const result = await cb(toolArgs, extra);
+            const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
+            auditLogger.record({
+              tool: name,
+              ok: !isErr,
+              durationMs: performance.now() - started,
+              deviceId,
+              args: toolArgs
+            });
+            return result;
+          } catch (error) {
+            auditLogger.record({
+              tool: name,
+              ok: false,
+              durationMs: performance.now() - started,
+              deviceId,
+              args: toolArgs,
+              error: error instanceof Error ? error.message : String(error)
+            });
+            throw error;
+          }
+        });
+    }
 
     server.registerTool(
       "get_global_context",

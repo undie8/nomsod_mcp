@@ -6,6 +6,9 @@ import { StringDecoder } from "node:string_decoder";
 import { signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
 
 export const PEER_SYNC_TOKEN_PREFIX = "nps1";
+export const PEER_SYNC_TOKEN_TTL_SECONDS = 120;
+export const PEER_SYNC_MAX_FUTURE_SECONDS = 300;
+export const PEER_SYNC_NONCE_CACHE_MS = PEER_SYNC_MAX_FUTURE_SECONDS * 1_000;
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const HEALTH_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 export const MAX_FUTURE_SKEW_MS = 5 * 60_000;
@@ -160,7 +163,7 @@ function recordAndCheckReplay(nonce: string, nowMs: number): boolean {
     }
     if (seenReqNonces.size >= MAX_NONCE_CACHE) return false;
   }
-  seenReqNonces.set(nonce, nowMs + 90_000);
+  seenReqNonces.set(nonce, nowMs + PEER_SYNC_NONCE_CACHE_MS);
   return true;
 }
 
@@ -173,7 +176,7 @@ export function createPeerRequestAuth(
 ): { headers: Record<string, string>; reqNonce: string } {
   const targetHost = normalizeUrlHostPort(baseUrl) || new URL(baseUrl).host;
   const reqNonce = randomBytes(12).toString("base64url");
-  const ttlSeconds = 30;
+  const ttlSeconds = PEER_SYNC_TOKEN_TTL_SECONDS;
   const token = signClusterToken<PeerSyncTokenPayload>(
     PEER_SYNC_TOKEN_PREFIX,
     {
@@ -231,7 +234,7 @@ export function verifyPeerAuthRequest(
     typeof payload.expAt !== "number" ||
     !Number.isFinite(payload.expAt) ||
     payload.expAt <= nowSec ||
-    payload.expAt > nowSec + 90
+    payload.expAt > nowSec + PEER_SYNC_MAX_FUTURE_SECONDS
   ) {
     return { ok: false };
   }

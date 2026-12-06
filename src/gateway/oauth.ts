@@ -91,7 +91,51 @@ function isClientRedirectAllowed(
   if (isTrustedGoogleRedirect(redirectUri)) return true;
   return false;
 }
+const CONSENT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+const AUTH_RATE_LIMIT_MAX_FAILURES = 6;
+const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
+
+function extractClientIp(req: IncomingMessage): string {
+  const remote = req.socket?.remoteAddress || "unknown";
+  const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  if (isLoopback) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && cf.trim()) return cf.trim();
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
+  }
+  return remote;
+}
+
 export class OAuthService {
+  private readonly failedAuthByIp = new Map<string, number[]>();
+
+  private isIpRateLimited(ip: string, now = Date.now()): boolean {
+    const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
+    const recent = (this.failedAuthByIp.get(ip) || []).filter(ts => ts > cutoff);
+    if (recent.length === 0) {
+      this.failedAuthByIp.delete(ip);
+      return false;
+    }
+    this.failedAuthByIp.set(ip, recent);
+    return recent.length >= AUTH_RATE_LIMIT_MAX_FAILURES;
+  }
+
+  private recordAuthFailure(ip: string, now = Date.now()): void {
+    const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
+    const recent = (this.failedAuthByIp.get(ip) || []).filter(ts => ts > cutoff);
+    recent.push(now);
+    if (this.failedAuthByIp.size >= 4096 && !this.failedAuthByIp.has(ip)) {
+      const oldest = this.failedAuthByIp.keys().next().value;
+      if (oldest) this.failedAuthByIp.delete(oldest);
+    }
+    this.failedAuthByIp.set(ip, recent);
+  }
+
+  private clearAuthFailures(ip: string): void {
+    this.failedAuthByIp.delete(ip);
+  }
 
 
   constructor(
@@ -130,7 +174,10 @@ export class OAuthService {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
-    if (url.pathname === "/.well-known/oauth-protected-resource") {
+    if (
+      url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp"
+    ) {
       json(res, 200, {
         resource: `${this.publicBase}/mcp`,
         authorization_servers: [this.publicBase],
@@ -219,6 +266,7 @@ export class OAuthService {
       }
 
       const clientDisplayName = client?.clientName || "MCP";
+      const csrfToken = this.store.issueCsrfToken(clientId, redirectUri);
       const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -230,13 +278,16 @@ body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;
 main{width:min(440px,calc(100% - 32px));background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;box-sizing:border-box}
 h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:20px;font-weight:600}
 input{width:100%;box-sizing:border-box;margin-top:8px;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:white}
-button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700}
+.actions{display:flex;gap:10px;margin-top:18px}
+button{flex:1;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
+button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
 </style>
 </head>
 <body><main>
 <h1>Authorize Nomsod MCP</h1>
 <p>Allow this ${htmlEscape(clientDisplayName)} client to access computers connected to your Nomsod Gateway.</p>
 <form method="post" action="/oauth/authorize">
+<input type="hidden" name="csrf_token" value="${htmlEscape(csrfToken)}">
 <input type="hidden" name="client_id" value="${htmlEscape(clientId)}">
 <input type="hidden" name="redirect_uri" value="${htmlEscape(redirectUri)}">
 <input type="hidden" name="state" value="${htmlEscape(state)}">
@@ -244,13 +295,19 @@ button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;backgr
 <input type="hidden" name="scope" value="${htmlEscape(scope)}">
 <input type="hidden" name="resource" value="${htmlEscape(resource)}">
 <label>Owner key</label>
-<input type="password" name="owner_key" autocomplete="current-password" required autofocus>
-<button type="submit">Authorize ${htmlEscape(clientDisplayName)}</button>
+<input type="password" name="owner_key" autocomplete="current-password" autofocus>
+<div class="actions">
+<button type="submit" name="decision" value="deny" class="deny">Deny</button>
+<button type="submit" name="decision" value="approve">Authorize ${htmlEscape(clientDisplayName)}</button>
+</div>
 </form></main></body></html>`;
 
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store"
+        "cache-control": "no-store",
+        "content-security-policy": CONSENT_CSP,
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff"
       });
       res.end(html);
       return true;
@@ -258,6 +315,8 @@ button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;backgr
 
     if (req.method === "POST" && url.pathname === "/oauth/authorize") {
       const params = new URLSearchParams(await readBody(req));
+      const csrfToken = params.get("csrf_token") || "";
+      const decision = (params.get("decision") || "approve").toLowerCase();
       const ownerKey = params.get("owner_key") || "";
       const clientId = params.get("client_id") || "";
       const redirectUri = params.get("redirect_uri") || "";
@@ -266,11 +325,57 @@ button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;backgr
       const scope = params.get("scope") || "mcp offline_access";
       const resource = params.get("resource") || `${this.publicBase}/mcp`;
 
+      if (!this.store.consumeCsrfToken(csrfToken, clientId, redirectUri)) {
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        });
+        res.end("<h3>Session expired or invalid CSRF token. Please go back and try again.</h3>");
+        return true;
+      }
+
+      if (decision === "deny") {
+        const denyClient = await this.store.getClient(clientId);
+        if (!isClientRedirectAllowed(denyClient, clientId, redirectUri)) {
+          json(res, 400, { error: "invalid_request" });
+          return true;
+        }
+        const callback = new URL(redirectUri);
+        callback.searchParams.set("error", "access_denied");
+        if (state) callback.searchParams.set("state", state);
+        callback.searchParams.set("iss", this.publicBase);
+        res.writeHead(302, { location: callback.toString(), "cache-control": "no-store" });
+        res.end();
+        return true;
+      }
+
+      const clientIp = extractClientIp(req);
+      if (this.isIpRateLimited(clientIp)) {
+        res.writeHead(429, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(Math.ceil(AUTH_RATE_LIMIT_WINDOW_MS / 1000))
+        });
+        res.end("<h3>Too many failed authorization attempts. Please wait 5 minutes and try again.</h3>");
+        return true;
+      }
+
       if (!this.ownerKey || !safeSecretEqual(ownerKey, this.ownerKey)) {
-        res.writeHead(401, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        this.recordAuthFailure(clientIp);
+        res.writeHead(401, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        });
         res.end("<h3>Authorization denied.</h3>");
         return true;
       }
+      this.clearAuthFailures(clientIp);
 
       let client = await this.store.getClient(clientId);
       if (!client && trustedLegacyChatGptClient(clientId, redirectUri)) {

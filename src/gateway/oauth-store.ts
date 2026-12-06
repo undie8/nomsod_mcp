@@ -74,6 +74,9 @@ export class OAuthStore {
   private loaded = false;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
+  private readonly usedClusterCodes = new Map<string, number>();
+  private readonly csrfTokens = new Map<string, { clientId: string; redirectUri: string; expiresAt: number }>();
+  private readonly usedCsrfTokens = new Map<string, number>();
   private readonly geminiClientId: string;
   private readonly geminiClientSecret: string;
 
@@ -116,6 +119,15 @@ export class OAuthStore {
     }
     for (const [key, record] of this.authCodes) {
       if (record.expiresAt <= now) this.authCodes.delete(key);
+    }
+    for (const [key, expiresAt] of this.usedClusterCodes) {
+      if (expiresAt <= now) this.usedClusterCodes.delete(key);
+    }
+    for (const [key, record] of this.csrfTokens) {
+      if (record.expiresAt <= now) this.csrfTokens.delete(key);
+    }
+    for (const [key, expiresAt] of this.usedCsrfTokens) {
+      if (expiresAt <= now) this.usedCsrfTokens.delete(key);
     }
   }
 
@@ -245,7 +257,18 @@ export class OAuthStore {
 
     if (this.clusterKey && code.startsWith("nac2.")) {
       const record = verifyClusterToken<AuthCodeRecord>(code, "nac2", this.clusterKey);
-      if (!record || record.expiresAt <= Date.now()) return undefined;
+      const now = Date.now();
+      if (!record || record.expiresAt <= now) return undefined;
+      for (const [k, exp] of this.usedClusterCodes) {
+        if (exp <= now) this.usedClusterCodes.delete(k);
+      }
+      const codeHash = this.hash(code);
+      if (this.usedClusterCodes.has(codeHash)) return undefined;
+      if (this.usedClusterCodes.size >= 4096) {
+        const oldest = this.usedClusterCodes.keys().next().value;
+        if (oldest) this.usedClusterCodes.delete(oldest);
+      }
+      this.usedClusterCodes.set(codeHash, record.expiresAt);
       return record;
     }
 
@@ -253,6 +276,49 @@ export class OAuthStore {
     this.authCodes.delete(code);
     if (!record || record.expiresAt <= Date.now()) return undefined;
     return record;
+  }
+
+  issueCsrfToken(clientId: string, redirectUri: string, ttlSeconds = 600): string {
+    const now = Date.now();
+    const expiresAt = now + ttlSeconds * 1000;
+    if (this.clusterKey) {
+      return signClusterToken("ncs1", { clientId, redirectUri, expiresAt }, this.clusterKey, ttlSeconds);
+    }
+    for (const [k, v] of this.csrfTokens) {
+      if (v.expiresAt <= now) this.csrfTokens.delete(k);
+    }
+    const token = "ncs_" + randomBytes(24).toString("base64url");
+    this.csrfTokens.set(token, { clientId, redirectUri, expiresAt });
+    return token;
+  }
+
+  consumeCsrfToken(token: string, clientId: string, redirectUri: string): boolean {
+    if (!token) return false;
+    const now = Date.now();
+    if (this.clusterKey && token.startsWith("ncs1.")) {
+      const payload = verifyClusterToken<{ clientId: string; redirectUri: string; expiresAt: number }>(
+        token,
+        "ncs1",
+        this.clusterKey
+      );
+      if (!payload || payload.expiresAt <= now) return false;
+      if (payload.clientId !== clientId || payload.redirectUri !== redirectUri) return false;
+      for (const [k, exp] of this.usedCsrfTokens) {
+        if (exp <= now) this.usedCsrfTokens.delete(k);
+      }
+      const hash = this.hash(token);
+      if (this.usedCsrfTokens.has(hash)) return false;
+      if (this.usedCsrfTokens.size >= 4096) {
+        const oldest = this.usedCsrfTokens.keys().next().value;
+        if (oldest) this.usedCsrfTokens.delete(oldest);
+      }
+      this.usedCsrfTokens.set(hash, payload.expiresAt);
+      return true;
+    }
+    const record = this.csrfTokens.get(token);
+    this.csrfTokens.delete(token);
+    if (!record || record.expiresAt <= now) return false;
+    return record.clientId === clientId && record.redirectUri === redirectUri;
   }
 
   async issueTokens(clientId: string, scope: string, resource: string): Promise<{

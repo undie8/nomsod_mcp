@@ -4,6 +4,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { RemoteComputerHub } from "./hub-client.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { createNomsodMcpHandler, MCP_MAX_REQUEST_BODY_BYTES } from "./mcp.js";
+import { createToolAuditLogger, isToolAuditEnabled } from "./audit-log.js";
 
 const host = "127.0.0.1";
 const port = Number(process.env.NOMSOD_INTERNAL_PORT || 3220);
@@ -17,7 +18,8 @@ if (!controlKey) {
 }
 
 const hub = new RemoteComputerHub(controlBase, controlKey);
-const mcp = createNomsodMcpHandler(hub);
+const auditLogger = isToolAuditEnabled() ? createToolAuditLogger() : undefined;
+const mcp = createNomsodMcpHandler(hub, { auditLogger });
 const mcpNodeHandler = toNodeHandler(mcp, {
   maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
   onerror: error => console.error("[runtime] MCP adapter error:", error)

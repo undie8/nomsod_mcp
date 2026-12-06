@@ -35,7 +35,29 @@ function createMockReq(options: {
   req.method = options.method || "GET";
   req.url = options.url;
   req.headers = { ...(options.headers || {}) };
+  req.socket = { remoteAddress: "127.0.0.1" };
   return req;
+}
+
+async function fetchCsrfToken(
+  service: OAuthService,
+  publicBase: string,
+  clientId: string,
+  redirectUri: string,
+  state = "state-123"
+): Promise<{ csrfToken: string; headers: Record<string, string> }> {
+  const getReq = createMockReq({
+    method: "GET",
+    url: `/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(
+      redirectUri
+    )}&state=${encodeURIComponent(state)}&scope=mcp`
+  });
+  const getRes = new MockResponse();
+  await service.handle(getReq, getRes as any, new URL(getReq.url!, publicBase));
+  expect(getRes.statusCode).toBe(200);
+  const match = getRes.body.match(/name="csrf_token" value="([^"]+)"/);
+  expect(match?.[1]).toBeTruthy();
+  return { csrfToken: match![1], headers: getRes.headers };
 }
 
 describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
@@ -99,8 +121,10 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
 
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
 
-    // 1. POST /oauth/authorize (owner approves)
+    // 1. GET consent form to obtain CSRF token, then POST /oauth/authorize (owner approves)
+    const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
     const authBody = new URLSearchParams({
+      csrf_token: csrfToken,
       owner_key: ownerKey,
       client_id: creds.clientId,
       redirect_uri: redirectUri,
@@ -197,7 +221,9 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
 
     // Issue auth code
+    const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
     const authBody = new URLSearchParams({
+      csrf_token: csrfToken,
       owner_key: ownerKey,
       client_id: creds.clientId,
       redirect_uri: redirectUri,
@@ -235,5 +261,141 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(tokenRes.statusCode).toBe(200);
     const tokenData = JSON.parse(tokenRes.body);
     expect(tokenData.access_token).toBeTruthy();
+  });
+
+  it("serves RFC 9728 protected-resource metadata on /mcp suffix too", async () => {
+    const service = new OAuthService(publicBase, ownerKey);
+    await service.initialize();
+
+    const req = createMockReq({ url: "/.well-known/oauth-protected-resource/mcp" });
+    const res = new MockResponse();
+    const handled = await service.handle(req, res as any, new URL(req.url!, publicBase));
+    expect(handled).toBe(true);
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).resource).toBe(`${publicBase}/mcp`);
+  });
+
+  it("enforces CSRF, CSP frame-ancestors, Deny redirect, failed-login rate limit, and single-use nac2 codes", async () => {
+    const store = new OAuthStore(undefined, "test-cluster-key-replay");
+    const service = new OAuthService(publicBase, ownerKey, store);
+    await service.initialize();
+    const creds = service.getGeminiCredentials();
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
+
+    // Missing CSRF -> 403
+    const noCsrfReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        owner_key: ownerKey,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        scope: "mcp"
+      }).toString()
+    });
+    const noCsrfRes = new MockResponse();
+    await service.handle(noCsrfReq, noCsrfRes as any, new URL(noCsrfReq.url!, publicBase));
+    expect(noCsrfRes.statusCode).toBe(403);
+
+    // GET consent carries CSP + X-Frame-Options
+    const { csrfToken: denyCsrf, headers } = await fetchCsrfToken(
+      service,
+      publicBase,
+      creds.clientId,
+      redirectUri,
+      "st-deny"
+    );
+    expect(headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(headers["x-frame-options"]).toBe("DENY");
+
+    // Deny redirects with access_denied
+    const denyReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf_token: denyCsrf,
+        decision: "deny",
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "st-deny",
+        scope: "mcp"
+      }).toString()
+    });
+    const denyRes = new MockResponse();
+    await service.handle(denyReq, denyRes as any, new URL(denyReq.url!, publicBase));
+    expect(denyRes.statusCode).toBe(302);
+    expect(denyRes.headers["location"]).toContain("error=access_denied");
+
+    // 6 failed owner keys -> 7th returns 429
+    for (let i = 0; i < 6; i++) {
+      const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+      const badReq = createMockReq({
+        method: "POST",
+        url: "/oauth/authorize",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "cf-connecting-ip": "203.0.113.9"
+        },
+        body: new URLSearchParams({
+          csrf_token: csrfToken,
+          owner_key: "wrong-key",
+          client_id: creds.clientId,
+          redirect_uri: redirectUri,
+          scope: "mcp"
+        }).toString()
+      });
+      const badRes = new MockResponse();
+      await service.handle(badReq, badRes as any, new URL(badReq.url!, publicBase));
+      expect(badRes.statusCode).toBe(401);
+    }
+    const { csrfToken: blockedCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+    const blockedReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "cf-connecting-ip": "203.0.113.9"
+      },
+      body: new URLSearchParams({
+        csrf_token: blockedCsrf,
+        owner_key: ownerKey,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        scope: "mcp"
+      }).toString()
+    });
+    const blockedRes = new MockResponse();
+    await service.handle(blockedReq, blockedRes as any, new URL(blockedReq.url!, publicBase));
+    expect(blockedRes.statusCode).toBe(429);
+
+    // Different IP can approve and nac2 code is strictly single-use
+    const { csrfToken: okCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+    const okReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "cf-connecting-ip": "198.51.100.2"
+      },
+      body: new URLSearchParams({
+        csrf_token: okCsrf,
+        owner_key: ownerKey,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        scope: "mcp"
+      }).toString()
+    });
+    const okRes = new MockResponse();
+    await service.handle(okReq, okRes as any, new URL(okReq.url!, publicBase));
+    expect(okRes.statusCode).toBe(302);
+    const code = new URL(okRes.headers["location"]).searchParams.get("code")!;
+    expect(code.startsWith("nac2.")).toBe(true);
+
+    const first = await store.consumeAuthorizationCode(code);
+    const second = await store.consumeAuthorizationCode(code);
+    expect(first).toBeDefined();
+    expect(second).toBeUndefined();
   });
 });
