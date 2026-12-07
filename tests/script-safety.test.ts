@@ -92,4 +92,32 @@ describe("background script safety", () => {
     expect(read("scripts/macos/install.sh")).toMatch(/ensure-cua-driver\.sh/);
     expect(read("scripts/macos/update.sh")).toMatch(/--skip-cua-driver\)/);
   });
+
+  it("guards cloudflared installation behind Both/Supervisor mode on Windows and macOS", () => {
+    const winInstall = read("scripts/windows/install.ps1");
+    expect(winInstall).toMatch(/if \(\$Mode -in @\("Both", "Supervisor"\) -and \$tunnelId\)/);
+    const macInstall = read("scripts/macos/install.sh");
+    expect(macInstall).toMatch(/if \[ "\$MODE" = "both" \] \|\| \[ "\$MODE" = "supervisor" \]; then\s+if \[ -f "\$ROOT\/scripts\/macos\/install-cloudflared-background\.sh" \]/);
+  });
+
+  it("protects Windows npm commands from PowerShell 5.1 stderr ErrorRecord failures", () => {
+    const winInstall = read("scripts/windows/install.ps1");
+    expect(winInstall).toMatch(/\$ErrorActionPreference = "Continue"[\s\S]*& \$Npm install --no-fund --no-audit[\s\S]*& \$Npm run build[\s\S]*finally/);
+  });
+
+  it("compiles Windows helper binaries to temp files and tolerates locked same-version helpers", () => {
+    const buildControl = read("scripts/windows/build-control.ps1");
+    expect(buildControl).toMatch(/\$tempPath = "\$TargetPath\.tmp\.\$PID\.exe"/);
+    expect(buildControl).toMatch(/\$fullArgs = @\("\/out:\$tempPath"\) \+ @\(\$CscArgs\)/);
+    expect(buildControl).toMatch(/Invoke-CscBuild -Label "Nomsod MCP Background"[\s\S]*-AllowLockedExisting/);
+    expect(buildControl).toMatch(/Move-BinarySafe -SourcePath \$BackgroundOutFile -DestinationPath \$TunnelOutFile -Copy -AllowLockedExisting/);
+  });
+
+  it("skips disabled scheduled tasks in Windows watchdog.ps1", () => {
+    const watchdog = read("scripts/windows/watchdog.ps1");
+    expect(watchdog).toMatch(/function Test-TaskEnabled/);
+    expect(watchdog).toMatch(/State -ne "Disabled"/);
+    expect(watchdog).toMatch(/if \(Test-TaskEnabled \$supervisorTask\)/);
+    expect(watchdog).toMatch(/if \(Test-TaskEnabled \$agentTask\)/);
+  });
 });

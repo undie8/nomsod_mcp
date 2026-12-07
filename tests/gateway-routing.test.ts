@@ -5,6 +5,7 @@ import {
   isHubCoveredByPrimary,
   isFallbackGatewayUrl,
   isLoopbackGatewayUrl,
+  resolveInitialGatewayUrls,
   shouldParkFallbackGateway
 } from "../src/agent/gateway-routing.js";
 
@@ -82,5 +83,16 @@ describe("gateway routing", () => {
     expect(decideFallbackProbe(undefined, [localUrl], map)).toBe("legacy-park");
     expect(decideFallbackProbe(undefined, [], map)).toBe("hello");
     expect(decideFallbackProbe("hub_A", [], map)).toBe("hello");
+  });
+
+  it("omits loopback injection on Agent-only nodes when configured gateways exist", () => {
+    const local = "ws://127.0.0.1:34100/agent";
+    const pub = "wss://mcp.nomsod.net/agent";
+    expect(resolveInitialGatewayUrls(local, [pub], "Agent")).toEqual([pub]);
+    expect(resolveInitialGatewayUrls(local, [pub, pub], "agent\n")).toEqual([pub]);
+    expect(resolveInitialGatewayUrls(local, [], "Agent")).toEqual([local]);
+    expect(resolveInitialGatewayUrls(local, [pub], "Both")).toEqual([local, pub]);
+    expect(resolveInitialGatewayUrls(local, [pub], undefined)).toEqual([local, pub]);
+    expect(resolveInitialGatewayUrls(local, [local, pub], "Both")).toEqual([local, pub]);
   });
 });

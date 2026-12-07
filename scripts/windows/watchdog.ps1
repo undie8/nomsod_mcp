@@ -72,10 +72,16 @@ function Test-JsonHealth {
   }
 }
 
-function Test-TaskExists {
+function Test-TaskEnabled {
   param([string]$TaskName)
-  & schtasks.exe /Query /TN $TaskName 1>$null 2>$null
-  return $LASTEXITCODE -eq 0
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($null -ne $task) {
+    return [string]$task.State -ne "Disabled"
+  }
+  $info = (& schtasks.exe /Query /TN $TaskName /FO LIST /V 2>$null | Out-String)
+  if ($LASTEXITCODE -ne 0) { return $false }
+  if ($info -match '(?im)^(Status|Scheduled Task State):\s*Disabled\s*$') { return $false }
+  return $true
 }
 
 function Restart-NomsodTask {
@@ -94,13 +100,13 @@ $agentHealthPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "3232"
 $supervisorTask = "NomsodMCP-Supervisor"
 $agentTask = "NomsodMCP-Agent"
 
-if (Test-TaskExists $supervisorTask) {
+if (Test-TaskEnabled $supervisorTask) {
   if (-not (Test-JsonHealth "http://${gatewayHost}:$gatewayPort/health")) {
     Restart-NomsodTask $supervisorTask
   }
 }
 
-if (Test-TaskExists $agentTask) {
+if (Test-TaskEnabled $agentTask) {
   if (-not (Test-JsonHealth "http://127.0.0.1:$agentHealthPort/health")) {
     Restart-NomsodTask $agentTask
   }

@@ -33,7 +33,60 @@ $candidates = @(
 $csc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $csc) { throw "C# compiler csc.exe was not found." }
 
-$args = @(
+function Move-BinarySafe {
+  param(
+    [string]$SourcePath,
+    [string]$DestinationPath,
+    [switch]$Copy,
+    [switch]$AllowLockedExisting
+  )
+
+  for ($attempt = 1; $attempt -le 6; $attempt++) {
+    try {
+      if ($Copy) {
+        Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
+      } else {
+        Move-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
+      }
+      return $true
+    } catch {
+      if ($attempt -lt 6) {
+        Start-Sleep -Milliseconds 300
+        continue
+      }
+      if ($AllowLockedExisting -and (Test-Path -LiteralPath $DestinationPath)) {
+        Write-Warning "Keeping locked same-version binary: $DestinationPath ($($_.Exception.Message))"
+        if (-not $Copy) { Remove-Item -LiteralPath $SourcePath -Force -ErrorAction SilentlyContinue }
+        return $false
+      }
+      if (-not $Copy) { Remove-Item -LiteralPath $SourcePath -Force -ErrorAction SilentlyContinue }
+      throw
+    }
+  }
+  return $false
+}
+
+function Invoke-CscBuild {
+  param(
+    [string]$Label,
+    [string]$TargetPath,
+    [string[]]$CscArgs,
+    [switch]$AllowLockedExisting
+  )
+
+  $tempPath = "$TargetPath.tmp.$PID.exe"
+  Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+  # .NET Framework csc.exe requires /out before source file names (CS2022).
+  $fullArgs = @("/out:$tempPath") + @($CscArgs)
+  & $csc @fullArgs
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tempPath)) {
+    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+    throw "Failed to build $Label."
+  }
+  [void](Move-BinarySafe -SourcePath $tempPath -DestinationPath $TargetPath -AllowLockedExisting:$AllowLockedExisting)
+}
+
+Invoke-CscBuild -Label "Nomsod MCP Control" -TargetPath $OutFile -CscArgs @(
   "/nologo",
   "/target:winexe",
   "/optimize+",
@@ -42,38 +95,28 @@ $args = @(
   "/reference:System.Drawing.dll",
   "/reference:System.Windows.Forms.dll",
   "/win32icon:$IconFile",
-  "/out:$OutFile",
   $Source
 )
 
-& $csc @args
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutFile)) {
-  throw "Failed to build Nomsod MCP Control."
-}
-
-$backgroundArgs = @(
+# Versioned background/tunnel helpers can be locked briefly by periodic watchdog/updater
+# ticks or an active cloudflared tunnel wrapper during same-version -Force reinstalls.
+Invoke-CscBuild -Label "Nomsod MCP Background" -TargetPath $BackgroundOutFile -AllowLockedExisting -CscArgs @(
   "/nologo",
   "/target:winexe",
   "/optimize+",
   "/reference:System.dll",
   "/reference:System.Core.dll",
   "/win32icon:$IconFile",
-  "/out:$BackgroundOutFile",
   $BackgroundSource
 )
 
-& $csc @backgroundArgs
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $BackgroundOutFile)) {
-  throw "Failed to build Nomsod MCP Background."
-}
-
-Copy-Item -LiteralPath $BackgroundOutFile -Destination $TunnelOutFile -Force
+[void](Move-BinarySafe -SourcePath $BackgroundOutFile -DestinationPath $TunnelOutFile -Copy -AllowLockedExisting)
 
 $DesktopSource = Join-Path $PSScriptRoot "NomsodDesktopWin.cs"
 $DesktopOutFile = Join-Path $OutDir "NomsodDesktopWin.exe"
 $BackgroundDesktopOutFile = Join-Path $BackgroundOutDir "NomsodDesktopWin.exe"
 
-$desktopArgs = @(
+Invoke-CscBuild -Label "NomsodDesktopWin" -TargetPath $DesktopOutFile -AllowLockedExisting -CscArgs @(
   "/nologo",
   "/target:exe",
   "/optimize+",
@@ -81,16 +124,10 @@ $desktopArgs = @(
   "/reference:System.Core.dll",
   "/reference:System.Drawing.dll",
   "/reference:System.Windows.Forms.dll",
-  "/out:$DesktopOutFile",
   $DesktopSource
 )
 
-& $csc @desktopArgs
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $DesktopOutFile)) {
-  throw "Failed to build NomsodDesktopWin."
-}
-
-Copy-Item -LiteralPath $DesktopOutFile -Destination $BackgroundDesktopOutFile -Force
+[void](Move-BinarySafe -SourcePath $DesktopOutFile -DestinationPath $BackgroundDesktopOutFile -Copy -AllowLockedExisting)
 
 Write-Host "Built: $OutFile"
 Write-Host "Built: $BackgroundOutFile"

@@ -76,3 +76,21 @@ export function decideFallbackProbe(
   // Hub predates the announce message: keep the previous conservative behaviour.
   return hasConnectedPrimaryGateway(connectedGateways) ? "legacy-park" : "hello";
 }
+
+/**
+ * Resolve initial agent gateway targets. On dual-role nodes (Both/Supervisor or unset),
+ * always include the local loopback hub alongside configured gateways. On explicit
+ * Agent-only nodes with configured endpoints, skip injecting loopback to avoid endless
+ * ECONNREFUSED reconnect logs against a disabled local gateway.
+ */
+export function resolveInitialGatewayUrls(
+  localGatewayUrl: string,
+  configuredGatewayUrls: readonly string[],
+  installRole?: string
+): string[] {
+  const cleaned = configuredGatewayUrls.map(url => url.trim()).filter(Boolean);
+  if (installRole?.trim().toLowerCase() === "agent" && cleaned.length > 0) {
+    return Array.from(new Set(cleaned));
+  }
+  return Array.from(new Set([localGatewayUrl, ...cleaned]));
+}
