@@ -78,6 +78,9 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
       sshMeshStore.initialize()
     ]);
 
+    await profileStore.saveGlobalPolicy({
+      content: "# Global AGENTS.md\nAlways verify before claiming done."
+    });
     await profileStore.saveGlobalSkill({
       name: "demo-skill",
       content: "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\nFull instructions here."
@@ -203,6 +206,15 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
     });
     expect(memDetailRes.status).toBe(200);
     expect(((await memDetailRes.json()) as any).memory.content).toBe("Safe non-secret lesson");
+
+    const policyRes = await fetch(`${baseUrl}/dashboard/api/policy`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(policyRes.status).toBe(200);
+    expect(await policyRes.json()).toMatchObject({
+      exists: true,
+      file: "AGENTS.md"
+    });
 
     const skillDetailRes = await fetch(`${baseUrl}/dashboard/api/skill?name=demo-skill`, {
       headers: { cookie: dashCookie }

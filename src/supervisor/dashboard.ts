@@ -199,6 +199,10 @@ function renderDashboardPage(version: string, email: string): string {
     --text-3: #71717a;
     --ok: #16a34a;
     --warn: #d97706;
+    --done-bg: #f0fdf4;
+    --done-border: #bbf7d0;
+    --done-fg: #15803d;
+    --done-hover: #dcfce7;
     --inv-bg: #18181b;
     --inv-fg: #fafafa;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -216,6 +220,10 @@ function renderDashboardPage(version: string, email: string): string {
       --text-3: #71717a;
       --ok: #22c55e;
       --warn: #f59e0b;
+      --done-bg: #0b2417;
+      --done-border: #194d33;
+      --done-fg: #86efac;
+      --done-hover: #103321;
       --inv-bg: #fafafa;
       --inv-fg: #09090b;
     }
@@ -364,20 +372,31 @@ function renderDashboardPage(version: string, email: string): string {
     font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
     background: var(--subtle); color: var(--text-2); border: 1px solid var(--border);
   }
-  .status-btn { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+  .status-btn { padding: 3px 8px; font-size: 11px; border-radius: 5px; font-weight: 500; }
+  .status-btn-done { background: var(--done-bg); border-color: var(--done-border); color: var(--done-fg); }
+  .status-btn-done:hover { background: var(--done-hover); border-color: var(--done-border); }
+  .status-btn-reopen { background: transparent; border-color: var(--border); color: var(--text-3); }
+  .status-btn-reopen:hover { background: var(--subtle); border-color: var(--border-strong); color: var(--text); }
   .empty { padding: 20px 12px; text-align: center; color: var(--text-3); font-size: 12px; }
 
   /* Install & Links view */
-  .links-wrap { padding: 12px; display: grid; gap: 14px; }
+  .links-wrap { padding: 12px; display: grid; gap: 14px; min-width: 0; }
+  .link-group { min-width: 0; }
   .link-group h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); }
-  .link-rows { display: grid; gap: 6px; }
+  .link-rows { display: grid; gap: 6px; min-width: 0; }
+  .link-rows > * { min-width: 0; }
   .link-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
   }
-  .link-info { min-width: 0; flex: 1; }
+  .link-row button { flex-shrink: 0; white-space: nowrap; }
+  .link-info { min-width: 0; flex: 1; overflow: hidden; }
   .link-name { font-size: 12px; font-weight: 500; color: var(--text); }
   .link-val { font-family: var(--mono); font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 520px) {
+    .link-row.stack-mobile { flex-direction: column; align-items: stretch; }
+    .link-row.stack-mobile button { width: 100%; }
+  }
   .enroll-box {
     margin-top: 6px; padding: 8px 10px; border-radius: 7px;
     border: 1px solid var(--border); background: var(--subtle);
@@ -477,7 +496,7 @@ function renderDashboardPage(version: string, email: string): string {
       <div class="tabs">
         <button class="tab active" data-tab="sessions" type="button">Sessions</button>
         <button class="tab" data-tab="memories" type="button">Memories</button>
-        <button class="tab" data-tab="skills" type="button">Skills</button>
+        <button class="tab" data-tab="skills" type="button">Profile</button>
         <button class="tab" data-tab="install" type="button">Install</button>
       </div>
       <input id="searchBox" class="search" type="search" placeholder="Filter..." />
@@ -645,7 +664,11 @@ async function openSessionModal(sessionId) {
       return;
     }
     const s = data.session;
-    const toggleBtn = el("button", s.status === "active" ? "btn-primary" : "", s.status === "active" ? "Mark Done" : "Reopen");
+    const toggleBtn = el(
+      "button",
+      s.status === "active" ? "status-btn-done" : "status-btn-reopen",
+      s.status === "active" ? "Mark Done" : "Reopen"
+    );
     toggleBtn.type = "button";
     toggleBtn.addEventListener("click", () => {
       void setSessionStatus(s.sessionId, s.title, s.status === "active" ? "done" : "active", false);
@@ -746,6 +769,31 @@ async function openMemoryModal(memoryId) {
     );
   } catch {
     openModal("Error", memoryId, [], [el("div", "empty", "Failed to load memory.")]);
+  }
+}
+
+async function openPolicyModal() {
+  activeModalSessionId = null;
+  openModal("AGENTS.md", "Global Policy", [], [el("div", "empty", "Loading AGENTS.md...")]);
+  try {
+    const res = await fetch("/dashboard/api/policy", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.exists) {
+      openModal("AGENTS.md", "Global Policy", [], [el("div", "empty", "Global AGENTS.md has not been created yet.")]);
+      return;
+    }
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(data.content || "", "AGENTS.md"); });
+    openModal(
+      "AGENTS.md",
+      "Global Policy · " + (data.bytes || 0) + " bytes",
+      [copyBtn],
+      [el("pre", "sec-pre", data.content || "")]
+    );
+  } catch {
+    openModal("Error", "AGENTS.md", [], [el("div", "empty", "Failed to load AGENTS.md.")]);
   }
 }
 
@@ -868,7 +916,7 @@ function renderInstallView(box) {
       ["macos", "macOS (Terminal)", "Generates a 10-minute invite command for zsh / sh"]
     ]) {
       const container = el("div");
-      const row = el("div", "link-row");
+      const row = el("div", "link-row stack-mobile");
       const info = el("div", "link-info");
       info.appendChild(el("div", "link-name", title));
       info.appendChild(el("div", "link-val", desc));
@@ -926,7 +974,11 @@ function renderList() {
       const right = el("div", "item-right");
       if (s.staleDays) right.appendChild(el("span", "mono-meta", s.staleDays + "d stale"));
       const isBusy = busySessions.has(s.sessionId);
-      const btn = el("button", "status-btn", isBusy ? "..." : (s.status === "active" ? "Done" : "Reopen"));
+      const btn = el(
+        "button",
+        "status-btn " + (s.status === "active" ? "status-btn-done" : "status-btn-reopen"),
+        isBusy ? "..." : (s.status === "active" ? "Done" : "Reopen")
+      );
       btn.type = "button";
       btn.disabled = isBusy;
       btn.addEventListener("click", (e) => {
@@ -979,10 +1031,24 @@ function renderList() {
     }
   } else {
     const q = document.getElementById("searchBox").value.trim().toLowerCase();
+    const policyExists = Boolean(lastData.stores && lastData.stores.profile && lastData.stores.profile.policyExists);
+    const showPolicy =
+      policyExists &&
+      (!q || "agents.md".includes(q) || "global policy".includes(q) || "policy".includes(q));
     const items = (lastData.skills || []).filter(sk =>
       !q || sk.name.toLowerCase().includes(q) || (sk.description || "").toLowerCase().includes(q)
     );
-    if (!items.length) { box.appendChild(el("div", "empty", "No global skills matched.")); return; }
+    if (!showPolicy && !items.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
+    if (showPolicy) {
+      const prow = el("div", "item");
+      prow.addEventListener("click", () => { void openPolicyModal(); });
+      const ptop = el("div", "item-top");
+      ptop.appendChild(el("div", "item-title", "AGENTS.md"));
+      ptop.appendChild(el("span", "tag", "Global Policy"));
+      prow.appendChild(ptop);
+      prow.appendChild(el("div", "item-desc", "Cluster-synced global instructions & rules for all agents."));
+      list.appendChild(prow);
+    }
     for (const sk of items) {
       const row = el("div", "item");
       row.addEventListener("click", () => { void openSkillModal(sk.name); });
@@ -1039,7 +1105,7 @@ async function loadOverview() {
   const stats = [
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
-    ["Skills", String(data.stores.profile.skillCount), "skills"],
+    ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
     ["SSH", String(data.stores.sshMesh.activeNodes), null]
   ];
   for (const [k, v, tab] of stats) {
@@ -1178,7 +1244,11 @@ export class ClusterDashboard {
           lastSeenAt: d.lastSeenAt
         })),
         stores: {
-          profile: { skillCount: profileSt.skillCount, lastSyncError: profileSt.lastSyncError },
+          profile: {
+            skillCount: profileSt.skillCount,
+            policyExists: profileSt.policyExists,
+            lastSyncError: profileSt.lastSyncError
+          },
           sessions: {
             activeSessions: sessionsSt.activeSessions,
             totalSessions: sessionsSt.totalSessions,
@@ -1247,6 +1317,27 @@ export class ClusterDashboard {
       } catch {
         sendJson(res, 400, { error: "invalid_memory_id" });
       }
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/policy") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const ctx = await this.deps.profileStore.getGlobalContext({
+        maxPolicyBytes: 256 * 1024,
+        maxSkills: 0
+      });
+      const content = ctx.policy?.content ?? "";
+      sendJson(res, 200, {
+        exists: Boolean(ctx.policy?.exists),
+        file: "AGENTS.md",
+        content,
+        sha256: ctx.policy?.sha256 ?? null,
+        bytes: Buffer.byteLength(content, "utf8")
+      });
       return true;
     }
 
