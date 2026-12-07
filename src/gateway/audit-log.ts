@@ -119,3 +119,54 @@ export function createToolAuditLogger(options?: {
     }
   };
 }
+
+export async function readRecentAuditEntries(
+  filePath: string,
+  options?: { limit?: number; errorsOnly?: boolean; maxTailBytes?: number }
+): Promise<ToolAuditEntry[]> {
+  const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 50)));
+  const errorsOnly = Boolean(options?.errorsOnly);
+  const maxTailBytes = Math.max(4096, Math.min(1024 * 1024, Math.trunc(options?.maxTailBytes ?? 256 * 1024)));
+
+  let fh: fs.FileHandle | undefined;
+  try {
+    fh = await fs.open(filePath, "r");
+    const stat = await fh.stat();
+    if (!stat.isFile() || stat.size === 0) return [];
+    const readBytes = Math.min(stat.size, maxTailBytes);
+    const offset = Math.max(0, stat.size - readBytes);
+    const buf = Buffer.alloc(readBytes);
+    const { bytesRead } = await fh.read(buf, 0, readBytes, offset);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split(/\r?\n/);
+    if (offset > 0 && lines.length > 0) {
+      lines.shift(); // Drop potentially truncated leading line
+    }
+    const entries: ToolAuditEntry[] = [];
+    for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line) as Partial<ToolAuditEntry>;
+        if (!parsed || typeof parsed.tool !== "string" || typeof parsed.ts !== "string") continue;
+        if (errorsOnly && parsed.ok !== false) continue;
+        entries.push({
+          ts: parsed.ts,
+          tool: parsed.tool,
+          ok: Boolean(parsed.ok),
+          durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
+          ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
+          ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+          ...(typeof parsed.error === "string" ? { error: parsed.error } : {})
+        });
+      } catch {
+        // Ignore malformed line
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}

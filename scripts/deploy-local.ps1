@@ -1,5 +1,6 @@
 param(
   [switch]$FilesOnly,
+  [switch]$ReloadOnly,
   [switch]$RestartServices,
   [switch]$IncludeCuaDriver
 )
@@ -58,23 +59,39 @@ if ($LASTEXITCODE -ne 0) {
 
 & schtasks.exe /Run /TN 'NomsodMCP-Control' 1>$null 2>$null
 
+if ($ReloadOnly) {
+  $controlKeyPath = Join-Path $target 'data\control.key'
+  $controlPort = if ($env:NOMSOD_CONTROL_PORT) { [int]$env:NOMSOD_CONTROL_PORT } else { 3221 }
+  if (-not (Test-Path $controlKeyPath)) {
+    throw "ReloadOnly failed: control key not found at $controlKeyPath"
+  }
+  $controlKey = ([IO.File]::ReadAllText($controlKeyPath)).Trim()
+  Write-Output "Triggering zero-downtime blue/green gateway reload on 127.0.0.1:$controlPort..."
+  $resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$controlPort/reload" -Headers @{ 'x-nomsod-control-key' = $controlKey } -TimeoutSec 30
+  Write-Output ("Reload result: " + ($resp | ConvertTo-Json -Compress))
+  Write-Output "Deployment successful (zero-downtime reload)."
+  exit 0
+}
+
 if ($RestartServices) {
   $restartTask = 'NomsodMCP-LocalRestartOnce'
   $restartScript = Join-Path $env:TEMP ("nomsod-local-restart-" + [guid]::NewGuid().ToString('N') + '.ps1')
+  $gatewayPort = if ($env:NOMSOD_GATEWAY_PORT) { [int]$env:NOMSOD_GATEWAY_PORT } else { 3219 }
   $lines = @(
-    'Start-Sleep -Seconds 2'
+    'Start-Sleep -Seconds 3'
   )
-  if ($role -in @('Agent', 'Both')) {
-    $lines += "Remove-Item -LiteralPath '$(Join-Path $target 'data\agent-runtime-state.json')' -Force -ErrorAction SilentlyContinue"
-    $lines += "& schtasks.exe /End /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
-    $lines += 'Start-Sleep -Seconds 1'
-    $lines += "& schtasks.exe /Run /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
-  }
   if ($role -in @('Supervisor', 'Both')) {
     $lines += "Remove-Item -LiteralPath '$(Join-Path $target 'data\runtime-state.json')' -Force -ErrorAction SilentlyContinue"
     $lines += "& schtasks.exe /End /TN 'NomsodMCP-Supervisor' 1>`$null 2>`$null"
     $lines += 'Start-Sleep -Seconds 1'
     $lines += "& schtasks.exe /Run /TN 'NomsodMCP-Supervisor' 1>`$null 2>`$null"
+    $lines += "for (`$i=0; `$i -lt 15; `$i++) { try { `$r = Invoke-WebRequest -Uri 'http://127.0.0.1:$gatewayPort/health' -UseBasicParsing -TimeoutSec 2; if (`$r.StatusCode -eq 200) { break } } catch {}; Start-Sleep -Seconds 1 }"
+  }
+  if ($role -in @('Agent', 'Both')) {
+    $lines += "Remove-Item -LiteralPath '$(Join-Path $target 'data\agent-runtime-state.json')' -Force -ErrorAction SilentlyContinue"
+    $lines += "& schtasks.exe /End /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
+    $lines += 'Start-Sleep -Seconds 1'
+    $lines += "& schtasks.exe /Run /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
   }
   $lines += "& schtasks.exe /Delete /TN '$restartTask' /F 1>`$null 2>`$null"
   $lines += "Remove-Item -LiteralPath '$restartScript' -Force -ErrorAction SilentlyContinue"
@@ -86,15 +103,15 @@ if ($RestartServices) {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
     Register-ScheduledTask -TaskName $restartTask -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
     Start-ScheduledTask -TaskName $restartTask
-    Write-Output "Scheduled detached restart task ($restartTask) for $role services."
+    Write-Output "Scheduled detached staggered restart task ($restartTask) for $role services (starts in 3s)."
   } catch {
     Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $restartScript
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy Bypass', '-File', $restartScript
     ) | Out-Null
-    Write-Output "Scheduled detached restart process for $role services."
+    Write-Output "Scheduled detached staggered restart process for $role services (starts in 3s)."
   }
 } else {
-  Write-Output "Note: Supervisor/Agent were left running. Pass -RestartServices (or run blue/green reload) to activate the new version in live processes."
+  Write-Output "Note: Supervisor/Agent were left running. Pass -ReloadOnly (zero-downtime gateway reload) or -RestartServices to activate the new version."
 }
 
 Write-Output "Deployment successful!"

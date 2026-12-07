@@ -5,6 +5,31 @@ import type { ClusterProfileStore } from "./profile-store.js";
 import { validateSessionId, type ClusterSessionStore } from "./session-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import { readRecentAuditEntries } from "../gateway/audit-log.js";
+
+export interface DashboardDeviceJobs {
+  deviceId: string;
+  displayName: string;
+  jobs: Array<{
+    jobId?: string;
+    id?: string;
+    status?: string;
+    command?: string;
+    startedAt?: string;
+    exitCode?: number | null;
+  }>;
+}
+
+export interface DashboardBackupEntry {
+  deviceId: string;
+  displayName: string;
+  backupId: string;
+  path: string;
+  sha256: string;
+  bytes: number;
+  reason: string;
+  createdAtMs: number;
+}
 
 export interface DashboardInstallInvite {
   platform: "windows" | "macos" | "any";
@@ -19,7 +44,10 @@ export interface DashboardDeps {
   clusterId: string;
   version: string;
   publicBaseUrl?: string;
+  auditLogPath?: string;
   createInstallCommand?: (platform: "windows" | "macos") => DashboardInstallInvite;
+  listJobs?: () => Promise<DashboardDeviceJobs[]>;
+  listBackups?: () => Promise<DashboardBackupEntry[]>;
   listDevices: () => Array<{
     deviceId: string;
     displayName: string;
@@ -199,6 +227,7 @@ function renderDashboardPage(version: string, email: string): string {
     --text-3: #71717a;
     --ok: #16a34a;
     --warn: #d97706;
+    --err: #dc2626;
     --done-bg: #f0fdf4;
     --done-border: #bbf7d0;
     --done-fg: #15803d;
@@ -220,6 +249,7 @@ function renderDashboardPage(version: string, email: string): string {
       --text-3: #71717a;
       --ok: #22c55e;
       --warn: #f59e0b;
+      --err: #f87171;
       --done-bg: #0b2417;
       --done-border: #194d33;
       --done-fg: #86efac;
@@ -273,6 +303,7 @@ function renderDashboardPage(version: string, email: string): string {
   .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text-3); flex-shrink: 0; }
   .dot.ok { background: var(--ok); }
   .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
   .head-right { display: flex; align-items: center; gap: 6px; }
   .email { font-size: 12px; color: var(--text-3); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 560px) { .email { display: none; } }
@@ -339,10 +370,24 @@ function renderDashboardPage(version: string, email: string): string {
   .search:focus { border-color: var(--border-strong); }
   @media (max-width: 640px) {
     .toolbar { flex-direction: column; align-items: stretch; }
-    .tabs { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
-    .tab { text-align: center; padding: 5px 4px; font-size: 11.5px; }
+    .tabs { width: 100%; display: grid; grid-template-columns: repeat(5, 1fr); }
+    .tab { text-align: center; padding: 5px 2px; font-size: 11px; }
     .search { width: 100%; }
   }
+  .act-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg);
+  }
+  .act-pills { display: flex; gap: 4px; }
+  .act-pill { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+  .act-pill.active { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+  .sync-grid { display: grid; gap: 6px; }
+  .sync-row {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 12px;
+  }
+  .btn-danger { background: transparent; border-color: var(--err); color: var(--err); padding: 3px 8px; font-size: 11px; }
+  .btn-danger:hover { background: var(--subtle); }
 
   /* Compact list rows */
   .list { display: grid; }
@@ -497,6 +542,7 @@ function renderDashboardPage(version: string, email: string): string {
         <button class="tab active" data-tab="sessions" type="button">Sessions</button>
         <button class="tab" data-tab="memories" type="button">Memories</button>
         <button class="tab" data-tab="skills" type="button">Profile</button>
+        <button class="tab" data-tab="activity" type="button">Activity</button>
         <button class="tab" data-tab="install" type="button">Install</button>
       </div>
       <input id="searchBox" class="search" type="search" placeholder="Filter..." />
@@ -523,6 +569,9 @@ function renderDashboardPage(version: string, email: string): string {
 <script>
 let currentTab = "sessions";
 let lastData = null;
+let activityData = null;
+let backupsData = null;
+let activityMode = "all"; // "all" | "errors" | "backups"
 const busySessions = new Set();
 let activeModalSessionId = null;
 let toastTimer = null;
@@ -591,6 +640,11 @@ function switchTab(tab) {
     b.classList.toggle("active", b.dataset.tab === tab);
   }
   document.getElementById("searchBox").style.display = tab === "install" ? "none" : "";
+  if (tab === "activity") {
+    if (activityMode === "backups") void loadBackups();
+    else void loadActivity();
+    return;
+  }
   renderList();
 }
 
@@ -853,6 +907,292 @@ function openDeviceModal(d) {
   openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · v" + (d.version || "?"), [], nodes);
 }
 
+function openAuditModal(entry) {
+  activeModalSessionId = null;
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Execution"));
+  meta.appendChild(el("div", "sec-text",
+    "Status: " + (entry.ok ? "OK" : "ERROR") + "\\n" +
+    "Duration: " + (entry.durationMs || 0) + " ms\\n" +
+    "Device: " + (entry.deviceName || entry.deviceId || "cluster") + "\\n" +
+    "Time: " + fmtTime(Date.parse(entry.ts))
+  ));
+  nodes.push(meta);
+  if (entry.error) {
+    const es = el("div");
+    es.appendChild(el("div", "sec-label", "Error"));
+    es.appendChild(el("pre", "sec-pre", entry.error));
+    nodes.push(es);
+  }
+  if (entry.args !== undefined) {
+    const as = el("div");
+    as.appendChild(el("div", "sec-label", "Arguments (Redacted)"));
+    as.appendChild(el("pre", "sec-pre", JSON.stringify(entry.args, null, 2)));
+    nodes.push(as);
+  }
+  openModal(entry.tool, (entry.ok ? "OK" : "ERROR") + " · " + (entry.durationMs || 0) + "ms", [], nodes);
+}
+
+async function revokeSshNode(deviceId, hostname) {
+  if (!confirm("Revoke SSH mesh access for " + (hostname || deviceId) + "?")) return;
+  try {
+    const res = await fetch("/dashboard/api/ssh-mesh/revoke", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ deviceId })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Revoke failed: " + (body.error || res.status));
+      return;
+    }
+    showToast("Revoked " + (hostname || deviceId));
+    await loadOverview();
+    void openSshMeshModal();
+  } catch {
+    showToast("Network error");
+  }
+}
+
+async function openSshMeshModal() {
+  activeModalSessionId = null;
+  openModal("SSH Mesh & Sync Diagnostics", "Cluster state", [], [el("div", "empty", "Loading...")]);
+  try {
+    const res = await fetch("/dashboard/api/ssh-mesh", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    const nodes = [];
+
+    const syncSec = el("div");
+    syncSec.appendChild(el("div", "sec-label", "Cluster Sync Status"));
+    const sg = el("div", "sync-grid");
+    for (const st of data.stores || []) {
+      const r = el("div", "sync-row");
+      const left = el("div", "item-title-wrap");
+      left.appendChild(el("span", "dot " + (st.lastSyncError ? "warn" : "ok")));
+      left.appendChild(el("span", "", st.name));
+      r.appendChild(left);
+      const rightText = st.lastSyncError
+        ? "ERR: " + st.lastSyncError
+        : (st.lastSyncPeersReached || 0) + " peer(s) · " + (st.lastSyncAt ? fmtShortTime(Date.parse(st.lastSyncAt)) : "pending");
+      r.appendChild(el("span", "mono-meta", rightText));
+      sg.appendChild(r);
+    }
+    syncSec.appendChild(sg);
+    nodes.push(syncSec);
+
+    const meshSec = el("div");
+    meshSec.appendChild(el("div", "sec-label", "SSH Mesh Nodes (" + (data.nodes || []).length + ")"));
+    const mg = el("div", "sync-grid");
+    if (!(data.nodes || []).length) {
+      mg.appendChild(el("div", "empty", "No SSH mesh nodes registered."));
+    } else {
+      for (const n of data.nodes) {
+        const r = el("div", "sync-row");
+        const info = el("div", "link-info");
+        const topLine = el("div", "item-title-wrap");
+        topLine.appendChild(el("span", "dot " + (n.revoked ? "" : "ok")));
+        topLine.appendChild(el("span", "link-name", (n.hostname || n.deviceId) + (n.revoked ? " (revoked)" : "")));
+        info.appendChild(topLine);
+        const sub = [n.platform, n.tailscaleIp || (n.lanIps && n.lanIps[0]) || "-", (n.sshUser ? n.sshUser + ":" : "") + (n.sshPort || 22)]
+          .filter(Boolean).join(" · ");
+        info.appendChild(el("div", "link-val", sub));
+        r.appendChild(info);
+        if (!n.revoked) {
+          const revBtn = el("button", "btn-danger", "Revoke");
+          revBtn.type = "button";
+          revBtn.addEventListener("click", () => { void revokeSshNode(n.deviceId, n.hostname); });
+          r.appendChild(revBtn);
+        }
+        mg.appendChild(r);
+      }
+    }
+    meshSec.appendChild(mg);
+    nodes.push(meshSec);
+
+    openModal("SSH Mesh & Sync", (data.activeNodes || 0) + " active · " + (data.revokedNodes || 0) + " revoked", [], nodes);
+  } catch {
+    openModal("Error", "SSH Mesh", [], [el("div", "empty", "Failed to load SSH mesh.")]);
+  }
+}
+
+function fmtBytes(n) {
+  if (!n || n < 0) return "0 B";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(2) + " MB";
+}
+
+function baseName(p) {
+  if (!p) return "-";
+  const parts = String(p).split(/[\\\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : p;
+}
+
+function openBackupModal(b) {
+  activeModalSessionId = null;
+  const copyBtn = el("button", "", "Copy ID");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => { void copyText(b.backupId, "backupId"); });
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Backup Info"));
+  meta.appendChild(el("div", "sec-text",
+    "Device: " + (b.displayName || b.deviceId) + "\\n" +
+    "Reason: " + (b.reason || "-") + "\\n" +
+    "Size: " + fmtBytes(b.bytes) + "\\n" +
+    "Created: " + fmtTime(b.createdAtMs)
+  ));
+  nodes.push(meta);
+  const pSec = el("div");
+  pSec.appendChild(el("div", "sec-label", "Original Path"));
+  pSec.appendChild(el("pre", "sec-pre", b.path || "-"));
+  nodes.push(pSec);
+  const idSec = el("div");
+  idSec.appendChild(el("div", "sec-label", "Backup ID & SHA-256"));
+  idSec.appendChild(el("pre", "sec-pre", "backupId: " + b.backupId + "\\nsha256:   " + (b.sha256 || "-")));
+  nodes.push(idSec);
+  openModal(baseName(b.path), (b.displayName || b.deviceId) + " · " + fmtBytes(b.bytes), [copyBtn], nodes);
+}
+
+async function loadBackups() {
+  try {
+    const res = await fetch("/dashboard/api/backups", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    backupsData = await res.json();
+    if (currentTab === "activity") renderList();
+  } catch {
+    showToast("Failed to load backups");
+  }
+}
+
+async function loadActivity() {
+  try {
+    const qs = "?limit=60&errorsOnly=" + (activityMode === "errors" ? "1" : "0");
+    const res = await fetch("/dashboard/api/activity" + qs, { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    activityData = await res.json();
+    if (currentTab === "activity") renderList();
+  } catch {
+    showToast("Failed to load activity");
+  }
+}
+
+function renderActivityView(box) {
+  const bar = el("div", "act-bar");
+  const pills = el("div", "act-pills");
+  const allBtn = el("button", "act-pill" + (activityMode === "all" ? " active" : ""), "All");
+  allBtn.type = "button";
+  allBtn.addEventListener("click", () => { activityMode = "all"; void loadActivity(); });
+  const errBtn = el("button", "act-pill" + (activityMode === "errors" ? " active" : ""), "Errors");
+  errBtn.type = "button";
+  errBtn.addEventListener("click", () => { activityMode = "errors"; void loadActivity(); });
+  const bkBtn = el("button", "act-pill" + (activityMode === "backups" ? " active" : ""), "Backups");
+  bkBtn.type = "button";
+  bkBtn.addEventListener("click", () => { activityMode = "backups"; void loadBackups(); });
+  pills.appendChild(allBtn);
+  pills.appendChild(errBtn);
+  pills.appendChild(bkBtn);
+  bar.appendChild(pills);
+
+  if (activityMode === "backups") {
+    const bks = (backupsData && backupsData.backups) || [];
+    bar.appendChild(el("span", "mono-meta", bks.length + " recent backup(s)"));
+    box.appendChild(bar);
+    if (!backupsData) {
+      box.appendChild(el("div", "empty", "Loading backups..."));
+      return;
+    }
+    const q = document.getElementById("searchBox").value.trim().toLowerCase();
+    const filtered = bks.filter(b =>
+      !q ||
+      (b.path || "").toLowerCase().includes(q) ||
+      (b.displayName || "").toLowerCase().includes(q) ||
+      (b.reason || "").toLowerCase().includes(q)
+    );
+    if (!filtered.length) {
+      box.appendChild(el("div", "empty", "No recent file backups found."));
+      return;
+    }
+    const list = el("div", "list");
+    for (const b of filtered) {
+      const row = el("div", "item");
+      row.addEventListener("click", () => openBackupModal(b));
+      const top = el("div", "item-top");
+      top.appendChild(el("div", "item-title", baseName(b.path)));
+      top.appendChild(el("span", "tag", b.reason || "backup"));
+      row.appendChild(top);
+      row.appendChild(el("div", "item-desc", b.path));
+      const foot = el("div", "item-foot");
+      foot.appendChild(el("span", "mono-meta", (b.displayName || b.deviceId) + " · " + fmtBytes(b.bytes) + " · " + fmtShortTime(b.createdAtMs)));
+      row.appendChild(foot);
+      list.appendChild(row);
+    }
+    box.appendChild(list);
+    return;
+  }
+
+  const jobs = (activityData && activityData.jobs) || [];
+  const runningJobs = [];
+  for (const dj of jobs) {
+    for (const j of dj.jobs || []) {
+      if (j.status === "running") runningJobs.push({ device: dj.displayName, ...j });
+    }
+  }
+  bar.appendChild(el("span", "mono-meta", runningJobs.length + " running job(s)"));
+  box.appendChild(bar);
+
+  if (!activityData) {
+    box.appendChild(el("div", "empty", "Loading activity..."));
+    return;
+  }
+
+  const list = el("div", "list");
+  for (const rj of runningJobs) {
+    const row = el("div", "item");
+    const top = el("div", "item-top");
+    const tw = el("div", "item-title-wrap");
+    tw.appendChild(el("span", "dot warn"));
+    tw.appendChild(el("div", "item-title", "[JOB] " + (rj.command || rj.jobId || rj.id || "running")));
+    top.appendChild(tw);
+    top.appendChild(el("span", "mono-meta", rj.device + " · running"));
+    row.appendChild(top);
+    list.appendChild(row);
+  }
+
+  const q = document.getElementById("searchBox").value.trim().toLowerCase();
+  const entries = (activityData.entries || []).filter(e =>
+    !q ||
+    (e.tool || "").toLowerCase().includes(q) ||
+    (e.deviceName || e.deviceId || "").toLowerCase().includes(q) ||
+    (e.error || "").toLowerCase().includes(q)
+  );
+  if (!runningJobs.length && !entries.length) {
+    box.appendChild(el("div", "empty", activityMode === "errors" ? "No recent errors." : "No recent tool activity recorded on this node."));
+    return;
+  }
+  for (const e of entries) {
+    const row = el("div", "item");
+    row.addEventListener("click", () => openAuditModal(e));
+    const top = el("div", "item-top");
+    const tw = el("div", "item-title-wrap");
+    tw.appendChild(el("span", "dot " + (e.ok ? "ok" : "err")));
+    tw.appendChild(el("div", "item-title", e.tool));
+    top.appendChild(tw);
+    top.appendChild(el("span", "mono-meta", (e.durationMs || 0) + "ms"));
+    row.appendChild(top);
+    if (e.error) row.appendChild(el("div", "item-desc", e.error));
+    const foot = el("div", "item-foot");
+    foot.appendChild(el("span", "mono-meta", (e.deviceName || "cluster") + " · " + fmtShortTime(Date.parse(e.ts))));
+    row.appendChild(foot);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+}
+
 async function generateInstallCommand(platform, boxEl, btnEl) {
   btnEl.disabled = true;
   const prevLabel = btnEl.textContent;
@@ -954,6 +1294,10 @@ function renderList() {
 
   if (currentTab === "install") {
     renderInstallView(box);
+    return;
+  }
+  if (currentTab === "activity") {
+    renderActivityView(box);
     return;
   }
 
@@ -1106,15 +1450,15 @@ async function loadOverview() {
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
     ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
-    ["SSH", String(data.stores.sshMesh.activeNodes), null]
+    ["SSH", String(data.stores.sshMesh.activeNodes), "ssh"]
   ];
   for (const [k, v, tab] of stats) {
     const b = el("button", "stat-btn");
     b.type = "button";
     b.appendChild(el("span", "k", k));
     b.appendChild(el("span", "v", v));
-    if (tab) b.addEventListener("click", () => switchTab(tab));
-    else b.disabled = true;
+    if (tab === "ssh") b.addEventListener("click", () => { void openSshMeshModal(); });
+    else if (tab) b.addEventListener("click", () => switchTab(tab));
     sr.appendChild(b);
   }
 
@@ -1124,7 +1468,13 @@ async function loadOverview() {
 for (const btn of document.querySelectorAll(".tab")) {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 }
-document.getElementById("refreshBtn").addEventListener("click", () => loadOverview());
+document.getElementById("refreshBtn").addEventListener("click", () => {
+  void loadOverview();
+  if (currentTab === "activity") {
+    if (activityMode === "backups") void loadBackups();
+    else void loadActivity();
+  }
+});
 document.getElementById("copyMcpBtn").addEventListener("click", () => {
   const base = (lastData && lastData.publicBaseUrl) || location.origin;
   void copyText(base + "/mcp", "MCP URL");
@@ -1141,7 +1491,7 @@ let searchTimer = null;
 document.getElementById("searchBox").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
-    if (currentTab === "skills") renderList();
+    if (currentTab === "skills" || currentTab === "activity") renderList();
     else void loadOverview();
   }, 220);
 });
@@ -1425,6 +1775,118 @@ export class ClusterDashboard {
         changed: true,
         syncedPeers: reopened.syncedPeers
       });
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/backups") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const backups = this.deps.listBackups ? await this.deps.listBackups().catch(() => []) : [];
+      backups.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      sendJson(res, 200, { backups: backups.slice(0, 60) });
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/activity") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const limitRaw = Number(url.searchParams.get("limit") || "50");
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.trunc(limitRaw))) : 50;
+      const errorsOnly = url.searchParams.get("errorsOnly") === "1";
+      const deviceNames = new Map(this.deps.listDevices().map(d => [d.deviceId, d.displayName]));
+      const [rawEntries, jobs] = await Promise.all([
+        this.deps.auditLogPath
+          ? readRecentAuditEntries(this.deps.auditLogPath, { limit, errorsOnly })
+          : Promise.resolve([]),
+        this.deps.listJobs ? this.deps.listJobs().catch(() => []) : Promise.resolve([])
+      ]);
+      sendJson(res, 200, {
+        entries: rawEntries.map(e => ({
+          ...e,
+          deviceName: e.deviceId ? deviceNames.get(e.deviceId) || e.deviceId : undefined
+        })),
+        jobs
+      });
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/ssh-mesh") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const profileSt = this.deps.profileStore.status();
+      const sessionsSt = this.deps.sessionStore.status();
+      const memoriesSt = this.deps.memoryStore.status();
+      const sshMeshSt = this.deps.sshMeshStore.status();
+      const nodes = this.deps.sshMeshStore.listNodes(true).map(n => ({
+        deviceId: n.deviceId,
+        hostname: n.hostname,
+        platform: n.platform,
+        tailscaleIp: n.tailscaleIp,
+        lanIps: n.lanIps,
+        sshUser: n.sshUser,
+        sshPort: n.sshPort,
+        revoked: n.revoked,
+        updatedAtMs: n.updatedAtMs
+      }));
+      sendJson(res, 200, {
+        enabled: sshMeshSt.enabled,
+        activeNodes: sshMeshSt.activeNodes,
+        revokedNodes: sshMeshSt.revokedNodes,
+        nodes,
+        stores: [
+          { name: "Profile", ...profileSt },
+          { name: "Sessions", ...sessionsSt },
+          { name: "Memories", ...memoriesSt },
+          { name: "SSH Mesh", ...sshMeshSt }
+        ].map(s => ({
+          name: s.name,
+          lastSyncAt: s.lastSyncAt,
+          lastSyncPeersReached: s.lastSyncPeersReached,
+          lastSyncApplied: s.lastSyncApplied,
+          lastSyncError: s.lastSyncError
+        }))
+      });
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/ssh-mesh/revoke") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+      if (!deviceId) {
+        sendJson(res, 400, { error: "missing_device_id" });
+        return true;
+      }
+      try {
+        const result = await this.deps.sshMeshStore.revokeNode(deviceId);
+        sendJson(res, 200, { ok: true, changed: result.changed, deviceId, revoked: true });
+      } catch (err) {
+        sendJson(res, 404, { error: err instanceof Error ? err.message : "not_found" });
+      }
       return true;
     }
 

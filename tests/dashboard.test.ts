@@ -11,6 +11,7 @@ import { ClusterProfileStore } from "../src/supervisor/profile-store.js";
 import { ClusterSessionStore } from "../src/supervisor/session-store.js";
 import { ClusterMemoryStore } from "../src/supervisor/memory-store.js";
 import { ClusterSshMeshStore } from "../src/supervisor/ssh-mesh-store.js";
+import { createToolAuditLogger } from "../src/gateway/audit-log.js";
 
 const tempDirs: string[] = [];
 const servers: http.Server[] = [];
@@ -123,12 +124,45 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
       },
       fetchImpl: fakeFetch
     });
+    const auditPath = path.join(root, "tool-audit.jsonl");
+    const auditLogger = createToolAuditLogger({ filePath: auditPath });
+    auditLogger.record({ tool: "list_computers", ok: true, durationMs: 12, deviceId: "d1" });
+    auditLogger.record({ tool: "execute_command", ok: false, durationMs: 45, deviceId: "d1", error: "exit 1" });
+    await auditLogger.flush();
+
+    await sshMeshStore.upsertNode({
+      deviceId: "d-old",
+      hostname: "old-laptop",
+      platform: "darwin",
+      sshUser: "gunn",
+      sshPort: 22,
+      tailscaleIp: "100.64.0.9",
+      lanIps: [],
+      clientPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataForDashboardTest old@laptop",
+      hostPublicKeys: [],
+      updatedAtMs: Date.now()
+    });
+
     dashboard = new ClusterDashboard({
       oauth,
       nodeName: "Undie",
       clusterId: "test-cluster",
       version: "0.4.60",
       publicBaseUrl: baseUrl,
+      auditLogPath: auditPath,
+      listJobs: async () => [{ deviceId: "d1", displayName: "Undie", jobs: [{ jobId: "j1", status: "running", command: "npm test" }] }],
+      listBackups: async () => [
+        {
+          deviceId: "d1",
+          displayName: "Undie",
+          backupId: "bk-1",
+          path: "D:\\Projects\\nomsod mcp\\src\\supervisor\\dashboard.ts",
+          sha256: "abc123",
+          bytes: 1024,
+          reason: "fs.patch",
+          createdAtMs: Date.now()
+        }
+      ],
       createInstallCommand: platform => ({
         platform,
         expiresIn: 600,
@@ -246,6 +280,57 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
       platform: "macos",
       expiresIn: 600
     });
+
+    // 5c. Activity endpoint returns recent audit entries (supports errorsOnly) and running jobs
+    const actAll = await fetch(`${baseUrl}/dashboard/api/activity?limit=10`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(actAll.status).toBe(200);
+    const actAllBody = (await actAll.json()) as any;
+    expect(actAllBody.entries).toHaveLength(2);
+    expect(actAllBody.entries[0].tool).toBe("execute_command");
+    expect(actAllBody.entries[0].deviceName).toBe("Undie");
+    expect(actAllBody.jobs[0].jobs[0].jobId).toBe("j1");
+
+    const actErr = await fetch(`${baseUrl}/dashboard/api/activity?errorsOnly=1`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(actErr.status).toBe(200);
+    expect(((await actErr.json()) as any).entries).toHaveLength(1);
+
+    const bkRes = await fetch(`${baseUrl}/dashboard/api/backups`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(bkRes.status).toBe(200);
+    expect(((await bkRes.json()) as any).backups[0]).toMatchObject({
+      backupId: "bk-1",
+      displayName: "Undie",
+      reason: "fs.patch"
+    });
+
+    // 5d. SSH Mesh diagnostics & CSRF-protected revoke
+    const sshRes = await fetch(`${baseUrl}/dashboard/api/ssh-mesh`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(sshRes.status).toBe(200);
+    const sshBody = (await sshRes.json()) as any;
+    expect(sshBody.stores).toHaveLength(4);
+    expect(sshBody.nodes.some((n: any) => n.deviceId === "d-old" && !n.revoked)).toBe(true);
+
+    const revFail = await fetch(`${baseUrl}/dashboard/api/ssh-mesh/revoke`, {
+      method: "POST",
+      headers: { cookie: dashCookie, "content-type": "application/json", origin: baseUrl },
+      body: JSON.stringify({ deviceId: "d-old" })
+    });
+    expect(revFail.status).toBe(403);
+
+    const revOk = await fetch(`${baseUrl}/dashboard/api/ssh-mesh/revoke`, {
+      method: "POST",
+      headers: { cookie: dashCookie, "content-type": "application/json", origin: baseUrl, "x-nomsod-action": "1" },
+      body: JSON.stringify({ deviceId: "d-old" })
+    });
+    expect(revOk.status).toBe(200);
+    expect(await revOk.json()).toMatchObject({ ok: true, deviceId: "d-old", revoked: true });
 
     // 6. Status toggle enforces CSRF (Origin + X-Nomsod-Action header) & auth
     const unauthToggle = await fetch(`${baseUrl}/dashboard/api/session/status`, {

@@ -25,6 +25,7 @@ import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   HEALTH_NONCE_RE,
   mapControlErrorStatus,
@@ -356,8 +357,49 @@ const dashboard = new ClusterDashboard({
   clusterId,
   version,
   publicBaseUrl: publicBase,
+  auditLogPath: resolveToolAuditPath(root),
   createInstallCommand: platform => enrollment.createInvite(platform, 600),
   listDevices: () => hub.listDevices(),
+  listJobs: async () => {
+    const devices = hub.listDevices().filter(d => d.online);
+    return Promise.all(
+      devices.map(async d => {
+        try {
+          const res = (await hub.request(d.deviceId, "job.list", undefined, 2500)) as { jobs?: any[] };
+          return { deviceId: d.deviceId, displayName: d.displayName, jobs: Array.isArray(res?.jobs) ? res.jobs : [] };
+        } catch {
+          return { deviceId: d.deviceId, displayName: d.displayName, jobs: [] };
+        }
+      })
+    );
+  },
+  listBackups: async () => {
+    const devices = hub.listDevices().filter(d => d.online);
+    const perDevice = await Promise.all(
+      devices.map(async d => {
+        try {
+          const res = (await hub.request(d.deviceId, "fs.list_backups", { limit: 25 }, 2500)) as {
+            backups?: Array<{
+              backupId: string;
+              path: string;
+              sha256: string;
+              bytes: number;
+              reason: string;
+              createdAtMs: number;
+            }>;
+          };
+          return (res?.backups || []).map(b => ({
+            deviceId: d.deviceId,
+            displayName: d.displayName,
+            ...b
+          }));
+        } catch {
+          return [];
+        }
+      })
+    );
+    return perDevice.flat();
+  },
   isTunnelReady: () => localTunnelReady,
   isRuntimeAlive: () => Boolean(runtimeManager.status().active?.alive),
   profileStore,
