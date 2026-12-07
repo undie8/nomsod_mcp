@@ -72,3 +72,36 @@ export interface BrowserCloseResult {
   ok: boolean;
   message: string;
 }
+
+export type BrowserDialogAction = "inspect" | "accept" | "dismiss";
+
+export interface BrowserDialogInfo {
+  type: string;
+  message: string;
+  defaultPrompt?: string;
+  url?: string;
+  timestamp: number;
+}
+
+export interface BrowserDialogParams {
+  action: BrowserDialogAction;
+  promptText?: string;
+}
+
+export interface BrowserDialogResult {
+  ok: boolean;
+  action: BrowserDialogAction;
+  present: boolean;
+  dialog: BrowserDialogInfo | null;
+}
+
+export interface BrowserUploadFilesParams {
+  selector: string;
+  files: string[];
+}
+
+export interface BrowserUploadFilesResult {
+  ok: boolean;
+  selector: string;
+  fileCount: number;
+}

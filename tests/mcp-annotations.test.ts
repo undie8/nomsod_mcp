@@ -165,6 +165,8 @@ describe("Published MCP tools/list approval annotations", () => {
     const tools = await inspectTools(true);
     expect(tools.length).toBeGreaterThanOrEqual(40);
     expect(tools.map(t => t.name)).toContain("browser_resize");
+    expect(tools.map(t => t.name)).toContain("browser_dialog");
+    expect(tools.map(t => t.name)).toContain("browser_upload_files");
     expect(tools.map(t => t.name)).toContain("execute_command");
     expect(tools.map(t => t.name)).toContain("get_project_context");
     expect(tools.map(t => t.name)).toContain("get_global_context");
@@ -203,6 +205,10 @@ describe("Published MCP tools/list approval annotations", () => {
     const byName = new Map(tools.map(t => [t.name, t.annotations]));
     expect(byName.get("browser_resize")?.readOnlyHint).toBe(false);
     expect(byName.get("browser_resize")?.destructiveHint).toBe(false);
+    expect(byName.get("browser_dialog")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_dialog")?.destructiveHint).toBe(false);
+    expect(byName.get("browser_upload_files")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_upload_files")?.destructiveHint).toBe(false);
     expect(byName.get("execute_command")?.readOnlyHint).toBe(false);
     expect(byName.get("execute_command")?.destructiveHint).toBe(true);
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);

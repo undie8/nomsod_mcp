@@ -395,6 +395,23 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       return browserManager.close();
     }
 
+    case "browser.dialog": {
+      const action =
+        params.action === "inspect" || params.action === "accept" || params.action === "dismiss"
+          ? params.action
+          : "inspect";
+      const promptText = typeof params.promptText === "string" ? params.promptText : undefined;
+      return browserManager.dialog({ action, promptText });
+    }
+
+    case "browser.upload_files": {
+      const selector = requiredString(params, "selector");
+      const files = Array.isArray(params.files)
+        ? params.files.filter((f): f is string => typeof f === "string" && f.length > 0)
+        : [];
+      return browserManager.uploadFiles({ selector, files });
+    }
+
     case "desktop.click": {
       const elementToken =
         typeof params.elementToken === "string" && params.elementToken
@@ -455,6 +472,25 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "desktop.mouse_move": {
       const x = typeof params.x === "number" ? params.x : 0;
       const y = typeof params.y === "number" ? params.y : 0;
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined;
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const useBackgroundEngine =
+        params.engine !== "legacy" &&
+        (pid !== undefined || windowId !== undefined || deliveryMode !== undefined || params.engine === "background");
+      if (useBackgroundEngine) {
+        return cuaManager.moveCursor({
+          x,
+          y,
+          pid,
+          windowId,
+          deliveryMode,
+          session: typeof params.session === "string" && params.session ? params.session : undefined
+        });
+      }
       return desktopMouseMove({ x, y });
     }
 
@@ -466,6 +502,29 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "desktop.type": {
       const text = typeof params.text === "string" ? params.text : "";
       const delayMs = typeof params.delayMs === "number" ? params.delayMs : undefined;
+      const elementToken =
+        typeof params.elementToken === "string" && params.elementToken
+          ? params.elementToken
+          : undefined;
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined;
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const useBackgroundEngine =
+        params.engine !== "legacy" &&
+        (Boolean(elementToken) || pid !== undefined || deliveryMode !== undefined || params.engine === "background");
+      if (useBackgroundEngine) {
+        return cuaManager.typeText({
+          text,
+          pid,
+          windowId,
+          elementToken,
+          deliveryMode,
+          session: typeof params.session === "string" && params.session ? params.session : undefined
+        });
+      }
       return desktopType({ text, delayMs });
     }
 
@@ -474,6 +533,30 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const modifiers = Array.isArray(params.modifiers)
         ? (params.modifiers as any[])
         : undefined;
+      const elementToken =
+        typeof params.elementToken === "string" && params.elementToken
+          ? params.elementToken
+          : undefined;
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined;
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const useBackgroundEngine =
+        params.engine !== "legacy" &&
+        (Boolean(elementToken) || pid !== undefined || deliveryMode !== undefined || params.engine === "background");
+      if (useBackgroundEngine) {
+        return cuaManager.keyPress({
+          key,
+          modifiers,
+          pid,
+          windowId,
+          elementToken,
+          deliveryMode,
+          session: typeof params.session === "string" && params.session ? params.session : undefined
+        });
+      }
       return desktopKeyPress({ key, modifiers });
     }
 

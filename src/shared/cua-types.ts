@@ -105,6 +105,34 @@ export interface CuaClickParams {
   session?: string;
 }
 
+export interface CuaTypeTextParams {
+  text: string;
+  pid?: number;
+  windowId?: number;
+  elementToken?: string;
+  deliveryMode?: CuaDeliveryMode;
+  session?: string;
+}
+
+export interface CuaKeyPressParams {
+  key: string;
+  modifiers?: Array<"ctrl" | "alt" | "shift" | "cmd" | "meta">;
+  pid?: number;
+  windowId?: number;
+  elementToken?: string;
+  deliveryMode?: CuaDeliveryMode;
+  session?: string;
+}
+
+export interface CuaMoveCursorParams {
+  x: number;
+  y: number;
+  pid?: number;
+  windowId?: number;
+  deliveryMode?: CuaDeliveryMode;
+  session?: string;
+}
+
 export interface CuaSetValueParams {
   pid: number;
   elementToken: string;

@@ -356,6 +356,62 @@ describe("CuaDriverManager stdio lifecycle", () => {
       value: "สวัสดี"
     });
 
+    const typed = await mgr.typeText({
+      pid: 123,
+      windowId: 456,
+      elementToken: "s1:3",
+      text: "พิมพ์ไทย",
+      deliveryMode: "background"
+    });
+    expect((typed.parsedText as { tool: string; args: Record<string, unknown> }).tool).toBe("type_text");
+    expect((typed.parsedText as { args: Record<string, unknown> }).args).toEqual({
+      pid: 123,
+      window_id: 456,
+      element_token: "s1:3",
+      text: "พิมพ์ไทย",
+      delivery_mode: "background"
+    });
+
+    const singleKey = await mgr.keyPress({
+      pid: 123,
+      key: "enter",
+      deliveryMode: "background"
+    });
+    expect((singleKey.parsedText as { tool: string; args: Record<string, unknown> }).tool).toBe("press_key");
+    expect((singleKey.parsedText as { args: Record<string, unknown> }).args).toEqual({
+      pid: 123,
+      key: "return",
+      delivery_mode: "background"
+    });
+
+    const comboKey = await mgr.keyPress({
+      pid: 123,
+      windowId: 456,
+      key: "s",
+      modifiers: ["meta", "alt"]
+    });
+    expect((comboKey.parsedText as { tool: string; args: Record<string, unknown> }).tool).toBe("hotkey");
+    expect((comboKey.parsedText as { args: Record<string, unknown> }).args).toEqual({
+      pid: 123,
+      window_id: 456,
+      keys: ["cmd", "option", "s"]
+    });
+
+    const moved = await mgr.moveCursor({
+      x: 120,
+      y: 240,
+      pid: 123,
+      windowId: 456,
+      deliveryMode: "background"
+    });
+    expect((moved.parsedText as { tool: string; args: Record<string, unknown> }).tool).toBe("move_cursor");
+    expect((moved.parsedText as { args: Record<string, unknown> }).args).toEqual({
+      x: 120,
+      y: 240,
+      target: { kind: "window", pid: 123, window_id: 456 },
+      delivery_mode: "background"
+    });
+
     const menu = await mgr.invokeMenu({
       pid: 123,
       windowId: 456,

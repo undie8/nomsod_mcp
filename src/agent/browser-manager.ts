@@ -1,9 +1,14 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import WebSocket from "ws";
 import type {
   BrowserClickParams,
   BrowserClickResult,
   BrowserCloseResult,
   BrowserConsoleLog,
+  BrowserDialogInfo,
+  BrowserDialogParams,
+  BrowserDialogResult,
   BrowserNavigateParams,
   BrowserNavigateResult,
   BrowserScreenshotParams,
@@ -11,7 +16,9 @@ import type {
   BrowserSnapshotParams,
   BrowserSnapshotResult,
   BrowserTypeParams,
-  BrowserTypeResult
+  BrowserTypeResult,
+  BrowserUploadFilesParams,
+  BrowserUploadFilesResult
 } from "../shared/browser-types.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
 
@@ -31,6 +38,7 @@ export class BrowserManager {
   private eventListeners = new Map<string, Set<(params: any) => void>>();
   private consoleLogs: BrowserConsoleLog[] = [];
   private hasErrors = false;
+  private activeDialog: BrowserDialogInfo | null = null;
 
   private attachedPort: number | null = null;
   private activeTargetId: string | null = null;
@@ -83,6 +91,23 @@ export class BrowserManager {
     this.consoleLogs = [];
     this.hasErrors = false;
     this.networkRequests = [];
+    this.activeDialog = null;
+    this.on("Page.javascriptDialogOpening", (params: any) => {
+      this.activeDialog = {
+        type: String(params?.type || "alert"),
+        message: this.safeDiagnosticText(params?.message || ""),
+        ...(typeof params?.defaultPrompt === "string" && params.defaultPrompt.length > 0
+          ? { defaultPrompt: this.safeDiagnosticText(params.defaultPrompt) }
+          : {}),
+        ...(typeof params?.url === "string" && params.url
+          ? { url: this.safeUrl(params.url) }
+          : {}),
+        timestamp: Date.now()
+      };
+    });
+    this.on("Page.javascriptDialogClosed", () => {
+      this.activeDialog = null;
+    });
     this.on("Runtime.consoleAPICalled", (params: any) => {
       const type: BrowserConsoleLog["type"] =
         params.type === "error" ? "error" : params.type === "warning" ? "warn" : "log";
@@ -694,6 +719,79 @@ export class BrowserManager {
     return result.result.value;
   }
 
+  public async dialog(params: BrowserDialogParams): Promise<BrowserDialogResult> {
+    await this.ensureBrowser();
+    const action = params.action;
+    if (action === "inspect") {
+      return {
+        ok: true,
+        action,
+        present: this.activeDialog !== null,
+        dialog: this.activeDialog
+      };
+    }
+    if (!this.activeDialog) {
+      return {
+        ok: false,
+        action,
+        present: false,
+        dialog: null
+      };
+    }
+    const current = this.activeDialog;
+    await this.send("Page.handleJavaScriptDialog", {
+      accept: action === "accept",
+      ...(action === "accept" && typeof params.promptText === "string"
+        ? { promptText: params.promptText }
+        : {})
+    });
+    this.activeDialog = null;
+    return {
+      ok: true,
+      action,
+      present: true,
+      dialog: current
+    };
+  }
+
+  public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {
+    const selector = params.selector?.trim();
+    if (!selector) {
+      throw new Error("selector is required");
+    }
+    const files = Array.isArray(params.files) ? params.files : [];
+    if (files.length === 0 || files.length > 20) {
+      throw new Error("files must contain between 1 and 20 file paths");
+    }
+    for (const filePath of files) {
+      if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
+        throw new Error("Each upload path must be an absolute local file path");
+      }
+      const stat = await fs.lstat(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error("Upload paths must be regular files (symlinks and directories are rejected)");
+      }
+    }
+
+    await this.ensureBrowser();
+    const doc = await this.send("DOM.getDocument", { depth: 0 });
+    const rootNodeId = doc?.root?.nodeId;
+    if (typeof rootNodeId !== "number") {
+      throw new Error("Failed to read browser DOM document");
+    }
+    const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector });
+    const nodeId = queried?.nodeId;
+    if (typeof nodeId !== "number" || nodeId === 0) {
+      throw new Error(`File input not found for selector: ${selector}`);
+    }
+    await this.send("DOM.setFileInputFiles", { nodeId, files });
+    return {
+      ok: true,
+      selector,
+      fileCount: files.length
+    };
+  }
+
   public async close(): Promise<BrowserCloseResult> {
     const wasAttached = this.attachedPort !== null;
     if (this.ws) {
@@ -716,6 +814,7 @@ export class BrowserManager {
     this.consoleLogs = [];
     this.networkRequests = [];
     this.hasErrors = false;
+    this.activeDialog = null;
     return { ok: true, message: wasAttached ? "Detached from Chrome; user browser remains running" : "Headless browser closed" };
   }
 }

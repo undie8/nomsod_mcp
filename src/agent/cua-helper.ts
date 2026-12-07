@@ -8,8 +8,10 @@ import type {
   CuaClickParams,
   CuaImageBlock,
   CuaInvokeMenuParams,
+  CuaKeyPressParams,
   CuaListWindowsParams,
   CuaListWindowsResult,
+  CuaMoveCursorParams,
   CuaRawCallParams,
   CuaRunScriptParams,
   CuaRunStepsParams,
@@ -18,6 +20,7 @@ import type {
   CuaStatusResult,
   CuaToolCallResult,
   CuaToolInfo,
+  CuaTypeTextParams,
   CuaVerifyStateParams,
   CuaWindowStateParams
 } from "../shared/cua-types.js";
@@ -789,6 +792,79 @@ export class CuaDriverManager {
     }
 
     return this.callTool(tool, args, 30_000);
+  }
+
+  async typeText(params: CuaTypeTextParams): Promise<CuaToolCallResult> {
+    if (params.pid === undefined && !params.elementToken) {
+      throw new Error("Provide pid or elementToken for background desktop_type.");
+    }
+    return this.callTool(
+      "type_text",
+      compactArgs({
+        pid: params.pid,
+        window_id: params.windowId,
+        element_token: params.elementToken,
+        text: params.text,
+        delivery_mode: params.deliveryMode,
+        session: params.session
+      }),
+      30_000
+    );
+  }
+
+  async keyPress(params: CuaKeyPressParams): Promise<CuaToolCallResult> {
+    if (params.pid === undefined && !params.elementToken) {
+      throw new Error("Provide pid or elementToken for background desktop_key_press.");
+    }
+    const rawKey = params.key.trim().toLowerCase();
+    const normKey = rawKey === "enter" ? "return" : rawKey;
+    const modifiers = Array.isArray(params.modifiers) ? params.modifiers : [];
+    if (modifiers.length > 0) {
+      const normMods = modifiers.map(m => {
+        if (m === "meta") return "cmd";
+        if (m === "alt") return "option";
+        return m;
+      });
+      return this.callTool(
+        "hotkey",
+        compactArgs({
+          pid: params.pid,
+          window_id: params.windowId,
+          element_token: params.elementToken,
+          keys: [...normMods, normKey],
+          delivery_mode: params.deliveryMode,
+          session: params.session
+        }),
+        30_000
+      );
+    }
+    return this.callTool(
+      "press_key",
+      compactArgs({
+        pid: params.pid,
+        window_id: params.windowId,
+        element_token: params.elementToken,
+        key: normKey,
+        delivery_mode: params.deliveryMode,
+        session: params.session
+      }),
+      30_000
+    );
+  }
+
+  async moveCursor(params: CuaMoveCursorParams): Promise<CuaToolCallResult> {
+    const args: Record<string, unknown> = {
+      x: params.x,
+      y: params.y,
+      delivery_mode: params.deliveryMode,
+      session: params.session
+    };
+    if (params.pid !== undefined && params.windowId !== undefined) {
+      args.target = { kind: "window", pid: params.pid, window_id: params.windowId };
+    } else if (params.pid !== undefined) {
+      args.pid = params.pid;
+    }
+    return this.callTool("move_cursor", compactArgs(args), 30_000);
   }
 
   async setValue(params: CuaSetValueParams): Promise<CuaToolCallResult> {

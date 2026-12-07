@@ -1011,6 +1011,48 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
+    server.registerTool(
+      "browser_dialog",
+      securedToolConfig(
+        {
+          title: "Inspect or resolve browser JavaScript dialog",
+          description:
+            "Inspect, accept, or dismiss an active JavaScript alert, confirm, prompt, or beforeunload dialog in the current browser tab.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            action: z.enum(["inspect", "accept", "dismiss"]),
+            promptText: z.string().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, action, promptText }) =>
+        textResult(
+          await hub.request(deviceId, "browser.dialog", { action, promptText })
+        )
+    );
+
+    server.registerTool(
+      "browser_upload_files",
+      securedToolConfig(
+        {
+          title: "Attach local files to a browser file input",
+          description:
+            "Assign one or more absolute local regular files to an <input type=file> element matching the CSS selector via CDP, bypassing native file pickers without returning local paths.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            selector: z.string().min(1),
+            files: z.array(z.string().min(1)).min(1).max(20)
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, selector, files }) =>
+        textResult(
+          await hub.request(deviceId, "browser.upload_files", { selector, files })
+        )
+    );
+
     const formatDesktopEngineResult = async (
       res: CuaToolCallResult,
       previewOptions?: { previewTtlSeconds?: number; oneTimeView?: boolean; previewMaxViews?: number },
@@ -1182,21 +1224,34 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       "desktop_mouse_move",
       securedToolConfig(
         {
-          title: "Move mouse to desktop coordinates",
+          title: "Move mouse to desktop or window coordinates",
           description:
-            "Move mouse cursor smoothly to exact (x, y) screen coordinates without clicking.",
+            "Move mouse cursor to (x, y). Pass pid/windowId for background-first agent cursor movement without stealing user focus, or (x, y) alone for foreground screen coordinates.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             x: z.number(),
-            y: z.number()
+            y: z.number(),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            engine: z.enum(["auto", "background", "legacy"]).optional(),
+            session: z.string().min(1).max(64).optional()
           })
         },
         writeAnnotations
       ),
-      async ({ deviceId, x, y }) =>
-        textResult(
-          await hub.request(deviceId, "desktop.mouse_move", { x, y })
-        )
+      async ({ deviceId, x, y, pid, windowId, deliveryMode, engine, session }) => {
+        const res = (await hub.request(
+          deviceId,
+          "desktop.mouse_move",
+          { x, y, pid, windowId, deliveryMode, engine, session },
+          45_000
+        )) as CuaToolCallResult;
+        if (res && typeof res === "object" && "images" in res) {
+          return formatDesktopEngineResult(res);
+        }
+        return textResult(res);
+      }
     );
 
     server.registerTool(
@@ -1224,19 +1279,33 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Type text layout-independently",
           description:
-            "Type text directly into the active foreground window using layout-independent Unicode input (immune to Thai or non-English keyboard layout corruption). Works on Windows and macOS.",
+            "Type text using background-first engine when elementToken or pid/windowId is provided (without stealing user focus), or layout-independent foreground Unicode input when no target is given. Works on Windows and macOS.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             text: z.string(),
-            delayMs: z.number().optional()
+            delayMs: z.number().optional(),
+            elementToken: z.string().min(1).max(128).optional(),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            engine: z.enum(["auto", "background", "legacy"]).optional(),
+            session: z.string().min(1).max(64).optional()
           })
         },
         writeAnnotations
       ),
-      async ({ deviceId, text, delayMs }) =>
-        textResult(
-          await hub.request(deviceId, "desktop.type", { text, delayMs })
-        )
+      async ({ deviceId, text, delayMs, elementToken, pid, windowId, deliveryMode, engine, session }) => {
+        const res = (await hub.request(
+          deviceId,
+          "desktop.type",
+          { text, delayMs, elementToken, pid, windowId, deliveryMode, engine, session },
+          45_000
+        )) as CuaToolCallResult;
+        if (res && typeof res === "object" && "images" in res) {
+          return formatDesktopEngineResult(res);
+        }
+        return textResult(res);
+      }
     );
 
     server.registerTool(
@@ -1245,19 +1314,33 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Press key or hotkey combination",
           description:
-            "Press a keyboard key or hotkey with modifiers (e.g. key='enter', 'tab', 'escape', 'backspace', or key='c' with modifiers=['ctrl']). Works on Windows and macOS.",
+            "Press a keyboard key or hotkey with modifiers (e.g. key='enter', 'tab', 'escape', or key='c' with modifiers=['ctrl']). Pass elementToken or pid/windowId for background-first delivery without stealing focus; omit them for foreground delivery.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             key: z.string().min(1),
-            modifiers: z.array(z.enum(["ctrl", "alt", "shift", "cmd", "meta"])).optional()
+            modifiers: z.array(z.enum(["ctrl", "alt", "shift", "cmd", "meta"])).optional(),
+            elementToken: z.string().min(1).max(128).optional(),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            engine: z.enum(["auto", "background", "legacy"]).optional(),
+            session: z.string().min(1).max(64).optional()
           })
         },
         writeAnnotations
       ),
-      async ({ deviceId, key, modifiers }) =>
-        textResult(
-          await hub.request(deviceId, "desktop.key_press", { key, modifiers })
-        )
+      async ({ deviceId, key, modifiers, elementToken, pid, windowId, deliveryMode, engine, session }) => {
+        const res = (await hub.request(
+          deviceId,
+          "desktop.key_press",
+          { key, modifiers, elementToken, pid, windowId, deliveryMode, engine, session },
+          45_000
+        )) as CuaToolCallResult;
+        if (res && typeof res === "object" && "images" in res) {
+          return formatDesktopEngineResult(res);
+        }
+        return textResult(res);
+      }
     );
 
     server.registerTool(
