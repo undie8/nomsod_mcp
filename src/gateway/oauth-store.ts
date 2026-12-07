@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
@@ -47,13 +47,37 @@ interface ClusterTokenPayload {
   expiresAt: number;
 }
 
-function loadOrCreateGeminiClientSecret(rootDir: string = process.cwd()): string {
+export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 3600; // 7 days
+const MIN_ACCESS_TOKEN_TTL_SECONDS = 300;
+const MAX_ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+
+export function resolveAccessTokenTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.NOMSOD_OAUTH_ACCESS_TOKEN_TTL_SECONDS || "").trim();
+  if (!raw) return DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_ACCESS_TOKEN_TTL_SECONDS;
+  return Math.min(Math.max(Math.trunc(parsed), MIN_ACCESS_TOKEN_TTL_SECONDS), MAX_ACCESS_TOKEN_TTL_SECONDS);
+}
+
+function loadOrCreateGeminiClientSecret(
+  rootDir: string = process.cwd(),
+  clusterKey?: string
+): string {
   const configured = (process.env.NOMSOD_GEMINI_CLIENT_SECRET || "").trim();
   if (configured) return configured;
 
-  const secretPath =
-    process.env.NOMSOD_GEMINI_CLIENT_SECRET_PATH ||
-    path.resolve(rootDir, "data", "gemini-client.secret");
+  const explicitPath = (process.env.NOMSOD_GEMINI_CLIENT_SECRET_PATH || "").trim();
+  if (clusterKey && !explicitPath) {
+    // Deterministically derive a cluster-wide secret so every node (Windows/macOS)
+    // validates Gemini OAuth refreshes identically during multi-node failover.
+    const derived = createHmac("sha256", clusterKey)
+      .update("nomsod-gemini-client-secret-v1")
+      .digest("base64url")
+      .slice(0, 32);
+    return `ngs_${derived}`;
+  }
+
+  const secretPath = explicitPath || path.resolve(rootDir, "data", "gemini-client.secret");
 
   try {
     if (existsSync(secretPath)) {
@@ -86,7 +110,7 @@ export class OAuthStore {
     private readonly rootDir = process.cwd()
   ) {
     this.geminiClientId = (process.env.NOMSOD_GEMINI_CLIENT_ID || "gemini-enterprise").trim();
-    this.geminiClientSecret = loadOrCreateGeminiClientSecret(this.rootDir);
+    this.geminiClientSecret = loadOrCreateGeminiClientSecret(this.rootDir, this.clusterKey);
   }
 
   private hash(token: string): string {
@@ -327,7 +351,8 @@ export class OAuthStore {
     expiresIn: number;
   }> {
     await this.load();
-    const expiresIn = 3600;
+    const expiresIn = resolveAccessTokenTtlSeconds();
+    const refreshTtlSeconds = Math.max(30 * 24 * 3600, expiresIn * 2);
 
     if (this.clusterKey) {
       const accessPayload: ClusterTokenPayload = {
@@ -340,11 +365,11 @@ export class OAuthStore {
         clientId,
         scope,
         resource,
-        expiresAt: Date.now() + 30 * 24 * 3600 * 1000
+        expiresAt: Date.now() + refreshTtlSeconds * 1000
       };
       return {
         accessToken: signClusterToken("nma2", accessPayload, this.clusterKey, expiresIn),
-        refreshToken: signClusterToken("nmr2", refreshPayload, this.clusterKey, 30 * 24 * 3600),
+        refreshToken: signClusterToken("nmr2", refreshPayload, this.clusterKey, refreshTtlSeconds),
         expiresIn
       };
     }
@@ -361,7 +386,7 @@ export class OAuthStore {
       clientId,
       scope,
       resource,
-      expiresAt: Date.now() + 30 * 24 * 3600 * 1000
+      expiresAt: Date.now() + refreshTtlSeconds * 1000
     };
     await this.persist();
     return { accessToken, refreshToken, expiresIn };

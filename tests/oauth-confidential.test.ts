@@ -4,7 +4,7 @@ import { URL } from "node:url";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { OAuthService } from "../src/gateway/oauth.js";
-import { OAuthStore } from "../src/gateway/oauth-store.js";
+import { DEFAULT_ACCESS_TOKEN_TTL_SECONDS, OAuthStore, resolveAccessTokenTtlSeconds } from "../src/gateway/oauth-store.js";
 
 class MockResponse extends EventEmitter {
   statusCode = 200;
@@ -397,5 +397,31 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const second = await store.consumeAuthorizationCode(code);
     expect(first).toBeDefined();
     expect(second).toBeUndefined();
+  });
+
+  it("derives identical Gemini client_secret across cluster nodes and defaults access_token TTL to 7 days", async () => {
+    const sharedKey = "shared-cluster-key-for-failover";
+    const nodeA = new OAuthStore(undefined, sharedKey, "/tmp/node-a");
+    const nodeB = new OAuthStore(undefined, sharedKey, "/tmp/node-b");
+
+    const credsA = nodeA.getGeminiCredentials();
+    const credsB = nodeB.getGeminiCredentials();
+    expect(credsA.clientSecret).toMatch(/^ngs_/);
+    expect(credsA.clientSecret).toBe(credsB.clientSecret);
+
+    const issued = await nodeA.issueTokens(credsA.clientId, "mcp", `${publicBase}/mcp`);
+    expect(issued.expiresIn).toBe(DEFAULT_ACCESS_TOKEN_TTL_SECONDS);
+    expect(issued.expiresIn).toBe(7 * 24 * 3600);
+
+    // Node B accepts access token and rotates refresh token seamlessly during failover
+    const verifiedOnB = await nodeB.verifyAccessToken(issued.accessToken, `${publicBase}/mcp`);
+    expect(verifiedOnB?.clientId).toBe(credsA.clientId);
+
+    const rotatedOnB = await nodeB.rotateRefreshToken(issued.refreshToken, credsB.clientId, `${publicBase}/mcp`);
+    expect(rotatedOnB?.accessToken).toBeTruthy();
+    expect(rotatedOnB?.expiresIn).toBe(DEFAULT_ACCESS_TOKEN_TTL_SECONDS);
+
+    expect(resolveAccessTokenTtlSeconds({ NOMSOD_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "86400" })).toBe(86400);
+    expect(resolveAccessTokenTtlSeconds({ NOMSOD_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "60" })).toBe(300);
   });
 });
