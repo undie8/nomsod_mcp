@@ -337,12 +337,20 @@ namespace NomsodMcpControl
             }
         }
 
-        private string GetGeminiClientSecret()
+        private string GetOAuthClientSecret()
         {
-            string envSecret = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET", "").Trim();
+            string envSecret = GetEnv("NOMSOD_OAUTH_CLIENT_SECRET", "").Trim();
+            if (String.IsNullOrWhiteSpace(envSecret))
+            {
+                envSecret = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET", "").Trim();
+            }
             if (!String.IsNullOrWhiteSpace(envSecret)) return envSecret;
 
-            string explicitPath = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET_PATH", "").Trim();
+            string explicitPath = GetEnv("NOMSOD_OAUTH_CLIENT_SECRET_PATH", "").Trim();
+            if (String.IsNullOrEmpty(explicitPath))
+            {
+                explicitPath = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET_PATH", "").Trim();
+            }
             string clusterKey = ResolveClusterKey();
             if (!String.IsNullOrEmpty(clusterKey) && String.IsNullOrEmpty(explicitPath))
             {
@@ -365,9 +373,11 @@ namespace NomsodMcpControl
             return "(not generated yet)";
         }
 
-        private string GetGeminiClientId()
+        private string GetOAuthClientId()
         {
-            return GetEnv("NOMSOD_GEMINI_CLIENT_ID", "gemini-enterprise");
+            string id = GetEnv("NOMSOD_OAUTH_CLIENT_ID", "").Trim();
+            if (!String.IsNullOrWhiteSpace(id)) return id;
+            return GetEnv("NOMSOD_GEMINI_CLIENT_ID", "nomsod-mcp").Trim();
         }
 
         private string GetOwnerKey()
@@ -386,8 +396,8 @@ namespace NomsodMcpControl
             string mcpUrl = GetPublicMcpUrl();
             string authUrl = GetPublicBaseUrl() + "/oauth/authorize";
             string tokenUrl = GetPublicBaseUrl() + "/oauth/token";
-            string clientId = GetGeminiClientId();
-            string clientSecret = GetGeminiClientSecret();
+            string clientId = GetOAuthClientId();
+            string clientSecret = GetOAuthClientSecret();
             string scope = "mcp";
             string ownerKey = GetOwnerKey();
             string pairingToken = GetEnv("NOMSOD_PAIRING_TOKEN", "(not stored on this computer)");
@@ -406,9 +416,9 @@ namespace NomsodMcpControl
 
                 int y = 12;
 
-                // Group 1: Gemini Enterprise Setup
+                // Group 1: MCP OAuth Setup
                 var grpGemini = new GroupBox() {
-                    Text = " Gemini Enterprise MCP Configuration ",
+                    Text = " MCP OAuth Configuration ",
                     Left = 16, Top = y, Width = 618, Height = 230,
                     Font = new Font("Segoe UI", 9.0f, FontStyle.Bold)
                 };
@@ -442,7 +452,7 @@ namespace NomsodMcpControl
 
                 // Buttons
                 var btnCopyGemini = new Button() {
-                    Text = "Copy Gemini Config",
+                    Text = "Copy OAuth Config",
                     Left = 16, Top = y, Width = 150, Height = 34,
                     Font = new Font("Segoe UI", 9.0f)
                 };
@@ -458,7 +468,7 @@ namespace NomsodMcpControl
                     Clipboard.SetText(geminiAll);
                     btnCopyGemini.Text = "Copied!";
                     var t = new Timer() { Interval = 1500 };
-                    t.Tick += delegate { btnCopyGemini.Text = "Copy Gemini Config"; t.Stop(); t.Dispose(); };
+                    t.Tick += delegate { btnCopyGemini.Text = "Copy OAuth Config"; t.Stop(); t.Dispose(); };
                     t.Start();
                 };
                 form.Controls.Add(btnCopyGemini);
@@ -470,7 +480,7 @@ namespace NomsodMcpControl
                 };
                 btnCopyAll.Click += delegate {
                     string all =
-                        "=== Gemini Enterprise Setup ===\r\n" +
+                        "=== MCP OAuth Configuration ===\r\n" +
                         "MCP URL: " + mcpUrl + "\r\n" +
                         "Auth URL: " + authUrl + "\r\n" +
                         "Token URL: " + tokenUrl + "\r\n" +

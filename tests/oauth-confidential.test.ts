@@ -64,29 +64,30 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
   const publicBase = "https://mcp.nomsod.net";
   const ownerKey = "test-owner-key-12345";
 
-  it("provides durable Gemini Enterprise credentials", async () => {
+  it("provides durable default Nomsod MCP OAuth credentials", async () => {
     const store = new OAuthStore(undefined, "test-cluster-key");
     await store.load();
 
-    const creds = store.getGeminiCredentials();
-    expect(creds.clientId).toBe("gemini-enterprise");
+    const creds = store.getOAuthClientCredentials();
+    expect(creds.clientId).toBe("nomsod-mcp");
     expect(creds.clientSecret).toMatch(/^ngs_/);
+    expect(store.getGeminiCredentials()).toEqual(creds);
 
-    const client = await store.getClient("gemini-enterprise");
+    const client = await store.getClient("nomsod-mcp");
     expect(client).toBeDefined();
-    expect(client?.clientId).toBe("gemini-enterprise");
+    expect(client?.clientId).toBe("nomsod-mcp");
     expect(client?.clientSecret).toBe(creds.clientSecret);
-    expect(client?.clientName).toBe("Gemini Enterprise");
+    expect(client?.clientName).toBe("Nomsod MCP");
   });
 
-  it("allows Gemini Enterprise authorization without PKCE to trusted Google redirects", async () => {
+  it("allows authorization without PKCE to trusted redirects and disables password autofill", async () => {
     const service = new OAuthService(publicBase, ownerKey);
     await service.initialize();
 
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/my-gemini-app";
     const req = createMockReq({
       method: "GET",
-      url: `/oauth/authorize?client_id=gemini-enterprise&redirect_uri=${encodeURIComponent(
+      url: `/oauth/authorize?client_id=nomsod-mcp&redirect_uri=${encodeURIComponent(
         redirectUri
       )}&state=xyz123&scope=mcp`
     });
@@ -95,16 +96,17 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const handled = await service.handle(req, res as any, new URL(req.url!, publicBase));
     expect(handled).toBe(true);
     expect(res.statusCode).toBe(200);
-    expect(res.body).toContain("Authorize Gemini Enterprise");
+    expect(res.body).toContain("Authorize Nomsod MCP");
+    expect(res.body).toContain('autocomplete="off"');
   });
 
-  it("rejects unauthorized redirect URIs for Gemini Enterprise", async () => {
+  it("rejects unauthorized redirect URIs for nomsod-mcp", async () => {
     const service = new OAuthService(publicBase, ownerKey);
     await service.initialize();
 
     const req = createMockReq({
       method: "GET",
-      url: `/oauth/authorize?client_id=gemini-enterprise&redirect_uri=https://attacker.example.com/callback&state=xyz123&scope=mcp`
+      url: `/oauth/authorize?client_id=nomsod-mcp&redirect_uri=https://attacker.example.com/callback&state=xyz123&scope=mcp`
     });
     const res = new MockResponse();
 
@@ -307,6 +309,8 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       "st-deny"
     );
     expect(headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(headers["content-security-policy"]).toContain("form-action 'self' https:");
+    expect(headers["content-security-policy"]).not.toContain("form-action 'self';");
     expect(headers["x-frame-options"]).toBe("DENY");
 
     // Deny redirects with access_denied
@@ -540,5 +544,122 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     await service.handle(invalidClientReq, invalidClientRes as any, new URL(invalidClientReq.url!, publicBase));
     expect(invalidClientRes.statusCode).toBe(403);
     expect(invalidClientRes.body).not.toContain('name="csrf_token"');
+  });
+
+  it("supports legacy gemini-enterprise alias using the same cluster-derived clientSecret", async () => {
+    const store = new OAuthStore(undefined, "test-cluster-key-legacy");
+    const service = new OAuthService(publicBase, ownerKey, store);
+    await service.initialize();
+    const creds = service.getOAuthClientCredentials();
+    expect(creds.clientId).toBe("nomsod-mcp");
+
+    const legacyClient = await store.getClient("gemini-enterprise");
+    expect(legacyClient?.clientId).toBe("gemini-enterprise");
+    expect(legacyClient?.clientSecret).toBe(creds.clientSecret);
+
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/legacy-app";
+    const { csrfToken } = await fetchCsrfToken(service, publicBase, "gemini-enterprise", redirectUri, "st-legacy");
+    const authReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf_token: csrfToken,
+        owner_key: ownerKey,
+        client_id: "gemini-enterprise",
+        redirect_uri: redirectUri,
+        state: "st-legacy",
+        scope: "mcp"
+      }).toString()
+    });
+    const authRes = new MockResponse();
+    await service.handle(authReq, authRes as any, new URL(authReq.url!, publicBase));
+    expect(authRes.statusCode).toBe(302);
+    const code = new URL(authRes.headers["location"]).searchParams.get("code")!;
+
+    const tokenReq = createMockReq({
+      method: "POST",
+      url: "/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: "gemini-enterprise",
+        client_secret: creds.clientSecret,
+        redirect_uri: redirectUri
+      }).toString()
+    });
+    const tokenRes = new MockResponse();
+    await service.handle(tokenReq, tokenRes as any, new URL(tokenReq.url!, publicBase));
+    expect(tokenRes.statusCode).toBe(200);
+    const tokens = JSON.parse(tokenRes.body);
+    expect(tokens.access_token).toBeTruthy();
+
+    const refreshReq = createMockReq({
+      method: "POST",
+      url: "/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token,
+        client_id: "gemini-enterprise",
+        client_secret: creds.clientSecret
+      }).toString()
+    });
+    const refreshRes = new MockResponse();
+    await service.handle(refreshReq, refreshRes as any, new URL(refreshReq.url!, publicBase));
+    expect(refreshRes.statusCode).toBe(200);
+    expect(JSON.parse(refreshRes.body).access_token).toBeTruthy();
+  });
+
+  it("allows trusted AI client redirects (Google, Claude, ChatGPT, loopback) and rejects unknown domains", async () => {
+    const service = new OAuthService(publicBase, ownerKey);
+    await service.initialize();
+
+    for (const redirectUri of [
+      "https://oauth-redirect.googleusercontent.com/r/gemini",
+      "https://claude.ai/api/mcp/auth_callback",
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+      "http://127.0.0.1:4321/callback"
+    ]) {
+      const req = createMockReq({
+        method: "GET",
+        url: `/oauth/authorize?client_id=nomsod-mcp&redirect_uri=${encodeURIComponent(redirectUri)}&state=s1&scope=mcp`
+      });
+      const res = new MockResponse();
+      await service.handle(req, res as any, new URL(req.url!, publicBase));
+      expect(res.statusCode).toBe(200);
+    }
+
+    const badReq = createMockReq({
+      method: "GET",
+      url: `/oauth/authorize?client_id=nomsod-mcp&redirect_uri=${encodeURIComponent("https://attacker.example.com/callback")}&state=s1&scope=mcp`
+    });
+    const badRes = new MockResponse();
+    await service.handle(badReq, badRes as any, new URL(badReq.url!, publicBase));
+    expect(badRes.statusCode).toBe(400);
+  });
+
+  it("reports distinct CsrfConsumeResult failure reasons", () => {
+    const store = new OAuthStore(undefined, "test-cluster-key-reasons");
+    const redirectA = "https://claude.ai/api/mcp/auth_callback";
+    const redirectB = "https://chatgpt.com/connector_platform_oauth_redirect";
+
+    expect(store.consumeCsrfTokenDetailed("", "nomsod-mcp", redirectA)).toEqual({ ok: false, reason: "empty" });
+
+    const tok = store.issueCsrfToken("nomsod-mcp", redirectA);
+    expect(store.consumeCsrfTokenDetailed(tok, "other-client", redirectA)).toEqual({
+      ok: false,
+      reason: "client_mismatch"
+    });
+    expect(store.consumeCsrfTokenDetailed(tok, "nomsod-mcp", redirectB)).toEqual({
+      ok: false,
+      reason: "redirect_mismatch"
+    });
+    expect(store.consumeCsrfTokenDetailed(tok, "nomsod-mcp", redirectA)).toEqual({ ok: true });
+    expect(store.consumeCsrfTokenDetailed(tok, "nomsod-mcp", redirectA)).toEqual({
+      ok: false,
+      reason: "already_used"
+    });
   });
 });

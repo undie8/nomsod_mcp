@@ -11,6 +11,7 @@
 ## ✅ Completed
 | ID | Title | Completed Date |
 |---|---|---|
+| [TASK-20261208-oauth-csp-redirect-and-neutral-client](completed/TASK-20261208-oauth-csp-redirect-and-neutral-client.md) | Fix Chromium CSP form-action 302 block and neutralize OAuth client branding | 2026-12-08 |
 | [TASK-20261208-oauth-consent-and-gemini-secret-tray](completed/TASK-20261208-oauth-consent-and-gemini-secret-tray.md) | Fix OAuth consent UX/CSRF retry and Windows Tray Gemini client_secret derivation | 2026-12-08 |
 | [TASK-20261103-dependency-advisories](completed/TASK-20261103-dependency-advisories.md) | Clear zod, @hono/node-server, ws, and hono advisories (npm audit = 0) | 2026-12-06 |
 | [TASK-20261205-dynamic-project-context](completed/TASK-20261205-dynamic-project-context.md) | Dynamic Project Context Discovery for Nomsod MCP & Studio (0.4.30) | 2026-12-05 |

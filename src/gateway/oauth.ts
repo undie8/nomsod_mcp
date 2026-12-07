@@ -63,18 +63,25 @@ function trustedLegacyChatGptClient(clientId: string, redirectUri: string): bool
   }
 }
 
-function isTrustedGoogleRedirect(redirectUri: string): boolean {
+const TRUSTED_AI_CLIENT_HOSTS = [
+  "google.com",
+  "googleusercontent.com",
+  "google.dev",
+  "chatgpt.com",
+  "openai.com",
+  "claude.ai",
+  "anthropic.com"
+];
+
+function isTrustedAiClientRedirect(redirectUri: string): boolean {
   try {
     const url = new URL(redirectUri);
-    if (url.protocol !== "https:") return false;
-
     const host = url.hostname.toLowerCase();
-    return (
-      host === "google.com" ||
-      host.endsWith(".google.com") ||
-      host === "googleusercontent.com" ||
-      host.endsWith(".googleusercontent.com")
-    );
+    if (url.protocol === "http:") {
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    }
+    if (url.protocol !== "https:") return false;
+    return TRUSTED_AI_CLIENT_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`));
   } catch {
     return false;
   }
@@ -88,11 +95,11 @@ function isClientRedirectAllowed(
   if (!client && trustedLegacyChatGptClient(clientId, redirectUri)) return true;
   if (!client) return false;
   if (client.redirectUris.includes(redirectUri)) return true;
-  if (isTrustedGoogleRedirect(redirectUri)) return true;
+  if (isTrustedAiClientRedirect(redirectUri)) return true;
   return false;
 }
 const CONSENT_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'";
 const AUTH_RATE_LIMIT_MAX_FAILURES = 6;
 const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 
@@ -183,7 +190,7 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
 <input type="hidden" name="scope" value="${htmlEscape(opts.scope)}">
 <input type="hidden" name="resource" value="${htmlEscape(opts.resource)}">
 <label>Owner key</label>
-<input type="password" name="owner_key" autocomplete="current-password" autofocus>
+<input type="password" name="owner_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" autofocus>
 <div class="actions">
 <button type="submit" name="decision" value="approve">Authorize ${htmlEscape(opts.clientDisplayName)}</button>
 <button type="submit" name="decision" value="deny" class="deny">Deny</button>
@@ -210,8 +217,12 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
     await this.store.load();
   }
 
+  getOAuthClientCredentials(): { clientId: string; clientSecret: string } {
+    return this.store.getOAuthClientCredentials();
+  }
+
   getGeminiCredentials(): { clientId: string; clientSecret: string } {
-    return this.store.getGeminiCredentials();
+    return this.getOAuthClientCredentials();
   }
 
   challenge(res: ServerResponse): void {
@@ -357,9 +368,11 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
       const preClient = await this.store.getClient(clientId);
       const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
 
-      if (!this.store.consumeCsrfToken(csrfToken, clientId, redirectUri)) {
+      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri);
+      if (!csrfResult.ok) {
         console.warn("[oauth] authorize rejected: invalid_or_expired_csrf", {
           clientId,
+          reason: csrfResult.reason,
           hasToken: Boolean(csrfToken)
         });
         if (canRetryForm) {

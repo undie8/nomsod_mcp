@@ -47,6 +47,21 @@ interface ClusterTokenPayload {
   expiresAt: number;
 }
 
+export type CsrfConsumeResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason:
+        | "empty"
+        | "bad_prefix"
+        | "verify_failed"
+        | "expired"
+        | "client_mismatch"
+        | "redirect_mismatch"
+        | "already_used"
+        | "not_in_memory";
+    };
+
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 3600; // 7 days
 const MIN_ACCESS_TOKEN_TTL_SECONDS = 300;
 const MAX_ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
@@ -63,10 +78,10 @@ function loadOrCreateGeminiClientSecret(
   rootDir: string = process.cwd(),
   clusterKey?: string
 ): string {
-  const configured = (process.env.NOMSOD_GEMINI_CLIENT_SECRET || "").trim();
+  const configured = (process.env.NOMSOD_OAUTH_CLIENT_SECRET || process.env.NOMSOD_GEMINI_CLIENT_SECRET || "").trim();
   if (configured) return configured;
 
-  const explicitPath = (process.env.NOMSOD_GEMINI_CLIENT_SECRET_PATH || "").trim();
+  const explicitPath = (process.env.NOMSOD_OAUTH_CLIENT_SECRET_PATH || process.env.NOMSOD_GEMINI_CLIENT_SECRET_PATH || "").trim();
   if (clusterKey && !explicitPath) {
     // Deterministically derive a cluster-wide secret so every node (Windows/macOS)
     // validates Gemini OAuth refreshes identically during multi-node failover.
@@ -101,16 +116,23 @@ export class OAuthStore {
   private readonly usedClusterCodes = new Map<string, number>();
   private readonly csrfTokens = new Map<string, { clientId: string; redirectUri: string; expiresAt: number }>();
   private readonly usedCsrfTokens = new Map<string, number>();
-  private readonly geminiClientId: string;
-  private readonly geminiClientSecret: string;
+  private readonly oauthClientId: string;
+  private readonly oauthClientName: string;
+  private readonly oauthClientSecret: string;
+  private readonly oauthRedirectUris: string[];
 
   constructor(
     private readonly file = process.env.NOMSOD_OAUTH_STORE_PATH || path.resolve("data", "oauth.json"),
     private readonly clusterKey = resolveClusterKey(),
     private readonly rootDir = process.cwd()
   ) {
-    this.geminiClientId = (process.env.NOMSOD_GEMINI_CLIENT_ID || "gemini-enterprise").trim();
-    this.geminiClientSecret = loadOrCreateGeminiClientSecret(this.rootDir, this.clusterKey);
+    this.oauthClientId = (process.env.NOMSOD_OAUTH_CLIENT_ID || process.env.NOMSOD_GEMINI_CLIENT_ID || "nomsod-mcp").trim();
+    this.oauthClientName = (process.env.NOMSOD_OAUTH_CLIENT_NAME || "Nomsod MCP").trim();
+    this.oauthClientSecret = loadOrCreateGeminiClientSecret(this.rootDir, this.clusterKey);
+    this.oauthRedirectUris = (process.env.NOMSOD_OAUTH_REDIRECT_URIS || "")
+      .split(",")
+      .map(s => s.trim())
+      .filter(Boolean);
   }
 
   private hash(token: string): string {
@@ -231,12 +253,12 @@ export class OAuthStore {
   async getClient(clientId: string): Promise<OAuthClientRecord | undefined> {
     await this.load();
 
-    if (clientId && clientId === this.geminiClientId) {
+    if (clientId && (clientId === this.oauthClientId || clientId === "gemini-enterprise")) {
       return {
-        clientId: this.geminiClientId,
-        clientSecret: this.geminiClientSecret,
-        clientName: "Gemini Enterprise",
-        redirectUris: [],
+        clientId,
+        clientSecret: this.oauthClientSecret,
+        clientName: this.oauthClientName,
+        redirectUris: [...this.oauthRedirectUris],
         createdAt: "2026-10-14T00:00:00.000Z"
       };
     }
@@ -256,11 +278,15 @@ export class OAuthStore {
     return this.data.clients[clientId];
   }
 
-  getGeminiCredentials(): { clientId: string; clientSecret: string } {
+  getOAuthClientCredentials(): { clientId: string; clientSecret: string } {
     return {
-      clientId: this.geminiClientId,
-      clientSecret: this.geminiClientSecret
+      clientId: this.oauthClientId,
+      clientSecret: this.oauthClientSecret
     };
+  }
+
+  getGeminiCredentials(): { clientId: string; clientSecret: string } {
+    return this.getOAuthClientCredentials();
   }
 
   async issueAuthorizationCode(record: AuthCodeRecord): Promise<string> {
@@ -302,7 +328,7 @@ export class OAuthStore {
     return record;
   }
 
-  issueCsrfToken(clientId: string, redirectUri: string, ttlSeconds = 600): string {
+  issueCsrfToken(clientId: string, redirectUri: string, ttlSeconds = 1800): string {
     const now = Date.now();
     const expiresAt = now + ttlSeconds * 1000;
     if (this.clusterKey) {
@@ -316,33 +342,43 @@ export class OAuthStore {
     return token;
   }
 
-  consumeCsrfToken(token: string, clientId: string, redirectUri: string): boolean {
-    if (!token) return false;
+  consumeCsrfTokenDetailed(token: string, clientId: string, redirectUri: string): CsrfConsumeResult {
+    if (!token) return { ok: false, reason: "empty" };
     const now = Date.now();
-    if (this.clusterKey && token.startsWith("ncs1.")) {
+    if (this.clusterKey) {
+      if (!token.startsWith("ncs1.")) return { ok: false, reason: "bad_prefix" };
       const payload = verifyClusterToken<{ clientId: string; redirectUri: string; expiresAt: number }>(
         token,
         "ncs1",
         this.clusterKey
       );
-      if (!payload || payload.expiresAt <= now) return false;
-      if (payload.clientId !== clientId || payload.redirectUri !== redirectUri) return false;
+      if (!payload) return { ok: false, reason: "verify_failed" };
+      if (payload.expiresAt <= now) return { ok: false, reason: "expired" };
+      if (payload.clientId !== clientId) return { ok: false, reason: "client_mismatch" };
+      if (payload.redirectUri !== redirectUri) return { ok: false, reason: "redirect_mismatch" };
       for (const [k, exp] of this.usedCsrfTokens) {
         if (exp <= now) this.usedCsrfTokens.delete(k);
       }
       const hash = this.hash(token);
-      if (this.usedCsrfTokens.has(hash)) return false;
+      if (this.usedCsrfTokens.has(hash)) return { ok: false, reason: "already_used" };
       if (this.usedCsrfTokens.size >= 4096) {
         const oldest = this.usedCsrfTokens.keys().next().value;
         if (oldest) this.usedCsrfTokens.delete(oldest);
       }
       this.usedCsrfTokens.set(hash, payload.expiresAt);
-      return true;
+      return { ok: true };
     }
     const record = this.csrfTokens.get(token);
     this.csrfTokens.delete(token);
-    if (!record || record.expiresAt <= now) return false;
-    return record.clientId === clientId && record.redirectUri === redirectUri;
+    if (!record) return { ok: false, reason: "not_in_memory" };
+    if (record.expiresAt <= now) return { ok: false, reason: "expired" };
+    if (record.clientId !== clientId) return { ok: false, reason: "client_mismatch" };
+    if (record.redirectUri !== redirectUri) return { ok: false, reason: "redirect_mismatch" };
+    return { ok: true };
+  }
+
+  consumeCsrfToken(token: string, clientId: string, redirectUri: string): boolean {
+    return this.consumeCsrfTokenDetailed(token, clientId, redirectUri).ok;
   }
 
   async issueTokens(clientId: string, scope: string, resource: string): Promise<{
