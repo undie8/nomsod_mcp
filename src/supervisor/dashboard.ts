@@ -1,16 +1,25 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { URL } from "node:url";
+import { URL } from "node:url";
 import type { OAuthService } from "../gateway/oauth.js";
 import type { ClusterProfileStore } from "./profile-store.js";
-import type { ClusterSessionStore } from "./session-store.js";
+import { validateSessionId, type ClusterSessionStore } from "./session-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+
+export interface DashboardInstallInvite {
+  platform: "windows" | "macos" | "any";
+  expiresIn: number;
+  windowsCommand: string;
+  macosCommand: string;
+}
 
 export interface DashboardDeps {
   oauth: OAuthService;
   nodeName: string;
   clusterId: string;
   version: string;
+  publicBaseUrl?: string;
+  createInstallCommand?: (platform: "windows" | "macos") => DashboardInstallInvite;
   listDevices: () => Array<{
     deviceId: string;
     displayName: string;
@@ -63,6 +72,64 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
+function isSameOriginAction(req: IncomingMessage, url: URL): boolean {
+  if (String(req.headers["x-nomsod-action"] || "") !== "1") return false;
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const originHeader = String(req.headers.origin || "").trim();
+  if (!originHeader) return false;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || url.host || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (!rawHost || originUrl.host.toLowerCase() !== rawHost) return false;
+  const rawProto = String(req.headers["x-forwarded-proto"] || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (rawProto === "https" && originUrl.protocol !== "https:") return false;
+  return originUrl.protocol === "https:" || originUrl.protocol === "http:";
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error("payload_too_large");
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("invalid_json_object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function resolveRequestBaseUrl(req: IncomingMessage, url: URL, configured?: string): string {
+  if (configured && /^https?:\/\//i.test(configured.trim())) {
+    return configured.trim().replace(/\/$/, "");
+  }
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || url.host || "").split(",")[0].trim();
+  const proto = String(req.headers["x-forwarded-proto"] || url.protocol.replace(":", "") || "http")
+    .split(",")[0]
+    .trim();
+  return `${proto}://${host}`.replace(/\/$/, "");
+}
+
 function renderLoginPage(version: string, googleEnabled: boolean): string {
   return `<!doctype html>
 <html lang="en">
@@ -71,28 +138,39 @@ function renderLoginPage(version: string, googleEnabled: boolean): string {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Nomsod MCP — Sign In</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+  :root {
+    color-scheme: light dark;
+    --bg: #fafafa; --surface: #ffffff; --border: #e4e4e7;
+    --text: #09090b; --text-2: #52525b; --btn-bg: #18181b; --btn-fg: #fafafa; --btn-hover: #27272a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #09090b; --surface: #111113; --border: #27272a;
+      --text: #fafafa; --text-2: #a1a1aa; --btn-bg: #fafafa; --btn-fg: #09090b; --btn-hover: #e4e4e7;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0b1020; color: #e6ecff; }
-  .card { width: 100%; max-width: 380px; background: #131b31; border: 1px solid #253256;
-    border-radius: 16px; padding: 32px 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); text-align:center; }
-  h1 { margin: 0 0 6px; font-size: 22px; }
-  .sub { color: #8fa2cc; font-size: 13px; margin: 0 0 24px; }
-  .btn { display:inline-block; width:100%; box-sizing:border-box; padding: 12px 16px; border-radius: 10px;
-    background: #3b82f6; color: #fff; text-decoration:none; font-weight: 600; font-size: 15px; }
-  .btn:hover { background: #2563eb; }
-  .note { margin-top: 18px; font-size: 12px; color: #7f91ba; line-height: 1.5; }
+    background: var(--bg); color: var(--text); }
+  .card { width: 100%; max-width: 340px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 24px 20px; }
+  h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { color: var(--text-2); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0 0 18px; }
+  .btn { display:block; width:100%; text-align:center; padding: 9px 14px; border-radius: 7px;
+    background: var(--btn-bg); color: var(--btn-fg); text-decoration:none; font-weight: 500; font-size: 13px; }
+  .btn:hover { background: var(--btn-hover); }
+  .note { margin: 14px 0 0; font-size: 12px; color: var(--text-2); line-height: 1.45; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>Nomsod MCP</h1>
-    <p class="sub">Cluster Status Dashboard &middot; v${escapeHtml(version)}</p>
+    <p class="sub">v${escapeHtml(version)} &middot; Cluster Console</p>
     ${
       googleEnabled
         ? `<a class="btn" href="/dashboard/login">Sign in with Google</a>
-           <p class="note">Protected by your owner email allowlist (read-only view, no secrets exposed).</p>`
+           <p class="note">Owner email allowlist required. No static secrets exposed.</p>`
         : `<p class="note">Google Email Sign-In is not configured on this node.</p>`
     }
   </div>
@@ -106,85 +184,330 @@ function renderDashboardPage(version: string, email: string): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nomsod MCP — Cluster Dashboard</title>
+<title>Nomsod MCP</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: light dark;
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --subtle: #f4f4f5;
+    --hover: #f4f4f5;
+    --border: #e4e4e7;
+    --border-strong: #d4d4d8;
+    --text: #09090b;
+    --text-2: #52525b;
+    --text-3: #71717a;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --inv-bg: #18181b;
+    --inv-fg: #fafafa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #09090b;
+      --surface: #111113;
+      --subtle: #18181b;
+      --hover: #18181b;
+      --border: #27272a;
+      --border-strong: #3f3f46;
+      --text: #fafafa;
+      --text-2: #a1a1aa;
+      --text-3: #71717a;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --inv-bg: #fafafa;
+      --inv-fg: #09090b;
+    }
+  }
   * { box-sizing: border-box; }
-  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0b1020; color: #e6ecff; line-height: 1.45; }
-  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;
-    padding: 16px 24px; background: #10172b; border-bottom: 1px solid #1f2b4a; }
-  .brand { display:flex; align-items:center; gap:10px; }
-  .brand h1 { margin:0; font-size: 18px; }
-  .pill { font-size:12px; padding:3px 9px; border-radius:999px; background:#1c294a; color:#9db4e8; }
-  .pill.ok { background:#0f3a2e; color:#5eead4; }
-  .pill.warn { background:#452c0f; color:#fcd34d; }
-  .actions { display:flex; align-items:center; gap:10px; font-size:13px; color:#94a6ce; }
-  button { background:#1d2b4f; color:#e6ecff; border:1px solid #2e4170; border-radius:8px;
-    padding:7px 12px; cursor:pointer; font-size:13px; }
-  button:hover { background:#273a69; }
-  main { max-width: 1120px; margin: 0 auto; padding: 20px; display:grid; gap:18px; }
-  .banner { padding: 12px 16px; border-radius: 12px; font-size: 14px; border: 1px solid #233257; background:#131c33; }
-  .banner.ok { border-color:#155e4c; background:#0d2923; color:#86efac; }
-  .banner.warn { border-color:#854d0e; background:#2b1e0a; color:#fde68a; }
-  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
-  .card { background:#131b31; border:1px solid #223055; border-radius:12px; padding:14px 16px; }
-  .card h3 { margin:0 0 6px; font-size:14px; color:#9eb2de; font-weight:600; }
-  .big { font-size:24px; font-weight:700; }
-  .meta { font-size:12px; color:#879ac4; margin-top:4px; }
-  .panel { background:#131b31; border:1px solid #223055; border-radius:12px; padding:16px; }
-  .panel-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; }
-  .tabs { display:flex; gap:8px; }
-  .tab.active { background:#3b82f6; border-color:#3b82f6; color:#fff; }
-  input[type=search] { background:#0d1426; color:#e6ecff; border:1px solid #2b3b66; border-radius:8px;
-    padding:7px 11px; font-size:13px; min-width:220px; }
-  .list { display:grid; gap:10px; }
-  .row { padding:12px; border-radius:10px; background:#0e1529; border:1px solid #1e2a4a; }
-  .row-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
-  .row-title { font-weight:600; font-size:14px; }
-  .row-desc { font-size:13px; color:#a4b5db; margin-top:5px; white-space:pre-wrap; word-break:break-word; }
-  .tags { display:flex; flex-wrap:wrap; gap:5px; margin-top:7px; }
-  .tag { font-size:11px; padding:2px 7px; border-radius:6px; background:#1b2848; color:#9eb8f0; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input { font: inherit; color: inherit; }
+  button {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    line-height: 1.2;
+    transition: background .12s ease, border-color .12s ease;
+  }
+  button:hover { background: var(--hover); border-color: var(--border-strong); }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  .btn-primary { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); font-weight: 500; }
+  .btn-primary:hover { opacity: 0.88; background: var(--inv-bg); border-color: var(--inv-bg); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+  .btn-ghost:hover { background: var(--subtle); color: var(--text); border-color: transparent; }
+
+  /* Sticky compact header */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+  .head-inner {
+    max-width: 980px; margin: 0 auto; padding: 0 14px; height: 44px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .brand h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+  .ver { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .status-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+  .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text-3); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .head-right { display: flex; align-items: center; gap: 6px; }
+  .email { font-size: 12px; color: var(--text-3); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 560px) { .email { display: none; } }
+
+  main { max-width: 980px; margin: 0 auto; padding: 12px 14px 40px; display: grid; gap: 10px; }
+
+  /* Alert strip (hidden when healthy) */
+  .alert-bar {
+    display: none; padding: 7px 10px; border-radius: 7px; font-size: 12px;
+    border: 1px solid var(--warn); color: var(--warn); background: var(--surface);
+  }
+  .alert-bar.show { display: block; }
+
+  /* Compact overview bar: 2 cols on PC, stacked on mobile */
+  .overview-bar {
+    display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  }
+  @media (max-width: 720px) { .overview-bar { grid-template-columns: 1fr; } }
+  .nodes-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .node-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+    border-radius: 6px; border: 1px solid var(--border); background: var(--bg);
+    font-size: 12px; cursor: pointer;
+  }
+  .node-chip:hover { border-color: var(--border-strong); background: var(--subtle); }
+  .node-chip .mono { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .stats-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .stat-btn {
+    display: inline-flex; align-items: baseline; gap: 5px; padding: 4px 8px;
+    border-radius: 6px; border: 1px solid transparent; background: transparent; font-size: 12px;
+  }
+  .stat-btn:hover { background: var(--subtle); border-color: var(--border); }
+  .stat-btn .k { color: var(--text-3); font-size: 11.5px; }
+  .stat-btn .v { font-family: var(--mono); font-weight: 600; font-size: 12px; color: var(--text); }
+
+  /* Quick MCP copy strip */
+  .mcp-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+  }
+  .mcp-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .mcp-label { font-size: 11px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.04em; flex-shrink: 0; }
+  .mcp-url { font-family: var(--mono); font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mcp-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+  /* Workspace panel */
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-bottom: 1px solid var(--border);
+  }
+  .tabs { display: flex; align-items: center; gap: 2px; background: var(--subtle); padding: 2px; border-radius: 7px; }
+  .tab {
+    background: transparent; border: 0; border-radius: 5px; padding: 4px 9px;
+    font-size: 12px; color: var(--text-2); font-weight: 500;
+  }
+  .tab:hover { color: var(--text); background: transparent; }
+  .tab.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+  .search {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; width: 220px; outline: none;
+  }
+  .search:focus { border-color: var(--border-strong); }
+  @media (max-width: 640px) {
+    .toolbar { flex-direction: column; align-items: stretch; }
+    .tabs { width: 100%; display: grid; grid-template-columns: repeat(4, 1fr); }
+    .tab { text-align: center; padding: 5px 4px; font-size: 11.5px; }
+    .search { width: 100%; }
+  }
+
+  /* Compact list rows */
+  .list { display: grid; }
+  .item {
+    padding: 9px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
+    transition: background .1s ease;
+  }
+  .item:last-child { border-bottom: 0; }
+  .item:hover { background: var(--hover); }
+  .item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .item-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+  .item-title { font-weight: 500; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 640px) { .item-title { white-space: normal; line-height: 1.3; } }
+  .item-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .item-desc {
+    font-size: 12px; color: var(--text-2); margin-top: 3px;
+    display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  @media (max-width: 640px) { .item-desc { -webkit-line-clamp: 2; } }
+  .item-foot {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+    margin-top: 5px; font-size: 11px; color: var(--text-3);
+  }
+  .mono-meta { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+    background: var(--subtle); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .status-btn { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+  .empty { padding: 20px 12px; text-align: center; color: var(--text-3); font-size: 12px; }
+
+  /* Install & Links view */
+  .links-wrap { padding: 12px; display: grid; gap: 14px; }
+  .link-group h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); }
+  .link-rows { display: grid; gap: 6px; }
+  .link-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg);
+  }
+  .link-info { min-width: 0; flex: 1; }
+  .link-name { font-size: 12px; font-weight: 500; color: var(--text); }
+  .link-val { font-family: var(--mono); font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .enroll-box {
+    margin-top: 6px; padding: 8px 10px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--subtle);
+    font-family: var(--mono); font-size: 11.5px; color: var(--text);
+    word-break: break-all; white-space: pre-wrap; display: none;
+  }
+  .enroll-box.show { display: block; }
+
+  /* Detail Modal (centered on PC, bottom sheet on mobile) */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,0.48);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 660px; max-height: 85vh;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  @media (max-width: 640px) {
+    .modal-backdrop { align-items: flex-end; padding: 0; }
+    .modal { max-width: 100%; max-height: 88vh; border-radius: 12px 12px 0 0; border-bottom: 0; }
+  }
+  .modal-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+  }
+  .modal-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.35; }
+  .modal-sub { font-size: 11.5px; color: var(--text-3); font-family: var(--mono); margin-top: 3px; }
+  .modal-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .modal-body { padding: 14px; overflow-y: auto; display: grid; gap: 12px; }
+  .sec-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); margin-bottom: 4px; }
+  .sec-text { font-size: 12.5px; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+  .sec-pre {
+    margin: 0; padding: 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg);
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+    overflow-x: auto; color: var(--text);
+  }
+  .sec-list { margin: 0; padding-left: 16px; display: grid; gap: 3px; font-size: 12.5px; color: var(--text); }
+  .cp-list { display: grid; gap: 6px; }
+  .cp-item { padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); }
+  .cp-meta { font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-bottom: 3px; }
+  .file-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+  .file-pill { font-family: var(--mono); font-size: 11px; padding: 3px 8px; }
+  .file-pill.active { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+
+  /* Minimal Toast */
+  .toast {
+    position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%) translateY(12px);
+    opacity: 0; pointer-events: none; transition: opacity .15s ease, transform .15s ease; z-index: 80;
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px;
+    background: var(--inv-bg); color: var(--inv-fg); font-size: 12px; max-width: calc(100vw - 24px);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+  .toast button { background: transparent; color: var(--inv-fg); border: 1px solid currentColor; padding: 2px 8px; font-size: 11px; opacity: 0.9; }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <h1>Nomsod MCP</h1>
-    <span class="pill">v${escapeHtml(version)}</span>
-    <span id="statusPill" class="pill">Loading...</span>
-  </div>
-  <div class="actions">
-    <span>${escapeHtml(email)}</span>
-    <button id="refreshBtn" type="button">Refresh</button>
-    <form method="POST" action="/dashboard/logout" style="margin:0">
-      <button type="submit">Sign out</button>
-    </form>
+  <div class="head-inner">
+    <div class="brand">
+      <h1>Nomsod MCP</h1>
+      <span class="ver">v${escapeHtml(version)}</span>
+      <span id="statusChip" class="status-chip"><span class="dot"></span><span>Loading</span></span>
+    </div>
+    <div class="head-right">
+      <span class="email">${escapeHtml(email)}</span>
+      <button id="refreshBtn" type="button" class="btn-ghost">Refresh</button>
+      <form method="POST" action="/dashboard/logout" style="margin:0">
+        <button type="submit">Sign out</button>
+      </form>
+    </div>
   </div>
 </header>
+
 <main>
-  <div id="alertBanner" class="banner">Loading cluster health...</div>
-  <section>
-    <div id="deviceGrid" class="grid"></div>
+  <div id="alertBar" class="alert-bar"></div>
+
+  <section class="overview-bar">
+    <div id="nodesRow" class="nodes-row"></div>
+    <div id="statsRow" class="stats-row"></div>
   </section>
-  <section>
-    <div id="storeGrid" class="grid"></div>
+
+  <section class="mcp-bar">
+    <div class="mcp-left">
+      <span class="mcp-label">MCP</span>
+      <span id="mcpUrlText" class="mcp-url">...</span>
+    </div>
+    <div class="mcp-actions">
+      <button id="copyMcpBtn" type="button">Copy</button>
+      <button id="openInstallTabBtn" type="button" class="btn-ghost">Install</button>
+    </div>
   </section>
+
   <section class="panel">
-    <div class="panel-head">
+    <div class="toolbar">
       <div class="tabs">
         <button class="tab active" data-tab="sessions" type="button">Sessions</button>
-        <button class="tab" data-tab="memories" type="button">Long-Term Memories</button>
-        <button class="tab" data-tab="skills" type="button">Global Skills</button>
+        <button class="tab" data-tab="memories" type="button">Memories</button>
+        <button class="tab" data-tab="skills" type="button">Skills</button>
+        <button class="tab" data-tab="install" type="button">Install</button>
       </div>
-      <input id="searchBox" type="search" placeholder="Search sessions / memories..." />
+      <input id="searchBox" class="search" type="search" placeholder="Filter..." />
     </div>
-    <div id="listContainer" class="list"></div>
+    <div id="listContainer"></div>
   </section>
 </main>
+
+<div id="modalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head">
+      <div style="min-width:0;flex:1">
+        <h2 id="modalTitle" class="modal-title"></h2>
+        <div id="modalSub" class="modal-sub"></div>
+      </div>
+      <div id="modalActions" class="modal-actions"></div>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
 <script>
 let currentTab = "sessions";
 let lastData = null;
+const busySessions = new Set();
+let activeModalSessionId = null;
+let toastTimer = null;
+let lastEnroll = { windows: null, macos: null };
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -198,61 +521,481 @@ function fmtTime(ms) {
   try { return new Date(ms).toLocaleString(); } catch { return "-"; }
 }
 
+function fmtShortTime(ms) {
+  if (!ms) return "-";
+  try {
+    const d = new Date(ms);
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " +
+      d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  } catch { return "-"; }
+}
+
+function showToast(message, undoFn) {
+  const toast = document.getElementById("toast");
+  toast.innerHTML = "";
+  toast.appendChild(el("span", "", message));
+  if (typeof undoFn === "function") {
+    const btn = el("button", "", "Undo");
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      toast.classList.remove("show");
+      clearTimeout(toastTimer);
+      undoFn();
+    });
+    toast.appendChild(btn);
+  }
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 5500);
+}
+
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Copied " + (label || "to clipboard"));
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); showToast("Copied " + (label || "to clipboard")); }
+    catch { showToast("Copy failed"); }
+    document.body.removeChild(ta);
+  }
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  for (const b of document.querySelectorAll(".tab")) {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  }
+  document.getElementById("searchBox").style.display = tab === "install" ? "none" : "";
+  renderList();
+}
+
+function openModal(title, sub, actions, bodyNodes) {
+  document.getElementById("modalTitle").textContent = title || "";
+  document.getElementById("modalSub").textContent = sub || "";
+  const actEl = document.getElementById("modalActions");
+  actEl.innerHTML = "";
+  for (const a of actions || []) actEl.appendChild(a);
+  const closeBtn = el("button", "btn-ghost", "Close");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", closeModal);
+  actEl.appendChild(closeBtn);
+  const bodyEl = document.getElementById("modalBody");
+  bodyEl.innerHTML = "";
+  for (const n of bodyNodes || []) bodyEl.appendChild(n);
+  document.getElementById("modalBackdrop").classList.add("open");
+}
+
+function closeModal() {
+  activeModalSessionId = null;
+  document.getElementById("modalBackdrop").classList.remove("open");
+}
+
+async function setSessionStatus(sessionId, title, nextStatus, isUndo) {
+  if (busySessions.has(sessionId)) return;
+  busySessions.add(sessionId);
+  renderList();
+  try {
+    const res = await fetch("/dashboard/api/session/status", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ sessionId, status: nextStatus })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Error: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    if (activeModalSessionId === sessionId) {
+      void openSessionModal(sessionId);
+    }
+    const shortTitle = title.length > 32 ? title.slice(0, 32) + "..." : title;
+    const prevStatus = nextStatus === "done" ? "active" : "done";
+    showToast(
+      (nextStatus === "done" ? "Done: " : "Active: ") + shortTitle,
+      isUndo ? undefined : () => { void setSessionStatus(sessionId, title, prevStatus, true); }
+    );
+  } catch {
+    showToast("Network error");
+  } finally {
+    busySessions.delete(sessionId);
+    renderList();
+  }
+}
+
+async function openSessionModal(sessionId) {
+  activeModalSessionId = sessionId;
+  openModal("Loading...", sessionId, [], [el("div", "empty", "Loading session...")]);
+  try {
+    const res = await fetch("/dashboard/api/session?id=" + encodeURIComponent(sessionId) + "&mode=full", {
+      credentials: "same-origin"
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.found || !data.session) {
+      openModal("Not found", sessionId, [], [el("div", "empty", "Session not found.")]);
+      return;
+    }
+    const s = data.session;
+    const toggleBtn = el("button", s.status === "active" ? "btn-primary" : "", s.status === "active" ? "Mark Done" : "Reopen");
+    toggleBtn.type = "button";
+    toggleBtn.addEventListener("click", () => {
+      void setSessionStatus(s.sessionId, s.title, s.status === "active" ? "done" : "active", false);
+    });
+
+    const nodes = [];
+    if (s.summary) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Summary"));
+      sec.appendChild(el("div", "sec-text", s.summary));
+      nodes.push(sec);
+    }
+    if (s.currentState) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Current State"));
+      sec.appendChild(el("div", "sec-text", s.currentState));
+      nodes.push(sec);
+    }
+    if (s.nextSteps && s.nextSteps.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Next Steps"));
+      const ul = el("ul", "sec-list");
+      for (const x of s.nextSteps) ul.appendChild(el("li", "", x));
+      sec.appendChild(ul);
+      nodes.push(sec);
+    }
+    if (s.decisions && s.decisions.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Decisions"));
+      const ul = el("ul", "sec-list");
+      for (const x of s.decisions) ul.appendChild(el("li", "", x));
+      sec.appendChild(ul);
+      nodes.push(sec);
+    }
+    if ((s.tags && s.tags.length) || (s.relatedRepos && s.relatedRepos.length) || (s.devices && s.devices.length)) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Metadata"));
+      const tg = el("div", "tags");
+      for (const t of s.tags || []) tg.appendChild(el("span", "tag", "#" + t));
+      for (const d of s.devices || []) tg.appendChild(el("span", "tag", "device:" + d));
+      for (const r of s.relatedRepos || []) tg.appendChild(el("span", "tag", r));
+      sec.appendChild(tg);
+      nodes.push(sec);
+    }
+    if (s.checkpoints && s.checkpoints.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Checkpoints (" + s.checkpoints.length + ")"));
+      const list = el("div", "cp-list");
+      for (const cp of [...s.checkpoints].reverse()) {
+        const c = el("div", "cp-item");
+        c.appendChild(el("div", "cp-meta", fmtTime(cp.atMs) + " · " + cp.nodeName));
+        c.appendChild(el("div", "sec-text", cp.note));
+        list.appendChild(c);
+      }
+      sec.appendChild(list);
+      nodes.push(sec);
+    }
+    openModal(
+      s.title,
+      s.status.toUpperCase() + " · " + s.originNode + " · Updated " + fmtTime(s.updatedAtMs),
+      [toggleBtn],
+      nodes.length ? nodes : [el("div", "empty", "No additional details.")]
+    );
+  } catch {
+    openModal("Error", sessionId, [], [el("div", "empty", "Failed to load session.")]);
+  }
+}
+
+async function openMemoryModal(memoryId) {
+  activeModalSessionId = null;
+  openModal("Loading...", memoryId, [], [el("div", "empty", "Loading memory...")]);
+  try {
+    const res = await fetch("/dashboard/api/memory?id=" + encodeURIComponent(memoryId), {
+      credentials: "same-origin"
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.found || !data.memory) {
+      openModal("Not found", memoryId, [], [el("div", "empty", "Memory not found.")]);
+      return;
+    }
+    const m = data.memory;
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(m.content || "", "memory"); });
+    const nodes = [];
+    if (m.tags && m.tags.length) {
+      const tg = el("div", "tags");
+      for (const t of m.tags) tg.appendChild(el("span", "tag", t));
+      nodes.push(tg);
+    }
+    nodes.push(el("pre", "sec-pre", m.content || ""));
+    openModal(
+      m.title,
+      m.category + " · " + m.memoryId + " · " + m.originNode + " · " + fmtTime(m.updatedAtMs),
+      [copyBtn],
+      nodes
+    );
+  } catch {
+    openModal("Error", memoryId, [], [el("div", "empty", "Failed to load memory.")]);
+  }
+}
+
+async function openSkillModal(skillName, fileName) {
+  activeModalSessionId = null;
+  openModal(skillName, fileName || "SKILL.md", [], [el("div", "empty", "Loading skill...")]);
+  try {
+    const qs = "name=" + encodeURIComponent(skillName) + (fileName ? "&file=" + encodeURIComponent(fileName) : "");
+    const res = await fetch("/dashboard/api/skill?" + qs, { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.exists) {
+      openModal("Not found", skillName, [], [el("div", "empty", "Skill not found.")]);
+      return;
+    }
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(data.content || "", skillName); });
+    const nodes = [];
+    if (data.files && data.files.length > 1) {
+      const pills = el("div", "file-pills");
+      for (const f of data.files) {
+        const b = el("button", "file-pill" + (f === data.file ? " active" : ""), f);
+        b.type = "button";
+        b.addEventListener("click", () => { void openSkillModal(skillName, f); });
+        pills.appendChild(b);
+      }
+      nodes.push(pills);
+    }
+    nodes.push(el("pre", "sec-pre", data.content || ""));
+    openModal(skillName, (data.file || "SKILL.md") + " · " + (data.bytes || 0) + " bytes", [copyBtn], nodes);
+  } catch {
+    openModal("Error", skillName, [], [el("div", "empty", "Failed to load skill.")]);
+  }
+}
+
+function openDeviceModal(d) {
+  activeModalSessionId = null;
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Node Info"));
+  meta.appendChild(el("div", "sec-text",
+    "Platform: " + d.platform + " / " + d.arch + "\\n" +
+    "Version: v" + (d.version || "?") + "\\n" +
+    "Status: " + (d.online ? "ONLINE" : "OFFLINE") + "\\n" +
+    "Last seen: " + (d.lastSeenAt ? fmtTime(Date.parse(d.lastSeenAt)) : "-")
+  ));
+  nodes.push(meta);
+  if (d.capabilities && d.capabilities.length) {
+    const capSec = el("div");
+    capSec.appendChild(el("div", "sec-label", "Capabilities (" + d.capabilities.length + ")"));
+    const tg = el("div", "tags");
+    for (const c of d.capabilities) tg.appendChild(el("span", "tag", c));
+    capSec.appendChild(tg);
+    nodes.push(capSec);
+  }
+  openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · v" + (d.version || "?"), [], nodes);
+}
+
+async function generateInstallCommand(platform, boxEl, btnEl) {
+  btnEl.disabled = true;
+  const prevLabel = btnEl.textContent;
+  btnEl.textContent = "Generating...";
+  try {
+    const res = await fetch("/dashboard/api/enroll", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ platform })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok || !data.command) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    lastEnroll[platform] = data.command;
+    boxEl.textContent = data.command;
+    boxEl.classList.add("show");
+    await copyText(data.command, (platform === "macos" ? "macOS" : "Windows") + " install command (10m)");
+  } catch {
+    showToast("Network error");
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = prevLabel;
+  }
+}
+
+function makeLinkRow(name, value, copyLabel) {
+  const row = el("div", "link-row");
+  const info = el("div", "link-info");
+  info.appendChild(el("div", "link-name", name));
+  info.appendChild(el("div", "link-val", value));
+  row.appendChild(info);
+  const btn = el("button", "", "Copy");
+  btn.type = "button";
+  btn.addEventListener("click", () => { void copyText(value, copyLabel || name); });
+  row.appendChild(btn);
+  return row;
+}
+
+function renderInstallView(box) {
+  const base = (lastData && lastData.publicBaseUrl) || location.origin;
+  const wrap = el("div", "links-wrap");
+
+  const g1 = el("div", "link-group");
+  g1.appendChild(el("h3", "", "MCP Connection"));
+  const r1 = el("div", "link-rows");
+  r1.appendChild(makeLinkRow("Streamable HTTP MCP Endpoint", base + "/mcp", "MCP URL"));
+  r1.appendChild(makeLinkRow("Cluster Dashboard URL", base + "/", "Dashboard URL"));
+  g1.appendChild(r1);
+  wrap.appendChild(g1);
+
+  if (lastData && lastData.installEnabled) {
+    const g2 = el("div", "link-group");
+    g2.appendChild(el("h3", "", "Add New Computer (10-Min Tokenized Install)"));
+    const r2 = el("div", "link-rows");
+    for (const [plat, title, desc] of [
+      ["windows", "Windows (PowerShell)", "Generates a 10-minute invite command for PowerShell"],
+      ["macos", "macOS (Terminal)", "Generates a 10-minute invite command for zsh / sh"]
+    ]) {
+      const container = el("div");
+      const row = el("div", "link-row");
+      const info = el("div", "link-info");
+      info.appendChild(el("div", "link-name", title));
+      info.appendChild(el("div", "link-val", desc));
+      row.appendChild(info);
+      const out = el("div", "enroll-box" + (lastEnroll[plat] ? " show" : ""), lastEnroll[plat] || "");
+      const btn = el("button", "btn-primary", "Generate & Copy");
+      btn.type = "button";
+      btn.addEventListener("click", () => { void generateInstallCommand(plat, out, btn); });
+      row.appendChild(btn);
+      container.appendChild(row);
+      container.appendChild(out);
+      r2.appendChild(container);
+    }
+    g2.appendChild(r2);
+    wrap.appendChild(g2);
+  }
+
+  const g3 = el("div", "link-group");
+  g3.appendChild(el("h3", "", "Direct Install Scripts & Release Feeds"));
+  const r3 = el("div", "link-rows");
+  r3.appendChild(makeLinkRow("Windows Installer Script", base + "/install/windows.ps1", "Windows script URL"));
+  r3.appendChild(makeLinkRow("macOS Installer Script", base + "/install/macos.sh", "macOS script URL"));
+  r3.appendChild(makeLinkRow("Windows Latest Release JSON", base + "/releases/latest/windows.json", "Windows feed URL"));
+  r3.appendChild(makeLinkRow("macOS Latest Release JSON", base + "/releases/latest/macos.json", "macOS feed URL"));
+  g3.appendChild(r3);
+  wrap.appendChild(g3);
+
+  box.appendChild(wrap);
+}
+
 function renderList() {
   const box = document.getElementById("listContainer");
   box.innerHTML = "";
   if (!lastData) return;
 
+  if (currentTab === "install") {
+    renderInstallView(box);
+    return;
+  }
+
+  const list = el("div", "list");
   if (currentTab === "sessions") {
     const items = lastData.sessions || [];
-    if (!items.length) { box.appendChild(el("div", "meta", "No sessions matched.")); return; }
+    if (!items.length) { box.appendChild(el("div", "empty", "No sessions matched.")); return; }
     for (const s of items) {
-      const row = el("div", "row");
-      const top = el("div", "row-top");
-      top.appendChild(el("div", "row-title", s.title));
-      const badge = el("span", "pill " + (s.status === "active" ? "ok" : ""), s.status + (s.staleDays ? " (stale " + s.staleDays + "d)" : ""));
-      top.appendChild(badge);
+      const row = el("div", "item");
+      row.addEventListener("click", () => { void openSessionModal(s.sessionId); });
+
+      const top = el("div", "item-top");
+      const tw = el("div", "item-title-wrap");
+      tw.appendChild(el("span", "dot " + (s.status === "active" ? "ok" : "")));
+      tw.appendChild(el("div", "item-title", s.title));
+      top.appendChild(tw);
+
+      const right = el("div", "item-right");
+      if (s.staleDays) right.appendChild(el("span", "mono-meta", s.staleDays + "d stale"));
+      const isBusy = busySessions.has(s.sessionId);
+      const btn = el("button", "status-btn", isBusy ? "..." : (s.status === "active" ? "Done" : "Reopen"));
+      btn.type = "button";
+      btn.disabled = isBusy;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void setSessionStatus(s.sessionId, s.title, s.status === "active" ? "done" : "active", false);
+      });
+      right.appendChild(btn);
+      top.appendChild(right);
       row.appendChild(top);
-      row.appendChild(el("div", "row-desc", s.matchSnippet || s.summaryPreview || ""));
-      row.appendChild(el("div", "meta", "Node: " + s.originNode + " · Checkpoints: " + s.checkpointCount + " · Updated: " + fmtTime(s.updatedAtMs)));
+
+      const desc = s.matchSnippet || s.summaryPreview || "";
+      if (desc) row.appendChild(el("div", "item-desc", desc));
+
+      const foot = el("div", "item-foot");
+      foot.appendChild(el("span", "mono-meta", s.originNode + " · " + s.checkpointCount + " cp · " + fmtShortTime(s.updatedAtMs)));
       if (s.tags && s.tags.length) {
         const tg = el("div", "tags");
-        for (const t of s.tags) tg.appendChild(el("span", "tag", t));
-        row.appendChild(tg);
+        for (const t of s.tags.slice(0, 5)) tg.appendChild(el("span", "tag", t));
+        foot.appendChild(tg);
       }
-      box.appendChild(row);
+      row.appendChild(foot);
+      list.appendChild(row);
     }
   } else if (currentTab === "memories") {
     const items = lastData.memories || [];
-    if (!items.length) { box.appendChild(el("div", "meta", "No long-term memories yet.")); return; }
+    if (!items.length) { box.appendChild(el("div", "empty", "No long-term memories yet.")); return; }
     for (const m of items) {
-      const row = el("div", "row");
-      const top = el("div", "row-top");
-      top.appendChild(el("div", "row-title", m.title));
-      top.appendChild(el("span", "pill", m.category));
+      const row = el("div", "item");
+      row.addEventListener("click", () => { void openMemoryModal(m.memoryId); });
+
+      const top = el("div", "item-top");
+      const tw = el("div", "item-title-wrap");
+      tw.appendChild(el("div", "item-title", m.title));
+      top.appendChild(tw);
+      top.appendChild(el("span", "tag", m.category));
       row.appendChild(top);
-      row.appendChild(el("div", "row-desc", m.matchSnippet || m.preview || ""));
-      row.appendChild(el("div", "meta", "ID: " + m.memoryId + " · Node: " + m.originNode + " · Updated: " + fmtTime(m.updatedAtMs)));
+
+      const desc = m.matchSnippet || m.preview || "";
+      if (desc) row.appendChild(el("div", "item-desc", desc));
+
+      const foot = el("div", "item-foot");
+      foot.appendChild(el("span", "mono-meta", m.originNode + " · " + fmtShortTime(m.updatedAtMs)));
       if (m.tags && m.tags.length) {
         const tg = el("div", "tags");
-        for (const t of m.tags) tg.appendChild(el("span", "tag", t));
-        row.appendChild(tg);
+        for (const t of m.tags.slice(0, 5)) tg.appendChild(el("span", "tag", t));
+        foot.appendChild(tg);
       }
-      box.appendChild(row);
+      row.appendChild(foot);
+      list.appendChild(row);
     }
   } else {
-    const items = lastData.skills || [];
-    if (!items.length) { box.appendChild(el("div", "meta", "No global skills.")); return; }
+    const q = document.getElementById("searchBox").value.trim().toLowerCase();
+    const items = (lastData.skills || []).filter(sk =>
+      !q || sk.name.toLowerCase().includes(q) || (sk.description || "").toLowerCase().includes(q)
+    );
+    if (!items.length) { box.appendChild(el("div", "empty", "No global skills matched.")); return; }
     for (const sk of items) {
-      const row = el("div", "row");
-      const top = el("div", "row-top");
-      top.appendChild(el("div", "row-title", sk.name));
-      top.appendChild(el("span", "pill", (sk.files || []).length + " file(s)"));
+      const row = el("div", "item");
+      row.addEventListener("click", () => { void openSkillModal(sk.name); });
+
+      const top = el("div", "item-top");
+      top.appendChild(el("div", "item-title", sk.name));
+      top.appendChild(el("span", "mono-meta", (sk.files || []).length + " file(s)"));
       row.appendChild(top);
-      row.appendChild(el("div", "row-desc", sk.description || ""));
-      box.appendChild(row);
+      if (sk.description) row.appendChild(el("div", "item-desc", sk.description));
+      list.appendChild(row);
     }
   }
+  box.appendChild(list);
 }
 
 async function loadOverview() {
@@ -263,61 +1006,78 @@ async function loadOverview() {
   const data = await res.json();
   lastData = data;
 
-  const pill = document.getElementById("statusPill");
-  pill.className = "pill " + (data.ok ? "ok" : "warn");
-  pill.textContent = data.ok ? "Cluster OK" : (data.alerts.length + " Alert(s)");
+  const chip = document.getElementById("statusChip");
+  chip.innerHTML = "";
+  chip.appendChild(el("span", "dot " + (data.ok ? "ok" : "warn")));
+  chip.appendChild(el("span", "", data.ok ? "OK" : data.alerts.length + " Alert(s)"));
 
-  const banner = document.getElementById("alertBanner");
-  banner.className = "banner " + (data.ok ? "ok" : "warn");
-  banner.textContent = data.ok
-    ? "All systems healthy · Node " + data.nodeName + " (" + data.clusterId + ") · Tunnel Ready"
-    : "Alerts: " + data.alerts.join(" | ");
-
-  const dg = document.getElementById("deviceGrid");
-  dg.innerHTML = "";
-  for (const d of data.devices || []) {
-    const c = el("div", "card");
-    const top = el("div", "row-top");
-    top.appendChild(el("h3", "", d.displayName));
-    top.appendChild(el("span", "pill " + (d.online ? "ok" : "warn"), d.online ? "ONLINE" : "OFFLINE"));
-    c.appendChild(top);
-    c.appendChild(el("div", "big", "v" + (d.version || "?")));
-    c.appendChild(el("div", "meta", d.platform + " / " + d.arch + " · " + (d.capabilitiesCount || 0) + " capabilities"));
-    dg.appendChild(c);
+  const alertBar = document.getElementById("alertBar");
+  if (data.alerts && data.alerts.length) {
+    alertBar.textContent = "Alerts: " + data.alerts.join(" · ");
+    alertBar.classList.add("show");
+  } else {
+    alertBar.classList.remove("show");
   }
 
-  const sg = document.getElementById("storeGrid");
-  sg.innerHTML = "";
-  const cards = [
-    ["Global Skills", String(data.stores.profile.skillCount), data.stores.profile.lastSyncError || "Synced OK"],
-    ["Work Sessions", data.stores.sessions.activeSessions + " / " + data.stores.sessions.totalSessions, "Active / Total"],
-    ["Long-Term Memories", String(data.stores.memories.totalMemories), data.stores.memories.lastSyncError || "Synced OK"],
-    ["SSH Mesh Nodes", String(data.stores.sshMesh.activeNodes), data.stores.sshMesh.lastSyncError || "Active"]
+  const base = data.publicBaseUrl || location.origin;
+  document.getElementById("mcpUrlText").textContent = base + "/mcp";
+
+  const nr = document.getElementById("nodesRow");
+  nr.innerHTML = "";
+  for (const d of data.devices || []) {
+    const chipBtn = el("button", "node-chip");
+    chipBtn.type = "button";
+    chipBtn.appendChild(el("span", "dot " + (d.online ? "ok" : "warn")));
+    chipBtn.appendChild(el("span", "", d.displayName));
+    chipBtn.appendChild(el("span", "mono", "v" + (d.version || "?")));
+    chipBtn.addEventListener("click", () => openDeviceModal(d));
+    nr.appendChild(chipBtn);
+  }
+
+  const sr = document.getElementById("statsRow");
+  sr.innerHTML = "";
+  const stats = [
+    ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
+    ["Memories", String(data.stores.memories.totalMemories), "memories"],
+    ["Skills", String(data.stores.profile.skillCount), "skills"],
+    ["SSH", String(data.stores.sshMesh.activeNodes), null]
   ];
-  for (const [title, val, meta] of cards) {
-    const c = el("div", "card");
-    c.appendChild(el("h3", "", title));
-    c.appendChild(el("div", "big", val));
-    c.appendChild(el("div", "meta", meta));
-    sg.appendChild(c);
+  for (const [k, v, tab] of stats) {
+    const b = el("button", "stat-btn");
+    b.type = "button";
+    b.appendChild(el("span", "k", k));
+    b.appendChild(el("span", "v", v));
+    if (tab) b.addEventListener("click", () => switchTab(tab));
+    else b.disabled = true;
+    sr.appendChild(b);
   }
 
   renderList();
 }
 
 for (const btn of document.querySelectorAll(".tab")) {
-  btn.addEventListener("click", () => {
-    for (const b of document.querySelectorAll(".tab")) b.classList.remove("active");
-    btn.classList.add("active");
-    currentTab = btn.dataset.tab;
-    renderList();
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 }
 document.getElementById("refreshBtn").addEventListener("click", () => loadOverview());
+document.getElementById("copyMcpBtn").addEventListener("click", () => {
+  const base = (lastData && lastData.publicBaseUrl) || location.origin;
+  void copyText(base + "/mcp", "MCP URL");
+});
+document.getElementById("openInstallTabBtn").addEventListener("click", () => switchTab("install"));
+document.getElementById("modalBackdrop").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeModal();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeModal();
+});
+
 let searchTimer = null;
 document.getElementById("searchBox").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => loadOverview(), 250);
+  searchTimer = setTimeout(() => {
+    if (currentTab === "skills") renderList();
+    else void loadOverview();
+  }, 220);
 });
 
 loadOverview();
@@ -403,6 +1163,8 @@ export class ClusterDashboard {
         nodeName: this.deps.nodeName,
         clusterId: this.deps.clusterId,
         version: this.deps.version,
+        publicBaseUrl: resolveRequestBaseUrl(req, url, this.deps.publicBaseUrl),
+        installEnabled: typeof this.deps.createInstallCommand === "function",
         tunnelReady,
         alerts,
         devices: devices.map(d => ({
@@ -411,6 +1173,7 @@ export class ClusterDashboard {
           arch: d.arch,
           version: d.version,
           online: d.online,
+          capabilities: d.capabilities ?? [],
           capabilitiesCount: d.capabilities?.length ?? 0,
           lastSeenAt: d.lastSeenAt
         })),
@@ -431,6 +1194,182 @@ export class ClusterDashboard {
         })),
         sessions: sessRes.sessions,
         memories: memRes.memories
+      });
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/session") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const rawId = (url.searchParams.get("id") || "").trim();
+      let sessionId: string;
+      try {
+        sessionId = validateSessionId(rawId);
+      } catch {
+        sendJson(res, 400, { error: "invalid_session_id" });
+        return true;
+      }
+      const mode = url.searchParams.get("mode") === "full" ? "full" : "compact";
+      const detail = await this.deps.sessionStore.getSession({
+        sessionId,
+        mode,
+        checkpointLimit: mode === "full" ? 100 : 20
+      });
+      if (!detail.found) {
+        sendJson(res, 404, { error: "not_found" });
+        return true;
+      }
+      sendJson(res, 200, detail);
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/memory") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const memoryId = (url.searchParams.get("id") || "").trim();
+      if (!memoryId) {
+        sendJson(res, 400, { error: "invalid_memory_id" });
+        return true;
+      }
+      try {
+        const detail = await this.deps.memoryStore.getMemory({ memoryId });
+        if (!detail.found) {
+          sendJson(res, 404, { error: "not_found" });
+          return true;
+        }
+        sendJson(res, 200, detail);
+      } catch {
+        sendJson(res, 400, { error: "invalid_memory_id" });
+      }
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/skill") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const name = (url.searchParams.get("name") || "").trim();
+      const file = (url.searchParams.get("file") || "").trim() || undefined;
+      if (!name) {
+        sendJson(res, 400, { error: "invalid_skill_name" });
+        return true;
+      }
+      try {
+        const detail = await this.deps.profileStore.readGlobalSkill(name, file);
+        sendJson(res, 200, { exists: true, ...detail });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        const isNotFound = /not found/i.test(msg);
+        sendJson(res, isNotFound ? 404 : 400, { error: isNotFound ? "not_found" : "invalid_skill_name" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/session/status") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const nextStatus = body.status;
+      if (nextStatus !== "active" && nextStatus !== "done") {
+        sendJson(res, 400, { error: "invalid_status" });
+        return true;
+      }
+      let sessionId: string;
+      try {
+        sessionId = validateSessionId(typeof body.sessionId === "string" ? body.sessionId : "");
+      } catch {
+        sendJson(res, 400, { error: "invalid_session_id" });
+        return true;
+      }
+      const current = await this.deps.sessionStore.getSession({ sessionId, checkpointLimit: 0 });
+      if (!current.found || !current.session) {
+        sendJson(res, 404, { error: "not_found" });
+        return true;
+      }
+      if (current.session.status === nextStatus) {
+        sendJson(res, 200, { ok: true, sessionId, status: nextStatus, changed: false, syncedPeers: 0 });
+        return true;
+      }
+      if (nextStatus === "done") {
+        const closed = await this.deps.sessionStore.closeSession({ sessionId });
+        sendJson(res, 200, {
+          ok: true,
+          sessionId: closed.sessionId,
+          status: "done",
+          changed: true,
+          syncedPeers: closed.syncedPeers
+        });
+        return true;
+      }
+      const reopened = await this.deps.sessionStore.saveSessionCheckpoint({
+        sessionId,
+        reopen: true
+      });
+      sendJson(res, 200, {
+        ok: true,
+        sessionId: reopened.sessionId,
+        status: "active",
+        changed: true,
+        syncedPeers: reopened.syncedPeers
+      });
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/enroll") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.createInstallCommand) {
+        sendJson(res, 501, { error: "enrollment_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const platform = body.platform === "macos" ? "macos" : body.platform === "windows" ? "windows" : null;
+      if (!platform) {
+        sendJson(res, 400, { error: "invalid_platform" });
+        return true;
+      }
+      const invite = this.deps.createInstallCommand(platform);
+      sendJson(res, 200, {
+        ok: true,
+        platform,
+        expiresIn: invite.expiresIn,
+        command: platform === "macos" ? invite.macosCommand : invite.windowsCommand
       });
       return true;
     }

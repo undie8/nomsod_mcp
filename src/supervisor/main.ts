@@ -332,19 +332,6 @@ const sshMeshStore = new ClusterSshMeshStore({
   onChange: nodes => hub.broadcastSshMeshState(nodes)
 });
 await sshMeshStore.initialize();
-const dashboard = new ClusterDashboard({
-  oauth,
-  nodeName,
-  clusterId,
-  version,
-  listDevices: () => hub.listDevices(),
-  isTunnelReady: () => localTunnelReady,
-  isRuntimeAlive: () => Boolean(runtimeManager.status().active?.alive),
-  profileStore,
-  sessionStore,
-  memoryStore,
-  sshMeshStore
-});
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -363,6 +350,21 @@ const enrollment = new EnrollmentService(
   port,
   peerPort
 );
+const dashboard = new ClusterDashboard({
+  oauth,
+  nodeName,
+  clusterId,
+  version,
+  publicBaseUrl: publicBase,
+  createInstallCommand: platform => enrollment.createInvite(platform, 600),
+  listDevices: () => hub.listDevices(),
+  isTunnelReady: () => localTunnelReady,
+  isRuntimeAlive: () => Boolean(runtimeManager.status().active?.alive),
+  profileStore,
+  sessionStore,
+  memoryStore,
+  sshMeshStore
+});
 const runtimeManager = new RuntimeManager(
   root,
   controlPort,

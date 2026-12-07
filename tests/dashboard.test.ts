@@ -78,11 +78,21 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
       sshMeshStore.initialize()
     ]);
 
+    await profileStore.saveGlobalSkill({
+      name: "demo-skill",
+      content: "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\nFull instructions here."
+    });
     await memoryStore.saveMemory({
       memoryId: "sample-note",
       title: "Sample Note",
       category: "lesson",
       content: "Safe non-secret lesson"
+    });
+    const savedSess = await sessionStore.saveSessionCheckpoint({
+      title: "Dashboard Toggle Test Session",
+      summary: "Testing active/done toggle from UI",
+      currentState: "In progress",
+      checkpointNote: "Initial checkpoint"
     });
 
     let baseUrl = "";
@@ -115,6 +125,13 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
       nodeName: "Undie",
       clusterId: "test-cluster",
       version: "0.4.60",
+      publicBaseUrl: baseUrl,
+      createInstallCommand: platform => ({
+        platform,
+        expiresIn: 600,
+        windowsCommand: `$env:NOMSOD_ENROLLMENT_TOKEN='tok'; irm ${baseUrl}/install/windows.ps1 | iex`,
+        macosCommand: `curl -fsSL ${baseUrl}/install/macos.sh | NOMSOD_ENROLLMENT_TOKEN='tok' sh`
+      }),
       listDevices: () => [
         { deviceId: "d1", displayName: "Undie", platform: "win32", arch: "x64", version: "0.4.60", online: true, capabilities: ["fs.read"] }
       ],
@@ -170,7 +187,133 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
     expect(JSON.stringify(overview)).not.toContain("owner-secret-key");
     expect(JSON.stringify(overview)).not.toContain("test-google-client-secret");
 
-    // 5. Logout clears cookie
+    // 5. Full detail endpoints for session, memory, and skill
+    const detailRes = await fetch(
+      `${baseUrl}/dashboard/api/session?id=${encodeURIComponent(savedSess.sessionId)}&mode=full`,
+      { headers: { cookie: dashCookie } }
+    );
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as any;
+    expect(detailBody.found).toBe(true);
+    expect(detailBody.session.currentState).toBe("In progress");
+    expect(detailBody.session.checkpoints).toHaveLength(1);
+
+    const memDetailRes = await fetch(`${baseUrl}/dashboard/api/memory?id=sample-note`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(memDetailRes.status).toBe(200);
+    expect(((await memDetailRes.json()) as any).memory.content).toBe("Safe non-secret lesson");
+
+    const skillDetailRes = await fetch(`${baseUrl}/dashboard/api/skill?name=demo-skill`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(skillDetailRes.status).toBe(200);
+    expect(((await skillDetailRes.json()) as any).content).toContain("Full instructions here.");
+
+    // 5b. Install command generation enforces CSRF and returns 10-min command
+    const enrollCsrfFail = await fetch(`${baseUrl}/dashboard/api/enroll`, {
+      method: "POST",
+      headers: { cookie: dashCookie, "content-type": "application/json", origin: baseUrl },
+      body: JSON.stringify({ platform: "windows" })
+    });
+    expect(enrollCsrfFail.status).toBe(403);
+
+    const enrollOk = await fetch(`${baseUrl}/dashboard/api/enroll`, {
+      method: "POST",
+      headers: {
+        cookie: dashCookie,
+        "content-type": "application/json",
+        origin: baseUrl,
+        "x-nomsod-action": "1"
+      },
+      body: JSON.stringify({ platform: "macos" })
+    });
+    expect(enrollOk.status).toBe(200);
+    expect(await enrollOk.json()).toMatchObject({
+      ok: true,
+      platform: "macos",
+      expiresIn: 600
+    });
+
+    // 6. Status toggle enforces CSRF (Origin + X-Nomsod-Action header) & auth
+    const unauthToggle = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: baseUrl, "x-nomsod-action": "1" },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "done" })
+    });
+    expect(unauthToggle.status).toBe(401);
+
+    const noHeaderToggle = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: { cookie: dashCookie, "content-type": "application/json", origin: baseUrl },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "done" })
+    });
+    expect(noHeaderToggle.status).toBe(403);
+
+    const badOriginToggle = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: {
+        cookie: dashCookie,
+        "content-type": "application/json",
+        origin: "https://evil.example",
+        "x-nomsod-action": "1"
+      },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "done" })
+    });
+    expect(badOriginToggle.status).toBe(403);
+
+    const invalidStatusToggle = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: {
+        cookie: dashCookie,
+        "content-type": "application/json",
+        origin: baseUrl,
+        "x-nomsod-action": "1"
+      },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "deleted" })
+    });
+    expect(invalidStatusToggle.status).toBe(400);
+
+    // 7. Valid active -> done -> active toggle
+    const markDoneRes = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: {
+        cookie: dashCookie,
+        "content-type": "application/json",
+        origin: baseUrl,
+        "x-nomsod-action": "1"
+      },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "done" })
+    });
+    expect(markDoneRes.status).toBe(200);
+    expect(await markDoneRes.json()).toMatchObject({
+      ok: true,
+      sessionId: savedSess.sessionId,
+      status: "done",
+      changed: true
+    });
+    expect((await sessionStore.getSession({ sessionId: savedSess.sessionId })).session?.status).toBe("done");
+
+    const reopenRes = await fetch(`${baseUrl}/dashboard/api/session/status`, {
+      method: "POST",
+      headers: {
+        cookie: dashCookie,
+        "content-type": "application/json",
+        origin: baseUrl,
+        "x-nomsod-action": "1"
+      },
+      body: JSON.stringify({ sessionId: savedSess.sessionId, status: "active" })
+    });
+    expect(reopenRes.status).toBe(200);
+    expect(await reopenRes.json()).toMatchObject({
+      ok: true,
+      sessionId: savedSess.sessionId,
+      status: "active",
+      changed: true
+    });
+    expect((await sessionStore.getSession({ sessionId: savedSess.sessionId })).session?.status).toBe("active");
+
+    // 8. Logout clears cookie
     const logoutRes = await fetch(`${baseUrl}/dashboard/logout`, {
       method: "POST",
       redirect: "manual",
