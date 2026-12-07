@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
+import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   assertNoLiteralSecretsInMap,
   resolveEnvPlaceholders,
@@ -130,7 +131,17 @@ export async function callHttpUpstreamMcp(
   if (record.transport !== "http" || !record.url) {
     throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
   }
-  const { resolved, missingVars } = resolveEnvPlaceholders(record.headers);
+  let { resolved, missingVars } = resolveEnvPlaceholders(record.headers);
+  if (missingVars.length > 0) {
+    const dotEnv = await readDotEnvFile().catch(() => undefined);
+    if (dotEnv) {
+      const mergedEnv: NodeJS.ProcessEnv = { ...dotEnv.values };
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined && v !== "") mergedEnv[k] = v;
+      }
+      ({ resolved, missingVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
+    }
+  }
   if (missingVars.length > 0) {
     throw new Error(
       `Upstream MCP "${record.id}" requires environment variable(s) not set on supervisor: ${missingVars.join(", ")}`

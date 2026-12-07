@@ -23,8 +23,10 @@ function parseValue(raw: string): string {
   return comment >= 0 ? value.slice(0, comment).trimEnd() : value;
 }
 
-export async function loadDotEnv(): Promise<string | undefined> {
-  const file = process.env.NOMSOD_ENV_FILE?.trim() || path.resolve(".env");
+export async function readDotEnvFile(
+  envFile?: string
+): Promise<{ file: string; values: Record<string, string> } | undefined> {
+  const file = envFile?.trim() || process.env.NOMSOD_ENV_FILE?.trim() || path.resolve(".env");
 
   let content: string;
   try {
@@ -35,6 +37,7 @@ export async function loadDotEnv(): Promise<string | undefined> {
     throw error;
   }
 
+  const values: Record<string, string> = {};
   for (const rawLine of content.split(/\r\n|\n|\r/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
@@ -45,10 +48,21 @@ export async function loadDotEnv(): Promise<string | undefined> {
 
     const key = normalized.slice(0, equals).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    if (process.env[key] !== undefined) continue;
 
-    process.env[key] = parseValue(normalized.slice(equals + 1));
+    values[key] = parseValue(normalized.slice(equals + 1));
   }
 
-  return file;
+  return { file, values };
+}
+
+export async function loadDotEnv(): Promise<string | undefined> {
+  const loaded = await readDotEnvFile();
+  if (!loaded) return undefined;
+
+  for (const [key, value] of Object.entries(loaded.values)) {
+    if (process.env[key] !== undefined) continue;
+    process.env[key] = value;
+  }
+
+  return loaded.file;
 }

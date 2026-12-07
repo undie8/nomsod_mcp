@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   resolveEnvPlaceholders,
   type UpstreamMcpToolDetail,
@@ -154,7 +155,17 @@ export class UpstreamMcpManager {
       this.closeSession(spec.id, "config changed");
     }
 
-    const { resolved, missingVars } = resolveEnvPlaceholders(spec.env);
+    let { resolved, missingVars } = resolveEnvPlaceholders(spec.env);
+    if (missingVars.length > 0) {
+      const dotEnv = await readDotEnvFile().catch(() => undefined);
+      if (dotEnv) {
+        const mergedEnv: NodeJS.ProcessEnv = { ...dotEnv.values };
+        for (const [k, v] of Object.entries(process.env)) {
+          if (v !== undefined && v !== "") mergedEnv[k] = v;
+        }
+        ({ resolved, missingVars } = resolveEnvPlaceholders(spec.env, mergedEnv));
+      }
+    }
     if (missingVars.length > 0) {
       throw new Error(
         `Upstream MCP "${spec.id}" requires environment variable(s) not set on this node: ${missingVars.join(", ")}`

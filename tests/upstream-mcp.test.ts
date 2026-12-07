@@ -217,4 +217,114 @@ rl.on("line", line => {
       delete process.env.NOMSOD_TEST_HTTP_MCP_TOKEN;
     }
   });
+
+  it("falls back to reading .env for newly added ${ENV_VAR} in both HTTP and stdio upstream MCPs without mutating process.env", async () => {
+    const dir = await makeTempDir("nomsod-umcp-dotenv-");
+    const envFile = path.join(dir, ".env");
+    await fs.writeFile(
+      envFile,
+      [
+        "# newly added tokens after startup",
+        "NOMSOD_TEST_DOTENV_HTTP_TOKEN=from-dotenv-http-999",
+        "NOMSOD_TEST_DOTENV_STDIO_TOKEN=\"from-dotenv-stdio-888\""
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const prevEnvFile = process.env.NOMSOD_ENV_FILE;
+    process.env.NOMSOD_ENV_FILE = envFile;
+    delete process.env.NOMSOD_TEST_DOTENV_HTTP_TOKEN;
+    delete process.env.NOMSOD_TEST_DOTENV_STDIO_TOKEN;
+    delete process.env.NOMSOD_TEST_TRULY_MISSING_VAR;
+
+    try {
+      // 1) HTTP upstream MCP fallback
+      let seenAuth = "";
+      const server = http.createServer(async (req, res) => {
+        seenAuth = String(req.headers.authorization || "");
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const result =
+          msg.method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: {} }
+            : { tools: [{ name: "ping", description: "ok" }] };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+      });
+      servers.push(server);
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("bind failed");
+
+      const httpRecord = {
+        version: 1 as const,
+        id: "dotenv-http",
+        name: "DotEnv HTTP MCP",
+        description: "Tests .env fallback",
+        transport: "http" as const,
+        enabled: true,
+        url: `http://127.0.0.1:${addr.port}/mcp`,
+        headers: { Authorization: "Bearer ${NOMSOD_TEST_DOTENV_HTTP_TOKEN}" },
+        tags: [],
+        originNode: "Undie",
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now()
+      };
+
+      const httpTools = (await callHttpUpstreamMcp(httpRecord, "list_tools")) as any[];
+      expect(httpTools).toHaveLength(1);
+      expect(seenAuth).toBe("Bearer from-dotenv-http-999");
+      expect(process.env.NOMSOD_TEST_DOTENV_HTTP_TOKEN).toBeUndefined();
+
+      // Still throws clearly when var is missing from both process.env and .env
+      await expect(
+        callHttpUpstreamMcp(
+          { ...httpRecord, headers: { Authorization: "Bearer ${NOMSOD_TEST_TRULY_MISSING_VAR}" } },
+          "list_tools"
+        )
+      ).rejects.toThrow(/NOMSOD_TEST_TRULY_MISSING_VAR/);
+
+      // 2) stdio upstream MCP fallback
+      const mockScript = path.join(dir, "mock-env-mcp.mjs");
+      await fs.writeFile(
+        mockScript,
+        `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: process.env.UPSTREAM_TOKEN || "" }] }
+    }) + "\\n");
+  }
+});
+`,
+        "utf8"
+      );
+
+      const manager = new UpstreamMcpManager();
+      managers.push(manager);
+      const stdioRes = (await manager.callTool(
+        {
+          id: "dotenv-stdio",
+          command: process.execPath,
+          args: [mockScript],
+          env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_DOTENV_STDIO_TOKEN}" }
+        },
+        "read_env",
+        {}
+      )) as any;
+      expect(stdioRes.content[0].text).toBe("from-dotenv-stdio-888");
+      expect(process.env.NOMSOD_TEST_DOTENV_STDIO_TOKEN).toBeUndefined();
+    } finally {
+      if (prevEnvFile === undefined) delete process.env.NOMSOD_ENV_FILE;
+      else process.env.NOMSOD_ENV_FILE = prevEnvFile;
+    }
+  });
 });
