@@ -93,9 +93,11 @@ describe("Windows boot-mode & LSA secret safety contracts", () => {
     expect(autologonSrc).toContain('Set-ItemProperty -Path $winlogonReg -Name "AutoLogonCount" -Value 1 -Type DWord');
     expect(autologonSrc).toContain("SyncForegroundPolicy");
     expect(autologonSrc).toContain("Installed (SYSTEM)");
+    expect(autologonSrc).toContain("armedBootId");
     expect(setupBootSrc).toContain('if ($Domain) { $setArgs += @("-Domain", $Domain) }');
     expect(setupBootSrc).toContain("NOMSOD_IDENTITY_PATH");
     expect(bootRunnerSrc).toContain('envMapForAgent["NOMSOD_IDENTITY_PATH"]');
+    expect(bootRunnerSrc).toContain("armedBootId");
   });
 
   it("resolves VERSION dynamically and auto-disarms on interactive logon or 180s failsafe in boot-runner.ps1", () => {

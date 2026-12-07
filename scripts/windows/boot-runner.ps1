@@ -116,6 +116,18 @@ function Invoke-AutoLogonScript([string]$action, [int]$rebootDelay = 3, [bool]$l
   }
 }
 
+function Get-SystemBootId {
+  try {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    if ($os -and $os.LastBootUpTime) {
+      return ([DateTime]$os.LastBootUpTime).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+  } catch {}
+  return ""
+}
+
+$scriptBootId = Get-SystemBootId
+
 function Check-AutoDisarm([bool]$userLoggedIn) {
   $armedPath = Join-Path $dataDir "autologon-armed.json"
   if (-not (Test-Path $armedPath)) { return }
@@ -124,6 +136,15 @@ function Check-AutoDisarm([bool]$userLoggedIn) {
     $armedMs = if ($null -ne $info.armedAtUnixMs) { [int64]$info.armedAtUnixMs } else { 0 }
     $ageSec = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $armedMs) / 1000.0
     if ($userLoggedIn) {
+      $armedBootId = if ($null -ne $info.armedBootId) { [string]$info.armedBootId } else { "" }
+      $sameBoot = ($armedBootId -and $scriptBootId -and ($armedBootId -eq $scriptBootId))
+      if ($sameBoot -and $ageSec -lt 90) {
+        # Still in the pre-reboot interactive session counting down to restart; do not disarm before reboot.
+        return
+      }
+      if (-not $armedBootId -and $ageSec -lt 15) {
+        return
+      }
       Write-BootLog "interactive session detected; auto-disarming one-shot auto-logon"
       $null = Invoke-AutoLogonScript -action "disarm" -keepLockFlag $true
     } elseif ($ageSec -gt 180) {

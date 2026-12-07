@@ -236,6 +236,16 @@ function Test-IsSystem {
   return ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq "S-1-5-18")
 }
 
+function Get-SystemBootId {
+  try {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+    if ($os -and $os.LastBootUpTime) {
+      return ([DateTime]$os.LastBootUpTime).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    }
+  } catch {}
+  return ""
+}
+
 function Read-JsonOrNull([string]$path) {
   if (-not (Test-Path $path)) { return $null }
   try {
@@ -261,8 +271,15 @@ function Get-BootTasksStatus {
       if ($task) {
         $result[$name] = [string]$task.State
       } elseif (-not $isElevated) {
-        $probe = (& schtasks.exe /Query /TN $name 2>&1 | Out-String)
-        if ($LASTEXITCODE -eq 0) {
+        $prevEap = $ErrorActionPreference
+        try {
+          $ErrorActionPreference = "Continue"
+          $probe = (& schtasks.exe /Query /TN $name 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+        } finally {
+          $ErrorActionPreference = $prevEap
+        }
+        if ($code -eq 0) {
           $result[$name] = "Installed"
         } elseif ($probe -match 'Access is denied') {
           $result[$name] = "Installed (SYSTEM)"
@@ -492,6 +509,7 @@ switch ($Action) {
       Write-JsonAtomic $armedPath ([ordered]@{
         armedAt = [DateTime]::UtcNow.ToString("o")
         armedAtUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        armedBootId = (Get-SystemBootId)
         previousPasswordLessValue = $prevPl
         syncPolicyModified = $isMsa
         previousSyncForegroundPolicyExisted = $syncPolicyExisted
