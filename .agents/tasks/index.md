@@ -11,6 +11,7 @@
 ## ✅ Completed
 | ID | Title | Completed Date |
 |---|---|---|
+| [TASK-20261208-macos-menubar-setup-keys-ui](completed/TASK-20261208-macos-menubar-setup-keys-ui.md) | Add per-field Copy buttons and MCP OAuth Client ID/Secret to macOS MenuBar | 2026-12-08 |
 | [TASK-20261208-oauth-google-email-signin](completed/TASK-20261208-oauth-google-email-signin.md) | Add stateless Google Email (openid email) sign-in to OAuth approval | 2026-12-08 |
 | [TASK-20261208-oauth-csp-redirect-and-neutral-client](completed/TASK-20261208-oauth-csp-redirect-and-neutral-client.md) | Fix Chromium CSP form-action 302 block and neutralize OAuth client branding | 2026-12-08 |
 | [TASK-20261208-oauth-consent-and-gemini-secret-tray](completed/TASK-20261208-oauth-consent-and-gemini-secret-tray.md) | Fix OAuth consent UX/CSRF retry and Windows Tray Gemini client_secret derivation | 2026-12-08 |

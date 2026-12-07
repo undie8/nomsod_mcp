@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 import Foundation
 
 enum NomsodState {
@@ -20,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let repoRoot: String
     private var env: [String: String] = [:]
+    private var keysWindow: NSWindow?
+    private var copyPayloads: [Int: (value: String, defaultTitle: String)] = [:]
+    private var copyButtons: [Int: NSButton] = [:]
 
     override init() {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "NomsodProjectRoot") as? String,
@@ -75,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         info.target = self
         menu.addItem(info)
 
-        let keys = NSMenuItem(title: "Reveal keys…", action: #selector(revealKeys), keyEquivalent: "")
+        let keys = NSMenuItem(title: "Setup info & keys…", action: #selector(revealKeys), keyEquivalent: "")
         keys.target = self
         menu.addItem(keys)
 
@@ -347,42 +351,293 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
+    private static func base64UrlEncode(_ data: Data) -> String {
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private func envTrimmed(_ key: String) -> String {
+        return (env[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func resolveClusterKey() -> String {
+        let explicitKey = envTrimmed("NOMSOD_CLUSTER_KEY")
+        if !explicitKey.isEmpty { return explicitKey }
+
+        let pairingToken = envTrimmed("NOMSOD_PAIRING_TOKEN")
+        if pairingToken.isEmpty { return "" }
+
+        var input = Data("nomsod-cluster-v1".utf8)
+        input.append(0)
+        input.append(Data(pairingToken.utf8))
+        let digest = SHA256.hash(data: input)
+        return Self.base64UrlEncode(Data(digest))
+    }
+
+    private func oauthClientId() -> String {
+        let primary = envTrimmed("NOMSOD_OAUTH_CLIENT_ID")
+        if !primary.isEmpty { return primary }
+        let legacy = envTrimmed("NOMSOD_GEMINI_CLIENT_ID")
+        return legacy.isEmpty ? "nomsod-mcp" : legacy
+    }
+
+    private func oauthClientSecret() -> String {
+        let envSecretPrimary = envTrimmed("NOMSOD_OAUTH_CLIENT_SECRET")
+        if !envSecretPrimary.isEmpty { return envSecretPrimary }
+        let envSecretLegacy = envTrimmed("NOMSOD_GEMINI_CLIENT_SECRET")
+        if !envSecretLegacy.isEmpty { return envSecretLegacy }
+
+        let explicitPrimary = envTrimmed("NOMSOD_OAUTH_CLIENT_SECRET_PATH")
+        let explicitPath = explicitPrimary.isEmpty ? envTrimmed("NOMSOD_GEMINI_CLIENT_SECRET_PATH") : explicitPrimary
+        let clusterKey = resolveClusterKey()
+        if !clusterKey.isEmpty && explicitPath.isEmpty {
+            let key = SymmetricKey(data: Data(clusterKey.utf8))
+            let mac = HMAC<SHA256>.authenticationCode(for: Data("nomsod-gemini-client-secret-v1".utf8), using: key)
+            let derived = Self.base64UrlEncode(Data(mac))
+            return "ngs_" + String(derived.prefix(32))
+        }
+
+        let secretPath = explicitPath.isEmpty
+            ? repoRoot + "/data/gemini-client.secret"
+            : NSString(string: explicitPath).expandingTildeInPath
+        if let raw = try? String(contentsOfFile: secretPath, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "(not generated yet)"
+    }
+
     @objc private func revealKeys() {
         refreshStatus()
 
         let confirm = NSAlert()
         confirm.messageText = "Reveal sensitive keys?"
-        confirm.informativeText = "Owner, pairing and device tokens are credentials. Only reveal them when you need to inspect or copy them."
+        confirm.informativeText = "Owner, pairing, OAuth client secret and device tokens are credentials. Only reveal them when you need to inspect or copy them."
         confirm.alertStyle = .warning
         confirm.addButton(withTitle: "Reveal")
         confirm.addButton(withTitle: "Cancel")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
 
+        showSetupInfoWindow()
+    }
+
+    private func showSetupInfoWindow() {
         let identity = readIdentity()
-        let owner = env["NOMSOD_OWNER_KEY"] ?? "(not stored on this computer)"
-        let pairing = env["NOMSOD_PAIRING_TOKEN"] ?? "(not stored on this computer)"
-        let deviceToken = stringValue(identity, key: "deviceToken") ?? "(not paired)"
-        let value = """
-        Owner key:
-        \(owner)
+        let mcp = mcpUrl()
+        let authUrl = publicBaseUrl() + "/oauth/authorize"
+        let tokenUrl = publicBaseUrl() + "/oauth/token"
+        let clientId = oauthClientId()
+        let clientSecret = oauthClientSecret()
+        let scope = "mcp"
 
-        Pairing key:
-        \(pairing)
+        let ownerRaw = envTrimmed("NOMSOD_OWNER_KEY")
+        let pairingRaw = envTrimmed("NOMSOD_PAIRING_TOKEN")
+        let owner = !ownerRaw.isEmpty ? ownerRaw : (!pairingRaw.isEmpty ? pairingRaw : "(not stored on this computer)")
+        let pairing = !pairingRaw.isEmpty ? pairingRaw : "(not stored on this computer)"
+        let deviceIdRaw = (stringValue(identity, key: "deviceId") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId = deviceIdRaw.isEmpty ? "(not paired)" : deviceIdRaw
+        let deviceTokenRaw = (stringValue(identity, key: "deviceToken") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceToken = deviceTokenRaw.isEmpty ? "(not paired)" : deviceTokenRaw
+        let gatewayWsRaw = envTrimmed("NOMSOD_GATEWAY_WS")
+        let gatewayWs = gatewayWsRaw.isEmpty ? "wss://mcp.nomsod.net/agent" : gatewayWsRaw
 
-        Device token:
-        \(deviceToken)
+        copyPayloads.removeAll()
+        copyButtons.removeAll()
+        var nextTag = 1
+
+        func registerCopy(_ button: NSButton, value: String, defaultTitle: String) {
+            let tag = nextTag
+            nextTag += 1
+            button.tag = tag
+            button.target = self
+            button.action = #selector(handleCopyButton(_:))
+            copyPayloads[tag] = (value: value, defaultTitle: defaultTitle)
+            copyButtons[tag] = button
+        }
+
+        func makeRow(label: String, value: String) -> NSView {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 8
+
+            let lbl = NSTextField(labelWithString: label)
+            lbl.alignment = .right
+            lbl.font = NSFont.systemFont(ofSize: 12)
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            lbl.widthAnchor.constraint(equalToConstant: 132).isActive = true
+
+            let field = NSTextField(string: value)
+            field.isEditable = false
+            field.isSelectable = true
+            field.isBezeled = true
+            field.bezelStyle = .roundedBezel
+            field.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            field.cell?.isScrollable = true
+            field.cell?.wraps = false
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            let btn = NSButton(title: "Copy", target: nil, action: nil)
+            btn.bezelStyle = .rounded
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.widthAnchor.constraint(equalToConstant: 74).isActive = true
+            registerCopy(btn, value: value, defaultTitle: "Copy")
+
+            row.addArrangedSubview(lbl)
+            row.addArrangedSubview(field)
+            row.addArrangedSubview(btn)
+            return row
+        }
+
+        func makeSection(title: String, rows: [(String, String)]) -> NSBox {
+            let box = NSBox()
+            box.title = title
+            box.titleFont = NSFont.boldSystemFont(ofSize: 12)
+            box.contentViewMargins = NSSize(width: 12, height: 10)
+
+            let stack = NSStackView()
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 8
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            for (label, value) in rows {
+                let row = makeRow(label: label, value: value)
+                row.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+
+            let content = NSView()
+            content.translatesAutoresizingMaskIntoConstraints = false
+            box.contentView = content
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
+                stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
+                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10)
+            ])
+            return box
+        }
+
+        let oauthBox = makeSection(title: "MCP OAuth Configuration", rows: [
+            ("Server URL:", mcp),
+            ("Authorization URL:", authUrl),
+            ("Token URL:", tokenUrl),
+            ("Client ID:", clientId),
+            ("Client Secret:", clientSecret),
+            ("Scope:", scope)
+        ])
+
+        let masterBox = makeSection(title: "Master Security Credentials", rows: [
+            ("Owner Key:", owner),
+            ("Pairing Token:", pairing),
+            ("Device ID:", deviceId),
+            ("Device Token:", deviceToken),
+            ("Gateway WS:", gatewayWs)
+        ])
+
+        let oauthBundle = """
+        Server URL: \(mcp)
+        Authorization URL: \(authUrl)
+        Token URL: \(tokenUrl)
+        Client ID: \(clientId)
+        Client Secret: \(clientSecret)
+        Scope: \(scope)
+        Owner Key: \(owner)
         """
 
-        let alert = NSAlert()
-        alert.messageText = "Nomsod MCP - Sensitive Keys"
-        alert.informativeText = value
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Copy All")
-        alert.addButton(withTitle: "Close")
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
+        let everythingBundle = """
+        === MCP OAuth Configuration ===
+        MCP URL: \(mcp)
+        Auth URL: \(authUrl)
+        Token URL: \(tokenUrl)
+        Client ID: \(clientId)
+        Client Secret: \(clientSecret)
+        Scope: \(scope)
+
+        === Master Credentials ===
+        Owner Key: \(owner)
+        Pairing Token: \(pairing)
+        Device ID: \(deviceId)
+        Device Token: \(deviceToken)
+        Gateway WS: \(gatewayWs)
+        """
+
+        let btnCopyOAuth = NSButton(title: "Copy OAuth Config", target: nil, action: nil)
+        btnCopyOAuth.bezelStyle = .rounded
+        registerCopy(btnCopyOAuth, value: oauthBundle, defaultTitle: "Copy OAuth Config")
+
+        let btnCopyAll = NSButton(title: "Copy Everything", target: nil, action: nil)
+        btnCopyAll.bezelStyle = .rounded
+        registerCopy(btnCopyAll, value: everythingBundle, defaultTitle: "Copy Everything")
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let btnClose = NSButton(title: "Close", target: self, action: #selector(closeKeysWindow))
+        btnClose.bezelStyle = .rounded
+        btnClose.keyEquivalent = "\u{1b}"
+
+        let footer = NSStackView(views: [btnCopyOAuth, btnCopyAll, spacer, btnClose])
+        footer.orientation = .horizontal
+        footer.spacing = 8
+
+        let rootStack = NSStackView(views: [oauthBox, masterBox, footer])
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 12
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 680, height: 560))
+        container.addSubview(rootStack)
+        NSLayoutConstraint.activate([
+            rootStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            rootStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+            rootStack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+            rootStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            oauthBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            masterBox.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor)
+        ])
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Nomsod MCP - Setup Information & Keys"
+        window.isReleasedWhenClosed = false
+        window.contentView = container
+        window.center()
+        keysWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func handleCopyButton(_ sender: NSButton) {
+        let tag = sender.tag
+        guard let info = copyPayloads[tag] else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(info.value, forType: .string)
+        sender.title = "Copied!"
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, let btn = self.copyButtons[tag], let current = self.copyPayloads[tag] else { return }
+            if btn.title == "Copied!" {
+                btn.title = current.defaultTitle
+            }
         }
+    }
+
+    @objc private func closeKeysWindow() {
+        keysWindow?.close()
     }
 
     @objc private func copyWindowsEnrollment() {
