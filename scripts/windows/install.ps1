@@ -224,13 +224,22 @@ function Set-WindowsGuiSubsystem {
 }
 
 if (-not $DryRun) {
-  Write-Host "Installing dependencies..."
-  & $Npm install
-  if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+  # Windows PowerShell 5.1 converts native stderr (e.g. "npm notice") into
+  # terminating ErrorRecords when invoked under $ErrorActionPreference="Stop"
+  # with redirected streams (*>&1). Temporarily relax EAP and rely on $LASTEXITCODE.
+  $prevNpmEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    Write-Host "Installing dependencies..."
+    & $Npm install --no-fund --no-audit
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
 
-  Write-Host "Building immutable bootstrap..."
-  & $Npm run build
-  if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+    Write-Host "Building immutable bootstrap..."
+    & $Npm run build
+    if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+  } finally {
+    $ErrorActionPreference = $prevNpmEap
+  }
 
   # The tray executable is locked while running on Windows. Stop only the
   # Control UI; the Supervisor/Agent continue running during this rebuild.
@@ -279,6 +288,20 @@ $supervisorArgs = $Quote + "dist\bootstrap\supervisor.js" + $Quote
 $agentArgs = $Quote + "dist\bootstrap\agent.js" + $Quote
 
 if ($Mode -in @("Both", "Supervisor")) {
+  $preserveBootSupervisor = $false
+  if (-not (Test-IsAdministrator)) {
+    try {
+      $existingSup = Get-ScheduledTask -TaskName "NomsodMCP-Supervisor" -ErrorAction SilentlyContinue
+      if ($existingSup -and $existingSup.Principal.UserId -in @("S-1-5-18", "SYSTEM", "NT AUTHORITY\SYSTEM")) {
+        $hasBoot = @($existingSup.Triggers | Where-Object { $_.CimClass.CimClassName -eq "MSFT_TaskBootTrigger" }).Count -gt 0
+        if ($hasBoot) { $preserveBootSupervisor = $true }
+      }
+    } catch {}
+  }
+
+  if ($preserveBootSupervisor) {
+    Write-Warning "Skipping re-registration: preserving existing SYSTEM BootTrigger task NomsodMCP-Supervisor (run elevated to modify)."
+  } else {
   if (Test-IsAdministrator) {
     $supervisorTrigger = @"
 <BootTrigger>
@@ -326,6 +349,7 @@ if ($Mode -in @("Both", "Supervisor")) {
   }
 
   Install-Task "NomsodMCP-Supervisor" (New-TaskXml @params)
+  }
 }
 
 if ($Mode -in @("Both", "Agent")) {
@@ -471,7 +495,7 @@ if ($Mode -in @("Both", "Supervisor", "Agent")) {
   Install-Task "NomsodMCP-Watchdog" (New-TaskXml @params)
 }
 $tunnelId = Get-DotEnvValue "NOMSOD_TUNNEL_ID"
-if ($tunnelId) {
+if ($Mode -in @("Both", "Supervisor") -and $tunnelId) {
   $tunnelInstaller = Join-Path $Root "scripts\windows\install-cloudflared-background.ps1"
 
   if ($DryRun) {

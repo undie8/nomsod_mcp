@@ -73,7 +73,9 @@ export function buildDescriptor(deviceId: string, version: string): DeviceDescri
       "text.utf8-strict",
       "connection.auto-reconnect",
       "agent.worker-self-heal",
-      "agent.worker-blue-green"
+      "agent.worker-blue-green",
+      ...(process.platform === "win32" ? ["windows.autologon"] : []),
+      ...(process.env.NOMSOD_PRELOGIN_MODE === "1" ? ["agent.prelogin"] : [])
     ]
   };
 }

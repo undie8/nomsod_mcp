@@ -1,0 +1,220 @@
+import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+export type WindowsAutoLogonAction = "status" | "arm_and_reboot" | "arm_only" | "disarm";
+
+export interface WindowsAutoLogonParams {
+  action: WindowsAutoLogonAction;
+  rebootDelaySeconds?: number;
+  lockAfterLogon?: boolean;
+}
+
+const VALID_ACTIONS = new Set<WindowsAutoLogonAction>([
+  "status",
+  "arm_and_reboot",
+  "arm_only",
+  "disarm"
+]);
+
+function mapScriptAction(action: WindowsAutoLogonAction): string {
+  return action === "arm_only" ? "arm" : action;
+}
+
+function runPowerShell(
+  args: string[],
+  timeoutMs = 15_000
+): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
+  return new Promise(resolve => {
+    try {
+      execFile(
+        "powershell.exe",
+        args,
+        { encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
+        (error, stdout, stderr) => {
+          const exitCode = error && typeof (error as any).code === "number" ? (error as any).code : error ? 1 : 0;
+          resolve({
+            ok: !error,
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : "",
+            code: exitCode
+          });
+        }
+      );
+    } catch (error) {
+      resolve({
+        ok: false,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        code: 1
+      });
+    }
+  });
+}
+
+function parseLastJsonObject(raw: string): Record<string, unknown> | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.startsWith("{") && l.endsWith("}"));
+  const candidate = lines.length > 0 ? lines[lines.length - 1] : raw.trim();
+  if (!candidate.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {}
+  return null;
+}
+
+export async function dispatchViaBootAgentBridge(
+  rootDir: string,
+  action: WindowsAutoLogonAction,
+  rebootDelaySeconds: number,
+  lockAfterLogon: boolean,
+  timeoutMs = 8_000
+): Promise<Record<string, unknown>> {
+  const dataDir = path.join(rootDir, "data");
+  await fs.mkdir(dataDir, { recursive: true });
+  const reqPath = path.join(dataDir, "autologon-request.json");
+  const resPath = path.join(dataDir, "autologon-response.json");
+  const tmpPath = path.join(dataDir, `.autologon-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  const nonce = randomBytes(16).toString("hex");
+
+  const payload = {
+    nonce,
+    action: mapScriptAction(action),
+    requestedAtMs: Date.now(),
+    rebootDelaySeconds,
+    lockAfterLogon
+  };
+
+  await fs.writeFile(tmpPath, JSON.stringify(payload) + "\n", { encoding: "utf8", mode: 0o600 });
+  await fs.rename(tmpPath, reqPath);
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 250));
+    try {
+      const raw = await fs.readFile(resPath, "utf8");
+      const envelope = JSON.parse(raw) as { nonce?: string; result?: Record<string, unknown> };
+      if (envelope?.nonce === nonce && envelope.result && typeof envelope.result === "object") {
+        await fs.unlink(resPath).catch(() => undefined);
+        return envelope.result;
+      }
+    } catch {
+      // Response not ready yet.
+    }
+  }
+
+  await fs.unlink(reqPath).catch(() => undefined);
+  throw new Error(
+    "Timed out waiting for NomsodMCP-BootAgent (SYSTEM service). Run scripts\\windows\\setup-boot-mode.ps1 once from an elevated PowerShell to install and start boot mode."
+  );
+}
+
+export async function executeWindowsAutoLogon(
+  rawParams: Record<string, unknown>,
+  options: { platform?: string; rootDir?: string; isPreLoginMode?: boolean } = {}
+): Promise<Record<string, unknown>> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    throw new Error("windows_autologon is supported only on Windows devices.");
+  }
+
+  const action = String(rawParams.action || "").trim() as WindowsAutoLogonAction;
+  if (!VALID_ACTIONS.has(action)) {
+    throw new Error("Invalid action. Expected one of: status, arm_and_reboot, arm_only, disarm.");
+  }
+
+  const rawDelay = typeof rawParams.rebootDelaySeconds === "number" && Number.isFinite(rawParams.rebootDelaySeconds)
+    ? Math.trunc(rawParams.rebootDelaySeconds)
+    : 3;
+  const rebootDelaySeconds = Math.min(Math.max(rawDelay, 2), 60);
+  const lockAfterLogon = rawParams.lockAfterLogon === true;
+
+  const rootDir = path.resolve(options.rootDir || process.cwd());
+  const scriptPath = path.join(rootDir, "scripts", "windows", "autologon.ps1");
+  try {
+    await fs.access(scriptPath);
+  } catch {
+    throw new Error(`Auto-logon script not found at ${scriptPath}. Update Nomsod MCP on this device first.`);
+  }
+
+  const isPreLogin = options.isPreLoginMode ?? process.env.NOMSOD_PRELOGIN_MODE === "1";
+
+  if (isPreLogin || action === "status") {
+    // When in Session 1 checking status, try the SYSTEM bridge first (to get exact LSA vault presence),
+    // and gracefully fall back to direct non-elevated status read if BootAgent is not installed yet.
+    if (!isPreLogin && action === "status") {
+      try {
+        const bridged = await dispatchViaBootAgentBridge(rootDir, "status", rebootDelaySeconds, false, 3_500);
+        if (bridged && bridged.ok === true) {
+          return { ...bridged, viaBootAgentBridge: true };
+        }
+      } catch {
+        // BootAgent not installed/running yet; fall back to local non-elevated inspection.
+      }
+    }
+
+    const psArgs = [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", scriptPath,
+      "-Action", mapScriptAction(action),
+      "-Root", rootDir,
+      "-Json"
+    ];
+    if (action === "arm_and_reboot") {
+      psArgs.push("-RebootDelaySeconds", String(rebootDelaySeconds));
+    }
+    if (lockAfterLogon && (action === "arm_and_reboot" || action === "arm_only")) {
+      psArgs.push("-LockAfterLogon");
+    }
+
+    const res = await runPowerShell(psArgs, 15_000);
+    const parsed = parseLastJsonObject(res.stdout);
+    if (!res.ok) {
+      const detail = (parsed && typeof parsed.error === "string" && parsed.error)
+        || res.stderr.trim()
+        || res.stdout.trim()
+        || `autologon.ps1 exited with code ${res.code}`;
+      throw new Error(detail);
+    }
+    if (!parsed) {
+      throw new Error("autologon.ps1 returned unexpected non-JSON output.");
+    }
+    return parsed;
+  }
+
+  // Interactive non-elevated Session > 0 agent: delegate mutating action to SYSTEM NomsodMCP-BootAgent bridge.
+  const bridged = await dispatchViaBootAgentBridge(rootDir, action, rebootDelaySeconds, lockAfterLogon, 8_000);
+  if (bridged.ok !== true) {
+    throw new Error(String(bridged.error || "NomsodMCP-BootAgent rejected auto-logon request."));
+  }
+  return { ...bridged, viaBootAgentBridge: true };
+}
+
+/**
+ * If a previous one-shot auto-logon requested `lockAfterLogon=true`, locks the interactive
+ * Windows workstation once on Session > 0 agent startup and removes the flag.
+ */
+export async function consumeLockAfterLogonFlag(rootDir = process.cwd()): Promise<boolean> {
+  if (process.platform !== "win32" || process.env.NOMSOD_PRELOGIN_MODE === "1") return false;
+  const flagPath = path.join(rootDir, "data", "autologon-lock-once.flag");
+  try {
+    await fs.access(flagPath);
+  } catch {
+    return false;
+  }
+  await fs.unlink(flagPath).catch(() => undefined);
+  await new Promise<void>(resolve => {
+    try {
+      execFile("rundll32.exe", ["user32.dll,LockWorkStation"], { windowsHide: true, timeout: 5_000 }, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+  return true;
+}

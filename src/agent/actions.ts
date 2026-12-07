@@ -14,6 +14,7 @@ import { getProjectContext } from "./project-context.js";
 import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
+import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import {
   desktopClick,
   desktopFocusWindow,
@@ -798,6 +799,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         arguments: args,
         timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined
       });
+    }
+
+    case "windows.autologon": {
+      return executeWindowsAutoLogon(params);
     }
 
     default:

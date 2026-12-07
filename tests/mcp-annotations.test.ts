@@ -178,6 +178,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("get_session");
     expect(tools.map(t => t.name)).toContain("save_session_checkpoint");
     expect(tools.map(t => t.name)).toContain("close_session");
+    expect(tools.map(t => t.name)).toContain("windows_autologon");
     for (const desktopName of [
       "desktop_status",
       "desktop_list_windows",
@@ -232,6 +233,8 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_session_checkpoint")?.destructiveHint).toBe(false);
     expect(byName.get("close_session")?.readOnlyHint).toBe(false);
     expect(byName.get("close_session")?.destructiveHint).toBe(false);
+    expect(byName.get("windows_autologon")?.readOnlyHint).toBe(false);
+    expect(byName.get("windows_autologon")?.destructiveHint).toBe(true);
     for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {
       expect(byName.get(ro)?.readOnlyHint, ro).toBe(true);
       expect(byName.get(ro)?.destructiveHint, ro).toBe(false);

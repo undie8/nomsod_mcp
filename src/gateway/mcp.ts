@@ -1971,6 +1971,33 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
+    server.registerTool(
+      "windows_autologon",
+      securedToolConfig(
+        {
+          title: "Windows one-shot auto-logon",
+          description:
+            "Inspect or trigger on-demand one-shot Windows auto-logon using credentials pre-stored locally in Windows LSA Secrets (via setup-boot-mode.ps1). Never accepts or returns passwords. Normal reboots and physical logins still require a password/PIN. 'arm_and_reboot' arms AutoLogonCount=1, reboots once to create the interactive desktop session, and automatically disarms upon logon (or after a 180s failsafe timeout).",
+          inputSchema: {
+            deviceId: z.string().min(1),
+            action: z.enum(["status", "arm_and_reboot", "arm_only", "disarm"]),
+            rebootDelaySeconds: z.number().int().min(2).max(60).optional(),
+            lockAfterLogon: z.boolean().optional()
+          }
+        },
+        destructiveAnnotations
+      ),
+      async ({ deviceId, action, rebootDelaySeconds, lockAfterLogon }) =>
+        textResult(
+          await hub.request(
+            deviceId,
+            "windows.autologon",
+            { action, rebootDelaySeconds, lockAfterLogon },
+            20_000
+          )
+        )
+    );
+
     if (hub.runtimeStatus) {
       server.registerTool(
         "runtime_status",

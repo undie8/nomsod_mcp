@@ -1,5 +1,7 @@
 import dns from "node:dns";
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { URL } from "node:url";
 import WebSocket from "ws";
 import { buildDescriptor, loadIdentity, saveIdentity } from "../shared/identity.js";
@@ -12,12 +14,14 @@ import {
   decideFallbackProbe,
   isFallbackGatewayUrl,
   isHubCoveredByPrimary,
+  resolveInitialGatewayUrls,
   shouldParkFallbackGateway
 } from "./gateway-routing.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
 import { discoverTailscalePeerAddresses } from "../shared/tailscale-cli.js";
 import type { AgentSshMeshSummary, SshMeshNodeRecord } from "../shared/ssh-mesh-types.js";
 import { applySshMeshPeers, collectLocalSshMeshNode, isSshMeshEnabled } from "./ssh-mesh.js";
+import { consumeLockAfterLogonFlag } from "./windows-autologon.js";
 
 const root = process.cwd();
 const version = getNomsodVersion(root);
@@ -30,7 +34,18 @@ const configuredGatewayUrls = (process.env.NOMSOD_GATEWAY_WS_LIST || legacyGatew
   .split(/[;,\s]+/)
   .map(value => value.trim())
   .filter(Boolean);
-const gatewayUrls = new Set<string>([localGatewayUrl, ...configuredGatewayUrls]);
+function readInstallRole(baseDir: string): string | undefined {
+  try {
+    return readFileSync(path.join(baseDir, "data", "install-role.txt"), "utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const installRole = readInstallRole(root);
+const gatewayUrls = new Set<string>(
+  resolveInitialGatewayUrls(localGatewayUrl, configuredGatewayUrls, installRole)
+);
 const pairingToken = process.env.NOMSOD_PAIRING_TOKEN || "";
 const heartbeatMs = Number(process.env.NOMSOD_HEARTBEAT_MS || 15_000);
 const staleMs = Number(process.env.NOMSOD_STALE_MS || 45_000);
@@ -389,6 +404,9 @@ async function startHealthServer(): Promise<void> {
 }
 
 async function run(): Promise<void> {
+  void consumeLockAfterLogonFlag(root).then(locked => {
+    if (locked) console.log("[agent-guardian] locked interactive workstation per one-shot auto-logon flag");
+  });
   await workerManager.initialize();
   await startHealthServer();
 

@@ -1,0 +1,337 @@
+param(
+  [Parameter(Mandatory = $true)]
+  [string]$Root,
+  [Parameter(Mandatory = $true)]
+  [ValidateSet("Agent", "Supervisor", "Cloudflared")]
+  [string]$Role
+)
+
+$ErrorActionPreference = "Continue"
+$Root = [IO.Path]::GetFullPath($Root)
+$dataDir = Join-Path $Root "data"
+$logDir = Join-Path $dataDir "logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$logFile = Join-Path $logDir "boot-runner.log"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-BootLog([string]$msg) {
+  try {
+    $line = "[{0}] [{1}] {2}" -f [DateTime]::UtcNow.ToString("o"), $Role, $msg
+    Add-Content -Encoding UTF8 -Path $logFile -Value $line -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+function Get-CurrentReleaseVersion {
+  $verFile = Join-Path $Root "VERSION"
+  if (Test-Path $verFile) {
+    $v = ([IO.File]::ReadAllText($verFile, [Text.Encoding]::UTF8)).Trim()
+    if ($v -match '^\d+\.\d+\.\d+$') { return $v }
+  }
+  return $null
+}
+
+function Resolve-RoleExecutable([string]$exeName) {
+  $rolesRoot = Join-Path $Root ".runtime\roles"
+  $ver = Get-CurrentReleaseVersion
+  if ($ver) {
+    $exact = Join-Path (Join-Path $rolesRoot $ver) $exeName
+    if (Test-Path $exact) { return $exact }
+  }
+  if (Test-Path $rolesRoot) {
+    $dirs = Get-ChildItem -LiteralPath $rolesRoot -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+      Sort-Object { [version]$_.Name } -Descending
+    foreach ($d in $dirs) {
+      $candidate = Join-Path $d.FullName $exeName
+      if (Test-Path $candidate) { return $candidate }
+    }
+  }
+  return $null
+}
+
+function Get-DotEnvMap {
+  $map = @{}
+  $envPath = Join-Path $Root ".env"
+  if (Test-Path $envPath) {
+    foreach ($line in [IO.File]::ReadAllLines($envPath, [Text.Encoding]::UTF8)) {
+      if ($line -match '^\s*([^#=]+?)=(.*)$') {
+        $map[$Matches[1].Trim()] = $Matches[2].Trim().Trim('"').Trim("'")
+      }
+    }
+  }
+  return $map
+}
+
+function Test-InteractiveUserLoggedIn {
+  try {
+    $explorers = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 })
+    return ($explorers.Count -gt 0)
+  } catch {
+    return $false
+  }
+}
+
+function Test-InteractiveRoleRunning([string]$processName) {
+  try {
+    $procs = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -gt 0 })
+    return ($procs.Count -gt 0)
+  } catch {
+    return $false
+  }
+}
+
+function Invoke-AutoLogonScript([string]$action, [int]$rebootDelay = 3, [bool]$lockAfter = $false, [bool]$keepLockFlag = $false) {
+  $script = Join-Path $Root "scripts\windows\autologon.ps1"
+  if (-not (Test-Path $script)) {
+    return [ordered]@{ ok = $false; error = "Missing autologon.ps1 at $script" }
+  }
+  $args = @(
+    "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    "-File", $script,
+    "-Action", $action,
+    "-Root", $Root,
+    "-Json"
+  )
+  if ($action -eq "arm_and_reboot") {
+    $args += @("-RebootDelaySeconds", [string]$rebootDelay)
+  }
+  if ($lockAfter -and ($action -in @("arm", "arm_and_reboot"))) {
+    $args += "-LockAfterLogon"
+  }
+  if ($keepLockFlag -and $action -eq "disarm") {
+    $args += "-KeepLockFlag"
+  }
+  try {
+    $raw = (& powershell.exe @args 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+      return [ordered]@{ ok = $false; error = $raw }
+    }
+    $lastLine = ($raw -split "\r?\n" | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1)
+    if ($lastLine) {
+      return ($lastLine | ConvertFrom-Json)
+    }
+    return [ordered]@{ ok = $true; raw = $raw }
+  } catch {
+    return [ordered]@{ ok = $false; error = $_.Exception.Message }
+  }
+}
+
+function Check-AutoDisarm([bool]$userLoggedIn) {
+  $armedPath = Join-Path $dataDir "autologon-armed.json"
+  if (-not (Test-Path $armedPath)) { return }
+  try {
+    $info = ([IO.File]::ReadAllText($armedPath, [Text.Encoding]::UTF8) | ConvertFrom-Json)
+    $armedMs = if ($null -ne $info.armedAtUnixMs) { [int64]$info.armedAtUnixMs } else { 0 }
+    $ageSec = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $armedMs) / 1000.0
+    if ($userLoggedIn) {
+      Write-BootLog "interactive session detected; auto-disarming one-shot auto-logon"
+      $null = Invoke-AutoLogonScript -action "disarm" -keepLockFlag $true
+    } elseif ($ageSec -gt 180) {
+      Write-BootLog ("one-shot auto-logon failsafe timeout ({0:N0}s > 180s); auto-disarming" -f $ageSec)
+      $null = Invoke-AutoLogonScript -action "disarm"
+    }
+  } catch {
+    Write-BootLog ("auto-disarm check warning: " + $_.Exception.Message)
+  }
+}
+
+function Process-AutoLogonBridgeRequest {
+  $reqPath = Join-Path $dataDir "autologon-request.json"
+  $resPath = Join-Path $dataDir "autologon-response.json"
+  if (-not (Test-Path $reqPath)) { return }
+
+  $raw = ""
+  try {
+    $raw = [IO.File]::ReadAllText($reqPath, [Text.Encoding]::UTF8)
+  } catch {
+    return
+  } finally {
+    Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue
+  }
+
+  if (-not $raw.Trim()) { return }
+  $nonce = ""
+  try {
+    $req = $raw | ConvertFrom-Json
+    $nonce = [string]$req.nonce
+    $reqAt = [int64]$req.requestedAtMs
+    $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $reqAt
+    if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
+      throw "Stale auto-logon request expired (ageMs=$ageMs)."
+    }
+    $act = [string]$req.action
+    if ($act -notin @("status", "arm", "arm_and_reboot", "disarm")) {
+      throw "Unsupported bridged auto-logon action: $act"
+    }
+    $delay = if ($null -ne $req.rebootDelaySeconds) { [int]$req.rebootDelaySeconds } else { 3 }
+    $lockAfter = ($req.lockAfterLogon -eq $true)
+    Write-BootLog "processing bridged auto-logon action=$act lockAfter=$lockAfter"
+    $payload = Invoke-AutoLogonScript -action $act -rebootDelay $delay -lockAfter $lockAfter
+    $envelope = [ordered]@{
+      nonce = $nonce
+      completedAt = [DateTime]::UtcNow.ToString("o")
+      result = $payload
+    }
+    $tmp = "$resPath.$([guid]::NewGuid().ToString('N')).tmp"
+    [IO.File]::WriteAllText($tmp, ($envelope | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $resPath -Force
+  } catch {
+    $envelope = [ordered]@{
+      nonce = $nonce
+      completedAt = [DateTime]::UtcNow.ToString("o")
+      result = [ordered]@{ ok = $false; error = $_.Exception.Message }
+    }
+    try {
+      [IO.File]::WriteAllText($resPath, ($envelope | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+    } catch {}
+  }
+}
+
+function Stop-ManagedChild($proc) {
+  if ($null -eq $proc) { return }
+  try {
+    if (-not $proc.HasExited) {
+      Write-BootLog "stopping pre-login child pid=$($proc.Id) for interactive handoff"
+      & taskkill.exe /PID $proc.Id /T /F 1>$null 2>$null
+      $proc.WaitForExit(3000) | Out-Null
+    }
+  } catch {}
+}
+
+$mutexName = "Global\NomsodMcpBootRunner_$Role"
+$mutex = New-Object System.Threading.Mutex($false, $mutexName)
+$hasLock = $false
+try {
+  $hasLock = $mutex.WaitOne(0)
+  if (-not $hasLock) { exit 0 }
+
+  Write-BootLog "boot-runner started (session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId), root=$Root)"
+  $child = $null
+  $ownerMetaPath = Join-Path $dataDir "boot-owner.json"
+  $lastLoggedStandby = $false
+
+  while ($true) {
+    $userLoggedIn = Test-InteractiveUserLoggedIn
+
+    if ($Role -eq "Agent") {
+      Check-AutoDisarm -userLoggedIn $userLoggedIn
+      Process-AutoLogonBridgeRequest
+    }
+
+    $shouldYield = $false
+    if ($userLoggedIn) {
+      # Yield once the user's interactive session is active (give LogonTrigger 8s only if we don't already see interactive proc).
+      switch ($Role) {
+        "Agent"       { $shouldYield = (Test-InteractiveRoleRunning "Nomsod MCP Agent") -or $userLoggedIn }
+        "Supervisor"  { $shouldYield = (Test-InteractiveRoleRunning "Nomsod MCP Supervisor") -or $userLoggedIn }
+        "Cloudflared" { $shouldYield = (Test-InteractiveRoleRunning "cloudflared") -or $userLoggedIn }
+      }
+    }
+
+    if ($shouldYield) {
+      if ($null -ne $child) {
+        Stop-ManagedChild $child
+        $child = $null
+      }
+      if (-not $lastLoggedStandby) {
+        Write-BootLog "interactive session active; standing by"
+        $lastLoggedStandby = $true
+      }
+      Start-Sleep -Seconds 2
+      continue
+    }
+
+    $lastLoggedStandby = $false
+
+    if ($null -ne $child) {
+      if ($child.HasExited) {
+        Write-BootLog "pre-login child exited code=$($child.ExitCode); restarting after 3s"
+        $child = $null
+        Start-Sleep -Seconds 3
+      } else {
+        Start-Sleep -Seconds 2
+        continue
+      }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.WorkingDirectory = $Root
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables["NOMSOD_PRELOGIN_MODE"] = "1"
+
+    $started = $false
+    switch ($Role) {
+      "Agent" {
+        $exe = Resolve-RoleExecutable "Nomsod MCP Agent.exe"
+        if (-not $exe) {
+          Write-BootLog "WARN: Nomsod MCP Agent.exe not found under .runtime\roles"
+          Start-Sleep -Seconds 10
+          continue
+        }
+        $workerExe = Resolve-RoleExecutable "Nomsod MCP Worker.exe"
+        if ($workerExe) { $psi.EnvironmentVariables["NOMSOD_WORKER_EXECUTABLE"] = $workerExe }
+        if (Test-Path $ownerMetaPath) {
+          try {
+            $owner = ([IO.File]::ReadAllText($ownerMetaPath, [Text.Encoding]::UTF8) | ConvertFrom-Json)
+            if ($owner.userProfile) {
+              $psi.EnvironmentVariables["USERPROFILE"] = [string]$owner.userProfile
+              $psi.EnvironmentVariables["HOME"] = [string]$owner.userProfile
+            }
+            if ($owner.identityPath) {
+              $psi.EnvironmentVariables["NOMSOD_IDENTITY_PATH"] = [string]$owner.identityPath
+            }
+            if ($owner.username) {
+              $psi.EnvironmentVariables["NOMSOD_SSH_USER"] = [string]$owner.username
+            }
+          } catch {}
+        }
+        $psi.FileName = $exe
+        $psi.Arguments = '"dist\bootstrap\agent.js"'
+        $started = $true
+      }
+      "Supervisor" {
+        $exe = Resolve-RoleExecutable "Nomsod MCP Supervisor.exe"
+        if (-not $exe) {
+          Write-BootLog "WARN: Nomsod MCP Supervisor.exe not found under .runtime\roles"
+          Start-Sleep -Seconds 10
+          continue
+        }
+        $gwExe = Resolve-RoleExecutable "Nomsod MCP Gateway.exe"
+        if ($gwExe) { $psi.EnvironmentVariables["NOMSOD_GATEWAY_EXECUTABLE"] = $gwExe }
+        $psi.FileName = $exe
+        $psi.Arguments = '"dist\bootstrap\supervisor.js"'
+        $started = $true
+      }
+      "Cloudflared" {
+        $envMap = Get-DotEnvMap
+        $tunnelId = $envMap["NOMSOD_TUNNEL_ID"]
+        $cfExe = Join-Path $Root ".runtime\cloudflared\cloudflared.exe"
+        $credFile = Join-Path $Root "data\cloudflared\$tunnelId.json"
+        if (-not $tunnelId -or -not (Test-Path $cfExe) -or -not (Test-Path $credFile)) {
+          Start-Sleep -Seconds 30
+          continue
+        }
+        $gwPort = if ($envMap["NOMSOD_GATEWAY_PORT"]) { $envMap["NOMSOD_GATEWAY_PORT"] } else { "34100" }
+        $metricsPort = if ($envMap["NOMSOD_CLOUDFLARED_METRICS_PORT"]) { $envMap["NOMSOD_CLOUDFLARED_METRICS_PORT"] } else { "34106" }
+        $psi.FileName = $cfExe
+        $psi.Arguments = "tunnel --no-autoupdate --metrics 127.0.0.1:$metricsPort run --credentials-file `"$credFile`" --url `"http://127.0.0.1:$gwPort`" $tunnelId"
+        $started = $true
+      }
+    }
+
+    if ($started) {
+      try {
+        $child = [System.Diagnostics.Process]::Start($psi)
+        Write-BootLog "launched pre-login $Role pid=$($child.Id) exe=$($psi.FileName)"
+      } catch {
+        Write-BootLog ("ERROR launching pre-login ${Role}: " + $_.Exception.Message)
+        $child = $null
+        Start-Sleep -Seconds 10
+      }
+    }
+  }
+} finally {
+  if ($hasLock) { try { $mutex.ReleaseMutex() } catch {} }
+  $mutex.Dispose()
+}
