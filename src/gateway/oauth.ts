@@ -138,6 +138,68 @@ export class OAuthService {
   }
 
 
+  private renderConsentPage(
+    res: ServerResponse,
+    statusCode: number,
+    opts: {
+      clientDisplayName: string;
+      csrfToken: string;
+      clientId: string;
+      redirectUri: string;
+      state: string;
+      codeChallenge: string;
+      scope: string;
+      resource: string;
+      errorMessage?: string;
+    }
+  ): void {
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize Nomsod MCP</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;min-height:100vh;display:grid;place-items:center}
+main{width:min(440px,calc(100% - 32px));background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;box-sizing:border-box}
+h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:20px;font-weight:600}
+input{width:100%;box-sizing:border-box;margin-top:8px;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:white}
+.error{background:#450a0a;border:1px solid #dc2626;color:#fecaca;border-radius:8px;padding:10px 12px;margin:14px 0 0;font-size:14px;line-height:1.4}
+.actions{display:flex;flex-direction:row-reverse;gap:10px;margin-top:18px}
+button{flex:1;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
+button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
+</style>
+</head>
+<body><main>
+<h1>Authorize Nomsod MCP</h1>
+<p>Allow this ${htmlEscape(opts.clientDisplayName)} client to access computers connected to your Nomsod Gateway.</p>
+${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>` : ""}
+<form method="post" action="/oauth/authorize">
+<input type="hidden" name="csrf_token" value="${htmlEscape(opts.csrfToken)}">
+<input type="hidden" name="client_id" value="${htmlEscape(opts.clientId)}">
+<input type="hidden" name="redirect_uri" value="${htmlEscape(opts.redirectUri)}">
+<input type="hidden" name="state" value="${htmlEscape(opts.state)}">
+<input type="hidden" name="code_challenge" value="${htmlEscape(opts.codeChallenge)}">
+<input type="hidden" name="scope" value="${htmlEscape(opts.scope)}">
+<input type="hidden" name="resource" value="${htmlEscape(opts.resource)}">
+<label>Owner key</label>
+<input type="password" name="owner_key" autocomplete="current-password" autofocus>
+<div class="actions">
+<button type="submit" name="decision" value="approve">Authorize ${htmlEscape(opts.clientDisplayName)}</button>
+<button type="submit" name="decision" value="deny" class="deny">Deny</button>
+</div>
+</form></main></body></html>`;
+
+    res.writeHead(statusCode, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": CONSENT_CSP,
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff"
+    });
+    res.end(html);
+  }
+
   constructor(
     private readonly publicBase: string,
     private readonly ownerKey: string,
@@ -267,49 +329,16 @@ export class OAuthService {
 
       const clientDisplayName = client?.clientName || "MCP";
       const csrfToken = this.store.issueCsrfToken(clientId, redirectUri);
-      const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize Nomsod MCP</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;min-height:100vh;display:grid;place-items:center}
-main{width:min(440px,calc(100% - 32px));background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;box-sizing:border-box}
-h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:20px;font-weight:600}
-input{width:100%;box-sizing:border-box;margin-top:8px;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:white}
-.actions{display:flex;gap:10px;margin-top:18px}
-button{flex:1;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
-button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
-</style>
-</head>
-<body><main>
-<h1>Authorize Nomsod MCP</h1>
-<p>Allow this ${htmlEscape(clientDisplayName)} client to access computers connected to your Nomsod Gateway.</p>
-<form method="post" action="/oauth/authorize">
-<input type="hidden" name="csrf_token" value="${htmlEscape(csrfToken)}">
-<input type="hidden" name="client_id" value="${htmlEscape(clientId)}">
-<input type="hidden" name="redirect_uri" value="${htmlEscape(redirectUri)}">
-<input type="hidden" name="state" value="${htmlEscape(state)}">
-<input type="hidden" name="code_challenge" value="${htmlEscape(codeChallenge)}">
-<input type="hidden" name="scope" value="${htmlEscape(scope)}">
-<input type="hidden" name="resource" value="${htmlEscape(resource)}">
-<label>Owner key</label>
-<input type="password" name="owner_key" autocomplete="current-password" autofocus>
-<div class="actions">
-<button type="submit" name="decision" value="deny" class="deny">Deny</button>
-<button type="submit" name="decision" value="approve">Authorize ${htmlEscape(clientDisplayName)}</button>
-</div>
-</form></main></body></html>`;
-
-      res.writeHead(200, {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-store",
-        "content-security-policy": CONSENT_CSP,
-        "x-frame-options": "DENY",
-        "x-content-type-options": "nosniff"
+      this.renderConsentPage(res, 200, {
+        clientDisplayName,
+        csrfToken,
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge,
+        scope,
+        resource
       });
-      res.end(html);
       return true;
     }
 
@@ -317,7 +346,7 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
       const params = new URLSearchParams(await readBody(req));
       const csrfToken = params.get("csrf_token") || "";
       const decision = (params.get("decision") || "approve").toLowerCase();
-      const ownerKey = params.get("owner_key") || "";
+      const ownerKey = (params.get("owner_key") || "").trim();
       const clientId = params.get("client_id") || "";
       const redirectUri = params.get("redirect_uri") || "";
       const state = params.get("state") || "";
@@ -325,7 +354,29 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
       const scope = params.get("scope") || "mcp offline_access";
       const resource = params.get("resource") || `${this.publicBase}/mcp`;
 
+      const preClient = await this.store.getClient(clientId);
+      const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
+
       if (!this.store.consumeCsrfToken(csrfToken, clientId, redirectUri)) {
+        console.warn("[oauth] authorize rejected: invalid_or_expired_csrf", {
+          clientId,
+          hasToken: Boolean(csrfToken)
+        });
+        if (canRetryForm) {
+          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          this.renderConsentPage(res, 403, {
+            clientDisplayName: preClient?.clientName || "MCP",
+            csrfToken: freshCsrf,
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource,
+            errorMessage: "Session expired or form already submitted. Please enter your Owner key to try again."
+          });
+          return true;
+        }
         res.writeHead(403, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
@@ -338,7 +389,7 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
       }
 
       if (decision === "deny") {
-        const denyClient = await this.store.getClient(clientId);
+        const denyClient = preClient;
         if (!isClientRedirectAllowed(denyClient, clientId, redirectUri)) {
           json(res, 400, { error: "invalid_request" });
           return true;
@@ -354,6 +405,7 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
 
       const clientIp = extractClientIp(req);
       if (this.isIpRateLimited(clientIp)) {
+        console.warn("[oauth] authorize rejected: ip_rate_limited", { clientId });
         res.writeHead(429, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
@@ -365,6 +417,25 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
 
       if (!this.ownerKey || !safeSecretEqual(ownerKey, this.ownerKey)) {
         this.recordAuthFailure(clientIp);
+        console.warn("[oauth] authorize rejected: invalid_owner_key", {
+          clientId,
+          ownerKeyConfigured: Boolean(this.ownerKey)
+        });
+        if (canRetryForm && !this.isIpRateLimited(clientIp)) {
+          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          this.renderConsentPage(res, 401, {
+            clientDisplayName: preClient?.clientName || "MCP",
+            csrfToken: freshCsrf,
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource,
+            errorMessage: "Authorization denied. Owner key is incorrect — please try again."
+          });
+          return true;
+        }
         res.writeHead(401, {
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
@@ -447,6 +518,7 @@ button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
       const client = await this.store.getClient(clientId);
       if (client?.clientSecret) {
         if (!clientSecret || !safeSecretEqual(clientSecret, client.clientSecret)) {
+          console.warn("[oauth] token rejected: invalid_client_secret", { clientId, grantType });
           json(res, 401, { error: "invalid_client", error_description: "Invalid client credentials" });
           return true;
         }

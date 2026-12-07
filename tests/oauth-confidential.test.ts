@@ -424,4 +424,121 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(resolveAccessTokenTtlSeconds({ NOMSOD_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "86400" })).toBe(86400);
     expect(resolveAccessTokenTtlSeconds({ NOMSOD_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "60" })).toBe(300);
   });
+
+  it("places Approve button before Deny in DOM, trims owner_key, and renders retryable 401/403 forms with fresh CSRF tokens", async () => {
+    const store = new OAuthStore(undefined, "test-cluster-key-retry");
+    const service = new OAuthService(publicBase, ownerKey, store);
+    await service.initialize();
+    const creds = service.getGeminiCredentials();
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
+
+    // 1. GET consent form places approve before deny so Enter submits approve
+    const getReq = createMockReq({
+      method: "GET",
+      url: `/oauth/authorize?client_id=${encodeURIComponent(creds.clientId)}&redirect_uri=${encodeURIComponent(
+        redirectUri
+      )}&state=st-enter&scope=mcp`
+    });
+    const getRes = new MockResponse();
+    await service.handle(getReq, getRes as any, new URL(getReq.url!, publicBase));
+    expect(getRes.statusCode).toBe(200);
+    const approveIdx = getRes.body.indexOf('value="approve"');
+    const denyIdx = getRes.body.indexOf('value="deny"');
+    expect(approveIdx).toBeGreaterThan(-1);
+    expect(denyIdx).toBeGreaterThan(approveIdx);
+    const firstCsrf = getRes.body.match(/name="csrf_token" value="([^"]+)"/)?.[1];
+    expect(firstCsrf).toBeTruthy();
+
+    // 2. Wrong owner_key returns 401 with a fresh retryable csrf_token; retrying with valid owner_key succeeds
+    const wrongKeyReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "cf-connecting-ip": "198.51.100.44"
+      },
+      body: new URLSearchParams({
+        csrf_token: firstCsrf!,
+        owner_key: "wrong-key",
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "st-enter",
+        scope: "mcp"
+      }).toString()
+    });
+    const wrongKeyRes = new MockResponse();
+    await service.handle(wrongKeyReq, wrongKeyRes as any, new URL(wrongKeyReq.url!, publicBase));
+    expect(wrongKeyRes.statusCode).toBe(401);
+    expect(wrongKeyRes.headers["location"]).toBeUndefined();
+    const retryCsrfAfter401 = wrongKeyRes.body.match(/name="csrf_token" value="([^"]+)"/)?.[1];
+    expect(retryCsrfAfter401).toBeTruthy();
+    expect(retryCsrfAfter401).not.toBe(firstCsrf);
+
+    // 3. Re-submitting already-consumed firstCsrf returns 403 with fresh csrf_token (and no redirect)
+    const staleCsrfReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "cf-connecting-ip": "198.51.100.44"
+      },
+      body: new URLSearchParams({
+        csrf_token: firstCsrf!,
+        owner_key: ownerKey,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "st-enter",
+        scope: "mcp"
+      }).toString()
+    });
+    const staleCsrfRes = new MockResponse();
+    await service.handle(staleCsrfReq, staleCsrfRes as any, new URL(staleCsrfReq.url!, publicBase));
+    expect(staleCsrfRes.statusCode).toBe(403);
+    expect(staleCsrfRes.headers["location"]).toBeUndefined();
+    const retryCsrfAfter403 = staleCsrfRes.body.match(/name="csrf_token" value="([^"]+)"/)?.[1];
+    expect(retryCsrfAfter403).toBeTruthy();
+    expect(retryCsrfAfter403).not.toBe(firstCsrf);
+
+    // 4. Retrying with retryCsrfAfter403 and whitespace-padded owner_key succeeds with 302 + auth code
+    const trimmedOkReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "cf-connecting-ip": "198.51.100.44"
+      },
+      body: new URLSearchParams({
+        csrf_token: retryCsrfAfter403!,
+        owner_key: `  ${ownerKey}\r\n`,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "st-enter",
+        scope: "mcp"
+      }).toString()
+    });
+    const trimmedOkRes = new MockResponse();
+    await service.handle(trimmedOkReq, trimmedOkRes as any, new URL(trimmedOkReq.url!, publicBase));
+    expect(trimmedOkRes.statusCode).toBe(302);
+    const okLocation = new URL(trimmedOkRes.headers["location"]);
+    expect(okLocation.searchParams.get("code")).toMatch(/^nac2\./);
+    expect(okLocation.searchParams.get("state")).toBe("st-enter");
+
+    // 5. Invalid client_id with bad CSRF returns 403 dead-end without embedding a csrf_token
+    const invalidClientReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf_token: "bad-token",
+        owner_key: ownerKey,
+        client_id: "unknown-client",
+        redirect_uri: "https://attacker.example.com/cb",
+        scope: "mcp"
+      }).toString()
+    });
+    const invalidClientRes = new MockResponse();
+    await service.handle(invalidClientReq, invalidClientRes as any, new URL(invalidClientReq.url!, publicBase));
+    expect(invalidClientRes.statusCode).toBe(403);
+    expect(invalidClientRes.body).not.toContain('name="csrf_token"');
+  });
 });

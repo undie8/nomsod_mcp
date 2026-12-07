@@ -317,12 +317,48 @@ namespace NomsodMcpControl
             VerifyOrSetPin();
         }
 
+        private static string Base64UrlEncode(byte[] bytes)
+        {
+            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
+        private string ResolveClusterKey()
+        {
+            string explicitKey = GetEnv("NOMSOD_CLUSTER_KEY", "").Trim();
+            if (!String.IsNullOrEmpty(explicitKey)) return explicitKey;
+
+            string pairingToken = GetEnv("NOMSOD_PAIRING_TOKEN", "").Trim();
+            if (String.IsNullOrEmpty(pairingToken)) return "";
+
+            byte[] input = Encoding.UTF8.GetBytes("nomsod-cluster-v1\0" + pairingToken);
+            using (var sha = SHA256.Create())
+            {
+                return Base64UrlEncode(sha.ComputeHash(input));
+            }
+        }
+
         private string GetGeminiClientSecret()
         {
-            string envSecret = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET", "");
+            string envSecret = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET", "").Trim();
             if (!String.IsNullOrWhiteSpace(envSecret)) return envSecret;
 
-            string secretFile = Path.Combine(root, "data", "gemini-client.secret");
+            string explicitPath = GetEnv("NOMSOD_GEMINI_CLIENT_SECRET_PATH", "").Trim();
+            string clusterKey = ResolveClusterKey();
+            if (!String.IsNullOrEmpty(clusterKey) && String.IsNullOrEmpty(explicitPath))
+            {
+                byte[] keyBytes = Encoding.UTF8.GetBytes(clusterKey);
+                byte[] msgBytes = Encoding.UTF8.GetBytes("nomsod-gemini-client-secret-v1");
+                using (var hmac = new HMACSHA256(keyBytes))
+                {
+                    string derived = Base64UrlEncode(hmac.ComputeHash(msgBytes));
+                    if (derived.Length > 32) derived = derived.Substring(0, 32);
+                    return "ngs_" + derived;
+                }
+            }
+
+            string secretFile = !String.IsNullOrEmpty(explicitPath)
+                ? Environment.ExpandEnvironmentVariables(explicitPath)
+                : Path.Combine(root, "data", "gemini-client.secret");
             string fileSecret = SafeReadAllText(secretFile).Trim();
             if (!String.IsNullOrWhiteSpace(fileSecret)) return fileSecret;
 
