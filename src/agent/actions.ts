@@ -17,6 +17,9 @@ import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
+import { UpstreamMcpManager } from "./upstream-mcp-client.js";
+
+const upstreamMcpManager = new UpstreamMcpManager();
 import {
   desktopClick,
   desktopFocusWindow,
@@ -1006,6 +1009,63 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "windows.autologon": {
       return executeWindowsAutoLogon(params);
+    }
+
+    case "upstream_mcp.list_tools": {
+      const spec = {
+        id: requiredString(params, "id"),
+        command: requiredString(params, "command"),
+        args: Array.isArray(params.args) ? params.args.map(String) : undefined,
+        env:
+          params.env && typeof params.env === "object" && !Array.isArray(params.env)
+            ? (params.env as Record<string, string>)
+            : undefined,
+        idleTimeoutMs: typeof params.idleTimeoutMs === "number" ? params.idleTimeoutMs : undefined
+      };
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
+      return { tools: await upstreamMcpManager.listTools(spec, timeoutMs) };
+    }
+
+    case "upstream_mcp.describe_tool": {
+      const spec = {
+        id: requiredString(params, "id"),
+        command: requiredString(params, "command"),
+        args: Array.isArray(params.args) ? params.args.map(String) : undefined,
+        env:
+          params.env && typeof params.env === "object" && !Array.isArray(params.env)
+            ? (params.env as Record<string, string>)
+            : undefined,
+        idleTimeoutMs: typeof params.idleTimeoutMs === "number" ? params.idleTimeoutMs : undefined
+      };
+      const toolName = requiredString(params, "toolName");
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
+      const tool = await upstreamMcpManager.describeTool(spec, toolName, timeoutMs);
+      return { found: Boolean(tool), tool };
+    }
+
+    case "upstream_mcp.call_tool": {
+      const spec = {
+        id: requiredString(params, "id"),
+        command: requiredString(params, "command"),
+        args: Array.isArray(params.args) ? params.args.map(String) : undefined,
+        env:
+          params.env && typeof params.env === "object" && !Array.isArray(params.env)
+            ? (params.env as Record<string, string>)
+            : undefined,
+        idleTimeoutMs: typeof params.idleTimeoutMs === "number" ? params.idleTimeoutMs : undefined
+      };
+      const toolName = requiredString(params, "toolName");
+      const toolArgs =
+        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
+      return upstreamMcpManager.callTool(spec, toolName, toolArgs, timeoutMs);
+    }
+
+    case "upstream_mcp.close": {
+      const id = requiredString(params, "id");
+      return { ok: true, id, closed: upstreamMcpManager.closeSession(id, "manual stop") };
     }
 
     default:

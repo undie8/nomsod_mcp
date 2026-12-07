@@ -5,6 +5,7 @@ import type { ClusterProfileStore } from "./profile-store.js";
 import { validateSessionId, type ClusterSessionStore } from "./session-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
 
 export interface DashboardDeviceJobs {
@@ -64,6 +65,7 @@ export interface DashboardDeps {
   sessionStore: ClusterSessionStore;
   memoryStore: ClusterMemoryStore;
   sshMeshStore: ClusterSshMeshStore;
+  upstreamMcpStore?: ClusterUpstreamMcpStore;
 }
 
 const DASHBOARD_CSP =
@@ -851,6 +853,70 @@ async function openPolicyModal() {
   }
 }
 
+function openUpstreamMcpModal(m) {
+  activeModalSessionId = null;
+  const toggleBtn = el(
+    "button",
+    m.enabled ? "status-btn-reopen" : "status-btn-done",
+    m.enabled ? "Disable" : "Enable"
+  );
+  toggleBtn.type = "button";
+  toggleBtn.addEventListener("click", () => { void toggleUpstreamMcp(m.id, !m.enabled); closeModal(); });
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Configuration"));
+  const lines = [
+    "ID: " + m.id,
+    "Transport: " + m.transport,
+    "Status: " + (m.enabled ? "ENABLED" : "DISABLED"),
+    "Origin Node: " + (m.originNode || "-"),
+    "Updated: " + fmtTime(m.updatedAtMs)
+  ];
+  if (m.transport === "stdio") {
+    lines.push("Command: " + (m.command || "-") + (m.args && m.args.length ? " " + m.args.join(" ") : ""));
+    if (m.idleTimeoutMs) lines.push("Idle Timeout: " + Math.round(m.idleTimeoutMs / 60000) + " min");
+  } else {
+    lines.push("URL: " + (m.url || "-"));
+  }
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
+  nodes.push(meta);
+  if (m.description) {
+    const ds = el("div");
+    ds.appendChild(el("div", "sec-label", "Description"));
+    ds.appendChild(el("div", "sec-text", m.description));
+    nodes.push(ds);
+  }
+  const mapObj = m.transport === "stdio" ? m.env : m.headers;
+  if (mapObj && Object.keys(mapObj).length) {
+    const es = el("div");
+    es.appendChild(el("div", "sec-label", m.transport === "stdio" ? "Env Placeholders" : "Header Placeholders"));
+    es.appendChild(el("pre", "sec-pre", JSON.stringify(mapObj, null, 2)));
+    nodes.push(es);
+  }
+  openModal(m.name || m.id, m.transport.toUpperCase() + " MCP · " + (m.enabled ? "ENABLED" : "DISABLED"), [toggleBtn], nodes);
+}
+
+async function toggleUpstreamMcp(id, enabled) {
+  try {
+    const res = await fetch("/dashboard/api/upstream-mcp/toggle", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id, enabled })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Toggle failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast((enabled ? "Enabled " : "Disabled ") + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
 async function openSkillModal(skillName, fileName) {
   activeModalSessionId = null;
   openModal(skillName, fileName || "SKILL.md", [], [el("div", "empty", "Loading skill...")]);
@@ -1382,7 +1448,14 @@ function renderList() {
     const items = (lastData.skills || []).filter(sk =>
       !q || sk.name.toLowerCase().includes(q) || (sk.description || "").toLowerCase().includes(q)
     );
-    if (!showPolicy && !items.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
+    const mcps = (lastData.upstreamMcps || []).filter(m =>
+      !q ||
+      (m.id || "").toLowerCase().includes(q) ||
+      (m.name || "").toLowerCase().includes(q) ||
+      (m.description || "").toLowerCase().includes(q) ||
+      "mcp".includes(q)
+    );
+    if (!showPolicy && !items.length && !mcps.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
     if (showPolicy) {
       const prow = el("div", "item");
       prow.addEventListener("click", () => { void openPolicyModal(); });
@@ -1392,6 +1465,30 @@ function renderList() {
       prow.appendChild(ptop);
       prow.appendChild(el("div", "item-desc", "Cluster-synced global instructions & rules for all agents."));
       list.appendChild(prow);
+    }
+    for (const m of mcps) {
+      const mrow = el("div", "item");
+      mrow.addEventListener("click", () => openUpstreamMcpModal(m));
+      const mtop = el("div", "item-top");
+      const tw = el("div", "item-title-wrap");
+      tw.appendChild(el("span", "dot " + (m.enabled ? "ok" : "")));
+      tw.appendChild(el("div", "item-title", m.name || m.id));
+      mtop.appendChild(tw);
+      const right = el("div", "item-right");
+      right.appendChild(el("span", "tag", "MCP · " + m.transport));
+      const tbtn = el("button", "status-btn " + (m.enabled ? "status-btn-reopen" : "status-btn-done"), m.enabled ? "Disable" : "Enable");
+      tbtn.type = "button";
+      tbtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void toggleUpstreamMcp(m.id, !m.enabled);
+      });
+      right.appendChild(tbtn);
+      mtop.appendChild(right);
+      mrow.appendChild(mtop);
+      if (m.description) mrow.appendChild(el("div", "item-desc", m.description));
+      mrow.appendChild(el("div", "item-foot", ""));
+      mrow.lastChild.appendChild(el("span", "mono-meta", m.id + " · " + (m.transport === "stdio" ? (m.command || "") : (m.url || ""))));
+      list.appendChild(mrow);
     }
     for (const sk of items) {
       const row = el("div", "item");
@@ -1567,10 +1664,11 @@ export class ClusterDashboard {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
 
-      const [ctx, sessRes, memRes] = await Promise.all([
+      const [ctx, sessRes, memRes, upstreamMcps] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
         this.deps.sessionStore.listSessions({ status: "all", query, limit: 30 }),
-        this.deps.memoryStore.searchMemories({ query, limit: 30 })
+        this.deps.memoryStore.searchMemories({ query, limit: 30 }),
+        this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([])
       ]);
 
       sendJson(res, 200, {
@@ -1613,7 +1711,8 @@ export class ClusterDashboard {
           files: s.files
         })),
         sessions: sessRes.sessions,
-        memories: memRes.memories
+        memories: memRes.memories,
+        upstreamMcps
       });
       return true;
     }
@@ -1884,6 +1983,42 @@ export class ClusterDashboard {
       try {
         const result = await this.deps.sshMeshStore.revokeNode(deviceId);
         sendJson(res, 200, { ok: true, changed: result.changed, deviceId, revoked: true });
+      } catch (err) {
+        sendJson(res, 404, { error: err instanceof Error ? err.message : "not_found" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/upstream-mcp/toggle") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.upstreamMcpStore) {
+        sendJson(res, 501, { error: "upstream_mcp_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id || typeof body.enabled !== "boolean") {
+        sendJson(res, 400, { error: "invalid_params" });
+        return true;
+      }
+      try {
+        const result = await this.deps.upstreamMcpStore.setEnabled(id, body.enabled);
+        sendJson(res, 200, { ok: true, id: result.record.id, enabled: result.record.enabled, syncedPeers: result.syncedPeers });
       } catch (err) {
         sendJson(res, 404, { error: err instanceof Error ? err.message : "not_found" });
       }

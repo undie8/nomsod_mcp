@@ -28,6 +28,10 @@ import type {
   MemorySearchParams,
   MemorySearchResult
 } from "../shared/memory-types.js";
+import type {
+  UpstreamMcpRecord,
+  UpstreamMcpSaveParams
+} from "../shared/upstream-mcp-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -64,6 +68,14 @@ export interface ComputerHub {
   getMemory?(params: MemoryGetParams): Promise<MemoryGetResult>;
   saveMemory?(params: MemorySaveParams): Promise<MemorySaveResult>;
   deleteMemory?(params: MemoryDeleteParams): Promise<MemoryDeleteResult>;
+  listUpstreamMcps?(): Promise<{ mcps: UpstreamMcpRecord[] }>;
+  saveUpstreamMcp?(params: UpstreamMcpSaveParams): Promise<unknown>;
+  setUpstreamMcpEnabled?(params: { id: string; enabled: boolean }): Promise<unknown>;
+  deleteUpstreamMcp?(params: { id: string }): Promise<unknown>;
+  upstreamMcpListTools?(params: { mcpId: string; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
+  upstreamMcpDescribeTool?(params: { mcpId: string; toolName: string; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
+  upstreamMcpCallTool?(params: { mcpId: string; toolName: string; arguments?: Record<string, unknown>; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
+  upstreamMcpStop?(params: { mcpId: string; deviceId?: string }): Promise<unknown>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -223,6 +235,59 @@ export class RemoteComputerHub implements ComputerHub {
 
   async deleteMemory(params: MemoryDeleteParams): Promise<MemoryDeleteResult> {
     return this.call("/memories/delete", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async listUpstreamMcps(): Promise<{ mcps: UpstreamMcpRecord[] }> {
+    return this.call("/upstream-mcps");
+  }
+
+  async saveUpstreamMcp(params: UpstreamMcpSaveParams): Promise<unknown> {
+    return this.call("/upstream-mcps/save", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async setUpstreamMcpEnabled(params: { id: string; enabled: boolean }): Promise<unknown> {
+    return this.call("/upstream-mcps/toggle", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteUpstreamMcp(params: { id: string }): Promise<unknown> {
+    return this.call("/upstream-mcps/delete", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async upstreamMcpListTools(params: { mcpId: string; deviceId?: string; timeoutMs?: number }): Promise<unknown> {
+    return this.call("/upstream-mcps/tools", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async upstreamMcpDescribeTool(params: { mcpId: string; toolName: string; deviceId?: string; timeoutMs?: number }): Promise<unknown> {
+    return this.call("/upstream-mcps/describe", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async upstreamMcpCallTool(params: { mcpId: string; toolName: string; arguments?: Record<string, unknown>; deviceId?: string; timeoutMs?: number }): Promise<unknown> {
+    return this.call("/upstream-mcps/call", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async upstreamMcpStop(params: { mcpId: string; deviceId?: string }): Promise<unknown> {
+    return this.call("/upstream-mcps/stop", {
       method: "POST",
       body: JSON.stringify(params)
     });

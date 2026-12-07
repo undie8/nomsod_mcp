@@ -2368,6 +2368,135 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       );
     }
 
+    if (hub.listUpstreamMcps && hub.upstreamMcpListTools && hub.upstreamMcpDescribeTool && hub.upstreamMcpCallTool) {
+      server.registerTool(
+        "list_upstream_mcps",
+        securedToolConfig(
+          {
+            title: "List upstream MCP servers and tools",
+            description:
+              "List all cluster-synced upstream MCP servers registered in Nomsod Hub. Optionally pass mcpId (and deviceId for stdio MCPs) to discover that server's available tool summaries without bloating tools/list.",
+            inputSchema: z.object({
+              mcpId: z.string().min(1).max(64).optional(),
+              deviceId: z.string().min(1).max(128).optional(),
+              timeoutMs: z.number().int().min(1000).max(180000).optional()
+            })
+          },
+          readOnlyAnnotations
+        ),
+        async ({ mcpId, deviceId, timeoutMs }) => {
+          if (mcpId) {
+            return textResult(await hub.upstreamMcpListTools!({ mcpId, deviceId, timeoutMs }));
+          }
+          return textResult(await hub.listUpstreamMcps!());
+        }
+      );
+
+      server.registerTool(
+        "describe_upstream_tool",
+        securedToolConfig(
+          {
+            title: "Describe an upstream MCP tool schema",
+            description:
+              "Fetch the full description and JSON inputSchema for one specific tool on a registered upstream MCP server before calling it.",
+            inputSchema: z.object({
+              mcpId: z.string().min(1).max(64),
+              toolName: z.string().min(1).max(128),
+              deviceId: z.string().min(1).max(128).optional(),
+              timeoutMs: z.number().int().min(1000).max(180000).optional()
+            })
+          },
+          readOnlyAnnotations
+        ),
+        async ({ mcpId, toolName, deviceId, timeoutMs }) =>
+          textResult(await hub.upstreamMcpDescribeTool!({ mcpId, toolName, deviceId, timeoutMs }))
+      );
+
+      server.registerTool(
+        "call_upstream_mcp",
+        securedToolConfig(
+          {
+            title: "Call a tool on an upstream MCP server",
+            description:
+              "Invoke a tool on any enabled upstream MCP server registered in Nomsod Hub (stdio runs lazily on the specified deviceId; http runs via supervisor). Use list_upstream_mcps and describe_upstream_tool first.",
+            inputSchema: z.object({
+              mcpId: z.string().min(1).max(64),
+              toolName: z.string().min(1).max(128),
+              arguments: z.record(z.string(), z.unknown()).optional(),
+              deviceId: z.string().min(1).max(128).optional(),
+              timeoutMs: z.number().int().min(1000).max(180000).optional()
+            })
+          },
+          writeAnnotations
+        ),
+        async ({ mcpId, toolName, arguments: toolArgs, deviceId, timeoutMs }) =>
+          textResult(await hub.upstreamMcpCallTool!({ mcpId, toolName, arguments: toolArgs, deviceId, timeoutMs }))
+      );
+    }
+
+    if (hub.saveUpstreamMcp && hub.setUpstreamMcpEnabled && hub.deleteUpstreamMcp && hub.upstreamMcpStop) {
+      server.registerTool(
+        "manage_upstream_mcp",
+        securedToolConfig(
+          {
+            title: "Manage upstream MCP registrations",
+            description:
+              "Register, update, enable, disable, delete, or stop an upstream MCP server in Nomsod Hub (cluster-synced). Never pass literal secrets/tokens in env or headers — use ${ENV_VAR} placeholders instead.",
+            inputSchema: z.object({
+              action: z.enum(["save", "enable", "disable", "delete", "stop"]),
+              id: z.string().min(1).max(64),
+              name: z.string().max(120).optional(),
+              description: z.string().max(400).optional(),
+              transport: z.enum(["stdio", "http"]).optional(),
+              enabled: z.boolean().optional(),
+              command: z.string().max(260).optional(),
+              args: z.array(z.string().max(400)).max(40).optional(),
+              url: z.string().max(512).optional(),
+              headers: z.record(z.string(), z.string().max(512)).optional(),
+              env: z.record(z.string(), z.string().max(512)).optional(),
+              idleTimeoutMs: z.number().int().min(30000).max(7200000).optional(),
+              tags: z.array(z.string().max(40)).max(12).optional(),
+              deviceId: z.string().min(1).max(128).optional()
+            })
+          },
+          writeAnnotations
+        ),
+        async params => {
+          if (params.action === "enable") {
+            return textResult(await hub.setUpstreamMcpEnabled!({ id: params.id, enabled: true }));
+          }
+          if (params.action === "disable") {
+            return textResult(await hub.setUpstreamMcpEnabled!({ id: params.id, enabled: false }));
+          }
+          if (params.action === "delete") {
+            return textResult(await hub.deleteUpstreamMcp!({ id: params.id }));
+          }
+          if (params.action === "stop") {
+            return textResult(await hub.upstreamMcpStop!({ mcpId: params.id, deviceId: params.deviceId }));
+          }
+          if (!params.transport) {
+            throw new Error('action "save" requires transport ("stdio" or "http").');
+          }
+          return textResult(
+            await hub.saveUpstreamMcp!({
+              id: params.id,
+              name: params.name,
+              description: params.description,
+              transport: params.transport,
+              enabled: params.enabled,
+              command: params.command,
+              args: params.args,
+              url: params.url,
+              headers: params.headers,
+              env: params.env,
+              idleTimeoutMs: params.idleTimeoutMs,
+              tags: params.tags
+            })
+          );
+        }
+      );
+    }
+
     if (hub.rollbackRuntime) {
       server.registerTool(
         "rollback_runtime",

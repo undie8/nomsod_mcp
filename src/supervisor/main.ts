@@ -25,6 +25,7 @@ import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import { ClusterUpstreamMcpStore, callHttpUpstreamMcp } from "./upstream-mcp-store.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   HEALTH_NONCE_RE,
@@ -333,6 +334,15 @@ const sshMeshStore = new ClusterSshMeshStore({
   onChange: nodes => hub.broadcastSshMeshState(nodes)
 });
 await sshMeshStore.initialize();
+const upstreamMcpStore = new ClusterUpstreamMcpStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_UPSTREAM_MCP_SYNC_MS") ?? 30_000
+});
+await upstreamMcpStore.initialize();
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -405,7 +415,8 @@ const dashboard = new ClusterDashboard({
   profileStore,
   sessionStore,
   memoryStore,
-  sshMeshStore
+  sshMeshStore,
+  upstreamMcpStore
 });
 const runtimeManager = new RuntimeManager(
   root,
@@ -725,6 +736,167 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/upstream-mcps") {
+      sendJson(res, 200, {
+        status: upstreamMcpStore.status(),
+        mcps: await upstreamMcpStore.list()
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/upstream-mcps/save") {
+      const body = await readJsonBody(req, 128 * 1024);
+      sendJson(
+        res,
+        200,
+        await upstreamMcpStore.save({
+          id: String(body.id || ""),
+          name: typeof body.name === "string" ? body.name : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
+          transport: body.transport === "http" ? "http" : body.transport === "stdio" ? "stdio" : ("" as any),
+          enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+          command: typeof body.command === "string" ? body.command : undefined,
+          args: Array.isArray(body.args) ? body.args.map(String) : undefined,
+          url: typeof body.url === "string" ? body.url : undefined,
+          headers:
+            body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
+              ? (body.headers as Record<string, string>)
+              : undefined,
+          env:
+            body.env && typeof body.env === "object" && !Array.isArray(body.env)
+              ? (body.env as Record<string, string>)
+              : undefined,
+          idleTimeoutMs: typeof body.idleTimeoutMs === "number" ? body.idleTimeoutMs : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/upstream-mcps/toggle") {
+      const body = await readJsonBody(req, 32 * 1024);
+      sendJson(res, 200, await upstreamMcpStore.setEnabled(String(body.id || ""), body.enabled !== false));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/upstream-mcps/delete") {
+      const body = await readJsonBody(req, 32 * 1024);
+      sendJson(res, 200, await upstreamMcpStore.delete(String(body.id || "")));
+      return;
+    }
+
+    if (
+      req.method === "POST" &&
+      (url.pathname === "/upstream-mcps/tools" ||
+        url.pathname === "/upstream-mcps/describe" ||
+        url.pathname === "/upstream-mcps/call" ||
+        url.pathname === "/upstream-mcps/stop")
+    ) {
+      const body = await readJsonBody(req, 512 * 1024);
+      const mcpId = String(body.mcpId || body.id || "").trim();
+      const record = await upstreamMcpStore.get(mcpId);
+      if (!record) {
+        sendJson(res, 404, { error: `Upstream MCP not found: ${mcpId}` });
+        return;
+      }
+      if (url.pathname === "/upstream-mcps/stop") {
+        if (record.transport !== "stdio") {
+          sendJson(res, 200, { ok: true, mcpId, note: "HTTP upstream MCPs are stateless; nothing to stop." });
+          return;
+        }
+        const targetDeviceId =
+          typeof body.deviceId === "string" && body.deviceId.trim()
+            ? body.deviceId.trim()
+            : hub.listDevices().find(d => d.online)?.deviceId;
+        if (!targetDeviceId) {
+          sendJson(res, 400, { error: "No online device available to stop stdio MCP." });
+          return;
+        }
+        const stopped = await hub.request(targetDeviceId, "upstream_mcp.close", { id: record.id }, 15_000);
+        sendJson(res, 200, stopped);
+        return;
+      }
+      if (!record.enabled) {
+        sendJson(res, 400, { error: `Upstream MCP "${record.id}" is disabled. Enable it first.` });
+        return;
+      }
+      const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : 60_000;
+      if (record.transport === "http") {
+        if (url.pathname === "/upstream-mcps/tools") {
+          const tools = await callHttpUpstreamMcp(record, "list_tools", { timeoutMs });
+          sendJson(res, 200, { mcpId: record.id, transport: "http", tools });
+          return;
+        }
+        if (url.pathname === "/upstream-mcps/describe") {
+          const tool = await callHttpUpstreamMcp(record, "describe_tool", {
+            toolName: String(body.toolName || ""),
+            timeoutMs
+          });
+          sendJson(res, 200, { mcpId: record.id, found: Boolean(tool), tool });
+          return;
+        }
+        const result = await callHttpUpstreamMcp(record, "call_tool", {
+          toolName: String(body.toolName || ""),
+          arguments:
+            body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+              ? (body.arguments as Record<string, unknown>)
+              : {},
+          timeoutMs
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // stdio transport runs lazily on target device
+      const targetDeviceId =
+        typeof body.deviceId === "string" && body.deviceId.trim()
+          ? body.deviceId.trim()
+          : hub.listDevices().find(d => d.online)?.deviceId;
+      if (!targetDeviceId) {
+        sendJson(res, 400, { error: "No online device available to run stdio upstream MCP." });
+        return;
+      }
+      const specPayload = {
+        id: record.id,
+        command: record.command,
+        args: record.args,
+        env: record.env,
+        idleTimeoutMs: record.idleTimeoutMs,
+        timeoutMs
+      };
+      const agentTimeout = Math.min(200_000, Math.max(15_000, timeoutMs + 10_000));
+      if (url.pathname === "/upstream-mcps/tools") {
+        const resTools = (await hub.request(targetDeviceId, "upstream_mcp.list_tools", specPayload, agentTimeout)) as any;
+        sendJson(res, 200, { mcpId: record.id, transport: "stdio", deviceId: targetDeviceId, tools: resTools?.tools || [] });
+        return;
+      }
+      if (url.pathname === "/upstream-mcps/describe") {
+        const resDesc = await hub.request(
+          targetDeviceId,
+          "upstream_mcp.describe_tool",
+          { ...specPayload, toolName: String(body.toolName || "") },
+          agentTimeout
+        );
+        sendJson(res, 200, { mcpId: record.id, deviceId: targetDeviceId, ...(resDesc as object) });
+        return;
+      }
+      const resCall = await hub.request(
+        targetDeviceId,
+        "upstream_mcp.call_tool",
+        {
+          ...specPayload,
+          toolName: String(body.toolName || ""),
+          arguments:
+            body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+              ? (body.arguments as Record<string, unknown>)
+              : {}
+        },
+        agentTimeout
+      );
+      sendJson(res, 200, resCall);
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/cluster/health") {
       const devices = hub.listDevices();
       const onlineDevices = devices.filter(d => d.online);
@@ -1012,6 +1184,8 @@ function createPeerServer(): http.Server {
 
       if (await sshMeshStore.servePeerHttp(req, res, url)) return;
 
+      if (await upstreamMcpStore.servePeerHttp(req, res, url)) return;
+
       sendJson(res, 404, { error: "not_found" });
     } catch {
       if (!res.headersSent) {
@@ -1057,6 +1231,7 @@ profileStore.start();
 sessionStore.start();
 memoryStore.start();
 sshMeshStore.start();
+upstreamMcpStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -1086,7 +1261,7 @@ async function shutdown(): Promise<void> {
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop()]);
   await runtimeManager.shutdown();
 
   const forceExitTimer = setTimeout(() => {
