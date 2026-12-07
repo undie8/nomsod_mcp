@@ -52,7 +52,14 @@ function Update-SshdConfigForUserAuthorizedKeys {
 
 # 1. Always ensure per-device SSH mesh keypair and strict ~/.ssh/authorized_keys ACL (no admin needed).
 $sshDir = Join-Path $env:USERPROFILE ".ssh"
-New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+$isAdmin = Test-IsElevated
+$account = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+if (-not (Test-Path $sshDir)) {
+  New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+}
+if ($isAdmin) {
+  & icacls.exe $sshDir /grant "${account}:(OI)(CI)(F)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" "BUILTIN\Administrators:(OI)(CI)(F)" 1>$null 2>$null
+}
 
 $keyPath = Join-Path $sshDir "nomsod_mesh_ed25519"
 $pubPath = "$keyPath.pub"
@@ -73,12 +80,10 @@ if (-not (Test-Path $keyPath) -or -not (Test-Path $pubPath)) {
 
 $authKeysPath = Join-Path $sshDir "authorized_keys"
 if (Test-Path $authKeysPath) {
-  $account = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
   & icacls.exe $authKeysPath /inheritance:r /grant:r "${account}:(F)" "NT AUTHORITY\SYSTEM:(F)" "BUILTIN\Administrators:(F)" 1>$null 2>$null
 }
 
 # 2. Check OpenSSH Server & Option A sshd_config rule.
-$isAdmin = Test-IsElevated
 $sshdService = Get-Service -Name sshd -ErrorAction SilentlyContinue
 $sshdConfigPath = Join-Path $env:ProgramData "ssh\sshd_config"
 $needsConfigUpdate = $false

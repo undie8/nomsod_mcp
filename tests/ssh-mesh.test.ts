@@ -81,6 +81,8 @@ describe("ssh-mesh-types validation & sanitization", () => {
     expect(normalizeOpenSshPublicKey(`${VALID_ED25519_A}\n${VALID_ED25519_B}`)).toBeNull();
     expect(normalizeOpenSshPublicKey("ssh-dss AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyAlpha11111111111111111111111111111111")).toBeNull();
     expect(normalizeOpenSshPublicKey(`${VALID_ED25519_A} valid-comment`)).toBe(`${VALID_ED25519_A} valid-comment`);
+    expect(normalizeOpenSshPublicKey(`${VALID_ED25519_A} valid-comment\n`)).toBe(`${VALID_ED25519_A} valid-comment`);
+    expect(normalizeOpenSshPublicKey(`${VALID_ED25519_A} valid-comment\r\n`)).toBe(`${VALID_ED25519_A} valid-comment`);
   });
 
   it("rejects malformed usernames, ports, and empty keys on non-revoked records", () => {

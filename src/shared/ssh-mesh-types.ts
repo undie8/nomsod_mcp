@@ -97,8 +97,9 @@ export function sanitizeSshAlias(rawName: string, fallbackDeviceId = "node"): st
  */
 export function normalizeOpenSshPublicKey(raw: string, allowComment = true): string | null {
   if (typeof raw !== "string") return null;
-  if (/[\r\n\0\t\v\f]/.test(raw)) return null;
-  const parts = raw.trim().split(/ +/);
+  const line = raw.replace(/(?:\r?\n)+$/, "");
+  if (/[\r\n\0\t\v\f]/.test(line)) return null;
+  const parts = line.trim().split(/ +/);
   if (parts.length < 2 || parts.length > 3) return null;
   const [keyType, blob, comment] = parts;
   if (!ALLOWED_KEY_TYPES.has(keyType)) return null;
