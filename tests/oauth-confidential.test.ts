@@ -3,7 +3,7 @@ import http from "node:http";
 import { URL } from "node:url";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { OAuthService } from "../src/gateway/oauth.js";
+import { OAuthService, resolveGoogleAuthConfig } from "../src/gateway/oauth.js";
 import { DEFAULT_ACCESS_TOKEN_TTL_SECONDS, OAuthStore, resolveAccessTokenTtlSeconds } from "../src/gateway/oauth-store.js";
 
 class MockResponse extends EventEmitter {
@@ -661,5 +661,319 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       ok: false,
       reason: "already_used"
     });
+  });
+});
+
+function encodeFakeJwt(payload: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${header}.${body}.fakesig`;
+}
+
+describe("OAuth Google Email Sign-In", () => {
+  const publicBase = "https://mcp.nomsod.net";
+  const ownerKey = "test-owner-key-12345";
+  const googleAuth = {
+    clientId: "google-client-123.apps.googleusercontent.com",
+    clientSecret: "google-secret-xyz",
+    allowedEmails: ["owner@example.com"]
+  };
+
+  it("stays disabled by default and requires all 3 env vars", async () => {
+    expect(resolveGoogleAuthConfig({})).toBeUndefined();
+    expect(
+      resolveGoogleAuthConfig({
+        NOMSOD_GOOGLE_AUTH_CLIENT_ID: "cid",
+        NOMSOD_GOOGLE_AUTH_CLIENT_SECRET: "csec"
+      })
+    ).toBeUndefined();
+    expect(
+      resolveGoogleAuthConfig({
+        NOMSOD_GOOGLE_AUTH_CLIENT_ID: " cid ",
+        NOMSOD_GOOGLE_AUTH_CLIENT_SECRET: " csec ",
+        NOMSOD_OWNER_EMAILS: " Owner@Example.com, second@example.com, owner@example.com "
+      })
+    ).toEqual({
+      clientId: "cid",
+      clientSecret: "csec",
+      allowedEmails: ["owner@example.com", "second@example.com"]
+    });
+
+    const service = new OAuthService(publicBase, ownerKey);
+    await service.initialize();
+    expect(service.isGoogleAuthEnabled()).toBe(false);
+
+    const { body: consentHtml } = await (async () => {
+      const req = createMockReq({
+        method: "GET",
+        url: `/oauth/authorize?client_id=nomsod-mcp&redirect_uri=${encodeURIComponent(
+          "https://oauth-redirect.googleusercontent.com/r/app"
+        )}&state=s0&scope=mcp`
+      });
+      const res = new MockResponse();
+      await service.handle(req, res as any, new URL(req.url!, publicBase));
+      return res;
+    })();
+    expect(consentHtml).not.toContain("/oauth/google/start");
+
+    const startReq = createMockReq({ method: "POST", url: "/oauth/google/start", body: "" });
+    const startRes = new MockResponse();
+    await service.handle(startReq, startRes as any, new URL(startReq.url!, publicBase));
+    expect(startRes.statusCode).toBe(404);
+
+    const cbReq = createMockReq({ method: "GET", url: "/oauth/google/callback?code=abc&state=xyz" });
+    const cbRes = new MockResponse();
+    await service.handle(cbReq, cbRes as any, new URL(cbReq.url!, publicBase));
+    expect(cbRes.statusCode).toBe(404);
+  });
+
+  it("completes cross-node Google sign-in flow and exchanges code for /mcp access token", async () => {
+    const sharedKey = "shared-cluster-key-google-oidc";
+    const storeA = new OAuthStore(undefined, sharedKey, "/tmp/node-a");
+    const storeB = new OAuthStore(undefined, sharedKey, "/tmp/node-b");
+
+    let exchangedBody = "";
+    const mockFetch = (async (_url: unknown, init?: RequestInit) => {
+      exchangedBody = String(init?.body || "");
+      const stateParam = new URLSearchParams(exchangedBody).get("code");
+      expect(stateParam).toBe("google-auth-code-1");
+      const lastUrl = lastGoogleAuthUrl!;
+      const nonce = lastUrl.searchParams.get("nonce")!;
+      const idToken = encodeFakeJwt({
+        iss: "https://accounts.google.com",
+        aud: googleAuth.clientId,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        nonce,
+        email: "Owner@Example.com",
+        email_verified: true
+      });
+      return new Response(JSON.stringify({ id_token: idToken }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }) as typeof fetch;
+
+    const nodeA = new OAuthService(publicBase, ownerKey, storeA, { googleAuth, fetchImpl: mockFetch });
+    const nodeB = new OAuthService(publicBase, ownerKey, storeB, { googleAuth, fetchImpl: mockFetch });
+    await nodeA.initialize();
+    await nodeB.initialize();
+    const creds = nodeA.getOAuthClientCredentials();
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
+
+    // 1. GET /oauth/authorize on Node A shows Continue with Google + Owner key fallback
+    const getReq = createMockReq({
+      method: "GET",
+      url: `/oauth/authorize?client_id=${creds.clientId}&redirect_uri=${encodeURIComponent(
+        redirectUri
+      )}&state=app-state-1&scope=mcp`
+    });
+    const getRes = new MockResponse();
+    await nodeA.handle(getReq, getRes as any, new URL(getReq.url!, publicBase));
+    expect(getRes.statusCode).toBe(200);
+    expect(getRes.body).toContain("Continue with Google");
+    expect(getRes.body).toContain("Or use Owner key / Deny");
+    const csrfToken = getRes.body.match(/name="csrf_token" value="([^"]+)"/)![1];
+
+    // 2. POST /oauth/google/start on Node A sets HttpOnly cookie and redirects to Google OIDC
+    const startReq = createMockReq({
+      method: "POST",
+      url: "/oauth/google/start",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf_token: csrfToken,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "app-state-1",
+        scope: "mcp"
+      }).toString()
+    });
+    const startRes = new MockResponse();
+    await nodeA.handle(startReq, startRes as any, new URL(startReq.url!, publicBase));
+    expect(startRes.statusCode).toBe(302);
+    const setCookie = String(startRes.headers["set-cookie"] || "");
+    expect(setCookie).toContain("nomsod_gauth=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Secure");
+    const cookiePair = setCookie.split(";")[0];
+
+    const lastGoogleAuthUrl = new URL(startRes.headers["location"]);
+    expect(lastGoogleAuthUrl.origin).toBe("https://accounts.google.com");
+    expect(lastGoogleAuthUrl.searchParams.get("scope")).toBe("openid email");
+    expect(lastGoogleAuthUrl.searchParams.get("prompt")).toBe("select_account");
+    expect(lastGoogleAuthUrl.searchParams.get("login_hint")).toBe("owner@example.com");
+    const googleState = lastGoogleAuthUrl.searchParams.get("state")!;
+    expect(googleState.startsWith("ngo1.")).toBe(true);
+
+    // 3. GET /oauth/google/callback on Node B validates state+cookie, verifies id_token, issues nac2 code
+    const cbReq = createMockReq({
+      method: "GET",
+      url: `/oauth/google/callback?code=google-auth-code-1&state=${encodeURIComponent(googleState)}`,
+      headers: { cookie: cookiePair }
+    });
+    const cbRes = new MockResponse();
+    await nodeB.handle(cbReq, cbRes as any, new URL(cbReq.url!, publicBase));
+    expect(cbRes.statusCode).toBe(302);
+    expect(String(cbRes.headers["set-cookie"] || "")).toContain("Max-Age=0");
+    const cbLocation = new URL(cbRes.headers["location"]);
+    expect(cbLocation.searchParams.get("state")).toBe("app-state-1");
+    const authCode = cbLocation.searchParams.get("code")!;
+    expect(authCode.startsWith("nac2.")).toBe(true);
+
+    // 4. Exchange nac2 code for access_token on Node A and authorize /mcp
+    const tokenReq = createMockReq({
+      method: "POST",
+      url: "/oauth/token",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        client_id: creds.clientId,
+        client_secret: creds.clientSecret,
+        redirect_uri: redirectUri
+      }).toString()
+    });
+    const tokenRes = new MockResponse();
+    await nodeA.handle(tokenReq, tokenRes as any, new URL(tokenReq.url!, publicBase));
+    expect(tokenRes.statusCode).toBe(200);
+    const { access_token } = JSON.parse(tokenRes.body);
+    expect(
+      await nodeB.isAuthorized(
+        createMockReq({ url: "/mcp", headers: { authorization: `Bearer ${access_token}` } })
+      )
+    ).toBe(true);
+
+    // 5. Replaying same ngo1 state is rejected with 403
+    const replayReq = createMockReq({
+      method: "GET",
+      url: `/oauth/google/callback?code=google-auth-code-1&state=${encodeURIComponent(googleState)}`,
+      headers: { cookie: cookiePair }
+    });
+    const replayRes = new MockResponse();
+    await nodeB.handle(replayReq, replayRes as any, new URL(replayReq.url!, publicBase));
+    expect(replayRes.statusCode).toBe(403);
+  });
+
+  it("rejects Login-CSRF, unauthorized email, unverified email, bad claims, provider cancel, and keeps Owner key fallback working", async () => {
+    const store = new OAuthStore(undefined, "shared-cluster-key-rejections");
+    let nextIdTokenClaims: Record<string, unknown> = {};
+    const mockFetch = (async () => {
+      return new Response(JSON.stringify({ id_token: encodeFakeJwt(nextIdTokenClaims) }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }) as typeof fetch;
+
+    const service = new OAuthService(publicBase, ownerKey, store, { googleAuth, fetchImpl: mockFetch });
+    await service.initialize();
+    const creds = service.getOAuthClientCredentials();
+    const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+
+    async function startGoogleFlow() {
+      const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-sec");
+      const startReq = createMockReq({
+        method: "POST",
+        url: "/oauth/google/start",
+        headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.88" },
+        body: new URLSearchParams({
+          csrf_token: csrfToken,
+          client_id: creds.clientId,
+          redirect_uri: redirectUri,
+          state: "s-sec",
+          scope: "mcp"
+        }).toString()
+      });
+      const startRes = new MockResponse();
+      await service.handle(startReq, startRes as any, new URL(startReq.url!, publicBase));
+      const loc = new URL(startRes.headers["location"]);
+      const cookiePair = String(startRes.headers["set-cookie"]).split(";")[0];
+      return {
+        state: loc.searchParams.get("state")!,
+        nonce: loc.searchParams.get("nonce")!,
+        cookiePair
+      };
+    }
+
+    // 1. Missing/mismatched cookie (Login-CSRF) -> 403
+    const f1 = await startGoogleFlow();
+    const noCookieRes = new MockResponse();
+    await service.handle(
+      createMockReq({ method: "GET", url: `/oauth/google/callback?code=c1&state=${encodeURIComponent(f1.state)}` }),
+      noCookieRes as any,
+      new URL(`/oauth/google/callback?code=c1&state=${encodeURIComponent(f1.state)}`, publicBase)
+    );
+    expect(noCookieRes.statusCode).toBe(403);
+
+    // 2. Google error=access_denied -> 401 retryable form
+    const f2 = await startGoogleFlow();
+    const cancelUrl = `/oauth/google/callback?error=access_denied&state=${encodeURIComponent(f2.state)}`;
+    const cancelRes = new MockResponse();
+    await service.handle(
+      createMockReq({ method: "GET", url: cancelUrl, headers: { cookie: f2.cookiePair } }),
+      cancelRes as any,
+      new URL(cancelUrl, publicBase)
+    );
+    expect(cancelRes.statusCode).toBe(401);
+    expect(cancelRes.body).toMatch(/name="csrf_token" value="ncs1\./);
+
+    // 3. Reject unauthorized email, unverified email, wrong aud, wrong iss, wrong nonce, expired token
+    const badClaimsList: Array<Record<string, unknown>> = [
+      { iss: "https://accounts.google.com", aud: googleAuth.clientId, exp: 9999999999, email: "other@example.com", email_verified: true },
+      { iss: "https://accounts.google.com", aud: googleAuth.clientId, exp: 9999999999, email: "owner@example.com", email_verified: false },
+      { iss: "https://accounts.google.com", aud: "wrong-client", exp: 9999999999, email: "owner@example.com", email_verified: true },
+      { iss: "https://evil.example.com", aud: googleAuth.clientId, exp: 9999999999, email: "owner@example.com", email_verified: true },
+      { iss: "https://accounts.google.com", aud: googleAuth.clientId, exp: 1, email: "owner@example.com", email_verified: true }
+    ];
+    for (const bad of badClaimsList) {
+      const flow = await startGoogleFlow();
+      nextIdTokenClaims = { ...bad, nonce: flow.nonce };
+      const url = `/oauth/google/callback?code=c-bad&state=${encodeURIComponent(flow.state)}`;
+      const res = new MockResponse();
+      await service.handle(
+        createMockReq({ method: "GET", url, headers: { cookie: flow.cookiePair, "cf-connecting-ip": "198.51.100.77" } }),
+        res as any,
+        new URL(url, publicBase)
+      );
+      expect(res.statusCode).toBe(403);
+    }
+
+    // Wrong nonce check
+    const nonceFlow = await startGoogleFlow();
+    nextIdTokenClaims = {
+      iss: "https://accounts.google.com",
+      aud: googleAuth.clientId,
+      exp: Math.floor(Date.now() / 1000) + 600,
+      nonce: "wrong-nonce",
+      email: "owner@example.com",
+      email_verified: true
+    };
+    const nonceUrl = `/oauth/google/callback?code=c-nonce&state=${encodeURIComponent(nonceFlow.state)}`;
+    const nonceRes = new MockResponse();
+    await service.handle(
+      createMockReq({ method: "GET", url: nonceUrl, headers: { cookie: nonceFlow.cookiePair, "cf-connecting-ip": "198.51.100.78" } }),
+      nonceRes as any,
+      new URL(nonceUrl, publicBase)
+    );
+    expect(nonceRes.statusCode).toBe(403);
+
+    // 4. Owner key fallback still works when Google Auth is enabled
+    const { csrfToken: fallbackCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-fb");
+    const fbReq = createMockReq({
+      method: "POST",
+      url: "/oauth/authorize",
+      headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.99" },
+      body: new URLSearchParams({
+        csrf_token: fallbackCsrf,
+        owner_key: ownerKey,
+        client_id: creds.clientId,
+        redirect_uri: redirectUri,
+        state: "s-fb",
+        scope: "mcp"
+      }).toString()
+    });
+    const fbRes = new MockResponse();
+    await service.handle(fbReq, fbRes as any, new URL(fbReq.url!, publicBase));
+    expect(fbRes.statusCode).toBe(302);
+    expect(new URL(fbRes.headers["location"]).searchParams.get("code")).toMatch(/^nac2\./);
   });
 });

@@ -20,6 +20,18 @@ export interface AuthCodeRecord {
   expiresAt: number;
 }
 
+export interface GoogleAuthStateRecord {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  scope: string;
+  resource: string;
+  oidcNonce: string;
+  browserBind: string;
+  expiresAt: number;
+}
+
 interface TokenRecord {
   clientId: string;
   scope: string;
@@ -116,6 +128,8 @@ export class OAuthStore {
   private readonly usedClusterCodes = new Map<string, number>();
   private readonly csrfTokens = new Map<string, { clientId: string; redirectUri: string; expiresAt: number }>();
   private readonly usedCsrfTokens = new Map<string, number>();
+  private readonly googleAuthStates = new Map<string, GoogleAuthStateRecord>();
+  private readonly usedGoogleAuthStates = new Map<string, number>();
   private readonly oauthClientId: string;
   private readonly oauthClientName: string;
   private readonly oauthClientSecret: string;
@@ -155,6 +169,20 @@ export class OAuthStore {
     this.prune();
   }
 
+  private consumeReplayOnce(map: Map<string, number>, token: string, expiresAt: number, now: number): boolean {
+    for (const [k, exp] of map) {
+      if (exp <= now) map.delete(k);
+    }
+    const tokenHash = this.hash(token);
+    if (map.has(tokenHash)) return false;
+    if (map.size >= 4096) {
+      const oldest = map.keys().next().value;
+      if (oldest) map.delete(oldest);
+    }
+    map.set(tokenHash, expiresAt);
+    return true;
+  }
+
   private prune(): void {
     const now = Date.now();
     for (const [key, record] of Object.entries(this.data.accessTokens)) {
@@ -174,6 +202,12 @@ export class OAuthStore {
     }
     for (const [key, expiresAt] of this.usedCsrfTokens) {
       if (expiresAt <= now) this.usedCsrfTokens.delete(key);
+    }
+    for (const [key, record] of this.googleAuthStates) {
+      if (record.expiresAt <= now) this.googleAuthStates.delete(key);
+    }
+    for (const [key, expiresAt] of this.usedGoogleAuthStates) {
+      if (expiresAt <= now) this.usedGoogleAuthStates.delete(key);
     }
   }
 
@@ -379,6 +413,38 @@ export class OAuthStore {
 
   consumeCsrfToken(token: string, clientId: string, redirectUri: string): boolean {
     return this.consumeCsrfTokenDetailed(token, clientId, redirectUri).ok;
+  }
+
+  issueGoogleAuthState(record: Omit<GoogleAuthStateRecord, "expiresAt">, ttlSeconds = 600): string {
+    const now = Date.now();
+    const expiresAt = now + ttlSeconds * 1000;
+    const fullRecord: GoogleAuthStateRecord = { ...record, expiresAt };
+    if (this.clusterKey) {
+      return signClusterToken("ngo1", fullRecord, this.clusterKey, ttlSeconds);
+    }
+    for (const [k, v] of this.googleAuthStates) {
+      if (v.expiresAt <= now) this.googleAuthStates.delete(k);
+    }
+    const token = "ngo_" + randomBytes(24).toString("base64url");
+    this.googleAuthStates.set(token, fullRecord);
+    return token;
+  }
+
+  consumeGoogleAuthState(token: string): GoogleAuthStateRecord | undefined {
+    if (!token) return undefined;
+    const now = Date.now();
+    if (this.clusterKey && token.startsWith("ngo1.")) {
+      const record = verifyClusterToken<GoogleAuthStateRecord>(token, "ngo1", this.clusterKey);
+      if (!record || record.expiresAt <= now) return undefined;
+      if (!this.consumeReplayOnce(this.usedGoogleAuthStates, token, record.expiresAt, now)) {
+        return undefined;
+      }
+      return record;
+    }
+    const record = this.googleAuthStates.get(token);
+    this.googleAuthStates.delete(token);
+    if (!record || record.expiresAt <= now) return undefined;
+    return record;
   }
 
   async issueTokens(clientId: string, scope: string, resource: string): Promise<{

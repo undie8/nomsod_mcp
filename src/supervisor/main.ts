@@ -6,7 +6,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
 import { URL } from "node:url";
 import { AgentHub } from "../gateway/agent-hub.js";
-import { OAuthService } from "../gateway/oauth.js";
+import { OAuthService, resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { DeviceRegistry } from "../gateway/registry.js";
 import { ReleaseManager } from "./release-manager.js";
 import { RuntimeManager } from "./runtime-manager.js";
@@ -228,7 +228,20 @@ if (!ownerKey) {
 const registry = new DeviceRegistry();
 await registry.load();
 
-const oauth = new OAuthService(publicBase, ownerKey);
+const googleAuth = resolveGoogleAuthConfig();
+if (googleAuth) {
+  console.log(`[supervisor] Google email auth enabled for ${googleAuth.allowedEmails.length} owner email(s)`);
+} else if (
+  process.env.NOMSOD_GOOGLE_AUTH_CLIENT_ID ||
+  process.env.NOMSOD_GOOGLE_AUTH_CLIENT_SECRET ||
+  process.env.NOMSOD_OWNER_EMAILS
+) {
+  console.warn(
+    "[supervisor] Google email auth is partially configured; set NOMSOD_GOOGLE_AUTH_CLIENT_ID, NOMSOD_GOOGLE_AUTH_CLIENT_SECRET, and NOMSOD_OWNER_EMAILS to enable."
+  );
+}
+
+const oauth = new OAuthService(publicBase, ownerKey, undefined, { googleAuth });
 await oauth.initialize();
 
 const hub = new AgentHub(registry, pairingToken, clusterId);

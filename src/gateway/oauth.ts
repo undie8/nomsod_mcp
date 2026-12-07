@@ -1,7 +1,69 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { OAuthStore } from "./oauth-store.js";
+
+export interface GoogleAuthConfig {
+  clientId: string;
+  clientSecret: string;
+  allowedEmails: string[];
+}
+
+export interface OAuthServiceOptions {
+  googleAuth?: GoogleAuthConfig;
+  fetchImpl?: typeof fetch;
+}
+
+export function resolveGoogleAuthConfig(env: NodeJS.ProcessEnv = process.env): GoogleAuthConfig | undefined {
+  const clientId = (env.NOMSOD_GOOGLE_AUTH_CLIENT_ID || "").trim();
+  const clientSecret = (env.NOMSOD_GOOGLE_AUTH_CLIENT_SECRET || "").trim();
+  const allowedEmails = (env.NOMSOD_OWNER_EMAILS || "")
+    .split(",")
+    .map(v => v.trim().toLowerCase())
+    .filter(v => v.length > 0 && v.includes("@"));
+  if (!clientId || !clientSecret || allowedEmails.length === 0) return undefined;
+  return {
+    clientId,
+    clientSecret,
+    allowedEmails: [...new Set(allowedEmails)]
+  };
+}
+
+function parseCookies(req: IncomingMessage): Record<string, string> {
+  const header = req.headers.cookie || "";
+  const out: Record<string, string> = {};
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const raw = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(raw);
+    } catch {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+function buildGoogleBindCookie(value: string, secure: boolean, maxAgeSeconds: number): string {
+  return `nomsod_gauth=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/oauth/google/callback; Max-Age=${maxAgeSeconds}${
+    secure ? "; Secure" : ""
+  }`;
+}
+
+function parseJwtPayload(idToken: string): Record<string, unknown> | undefined {
+  const parts = idToken.split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
 
 
 function htmlEscape(value: string): string {
@@ -158,8 +220,39 @@ export class OAuthService {
       scope: string;
       resource: string;
       errorMessage?: string;
+      expandOwnerKey?: boolean;
+      extraHeaders?: Record<string, string>;
     }
   ): void {
+    const hiddenInputs = `<input type="hidden" name="csrf_token" value="${htmlEscape(opts.csrfToken)}">
+<input type="hidden" name="client_id" value="${htmlEscape(opts.clientId)}">
+<input type="hidden" name="redirect_uri" value="${htmlEscape(opts.redirectUri)}">
+<input type="hidden" name="state" value="${htmlEscape(opts.state)}">
+<input type="hidden" name="code_challenge" value="${htmlEscape(opts.codeChallenge)}">
+<input type="hidden" name="scope" value="${htmlEscape(opts.scope)}">
+<input type="hidden" name="resource" value="${htmlEscape(opts.resource)}">`;
+
+    const ownerKeyForm = `<form method="post" action="/oauth/authorize">
+${hiddenInputs}
+<label>Owner key</label>
+<input type="password" name="owner_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" autofocus>
+<div class="actions">
+<button type="submit" name="decision" value="approve">Authorize ${htmlEscape(opts.clientDisplayName)}</button>
+<button type="submit" name="decision" value="deny" class="deny">Deny</button>
+</div>
+</form>`;
+
+    const authControls = this.googleAuth
+      ? `<form method="post" action="/oauth/google/start">
+${hiddenInputs}
+<button type="submit" class="google">Continue with Google</button>
+</form>
+<details class="fallback"${opts.expandOwnerKey ? " open" : ""}>
+<summary>Or use Owner key / Deny</summary>
+${ownerKeyForm}
+</details>`
+      : ownerKeyForm;
+
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -169,49 +262,102 @@ export class OAuthService {
 <style>
 body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;min-height:100vh;display:grid;place-items:center}
 main{width:min(440px,calc(100% - 32px));background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;box-sizing:border-box}
-h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:20px;font-weight:600}
+h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:16px;font-weight:600}
 input{width:100%;box-sizing:border-box;margin-top:8px;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:white}
 .error{background:#450a0a;border:1px solid #dc2626;color:#fecaca;border-radius:8px;padding:10px 12px;margin:14px 0 0;font-size:14px;line-height:1.4}
 .actions{display:flex;flex-direction:row-reverse;gap:10px;margin-top:18px}
-button{flex:1;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
+button{flex:1;width:100%;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
+button.google{background:#ffffff;color:#0f172a;margin-top:18px;font-size:15px}
 button.deny{background:transparent;border:1px solid #475569;color:#cbd5e1}
+details.fallback{margin-top:18px;border-top:1px solid #334155;padding-top:14px}
+details.fallback summary{color:#94a3b8;cursor:pointer;font-size:14px;user-select:none}
 </style>
 </head>
 <body><main>
 <h1>Authorize Nomsod MCP</h1>
 <p>Allow this ${htmlEscape(opts.clientDisplayName)} client to access computers connected to your Nomsod Gateway.</p>
 ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>` : ""}
-<form method="post" action="/oauth/authorize">
-<input type="hidden" name="csrf_token" value="${htmlEscape(opts.csrfToken)}">
-<input type="hidden" name="client_id" value="${htmlEscape(opts.clientId)}">
-<input type="hidden" name="redirect_uri" value="${htmlEscape(opts.redirectUri)}">
-<input type="hidden" name="state" value="${htmlEscape(opts.state)}">
-<input type="hidden" name="code_challenge" value="${htmlEscape(opts.codeChallenge)}">
-<input type="hidden" name="scope" value="${htmlEscape(opts.scope)}">
-<input type="hidden" name="resource" value="${htmlEscape(opts.resource)}">
-<label>Owner key</label>
-<input type="password" name="owner_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" autofocus>
-<div class="actions">
-<button type="submit" name="decision" value="approve">Authorize ${htmlEscape(opts.clientDisplayName)}</button>
-<button type="submit" name="decision" value="deny" class="deny">Deny</button>
-</div>
-</form></main></body></html>`;
+${authControls}
+</main></body></html>`;
 
     res.writeHead(statusCode, {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       "content-security-policy": CONSENT_CSP,
       "x-frame-options": "DENY",
-      "x-content-type-options": "nosniff"
+      "x-content-type-options": "nosniff",
+      ...(opts.extraHeaders || {})
     });
     res.end(html);
   }
 
+  private async issueCodeAndRedirect(
+    res: ServerResponse,
+    opts: {
+      clientId: string;
+      redirectUri: string;
+      state: string;
+      codeChallenge: string;
+      scope: string;
+      resource: string;
+      extraHeaders?: Record<string, string>;
+    }
+  ): Promise<void> {
+    let client = await this.store.getClient(opts.clientId);
+    if (!client && trustedLegacyChatGptClient(opts.clientId, opts.redirectUri)) {
+      client = await this.store.adoptLegacyClient(opts.clientId, opts.redirectUri);
+    }
+    const isConfidential = Boolean(client && client.clientSecret);
+    if (!client || !isClientRedirectAllowed(client, opts.clientId, opts.redirectUri)) {
+      json(res, 400, { error: "invalid_request" });
+      return;
+    }
+    if (!opts.codeChallenge && !isConfidential) {
+      json(res, 400, { error: "invalid_request" });
+      return;
+    }
+    if (opts.resource !== `${this.publicBase}/mcp` || !opts.scope.split(/\s+/).includes("mcp")) {
+      json(res, 400, { error: "invalid_target" });
+      return;
+    }
+
+    const code = await this.store.issueAuthorizationCode({
+      clientId: opts.clientId,
+      redirectUri: opts.redirectUri,
+      codeChallenge: opts.codeChallenge || undefined,
+      scope: opts.scope,
+      resource: opts.resource,
+      expiresAt: Date.now() + 5 * 60_000
+    });
+
+    const callback = new URL(opts.redirectUri);
+    callback.searchParams.set("code", code);
+    if (opts.state) callback.searchParams.set("state", opts.state);
+    callback.searchParams.set("iss", this.publicBase);
+    res.writeHead(302, {
+      location: callback.toString(),
+      "cache-control": "no-store",
+      ...(opts.extraHeaders || {})
+    });
+    res.end();
+  }
+
+  private readonly googleAuth?: GoogleAuthConfig;
+  private readonly fetchImpl: typeof fetch;
+
   constructor(
     private readonly publicBase: string,
     private readonly ownerKey: string,
-    private readonly store = new OAuthStore()
-  ) {}
+    private readonly store = new OAuthStore(),
+    options: OAuthServiceOptions = {}
+  ) {
+    this.googleAuth = options.googleAuth;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  isGoogleAuthEnabled(): boolean {
+    return Boolean(this.googleAuth);
+  }
 
   async initialize(): Promise<void> {
     await this.store.load();
@@ -445,7 +591,8 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
             codeChallenge,
             scope,
             resource,
-            errorMessage: "Authorization denied. Owner key is incorrect — please try again."
+            errorMessage: "Authorization denied. Owner key is incorrect — please try again.",
+            expandOwnerKey: true
           });
           return true;
         }
@@ -461,15 +608,85 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
       }
       this.clearAuthFailures(clientIp);
 
-      let client = await this.store.getClient(clientId);
-      if (!client && trustedLegacyChatGptClient(clientId, redirectUri)) {
-        client = await this.store.adoptLegacyClient(clientId, redirectUri);
+      await this.issueCodeAndRedirect(res, {
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge,
+        scope,
+        resource
+      });
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === "/oauth/google/start") {
+      if (!this.googleAuth) {
+        json(res, 404, { error: "google_auth_disabled" });
+        return true;
       }
-      const isConfidential = Boolean(client && client.clientSecret);
-      if (!client || !isClientRedirectAllowed(client, clientId, redirectUri)) {
+
+      const params = new URLSearchParams(await readBody(req));
+      const csrfToken = params.get("csrf_token") || "";
+      const clientId = params.get("client_id") || "";
+      const redirectUri = params.get("redirect_uri") || "";
+      const state = params.get("state") || "";
+      const codeChallenge = params.get("code_challenge") || "";
+      const scope = params.get("scope") || "mcp offline_access";
+      const resource = params.get("resource") || `${this.publicBase}/mcp`;
+
+      const preClient = await this.store.getClient(clientId);
+      const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
+
+      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri);
+      if (!csrfResult.ok) {
+        console.warn("[oauth] google_start rejected: invalid_or_expired_csrf", {
+          clientId,
+          reason: csrfResult.reason,
+          hasToken: Boolean(csrfToken)
+        });
+        if (canRetryForm) {
+          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          this.renderConsentPage(res, 403, {
+            clientDisplayName: preClient?.clientName || "MCP",
+            csrfToken: freshCsrf,
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource,
+            errorMessage: "Session expired or form already submitted. Please try signing in again."
+          });
+          return true;
+        }
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        });
+        res.end("<h3>Session expired or invalid CSRF token. Please go back and try again.</h3>");
+        return true;
+      }
+
+      const clientIp = extractClientIp(req);
+      if (this.isIpRateLimited(clientIp)) {
+        console.warn("[oauth] google_start rejected: ip_rate_limited", { clientId });
+        res.writeHead(429, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(Math.ceil(AUTH_RATE_LIMIT_WINDOW_MS / 1000))
+        });
+        res.end("<h3>Too many failed authorization attempts. Please wait 5 minutes and try again.</h3>");
+        return true;
+      }
+
+      if (!canRetryForm) {
         json(res, 400, { error: "invalid_request" });
         return true;
       }
+      const isConfidential = Boolean(preClient && preClient.clientSecret);
       if (!codeChallenge && !isConfidential) {
         json(res, 400, { error: "invalid_request" });
         return true;
@@ -479,21 +696,230 @@ ${opts.errorMessage ? `<div class="error">${htmlEscape(opts.errorMessage)}</div>
         return true;
       }
 
-      const code = await this.store.issueAuthorizationCode({
-        clientId,
-        redirectUri,
-        codeChallenge: codeChallenge || undefined,
-        scope,
-        resource,
-        expiresAt: Date.now() + 5 * 60_000
-      });
+      const oidcNonce = randomBytes(16).toString("base64url");
+      const browserBind = randomBytes(16).toString("base64url");
+      const googleState = this.store.issueGoogleAuthState(
+        {
+          clientId,
+          redirectUri,
+          state,
+          codeChallenge,
+          scope,
+          resource,
+          oidcNonce,
+          browserBind
+        },
+        600
+      );
 
-      const callback = new URL(redirectUri);
-      callback.searchParams.set("code", code);
-      if (state) callback.searchParams.set("state", state);
-      callback.searchParams.set("iss", this.publicBase);
-      res.writeHead(302, { location: callback.toString(), "cache-control": "no-store" });
+      const googleUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      googleUrl.searchParams.set("client_id", this.googleAuth.clientId);
+      googleUrl.searchParams.set("redirect_uri", `${this.publicBase}/oauth/google/callback`);
+      googleUrl.searchParams.set("response_type", "code");
+      googleUrl.searchParams.set("scope", "openid email");
+      googleUrl.searchParams.set("state", googleState);
+      googleUrl.searchParams.set("nonce", oidcNonce);
+      googleUrl.searchParams.set("prompt", "select_account");
+      if (this.googleAuth.allowedEmails.length === 1) {
+        googleUrl.searchParams.set("login_hint", this.googleAuth.allowedEmails[0]);
+      }
+
+      res.writeHead(302, {
+        location: googleUrl.toString(),
+        "cache-control": "no-store",
+        "set-cookie": buildGoogleBindCookie(browserBind, this.publicBase.startsWith("https://"), 600)
+      });
       res.end();
+      return true;
+    }
+
+    if (req.method === "GET" && url.pathname === "/oauth/google/callback") {
+      if (!this.googleAuth) {
+        json(res, 404, { error: "google_auth_disabled" });
+        return true;
+      }
+
+      const secureCookie = this.publicBase.startsWith("https://");
+      const clearCookie = buildGoogleBindCookie("", secureCookie, 0);
+      const code = url.searchParams.get("code") || "";
+      const state = url.searchParams.get("state") || "";
+      const errorParam = url.searchParams.get("error") || "";
+      const cookieBind = parseCookies(req)["nomsod_gauth"] || "";
+
+      const stateRecord = this.store.consumeGoogleAuthState(state);
+      if (!stateRecord || !cookieBind || !safeSecretEqual(cookieBind, stateRecord.browserBind)) {
+        console.warn("[oauth] google_callback rejected: invalid_state_or_cookie", {
+          hasState: Boolean(state),
+          stateValid: Boolean(stateRecord),
+          hasCookie: Boolean(cookieBind)
+        });
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "set-cookie": clearCookie
+        });
+        res.end("<h3>Google sign-in session expired or invalid. Please restart authorization from your AI client.</h3>");
+        return true;
+      }
+
+      const preClient = await this.store.getClient(stateRecord.clientId);
+      const canRetryForm = isClientRedirectAllowed(preClient, stateRecord.clientId, stateRecord.redirectUri);
+      const renderRetryOrHtml = (statusCode: number, message: string) => {
+        if (canRetryForm) {
+          const freshCsrf = this.store.issueCsrfToken(stateRecord.clientId, stateRecord.redirectUri);
+          this.renderConsentPage(res, statusCode, {
+            clientDisplayName: preClient?.clientName || "MCP",
+            csrfToken: freshCsrf,
+            clientId: stateRecord.clientId,
+            redirectUri: stateRecord.redirectUri,
+            state: stateRecord.state,
+            codeChallenge: stateRecord.codeChallenge,
+            scope: stateRecord.scope,
+            resource: stateRecord.resource,
+            errorMessage: message,
+            extraHeaders: { "set-cookie": clearCookie }
+          });
+          return;
+        }
+        res.writeHead(statusCode, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "set-cookie": clearCookie
+        });
+        res.end(`<h3>${htmlEscape(message)}</h3>`);
+      };
+
+      if (errorParam) {
+        console.warn("[oauth] google_callback rejected: provider_error", {
+          clientId: stateRecord.clientId,
+          error: errorParam
+        });
+        renderRetryOrHtml(401, "Google sign-in was cancelled or denied. Please try again or use Owner key.");
+        return true;
+      }
+
+      if (!code) {
+        renderRetryOrHtml(400, "Google sign-in did not return an authorization code. Please try again.");
+        return true;
+      }
+
+      const clientIp = extractClientIp(req);
+      if (this.isIpRateLimited(clientIp)) {
+        console.warn("[oauth] google_callback rejected: ip_rate_limited", { clientId: stateRecord.clientId });
+        res.writeHead(429, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(Math.ceil(AUTH_RATE_LIMIT_WINDOW_MS / 1000)),
+          "set-cookie": clearCookie
+        });
+        res.end("<h3>Too many failed authorization attempts. Please wait 5 minutes and try again.</h3>");
+        return true;
+      }
+
+      let idToken = "";
+      let exchangeStatus: number | undefined;
+      try {
+        const tokenResp = await this.fetchImpl("https://oauth2.googleapis.com/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            code,
+            client_id: this.googleAuth.clientId,
+            client_secret: this.googleAuth.clientSecret,
+            redirect_uri: `${this.publicBase}/oauth/google/callback`,
+            grant_type: "authorization_code"
+          }).toString(),
+          signal: AbortSignal.timeout(10_000)
+        });
+        exchangeStatus = tokenResp.status;
+        if (tokenResp.ok) {
+          const tokenJson = (await tokenResp.json()) as { id_token?: unknown };
+          if (typeof tokenJson?.id_token === "string") {
+            idToken = tokenJson.id_token;
+          }
+        }
+      } catch {
+        exchangeStatus = undefined;
+      }
+
+      if (!idToken) {
+        console.warn("[oauth] google_callback rejected: token_exchange_failed", {
+          clientId: stateRecord.clientId,
+          status: exchangeStatus
+        });
+        renderRetryOrHtml(502, "Could not verify sign-in with Google. Please try again or use Owner key.");
+        return true;
+      }
+
+      const claims = parseJwtPayload(idToken);
+      const iss = claims?.iss;
+      const aud = claims?.aud;
+      const exp = claims?.exp;
+      const nonce = claims?.nonce;
+      const emailVerified = claims?.email_verified;
+      const email = claims?.email;
+
+      let claimFailure: string | undefined;
+      if (!claims) {
+        claimFailure = "malformed_id_token";
+      } else if (iss !== "https://accounts.google.com" && iss !== "accounts.google.com") {
+        claimFailure = "invalid_issuer";
+      } else if (aud !== this.googleAuth.clientId) {
+        claimFailure = "invalid_audience";
+      } else if (typeof exp !== "number" || exp <= Math.floor(Date.now() / 1000)) {
+        claimFailure = "expired_token";
+      } else if (typeof nonce !== "string" || !safeSecretEqual(nonce, stateRecord.oidcNonce)) {
+        claimFailure = "nonce_mismatch";
+      } else if (emailVerified !== true) {
+        claimFailure = "email_unverified";
+      } else if (
+        typeof email !== "string" ||
+        !this.googleAuth.allowedEmails.includes(email.trim().toLowerCase())
+      ) {
+        claimFailure = "email_not_allowed";
+      }
+
+      if (claimFailure) {
+        this.recordAuthFailure(clientIp);
+        console.warn("[oauth] google_callback rejected: unauthorized_email_or_claims", {
+          clientId: stateRecord.clientId,
+          reason: claimFailure
+        });
+        if (!this.isIpRateLimited(clientIp)) {
+          renderRetryOrHtml(
+            403,
+            "This Google account is not authorized. Please sign in with your owner email or use Owner key."
+          );
+          return true;
+        }
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "set-cookie": clearCookie
+        });
+        res.end("<h3>Authorization denied.</h3>");
+        return true;
+      }
+
+      this.clearAuthFailures(clientIp);
+      await this.issueCodeAndRedirect(res, {
+        clientId: stateRecord.clientId,
+        redirectUri: stateRecord.redirectUri,
+        state: stateRecord.state,
+        codeChallenge: stateRecord.codeChallenge,
+        scope: stateRecord.scope,
+        resource: stateRecord.resource,
+        extraHeaders: { "set-cookie": clearCookie }
+      });
       return true;
     }
 
