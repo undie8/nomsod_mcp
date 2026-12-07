@@ -4,11 +4,15 @@ set -eu
 ROOT=
 MANIFEST_URL=
 SKIP_CUA_DRIVER=0
+SKIP_SSH_MESH=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --skip-cua-driver)
       SKIP_CUA_DRIVER=1
+      ;;
+    --skip-ssh-mesh)
+      SKIP_SSH_MESH=1
       ;;
     *)
       if [ -z "$ROOT" ]; then
@@ -186,11 +190,14 @@ case "$ROLE" in
   *) ROLE=agent ;;
 esac
 
+set -- "$ROLE"
 if [ "$SKIP_CUA_DRIVER" -eq 1 ]; then
-  NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$ROLE" --skip-cua-driver
-else
-  NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$ROLE"
+  set -- "$@" --skip-cua-driver
 fi
+if [ "$SKIP_SSH_MESH" -eq 1 ]; then
+  set -- "$@" --skip-ssh-mesh
+fi
+NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$@"
 
 INSTALLED=$(tr -d ' \r\n\t' < "$ROOT/VERSION")
 if [ "$INSTALLED" != "$LATEST" ]; then

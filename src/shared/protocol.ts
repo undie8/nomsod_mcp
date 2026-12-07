@@ -1,3 +1,5 @@
+import type { SshMeshNodeRecord } from "./ssh-mesh-types.js";
+
 export type DevicePlatform = "win32" | "darwin" | "linux" | string;
 
 export interface DeviceDescriptor {
@@ -55,5 +57,21 @@ export type AgentResponse = {
   error?: { message: string; code?: string };
 };
 
-export type AgentToGateway = AgentHello | Heartbeat | AgentResponse;
-export type GatewayToAgent = GatewayHub | GatewayPaired | GatewayReady | Heartbeat | AgentRequest;
+export type AgentSshMeshPublish = {
+  type: "ssh_mesh_publish";
+  node: SshMeshNodeRecord;
+};
+
+export type GatewaySshMeshState = {
+  type: "ssh_mesh_state";
+  nodes: SshMeshNodeRecord[];
+};
+
+export type AgentToGateway = AgentHello | Heartbeat | AgentResponse | AgentSshMeshPublish;
+export type GatewayToAgent =
+  | GatewayHub
+  | GatewayPaired
+  | GatewayReady
+  | Heartbeat
+  | AgentRequest
+  | GatewaySshMeshState;

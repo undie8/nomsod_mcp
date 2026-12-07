@@ -4,7 +4,8 @@ param(
   [switch]$DryRun,
   [switch]$NoStart,
   [switch]$SkipConfigCheck,
-  [switch]$SkipCuaDriver
+  [switch]$SkipCuaDriver,
+  [switch]$SkipSshMesh
 )
 
 $ErrorActionPreference = "Stop"
@@ -509,6 +510,25 @@ if ($Mode -in @("Both", "Agent")) {
         }
       } catch {
         Write-Warning ("Best-effort Cua Driver install failed; continuing Nomsod MCP setup: " + $_.Exception.Message)
+      }
+    }
+  }
+
+  $sshMeshScript = Join-Path $Root "scripts\windows\ensure-ssh-mesh.ps1"
+  $skipSshEnv = ([string]$env:NOMSOD_SKIP_SSH_MESH).Trim().ToLowerInvariant()
+  if ($SkipSshMesh -or $skipSshEnv -in @("1", "true", "yes", "on")) {
+    Write-Host "Skipping SSH Mesh setup."
+  } elseif (Test-Path $sshMeshScript) {
+    if ($DryRun) {
+      Write-Host "[dry-run] would ensure SSH Mesh (best-effort) via $sshMeshScript"
+    } else {
+      try {
+        & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $sshMeshScript -Root $Root | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+          Write-Warning "Best-effort SSH Mesh setup exited with code $LASTEXITCODE; continuing Nomsod MCP setup."
+        }
+      } catch {
+        Write-Warning ("Best-effort SSH Mesh setup failed; continuing Nomsod MCP setup: " + $_.Exception.Message)
       }
     }
   }

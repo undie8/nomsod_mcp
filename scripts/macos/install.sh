@@ -7,6 +7,7 @@ SYSTEM_SUPERVISOR=0
 DRY_RUN=0
 SKIP_CONFIG_CHECK=0
 SKIP_CUA_DRIVER=0
+SKIP_SSH_MESH=0
 
 if [ "$#" -gt 0 ]; then
   case "$1" in
@@ -24,6 +25,7 @@ while [ "$#" -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --skip-config-check) SKIP_CONFIG_CHECK=1 ;;
     --skip-cua-driver) SKIP_CUA_DRIVER=1 ;;
+    --skip-ssh-mesh) SKIP_SSH_MESH=1 ;;
     *)
       echo "Unknown option: $1" >&2
       exit 2
@@ -503,6 +505,20 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
     else
       if ! /bin/sh "$CUA_ENSURE"; then
         echo "WARN: best-effort Cua Driver install failed; continuing Nomsod MCP setup." >&2
+      fi
+    fi
+  fi
+
+  SSH_MESH_ENSURE="$ROOT/scripts/macos/ensure-ssh-mesh.sh"
+  SKIP_SSH_ENV=$(printf '%s' "${NOMSOD_SKIP_SSH_MESH:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n\t')
+  if [ "$SKIP_SSH_MESH" -eq 1 ] || [ "$SKIP_SSH_ENV" = "1" ] || [ "$SKIP_SSH_ENV" = "true" ] || [ "$SKIP_SSH_ENV" = "yes" ] || [ "$SKIP_SSH_ENV" = "on" ]; then
+    echo "Skipping SSH Mesh setup."
+  elif [ -f "$SSH_MESH_ENSURE" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] would ensure SSH Mesh (best-effort) via $SSH_MESH_ENSURE"
+    else
+      if ! /bin/sh "$SSH_MESH_ENSURE"; then
+        echo "WARN: best-effort SSH Mesh setup failed; continuing Nomsod MCP setup." >&2
       fi
     fi
   fi

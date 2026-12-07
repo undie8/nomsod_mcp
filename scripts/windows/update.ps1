@@ -2,7 +2,8 @@ param(
   [string]$Root = "",
   [string]$ManifestUrl = "https://mcp.nomsod.net/releases/latest/windows.json",
   [switch]$Force,
-  [switch]$SkipCuaDriver
+  [switch]$SkipCuaDriver,
+  [switch]$SkipSshMesh
 )
 
 $ErrorActionPreference = "Stop"
@@ -188,6 +189,7 @@ try {
         "-Mode", $role
       )
       if ($SkipCuaDriver) { $installArgs += "-SkipCuaDriver" }
+      if ($SkipSshMesh) { $installArgs += "-SkipSshMesh" }
       & powershell.exe @installArgs
     } finally {
       if ($null -eq $oldUpdateFlag) {

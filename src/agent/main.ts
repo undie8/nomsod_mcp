@@ -3,7 +3,7 @@ import http from "node:http";
 import { URL } from "node:url";
 import WebSocket from "ws";
 import { buildDescriptor, loadIdentity, saveIdentity } from "../shared/identity.js";
-import type { AgentRequest, AgentToGateway, GatewayToAgent } from "../shared/protocol.js";
+import type { AgentRequest, AgentToGateway, DeviceDescriptor, GatewayToAgent } from "../shared/protocol.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { AgentWorkerManager } from "./worker-manager.js";
 import { JobManager } from "./job-manager.js";
@@ -16,6 +16,8 @@ import {
 } from "./gateway-routing.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
 import { discoverTailscalePeerAddresses } from "../shared/tailscale-cli.js";
+import type { AgentSshMeshSummary, SshMeshNodeRecord } from "../shared/ssh-mesh-types.js";
+import { applySshMeshPeers, collectLocalSshMeshNode, isSshMeshEnabled } from "./ssh-mesh.js";
 
 const root = process.cwd();
 const version = getNomsodVersion(root);
@@ -61,7 +63,27 @@ const connectingGateways = new Set<string>();
 let peerDiscoveryTimer: NodeJS.Timeout | undefined;
 let fallbackGatewayTimer: NodeJS.Timeout | undefined;
 let sleepDetectorTimer: NodeJS.Timeout | undefined;
+let sshMeshTimer: NodeJS.Timeout | undefined;
 let identityWriteChain: Promise<void> = Promise.resolve();
+let sshMeshApplyChain: Promise<void> = Promise.resolve();
+let sshNodeRefreshInFlight: Promise<{ node: SshMeshNodeRecord; changed: boolean } | null> | null = null;
+let activeDescriptor: DeviceDescriptor | null = null;
+let lastLocalSshNode: SshMeshNodeRecord | null = null;
+let lastLocalSshFingerprint = "";
+let warnedWindowsAdminSshd = false;
+const sshMeshEnabled = isSshMeshEnabled();
+const sshMeshSummary: AgentSshMeshSummary = {
+  enabled: sshMeshEnabled,
+  alias: null,
+  sshUser: null,
+  sshPort: Number(process.env.NOMSOD_SSH_PORT || 22) || 22,
+  tailscaleIp: null,
+  sshdListening: false,
+  needsElevatedSshdConfig: false,
+  peerCount: 0,
+  lastAppliedAt: null,
+  lastError: null
+};
 
 function resilientLookup(
   hostname: string,
@@ -302,7 +324,8 @@ async function startHealthServer(): Promise<void> {
         configuredGateways: gatewayUrls.size,
         worker: workerManager.status().active,
         activeJobs: jobManager.listJobs().filter(j => j.status === "running").length,
-        lastAction: jobManager.getLastAction()
+        lastAction: jobManager.getLastAction(),
+        sshMesh: sshMeshSummary
       }));
       return;
     }
@@ -371,6 +394,7 @@ async function run(): Promise<void> {
 
   const identity = await loadIdentity();
   const descriptor = buildDescriptor(identity.deviceId, version);
+  activeDescriptor = descriptor;
 
   console.log(
     `[agent-guardian] device=${descriptor.displayName} id=${descriptor.deviceId} platform=${descriptor.platform}`
@@ -560,6 +584,14 @@ async function run(): Promise<void> {
           // Still sample the public route: it may reach a hub no primary route covers.
           scheduleFallbackConnections();
         }
+        void publishLocalSshMesh(ws, true);
+        return;
+      }
+
+      if (message.type === "ssh_mesh_state") {
+        if (sshMeshEnabled && Array.isArray(message.nodes)) {
+          queueApplySshMesh(message.nodes);
+        }
         return;
       }
 
@@ -705,6 +737,107 @@ async function run(): Promise<void> {
   void discoverAndConnectPeers();
   peerDiscoveryTimer = setInterval(() => void discoverAndConnectPeers(), 30_000);
   peerDiscoveryTimer.unref();
+
+  if (sshMeshEnabled) {
+    void refreshAndBroadcastLocalSshMesh(false);
+    const sshRefreshMs = Math.max(30_000, Number(process.env.NOMSOD_SSH_MESH_REFRESH_MS || 300_000));
+    sshMeshTimer = setInterval(() => void refreshAndBroadcastLocalSshMesh(false), sshRefreshMs);
+    sshMeshTimer.unref();
+  }
+}
+
+function sshNodeFingerprint(node: SshMeshNodeRecord): string {
+  return JSON.stringify({
+    displayName: node.displayName,
+    alias: node.alias,
+    hostname: node.hostname,
+    platform: node.platform,
+    sshUser: node.sshUser,
+    sshPort: node.sshPort,
+    tailscaleIp: node.tailscaleIp || "",
+    lanIps: node.lanIps,
+    clientPublicKey: node.clientPublicKey,
+    hostPublicKeys: node.hostPublicKeys,
+    sshdListening: node.sshdListening,
+    windowsAdminKeysMode: node.windowsAdminKeysMode || ""
+  });
+}
+
+async function refreshLocalSshNode(): Promise<{ node: SshMeshNodeRecord; changed: boolean } | null> {
+  if (!sshMeshEnabled || !activeDescriptor) return null;
+  if (sshNodeRefreshInFlight) return sshNodeRefreshInFlight;
+  const currentDescriptor = activeDescriptor;
+  sshNodeRefreshInFlight = (async () => {
+    try {
+      const node = await collectLocalSshMeshNode(currentDescriptor);
+      const fp = sshNodeFingerprint(node);
+      const changed = fp !== lastLocalSshFingerprint;
+      lastLocalSshNode = node;
+      lastLocalSshFingerprint = fp;
+      sshMeshSummary.alias = node.alias;
+      sshMeshSummary.sshUser = node.sshUser;
+      sshMeshSummary.sshPort = node.sshPort;
+      sshMeshSummary.tailscaleIp = node.tailscaleIp || null;
+      sshMeshSummary.sshdListening = node.sshdListening;
+      sshMeshSummary.windowsAdminKeysMode = node.windowsAdminKeysMode;
+      sshMeshSummary.needsElevatedSshdConfig = node.windowsAdminKeysMode === "admin-file-only";
+      sshMeshSummary.lastError = null;
+      if (sshMeshSummary.needsElevatedSshdConfig && !warnedWindowsAdminSshd) {
+        warnedWindowsAdminSshd = true;
+        console.warn("[ssh-mesh] Windows sshd_config currently restricts admin users to administrators_authorized_keys; run scripts\\windows\\ensure-ssh-mesh.ps1 once from an elevated PowerShell to enable automatic ~/.ssh/authorized_keys sync.");
+      }
+      return { node, changed };
+    } catch (error) {
+      sshMeshSummary.lastError = error instanceof Error ? error.message : String(error);
+      console.warn(`[ssh-mesh] failed to collect local SSH mesh identity: ${sshMeshSummary.lastError}`);
+      return null;
+    } finally {
+      sshNodeRefreshInFlight = null;
+    }
+  })();
+  return sshNodeRefreshInFlight;
+}
+
+async function publishLocalSshMesh(targetWs: WebSocket, forceSend: boolean): Promise<void> {
+  if (!sshMeshEnabled || stopping) return;
+  const current = lastLocalSshNode ? { node: lastLocalSshNode, changed: false } : await refreshLocalSshNode();
+  if (!current) return;
+  if (!forceSend && !current.changed) return;
+  if (targetWs.readyState !== WebSocket.OPEN) return;
+  try {
+    targetWs.send(JSON.stringify({ type: "ssh_mesh_publish", node: current.node } satisfies AgentToGateway));
+  } catch {}
+}
+
+async function refreshAndBroadcastLocalSshMesh(forceSend: boolean): Promise<void> {
+  if (!sshMeshEnabled || stopping) return;
+  const refreshed = await refreshLocalSshNode();
+  if (!refreshed) return;
+  if (!forceSend && !refreshed.changed) return;
+  const payload = JSON.stringify({ type: "ssh_mesh_publish", node: refreshed.node } satisfies AgentToGateway);
+  for (const ws of sockets) {
+    if (ws.readyState !== WebSocket.OPEN || parkedSockets.has(ws)) continue;
+    try { ws.send(payload); } catch {}
+  }
+}
+
+function queueApplySshMesh(nodes: SshMeshNodeRecord[]): void {
+  const localDeviceId = activeDescriptor?.deviceId;
+  if (!localDeviceId) return;
+  sshMeshApplyChain = sshMeshApplyChain
+    .then(async () => {
+      const result = await applySshMeshPeers(localDeviceId, nodes);
+      sshMeshSummary.peerCount = result.peerCount;
+      sshMeshSummary.lastAppliedAt = new Date().toISOString();
+      sshMeshSummary.lastError = null;
+      if (result.changedFiles.length > 0) {
+        console.log(`[ssh-mesh] updated ${result.changedFiles.join(", ")} (${result.peerCount} peer(s): ${result.aliases.join(", ") || "none"})`);
+      }
+    })
+    .catch(error => {
+      sshMeshSummary.lastError = error instanceof Error ? error.message : String(error);
+      console.warn(`[ssh-mesh] failed to apply peer config: ${sshMeshSummary.lastError}`);
+    });
 }
 
 async function shutdown(): Promise<void> {
@@ -716,6 +849,7 @@ async function shutdown(): Promise<void> {
   discoveredPeerUrls.clear();
   if (sleepDetectorTimer) clearInterval(sleepDetectorTimer);
   if (peerDiscoveryTimer) clearInterval(peerDiscoveryTimer);
+  if (sshMeshTimer) clearInterval(sshMeshTimer);
   if (fallbackGatewayTimer) clearTimeout(fallbackGatewayTimer);
   reconnectScheduler?.clear();
   fallbackProbeScheduler?.clear();

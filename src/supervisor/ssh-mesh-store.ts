@@ -1,0 +1,426 @@
+import { promises as fs } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+import type { URL } from "node:url";
+import {
+  normalizeSshMeshRecord,
+  type SshMeshNodeRecord,
+  type SshMeshStateFile,
+  type SshMeshSyncStatus
+} from "../shared/ssh-mesh-types.js";
+import {
+  AsyncMutex,
+  atomicWriteUtf8,
+  createPeerRequestAuth,
+  httpRequestBuffer,
+  isValidRemoteTimestamp,
+  nullProtoRecord,
+  signPeerResponse,
+  verifyPeerAuthRequest,
+  verifyPeerResponseSig
+} from "./cluster-sync-utils.js";
+
+const MAX_NODES = 128;
+const MAX_STATE_BYTES = 512 * 1024;
+const PEER_STATE_PATH = "/internal/ssh-mesh/state";
+const PEER_NOTIFY_PATH = "/internal/ssh-mesh/notify";
+
+export interface ClusterSshMeshStoreOptions {
+  rootDir: string;
+  nodeName: string;
+  clusterId: string;
+  clusterKey: string;
+  stateFilePath?: string;
+  resolvePeers: () => Promise<string[]>;
+  syncIntervalMs?: number;
+  onChange?: (nodes: SshMeshNodeRecord[]) => void;
+  enabled?: boolean;
+}
+
+function recordSemanticEqual(a: SshMeshNodeRecord, b: SshMeshNodeRecord): boolean {
+  return (
+    a.deviceId === b.deviceId &&
+    a.displayName === b.displayName &&
+    a.alias === b.alias &&
+    a.hostname === b.hostname &&
+    a.platform === b.platform &&
+    a.sshUser === b.sshUser &&
+    a.sshPort === b.sshPort &&
+    (a.tailscaleIp || "") === (b.tailscaleIp || "") &&
+    a.clientPublicKey === b.clientPublicKey &&
+    a.sshdListening === b.sshdListening &&
+    (a.windowsAdminKeysMode || "") === (b.windowsAdminKeysMode || "") &&
+    Boolean(a.revoked) === Boolean(b.revoked) &&
+    a.lanIps.length === b.lanIps.length &&
+    a.lanIps.every((ip, idx) => ip === b.lanIps[idx]) &&
+    a.hostPublicKeys.length === b.hostPublicKeys.length &&
+    a.hostPublicKeys.every((k, idx) => k === b.hostPublicKeys[idx])
+  );
+}
+
+export class ClusterSshMeshStore {
+  private readonly statePath: string;
+  private readonly mutex = new AsyncMutex();
+  private readonly enabled: boolean;
+  private readonly syncIntervalMs: number;
+  private nodes: Record<string, SshMeshNodeRecord> = nullProtoRecord();
+  private timer?: NodeJS.Timeout;
+  private syncInFlight?: Promise<{ peersReached: number; applied: number; error: string | null }>;
+  private lastSyncAt: string | null = null;
+  private lastSyncPeersReached = 0;
+  private lastSyncApplied = 0;
+  private lastSyncError: string | null = null;
+
+  constructor(private readonly options: ClusterSshMeshStoreOptions) {
+    this.enabled = options.enabled !== false;
+    this.statePath = options.stateFilePath
+      ? path.resolve(options.stateFilePath)
+      : path.join(options.rootDir, "data", "ssh-mesh.json");
+    this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 60_000);
+  }
+
+  async initialize(): Promise<void> {
+    if (!this.enabled) return;
+    await this.mutex.runExclusive(async () => {
+      try {
+        const raw = await fs.readFile(this.statePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<SshMeshStateFile>;
+        const next = nullProtoRecord<SshMeshNodeRecord>();
+        if (parsed && parsed.nodes && typeof parsed.nodes === "object" && !Array.isArray(parsed.nodes)) {
+          for (const candidate of Object.values(parsed.nodes)) {
+            const normalized = normalizeSshMeshRecord(candidate);
+            if (!normalized) continue;
+            next[normalized.deviceId] = normalized;
+            if (Object.keys(next).length >= MAX_NODES) break;
+          }
+        }
+        this.nodes = next;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn(
+            `[ssh-mesh] failed to load ${this.statePath}; starting fresh: ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
+        this.nodes = nullProtoRecord();
+      }
+    });
+  }
+
+  start(): void {
+    if (!this.enabled || this.timer) return;
+    const initial = setTimeout(() => void this.syncWithPeers(), 2_500);
+    initial.unref();
+    this.timer = setInterval(() => void this.syncWithPeers(), this.syncIntervalMs);
+    this.timer.unref();
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => undefined);
+    }
+  }
+
+  listNodes(includeRevoked = true): SshMeshNodeRecord[] {
+    const values = Object.values(this.nodes);
+    const filtered = includeRevoked ? values : values.filter(n => !n.revoked);
+    return filtered
+      .map(n => ({ ...n, lanIps: [...n.lanIps], hostPublicKeys: [...n.hostPublicKeys] }))
+      .sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+  }
+
+  status(): SshMeshSyncStatus {
+    const all = Object.values(this.nodes);
+    const revokedNodes = all.filter(n => n.revoked).length;
+    return {
+      enabled: this.enabled,
+      nodeName: this.options.nodeName,
+      activeNodes: all.length - revokedNodes,
+      revokedNodes,
+      lastSyncAt: this.lastSyncAt,
+      lastSyncPeersReached: this.lastSyncPeersReached,
+      lastSyncApplied: this.lastSyncApplied,
+      lastSyncError: this.lastSyncError
+    };
+  }
+
+  private async persistUnlocked(): Promise<void> {
+    const payload: SshMeshStateFile = {
+      version: 1,
+      nodes: Object.fromEntries(
+        Object.entries(this.nodes).sort(([a], [b]) => a.localeCompare(b))
+      )
+    };
+    await atomicWriteUtf8(this.statePath, JSON.stringify(payload, null, 2) + "\n");
+  }
+
+  /**
+   * Records or updates an authenticated device's own SSH mesh entry.
+   * Returns true if the stored state changed and peers/agents should be notified.
+   */
+  async upsertNode(raw: unknown): Promise<{ changed: boolean; node: SshMeshNodeRecord }> {
+    const normalized = normalizeSshMeshRecord(raw);
+    if (!normalized) {
+      throw new Error("Invalid SSH mesh node record.");
+    }
+    if (normalized.revoked) {
+      throw new Error("Invalid SSH mesh publish: use revokeNode to revoke a device.");
+    }
+
+    const result = await this.mutex.runExclusive(async () => {
+      const now = Date.now();
+      const existing = this.nodes[normalized.deviceId];
+      if (!existing && Object.keys(this.nodes).length >= MAX_NODES) {
+        throw new Error(`SSH mesh exceeds maximum active entries (${MAX_NODES}).`);
+      }
+
+      if (existing && !existing.revoked && recordSemanticEqual(existing, normalized)) {
+        return { changed: false, node: existing };
+      }
+
+      const nextTimestamp = existing
+        ? Math.max(now, existing.updatedAtMs + 1)
+        : Math.min(normalized.updatedAtMs || now, now);
+      const stored: SshMeshNodeRecord = {
+        ...normalized,
+        updatedAtMs: nextTimestamp
+      };
+      this.nodes[stored.deviceId] = stored;
+      await this.persistUnlocked();
+      return { changed: true, node: stored };
+    });
+
+    if (result.changed) {
+      this.notifyListeners();
+      void this.notifyPeers();
+    }
+    return result;
+  }
+
+  async revokeNode(deviceId: string): Promise<{ changed: boolean; node: SshMeshNodeRecord }> {
+    const id = String(deviceId || "").trim();
+    if (!id) throw new Error("Missing deviceId to revoke.");
+
+    const result = await this.mutex.runExclusive(async () => {
+      const existing = this.nodes[id];
+      if (!existing) {
+        throw new Error(`SSH mesh node not found: ${id}`);
+      }
+      if (existing.revoked) {
+        return { changed: false, node: existing };
+      }
+      const next: SshMeshNodeRecord = {
+        ...existing,
+        clientPublicKey: "",
+        hostPublicKeys: [],
+        revoked: true,
+        updatedAtMs: Math.max(Date.now(), existing.updatedAtMs + 1)
+      };
+      this.nodes[id] = next;
+      await this.persistUnlocked();
+      return { changed: true, node: next };
+    });
+
+    if (result.changed) {
+      this.notifyListeners();
+      void this.notifyPeers();
+    }
+    return result;
+  }
+
+  async mergeRemoteNodes(candidates: unknown[]): Promise<number> {
+    if (!Array.isArray(candidates) || candidates.length === 0) return 0;
+    const nowMs = Date.now();
+    const applied = await this.mutex.runExclusive(async () => {
+      let count = 0;
+      for (const candidate of candidates) {
+        const remote = normalizeSshMeshRecord(candidate);
+        if (!remote) continue;
+        if (!isValidRemoteTimestamp(remote.updatedAtMs, nowMs)) continue;
+
+        const existing = this.nodes[remote.deviceId];
+        if (!existing) {
+          if (Object.keys(this.nodes).length >= MAX_NODES) continue;
+          this.nodes[remote.deviceId] = remote;
+          count += 1;
+          continue;
+        }
+        if (remote.updatedAtMs > existing.updatedAtMs) {
+          this.nodes[remote.deviceId] = remote;
+          count += 1;
+        } else if (
+          remote.updatedAtMs === existing.updatedAtMs &&
+          remote.revoked &&
+          !existing.revoked
+        ) {
+          // Revocation wins ties on identical timestamps.
+          this.nodes[remote.deviceId] = remote;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        await this.persistUnlocked();
+      }
+      return count;
+    });
+
+    if (applied > 0) {
+      this.notifyListeners();
+    }
+    return applied;
+  }
+
+  private notifyListeners(): void {
+    if (!this.options.onChange) return;
+    try {
+      this.options.onChange(this.listNodes(true));
+    } catch (error) {
+      console.warn(
+        `[ssh-mesh] onChange listener failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  async syncWithPeers(): Promise<{ peersReached: number; applied: number; error: string | null }> {
+    if (!this.enabled || !this.options.clusterKey) {
+      return { peersReached: 0, applied: 0, error: null };
+    }
+    if (this.syncInFlight) return this.syncInFlight;
+
+    this.syncInFlight = (async () => {
+      let peersReached = 0;
+      let totalApplied = 0;
+      let lastError: string | null = null;
+      try {
+        const peers = await this.options.resolvePeers();
+        for (const baseUrl of peers) {
+          try {
+            const auth = createPeerRequestAuth(
+              this.options.clusterId,
+              this.options.clusterKey,
+              "GET",
+              baseUrl,
+              PEER_STATE_PATH
+            );
+            const res = await httpRequestBuffer(
+              baseUrl.replace(/\/+$/, "") + PEER_STATE_PATH,
+              "GET",
+              MAX_STATE_BYTES,
+              4_000,
+              auth.headers
+            );
+            if (!res || res.status !== 200) continue;
+            const sig = typeof res.headers["x-nomsod-peer-sig"] === "string"
+              ? res.headers["x-nomsod-peer-sig"]
+              : undefined;
+            if (!verifyPeerResponseSig(this.options.clusterId, this.options.clusterKey, auth.reqNonce, res.status, res.body, sig)) {
+              continue;
+            }
+            peersReached += 1;
+            const payload = JSON.parse(res.body.toString("utf8")) as { nodes?: unknown[] };
+            if (Array.isArray(payload.nodes)) {
+              totalApplied += await this.mergeRemoteNodes(payload.nodes);
+            }
+          } catch (error) {
+            lastError = error instanceof Error ? error.message : String(error);
+          }
+        }
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+      this.lastSyncAt = new Date().toISOString();
+      this.lastSyncPeersReached = peersReached;
+      this.lastSyncApplied = totalApplied;
+      this.lastSyncError = lastError;
+      if (totalApplied > 0) {
+        console.log(`[ssh-mesh] applied ${totalApplied} node update(s) from ${peersReached} peer(s)`);
+      }
+      return { peersReached, applied: totalApplied, error: lastError };
+    })().finally(() => {
+      this.syncInFlight = undefined;
+    });
+
+    return this.syncInFlight;
+  }
+
+  private async notifyPeers(): Promise<void> {
+    if (!this.enabled || !this.options.clusterKey) return;
+    try {
+      const peers = await this.options.resolvePeers();
+      await Promise.all(
+        peers.map(async baseUrl => {
+          try {
+            const auth = createPeerRequestAuth(
+              this.options.clusterId,
+              this.options.clusterKey,
+              "POST",
+              baseUrl,
+              PEER_NOTIFY_PATH
+            );
+            await httpRequestBuffer(
+              baseUrl.replace(/\/+$/, "") + PEER_NOTIFY_PATH,
+              "POST",
+              4_096,
+              2_500,
+              auth.headers
+            );
+          } catch {
+            // Best-effort push notification; periodic sync reconciles.
+          }
+        })
+      );
+    } catch {
+      // Ignore resolver errors on fire-and-forget notify.
+    }
+  }
+
+  async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    if (url.pathname !== PEER_STATE_PATH && url.pathname !== PEER_NOTIFY_PATH) {
+      return false;
+    }
+    const requestTarget = url.pathname + url.search;
+    const auth = verifyPeerAuthRequest(
+      req,
+      requestTarget,
+      this.options.clusterId,
+      this.options.clusterKey
+    );
+    if (!auth.ok) {
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return true;
+    }
+
+    if (req.method === "GET" && url.pathname === PEER_STATE_PATH) {
+      const body = JSON.stringify({ ok: true, version: 1, nodes: this.listNodes(true) });
+      const sig = signPeerResponse(this.options.clusterId, this.options.clusterKey, auth.reqNonce, 200, body);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
+      res.end(body);
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === PEER_NOTIFY_PATH) {
+      void this.syncWithPeers();
+      const body = JSON.stringify({ ok: true });
+      const sig = signPeerResponse(this.options.clusterId, this.options.clusterKey, auth.reqNonce, 200, body);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
+      res.end(body);
+      return true;
+    }
+
+    res.writeHead(405, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error: "method_not_allowed" }));
+    return true;
+  }
+}

@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import type { AgentHello, AgentResponse, DeviceDescriptor, GatewayToAgent } from "../shared/protocol.js";
+import type { SshMeshNodeRecord } from "../shared/ssh-mesh-types.js";
 import { DeviceRegistry } from "./registry.js";
+
+export interface AgentHubSshMeshHooks {
+  onPublish: (deviceId: string, node: unknown) => Promise<void>;
+  getSnapshot: () => SshMeshNodeRecord[];
+}
 
 interface ConnectedDevice {
   descriptor: DeviceDescriptor;
@@ -24,6 +30,7 @@ export class AgentHub {
   private readonly devices = new Map<string, ConnectedDevice>();
   private readonly pending = new Map<string, PendingRequest>();
   private heartbeatTimer?: NodeJS.Timeout;
+  private sshMeshHooks?: AgentHubSshMeshHooks;
 
   constructor(
     private readonly registry: DeviceRegistry,
@@ -38,6 +45,18 @@ export class AgentHub {
 
   get id(): string {
     return this.hubId;
+  }
+
+  setSshMeshHooks(hooks: AgentHubSshMeshHooks): void {
+    this.sshMeshHooks = hooks;
+  }
+
+  broadcastSshMeshState(nodes: SshMeshNodeRecord[]): void {
+    const payload = JSON.stringify({ type: "ssh_mesh_state", nodes } satisfies GatewayToAgent);
+    for (const device of this.devices.values()) {
+      if (device.ws.readyState !== WebSocket.OPEN) continue;
+      try { device.ws.send(payload); } catch {}
+    }
   }
 
   handleUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void {
@@ -139,6 +158,14 @@ export class AgentHub {
         });
         await this.registry.seen(device);
         ws.send(JSON.stringify({ type: "ready", deviceId: device.deviceId, hubId: this.hubId }));
+        if (this.sshMeshHooks) {
+          try {
+            const nodes = this.sshMeshHooks.getSnapshot();
+            if (nodes.length > 0) {
+              ws.send(JSON.stringify({ type: "ssh_mesh_state", nodes } satisfies GatewayToAgent));
+            }
+          } catch {}
+        }
         return;
       }
 
@@ -147,6 +174,20 @@ export class AgentHub {
 
       if (message?.type === "heartbeat") {
         ws.send(JSON.stringify({ type: "heartbeat", at: Date.now() }));
+        return;
+      }
+
+      if (message?.type === "ssh_mesh_publish" && this.sshMeshHooks) {
+        const candidate = message.node;
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && candidate.deviceId === authenticatedDeviceId) {
+          try {
+            await this.sshMeshHooks.onPublish(authenticatedDeviceId, candidate);
+          } catch (error) {
+            console.warn(
+              `[agent-hub] ignored invalid ssh_mesh_publish from ${authenticatedDeviceId}: ${error instanceof Error ? error.message : String(error)}`
+            );
+          }
+        }
         return;
       }
 

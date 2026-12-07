@@ -22,6 +22,7 @@ import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdo
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
+import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import {
   HEALTH_NONCE_RE,
   mapControlErrorStatus,
@@ -292,6 +293,28 @@ const sessionStore = new ClusterSessionStore({
   maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED")
 });
 await sessionStore.initialize();
+const sshMeshEnabled = !["0", "false", "no", "off"].includes(
+  (process.env.NOMSOD_SSH_MESH_ENABLED || "").trim().toLowerCase()
+);
+const sshMeshStore = new ClusterSshMeshStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_SSH_MESH_SYNC_MS") ?? 60_000,
+  enabled: sshMeshEnabled,
+  onChange: nodes => hub.broadcastSshMeshState(nodes)
+});
+await sshMeshStore.initialize();
+if (sshMeshEnabled) {
+  hub.setSshMeshHooks({
+    onPublish: async (_deviceId, node) => {
+      await sshMeshStore.upsertNode(node);
+    },
+    getSnapshot: () => sshMeshStore.listNodes(true)
+  });
+}
 const releaseManager = new ReleaseManager(root);
 const enrollment = new EnrollmentService(
   root,
@@ -541,6 +564,25 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/ssh-mesh/status") {
+      sendJson(res, 200, {
+        ...sshMeshStore.status(),
+        nodes: sshMeshStore.listNodes(true)
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-mesh/revoke") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await sshMeshStore.revokeNode(String(body.deviceId || "")));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-mesh/sync") {
+      sendJson(res, 200, await sshMeshStore.syncWithPeers());
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/runtime") {
       sendJson(res, 200, {
         supervisorPid: process.pid,
@@ -548,6 +590,7 @@ const controlServer = http.createServer(async (req, res) => {
         cluster: clusterMonitor.current(),
         profile: profileStore.status(),
         sessions: sessionStore.status(),
+        sshMesh: sshMeshStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -754,6 +797,8 @@ function createPeerServer(): http.Server {
 
       if (await sessionStore.servePeerHttp(req, res, url)) return;
 
+      if (await sshMeshStore.servePeerHttp(req, res, url)) return;
+
       sendJson(res, 404, { error: "not_found" });
     } catch {
       if (!res.headersSent) {
@@ -797,6 +842,7 @@ else peerListener.start();
 clusterMonitor.start();
 profileStore.start();
 sessionStore.start();
+sshMeshStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -826,7 +872,7 @@ async function shutdown(): Promise<void> {
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), sshMeshStore.stop()]);
   await runtimeManager.shutdown();
 
   const forceExitTimer = setTimeout(() => {
