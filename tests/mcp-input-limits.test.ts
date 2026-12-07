@@ -78,9 +78,9 @@ describe("MCP request boundaries over HTTP", () => {
       expect(response.status).toBe(413);
       await response.text();
     } catch (error) {
-      // The SDK closes early on 413; macOS may reset an upload still in flight.
-      expect(process.platform).toBe("darwin");
-      expect((error as Error & { cause?: { code?: string } }).cause?.code).toBe("ECONNRESET");
+      // The SDK closes early on 413; the OS TCP stack (macOS/Windows/Linux) may reset an upload still in flight.
+      const code = (error as Error & { cause?: { code?: string } }).cause?.code;
+      expect(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]).toContain(code);
     }
     expect(request).not.toHaveBeenCalled();
     const valid = await message(await call("get_system_info", { deviceId: "undie" }));
