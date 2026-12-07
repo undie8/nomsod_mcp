@@ -40,6 +40,7 @@ import {
   verifyPeerAuthRequest,
   verifyPeerResponseSig
 } from "./cluster-sync-utils.js";
+import { searchWeightedDocuments } from "./search-index.js";
 
 export type SessionPeerProvider = () => Promise<string[]>;
 
@@ -59,6 +60,7 @@ export interface ClusterSessionStoreOptions {
   retentionDays?: number;
   maxClosedSessions?: number;
   tombstoneRetentionDays?: number;
+  reconcileIntervalMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
 }
@@ -318,13 +320,19 @@ export class ClusterSessionStore {
   private readonly retentionDays: number;
   private readonly maxClosedSessions: number;
   private readonly tombstoneRetentionDays: number;
+  private readonly reconcileIntervalMs: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
 
   private readonly mutex = new AsyncMutex();
   private manifest: SessionManifest;
   private statusCache = new Map<string, "active" | "done">();
+  private recordCache = new Map<
+    string,
+    { record: SessionRecord; sha256: string; mtimeMs: number; size: number }
+  >();
   private initialized = false;
+  private lastReconcileMs = 0;
   private stopped = false;
   private syncTimer: NodeJS.Timeout | undefined;
   private notifyTimer: NodeJS.Timeout | undefined;
@@ -353,6 +361,7 @@ export class ClusterSessionStore {
     this.retentionDays = clampInt(options.retentionDays, 30, 0, 3650);
     this.maxClosedSessions = clampInt(options.maxClosedSessions, 100, 5, 1000);
     this.tombstoneRetentionDays = clampInt(options.tombstoneRetentionDays, 30, 1, 3650);
+    this.reconcileIntervalMs = clampInt(options.reconcileIntervalMs, 5_000, 0, 300_000);
     this.now = options.now ?? (() => Date.now());
     this.log =
       options.log ??
@@ -505,11 +514,22 @@ export class ClusterSessionStore {
   }
 
   private async readSessionRecord(sessionId: string): Promise<SessionRecord | null> {
+    const cached = this.recordCache.get(sessionId);
+    if (cached) return cached.record;
     try {
       const abs = this.sessionFilePath(sessionId);
+      const stat = await fs.lstat(abs);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) return null;
       const raw = await readBoundedUtf8File(abs, this.sessionsDir, this.maxFileBytes);
       const parsed = JSON.parse(raw);
-      return isValidSessionRecord(parsed, sessionId) ? parsed : null;
+      if (!isValidSessionRecord(parsed, sessionId)) return null;
+      this.recordCache.set(sessionId, {
+        record: parsed,
+        sha256: sha256Utf8(raw),
+        mtimeMs: stat.mtimeMs,
+        size: stat.size
+      });
+      return parsed;
     } catch {
       return null;
     }
@@ -537,16 +557,35 @@ export class ClusterSessionStore {
         const abs = path.join(this.sessionsDir, entry.name);
         const stat = await fs.lstat(abs);
         if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) continue;
+        const cached = this.recordCache.get(sessionId);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          onDisk.set(sessionId, {
+            sha256: cached.sha256,
+            bytes: stat.size,
+            mtimeMs: Math.round(stat.mtimeMs),
+            status: cached.record.status
+          });
+          continue;
+        }
         const buf = await fs.readFile(abs);
         if (buf.length > this.maxFileBytes) continue;
         const content = decodeStrictUtf8Buffer(buf);
+        const sha = sha256Utf8(content);
         let parsedStatus: "active" | "done" | undefined;
         try {
           const parsed = JSON.parse(content);
-          if (isValidSessionRecord(parsed, sessionId)) parsedStatus = parsed.status;
+          if (isValidSessionRecord(parsed, sessionId)) {
+            parsedStatus = parsed.status;
+            this.recordCache.set(sessionId, {
+              record: parsed,
+              sha256: sha,
+              mtimeMs: stat.mtimeMs,
+              size: stat.size
+            });
+          }
         } catch {}
         onDisk.set(sessionId, {
-          sha256: sha256Utf8(content),
+          sha256: sha,
           bytes: Buffer.byteLength(content, "utf8"),
           mtimeMs: Math.round(stat.mtimeMs),
           status: parsedStatus
@@ -584,6 +623,7 @@ export class ClusterSessionStore {
         const abs = this.sessionFilePath(sessionId);
         if (!(await isConfirmedMissing(abs))) continue;
         this.statusCache.delete(sessionId);
+        this.recordCache.delete(sessionId);
         const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[sessionId] = {
           sessionId,
@@ -606,15 +646,32 @@ export class ClusterSessionStore {
       }
     }
 
+    this.lastReconcileMs = nowMs;
     if (changed) {
       await this.saveManifestLocked();
     }
     return changed;
   }
 
-  async reconcileLocalDisk(): Promise<boolean> {
+  async reconcileLocalDisk(force = true): Promise<boolean> {
     if (!this.initialized) await this.initialize();
-    return this.mutex.runExclusive(() => this.reconcileLocalDiskLocked());
+    if (
+      !force &&
+      this.reconcileIntervalMs > 0 &&
+      this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+    ) {
+      return false;
+    }
+    return this.mutex.runExclusive(async () => {
+      if (
+        !force &&
+        this.reconcileIntervalMs > 0 &&
+        this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+      ) {
+        return false;
+      }
+      return this.reconcileLocalDiskLocked();
+    });
   }
 
   private async pruneOldClosedSessionsLocked(): Promise<boolean> {
@@ -655,6 +712,7 @@ export class ClusterSessionStore {
           await assertNoSymlinkInside(abs, this.sessionsDir);
           await safeUnlink(abs);
           this.statusCache.delete(rec.sessionId);
+          this.recordCache.delete(rec.sessionId);
           const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
           this.manifest.entries[rec.sessionId] = {
             sessionId: rec.sessionId,
@@ -1012,6 +1070,7 @@ export class ClusterSessionStore {
                 await assertNoSymlinkInside(absPath, this.sessionsDir);
                 await safeUnlink(absPath);
                 this.statusCache.delete(sessionId);
+                this.recordCache.delete(sessionId);
                 this.manifest.entries[sessionId] = delEntry;
                 this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, delEntry.updatedAtMs);
                 dirty = true;
@@ -1042,6 +1101,22 @@ export class ClusterSessionStore {
                 await assertNoSymlinkInside(absPath, this.sessionsDir);
                 await atomicWriteUtf8(absPath, content);
                 this.statusCache.set(sessionId, status);
+                try {
+                  const parsed = JSON.parse(content);
+                  if (isValidSessionRecord(parsed, sessionId)) {
+                    const st = await fs.lstat(absPath).catch(() => null);
+                    this.recordCache.set(sessionId, {
+                      record: parsed,
+                      sha256: entry.sha256,
+                      mtimeMs: st?.mtimeMs ?? entry.updatedAtMs,
+                      size: st?.size ?? entry.bytes
+                    });
+                  } else {
+                    this.recordCache.delete(sessionId);
+                  }
+                } catch {
+                  this.recordCache.delete(sessionId);
+                }
                 this.manifest.entries[sessionId] = entry;
                 this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, entry.updatedAtMs);
                 dirty = true;
@@ -1103,7 +1178,7 @@ export class ClusterSessionStore {
   }
 
   async listSessions(params?: SessionListParams): Promise<SessionListResult> {
-    await this.reconcileLocalDisk();
+    await this.reconcileLocalDisk(false);
     const queryText = params?.query?.trim() || "";
     const statusFilter = params?.status || (queryText ? "all" : "active");
     const tagFilter = params?.tag?.trim().toLowerCase() || "";
@@ -1128,25 +1203,44 @@ export class ClusterSessionStore {
       r => nowMs - r.updatedAtMs >= STALE_ACTIVE_SESSION_MS
     );
 
-    const scored: Array<{ rec: SessionRecord; match: SessionQueryMatch | null }> = [];
-    for (const rec of allRecords) {
-      if (statusFilter !== "all" && rec.status !== statusFilter) continue;
-      if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) continue;
-      if (queryText) {
-        const match = scoreSessionQuery(rec, queryText);
-        if (!match) continue;
-        scored.push({ rec, match });
-      } else {
-        scored.push({ rec, match: null });
-      }
-    }
+    const preFiltered = allRecords.filter(rec => {
+      if (statusFilter !== "all" && rec.status !== statusFilter) return false;
+      if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) return false;
+      return true;
+    });
 
+    let scored: Array<{ rec: SessionRecord; match: SessionQueryMatch | null }>;
     if (queryText) {
-      scored.sort((a, b) => {
-        const scoreDiff = (b.match?.score || 0) - (a.match?.score || 0);
-        if (scoreDiff !== 0) return scoreDiff;
-        return b.rec.updatedAtMs - a.rec.updatedAtMs;
-      });
+      const hits = searchWeightedDocuments(
+        preFiltered.map(rec => ({
+          item: rec,
+          fallbackText: rec.summary || rec.title,
+          buckets: [
+            { field: "title", weight: 10, values: [rec.title] },
+            { field: "tags", weight: 8, values: rec.tags },
+            { field: "summary", weight: 5, values: [rec.summary] },
+            { field: "currentState", weight: 4, values: [rec.currentState] },
+            { field: "decisions", weight: 4, values: rec.decisions },
+            { field: "nextSteps", weight: 3, values: rec.nextSteps },
+            { field: "relatedRepos", weight: 3, values: rec.relatedRepos },
+            { field: "devices", weight: 2, values: rec.devices },
+            { field: "checkpoints", weight: 3, values: [...rec.checkpoints].reverse().map(c => c.note) }
+          ]
+        })),
+        queryText
+      );
+      scored = hits
+        .sort((a, b) => {
+          const scoreDiff = b.score - a.score;
+          if (scoreDiff !== 0) return scoreDiff;
+          return b.item.updatedAtMs - a.item.updatedAtMs;
+        })
+        .map(h => ({
+          rec: h.item,
+          match: { score: h.score, matchedFields: h.matchedFields, snippet: h.snippet }
+        }));
+    } else {
+      scored = preFiltered.map(rec => ({ rec, match: null }));
     }
 
     const sessions: SessionListItem[] = scored.slice(0, limit).map(({ rec, match }) => {
@@ -1190,7 +1284,7 @@ export class ClusterSessionStore {
   }
 
   async getSession(params?: SessionGetParams): Promise<SessionGetResult> {
-    await this.reconcileLocalDisk();
+    await this.reconcileLocalDisk(false);
     const mode: "compact" | "full" = params?.mode === "full" ? "full" : "compact";
 
     let record: SessionRecord | null = null;
@@ -1434,10 +1528,18 @@ export class ClusterSessionStore {
       const abs = this.sessionFilePath(sessionId);
       await assertNoSymlinkInside(abs, this.sessionsDir);
       await atomicWriteUtf8(abs, serialized);
+      const writtenSha = sha256Utf8(serialized);
+      const writtenStat = await fs.lstat(abs).catch(() => null);
       this.statusCache.set(sessionId, "active");
+      this.recordCache.set(sessionId, {
+        record,
+        sha256: writtenSha,
+        mtimeMs: writtenStat?.mtimeMs ?? updatedAtMs,
+        size: writtenStat?.size ?? bytes
+      });
       this.manifest.entries[sessionId] = {
         sessionId,
-        sha256: sha256Utf8(serialized),
+        sha256: writtenSha,
         bytes,
         updatedAtMs,
         originNode: this.nodeName
@@ -1526,10 +1628,18 @@ export class ClusterSessionStore {
       const abs = this.sessionFilePath(sessionId);
       await assertNoSymlinkInside(abs, this.sessionsDir);
       await atomicWriteUtf8(abs, serialized);
+      const closedSha = sha256Utf8(serialized);
+      const closedStat = await fs.lstat(abs).catch(() => null);
       this.statusCache.set(sessionId, "done");
+      this.recordCache.set(sessionId, {
+        record,
+        sha256: closedSha,
+        mtimeMs: closedStat?.mtimeMs ?? updatedAtMs,
+        size: closedStat?.size ?? bytes
+      });
       this.manifest.entries[sessionId] = {
         sessionId,
-        sha256: sha256Utf8(serialized),
+        sha256: closedSha,
         bytes,
         updatedAtMs,
         originNode: this.nodeName

@@ -38,6 +38,7 @@ import {
   verifyPeerAuthRequest,
   verifyPeerResponseSig
 } from "./cluster-sync-utils.js";
+import { searchWeightedDocuments } from "./search-index.js";
 
 export type MemoryPeerProvider = () => Promise<string[]>;
 
@@ -55,6 +56,7 @@ export interface ClusterMemoryStoreOptions {
   maxFileBytes?: number;
   maxMemories?: number;
   tombstoneRetentionDays?: number;
+  reconcileIntervalMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
 }
@@ -224,12 +226,18 @@ export class ClusterMemoryStore {
   private readonly maxFileBytes: number;
   private readonly maxMemories: number;
   private readonly tombstoneRetentionMs: number;
+  private readonly reconcileIntervalMs: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
   private readonly mutex = new AsyncMutex();
+  private readonly recordCache = new Map<
+    string,
+    { record: MemoryRecord; sha256: string; mtimeMs: number; size: number }
+  >();
 
   private manifest: MemoryManifest;
   private initialized = false;
+  private lastReconcileMs = 0;
   private initPromise: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private initialSyncTimer: NodeJS.Timeout | null = null;
@@ -256,6 +264,7 @@ export class ClusterMemoryStore {
     this.maxMemories = clampInt(options.maxMemories, 500, 10, 2_000);
     this.tombstoneRetentionMs =
       clampInt(options.tombstoneRetentionDays, 90, 1, 3650) * 24 * 60 * 60 * 1000;
+    this.reconcileIntervalMs = clampInt(options.reconcileIntervalMs, 5_000, 0, 300_000);
     this.now = options.now || (() => Date.now());
     this.log =
       options.log ||
@@ -414,9 +423,24 @@ export class ClusterMemoryStore {
     }
   }
 
-  private async reconcileLocalDisk(): Promise<void> {
+  private async reconcileLocalDisk(force = false): Promise<void> {
+    if (
+      !force &&
+      this.initialized &&
+      this.reconcileIntervalMs > 0 &&
+      this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+    ) {
+      return;
+    }
     await this.mutex.runExclusive(async () => {
       await this.initializeLocked();
+      if (
+        !force &&
+        this.reconcileIntervalMs > 0 &&
+        this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+      ) {
+        return;
+      }
       await this.reconcileLocalDiskLocked();
     });
   }
@@ -443,6 +467,33 @@ export class ClusterMemoryStore {
         continue;
       }
       const fullPath = path.join(this.memoriesDir, file);
+      let stat: import("node:fs").Stats;
+      try {
+        stat = await fs.lstat(fullPath);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) continue;
+      } catch {
+        continue;
+      }
+
+      const cached = this.recordCache.get(validId);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        foundOnDisk.add(validId);
+        const existing = Object.hasOwn(this.manifest.entries, validId)
+          ? this.manifest.entries[validId]
+          : undefined;
+        if (!existing || existing.deleted || existing.sha256 !== cached.sha256) {
+          this.manifest.entries[validId] = {
+            memoryId: validId,
+            sha256: cached.sha256,
+            bytes: stat.size,
+            updatedAtMs: cached.record.updatedAtMs,
+            originNode: cached.record.originNode
+          };
+          changed = true;
+        }
+        continue;
+      }
+
       const raw = await this.tryReadBounded(fullPath, this.maxFileBytes);
       if (!raw) continue;
       const rec = this.parseMemoryJson(raw, validId);
@@ -451,6 +502,12 @@ export class ClusterMemoryStore {
       foundOnDisk.add(validId);
       const sha = sha256Utf8(raw);
       const bytes = Buffer.byteLength(raw, "utf8");
+      this.recordCache.set(validId, {
+        record: rec,
+        sha256: sha,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size
+      });
       const existing = Object.hasOwn(this.manifest.entries, validId)
         ? this.manifest.entries[validId]
         : undefined;
@@ -468,6 +525,7 @@ export class ClusterMemoryStore {
 
     for (const [id, entry] of Object.entries(this.manifest.entries)) {
       if (!entry.deleted && !foundOnDisk.has(id)) {
+        this.recordCache.delete(id);
         this.manifest.entries[id] = {
           memoryId: id,
           sha256: "",
@@ -479,7 +537,13 @@ export class ClusterMemoryStore {
         changed = true;
       }
     }
+    for (const cachedId of Array.from(this.recordCache.keys())) {
+      if (!foundOnDisk.has(cachedId)) {
+        this.recordCache.delete(cachedId);
+      }
+    }
 
+    this.lastReconcileMs = this.now();
     if (changed) {
       await this.saveManifestLocked();
     }
@@ -514,12 +578,29 @@ export class ClusterMemoryStore {
   private async readMemoryRecord(
     memoryId: string
   ): Promise<{ record: MemoryRecord; sha256: string } | null> {
+    const cached = this.recordCache.get(memoryId);
+    if (cached) {
+      return { record: cached.record, sha256: cached.sha256 };
+    }
     const filePath = this.memoryFilePath(memoryId);
+    let stat: import("node:fs").Stats;
+    try {
+      stat = await fs.lstat(filePath);
+    } catch {
+      return null;
+    }
     const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
     if (!raw) return null;
     const record = this.parseMemoryJson(raw, memoryId);
     if (!record) return null;
-    return { record, sha256: sha256Utf8(raw) };
+    const sha = sha256Utf8(raw);
+    this.recordCache.set(memoryId, {
+      record,
+      sha256: sha,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size
+    });
+    return { record, sha256: sha };
   }
 
   status(): MemorySyncStatus {
@@ -553,25 +634,41 @@ export class ClusterMemoryStore {
     }
     allRecords.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
-    const scored: Array<{ rec: MemoryRecord; match: MemoryQueryMatch | null }> = [];
+    const preFiltered: MemoryRecord[] = [];
     for (const rec of allRecords) {
       if (categoryFilter && rec.category !== categoryFilter) continue;
       if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) continue;
-      if (queryText) {
-        const match = scoreMemoryQuery(rec, queryText);
-        if (!match) continue;
-        scored.push({ rec, match });
-      } else {
-        scored.push({ rec, match: null });
-      }
+      preFiltered.push(rec);
     }
 
+    let scored: Array<{ rec: MemoryRecord; match: MemoryQueryMatch | null }>;
     if (queryText) {
-      scored.sort((a, b) => {
-        const diff = (b.match?.score || 0) - (a.match?.score || 0);
-        if (diff !== 0) return diff;
-        return b.rec.updatedAtMs - a.rec.updatedAtMs;
-      });
+      const searchHits = searchWeightedDocuments(
+        preFiltered.map(rec => ({
+          item: rec,
+          fallbackText: rec.content || rec.title,
+          buckets: [
+            { field: "title", weight: 10, values: [rec.title] },
+            { field: "memoryId", weight: 8, values: [rec.memoryId] },
+            { field: "tags", weight: 8, values: rec.tags },
+            { field: "category", weight: 6, values: [rec.category] },
+            { field: "content", weight: 4, values: [rec.content] }
+          ]
+        })),
+        queryText
+      );
+      scored = searchHits
+        .sort((a, b) => {
+          const diff = b.score - a.score;
+          if (diff !== 0) return diff;
+          return b.item.updatedAtMs - a.item.updatedAtMs;
+        })
+        .map(h => ({
+          rec: h.item,
+          match: { score: h.score, matchedFields: h.matchedFields, snippet: h.snippet }
+        }));
+    } else {
+      scored = preFiltered.map(rec => ({ rec, match: null }));
     }
 
     const memories: MemoryListItem[] = scored.slice(0, limit).map(({ rec, match }) => {
@@ -705,6 +802,13 @@ export class ClusterMemoryStore {
       const filePath = this.memoryFilePath(memoryId);
       await atomicWriteUtf8(filePath, serialized);
       const sha = sha256Utf8(serialized);
+      const writtenStat = await fs.lstat(filePath).catch(() => null);
+      this.recordCache.set(memoryId, {
+        record,
+        sha256: sha,
+        mtimeMs: writtenStat?.mtimeMs ?? nowMs,
+        size: writtenStat?.size ?? bytes
+      });
 
       this.manifest.entries[memoryId] = {
         memoryId,
@@ -747,6 +851,7 @@ export class ClusterMemoryStore {
 
       const filePath = this.memoryFilePath(validId);
       await safeUnlink(filePath);
+      this.recordCache.delete(validId);
       this.manifest.entries[validId] = {
         memoryId: validId,
         sha256: "",
@@ -954,7 +1059,20 @@ export class ClusterMemoryStore {
             ? this.manifest.entries[p.id]
             : undefined;
           if (!isRemoteNewer(p.entry, local)) continue;
-          await atomicWriteUtf8(this.memoryFilePath(p.id), p.raw);
+          const targetPath = this.memoryFilePath(p.id);
+          await atomicWriteUtf8(targetPath, p.raw);
+          const parsedRec = this.parseMemoryJson(p.raw, p.id);
+          const syncedStat = await fs.lstat(targetPath).catch(() => null);
+          if (parsedRec) {
+            this.recordCache.set(p.id, {
+              record: parsedRec,
+              sha256: p.sha,
+              mtimeMs: syncedStat?.mtimeMs ?? p.entry.updatedAtMs,
+              size: syncedStat?.size ?? Buffer.byteLength(p.raw, "utf8")
+            });
+          } else {
+            this.recordCache.delete(p.id);
+          }
           this.manifest.entries[p.id] = {
             memoryId: p.id,
             sha256: p.sha,
@@ -971,6 +1089,7 @@ export class ClusterMemoryStore {
             : undefined;
           if (!isRemoteNewer(d.entry, local)) continue;
           await safeUnlink(this.memoryFilePath(d.id));
+          this.recordCache.delete(d.id);
           this.manifest.entries[d.id] = {
             memoryId: d.id,
             sha256: "",
