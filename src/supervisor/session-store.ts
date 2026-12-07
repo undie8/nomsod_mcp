@@ -920,6 +920,7 @@ export class ClusterSessionStore {
       const boundedEntries = rawEntries.slice(0, MAX_REMOTE_MANIFEST_ENTRIES);
       const tombstoneCutoff = nowMs - this.tombstoneRetentionDays * 24 * 60 * 60 * 1000;
       let batchBytes = 0;
+      const pendingFetches: SessionManifestEntry[] = [];
 
       for (const [sessionId, remoteEntry] of boundedEntries) {
         if (this.stopped) break;
@@ -976,11 +977,125 @@ export class ClusterSessionStore {
             lastErr = `skipping ${sessionId}: advertised bytes (${normalizedRemote.bytes}) exceeds cap`;
             continue;
           }
+          if (pendingFetches.length >= MAX_SYNC_BATCH_FILES) {
+            lastErr = `session sync batch cap reached (${pendingFetches.length} files)`;
+            break;
+          }
+          pendingFetches.push(normalizedRemote);
+        } catch (entryErr) {
+          lastErr = `failed preparing ${sessionId}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`;
+        }
+      }
+
+      const acceptSessionPayload = (normalizedRemote: SessionManifestEntry, content: string): boolean => {
+        const sessionId = normalizedRemote.sessionId;
+        const contentBytes = Buffer.byteLength(content, "utf8");
+        if (contentBytes > this.maxFileBytes) {
+          lastErr = `session ${sessionId} exceeds byte cap`;
+          return true;
+        }
+        if (batchBytes + contentBytes > MAX_SYNC_BUFFER_BYTES) {
+          lastErr = `session sync batch buffer cap (${MAX_SYNC_BUFFER_BYTES} bytes) exceeded`;
+          return false;
+        }
+        const actualSha = sha256Utf8(content);
+        if (actualSha !== normalizedRemote.sha256) {
+          lastErr = `sha256 mismatch for ${sessionId} from ${cleanBase}`;
+          this.log("warn", `[session-sync] ${lastErr}`);
+          return true;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(content);
+        } catch {
+          lastErr = `invalid JSON for ${sessionId}`;
+          return true;
+        }
+        if (!isValidSessionRecord(parsed, sessionId)) {
+          lastErr = `invalid session schema for ${sessionId}`;
+          return true;
+        }
+        batchBytes += contentBytes;
+        downloaded.set(sessionId, {
+          entry: {
+            ...normalizedRemote,
+            sha256: actualSha,
+            bytes: contentBytes
+          },
+          content,
+          status: parsed.status
+        });
+        return true;
+      };
+
+      const SESSION_BATCH_SIZE = 25;
+      const singleFallback: SessionManifestEntry[] = [];
+      if (pendingFetches.length > 1) {
+        let batchEnabled = true;
+        for (let i = 0; i < pendingFetches.length && batchBytes < MAX_SYNC_BUFFER_BYTES; i += SESSION_BATCH_SIZE) {
+          if (this.stopped) break;
+          if (!batchEnabled) {
+            singleFallback.push(...pendingFetches.slice(i));
+            break;
+          }
+          const chunk = pendingFetches.slice(i, i + SESSION_BATCH_SIZE);
+          const batchTarget = `/internal/sessions/batch?ids=${encodeURIComponent(chunk.map(c => c.sessionId).join(","))}`;
+          const batchAuth = createPeerRequestAuth(
+            this.clusterId,
+            this.clusterKey,
+            "GET",
+            cleanBase,
+            batchTarget
+          );
+          const batchRes = await httpRequestBuffer(
+            `${cleanBase}${batchTarget}`,
+            "GET",
+            MAX_SYNC_BUFFER_BYTES,
+            10_000,
+            batchAuth.headers
+          );
+          if (!batchRes || batchRes.status === 404) {
+            batchEnabled = false;
+            singleFallback.push(...pendingFetches.slice(i));
+            break;
+          }
+          if (batchRes.status !== 200) {
+            singleFallback.push(...chunk);
+            continue;
+          }
+          const batchSig = String(batchRes.headers["x-nomsod-peer-sig"] || "");
+          if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, batchAuth.reqNonce, batchRes.status, batchRes.body, batchSig)) {
+            singleFallback.push(...chunk);
+            continue;
+          }
+          try {
+            const parsedBatch = JSON.parse(decodeStrictUtf8Buffer(batchRes.body)) as {
+              items?: Record<string, string>;
+            };
+            const itemsMap = parsedBatch?.items && typeof parsedBatch.items === "object" ? parsedBatch.items : {};
+            for (const normalizedRemote of chunk) {
+              const content = Object.hasOwn(itemsMap, normalizedRemote.sessionId)
+                ? itemsMap[normalizedRemote.sessionId]
+                : undefined;
+              if (typeof content !== "string") continue;
+              if (!acceptSessionPayload(normalizedRemote, content)) break;
+            }
+          } catch {
+            singleFallback.push(...chunk);
+          }
+        }
+      } else {
+        singleFallback.push(...pendingFetches);
+      }
+
+      for (const normalizedRemote of singleFallback) {
+        if (this.stopped) break;
+        const sessionId = normalizedRemote.sessionId;
+        try {
           if (downloaded.size >= MAX_SYNC_BATCH_FILES || batchBytes >= MAX_SYNC_BUFFER_BYTES) {
             lastErr = `session sync batch cap reached (${downloaded.size} files, ${batchBytes} bytes)`;
             break;
           }
-
           const fileTarget = `/internal/sessions/file?id=${encodeURIComponent(sessionId)}`;
           const fileAuth = createPeerRequestAuth(
             this.clusterId,
@@ -1000,53 +1115,14 @@ export class ClusterSessionStore {
             lastErr = `file fetch failed for ${sessionId} (${fileRes ? fileRes.status : "unreachable"})`;
             continue;
           }
-
           const fileSig = String(fileRes.headers["x-nomsod-peer-sig"] || "");
           if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fileAuth.reqNonce, fileRes.status, fileRes.body, fileSig)) {
             lastErr = `file signature verification failed for ${sessionId}`;
             this.log("warn", `[session-sync] ${lastErr}`);
             continue;
           }
-
           const content = decodeStrictUtf8Buffer(fileRes.body);
-          const contentBytes = Buffer.byteLength(content, "utf8");
-          if (contentBytes > this.maxFileBytes) {
-            lastErr = `session ${sessionId} exceeds byte cap`;
-            continue;
-          }
-          if (batchBytes + contentBytes > MAX_SYNC_BUFFER_BYTES) {
-            lastErr = `session sync batch buffer cap (${MAX_SYNC_BUFFER_BYTES} bytes) exceeded`;
-            break;
-          }
-          const actualSha = sha256Utf8(content);
-          if (actualSha !== normalizedRemote.sha256) {
-            lastErr = `sha256 mismatch for ${sessionId} from ${cleanBase}`;
-            this.log("warn", `[session-sync] ${lastErr}`);
-            continue;
-          }
-
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(content);
-          } catch {
-            lastErr = `invalid JSON for ${sessionId}`;
-            continue;
-          }
-          if (!isValidSessionRecord(parsed, sessionId)) {
-            lastErr = `invalid session schema for ${sessionId}`;
-            continue;
-          }
-
-          batchBytes += contentBytes;
-          downloaded.set(sessionId, {
-            entry: {
-              ...normalizedRemote,
-              sha256: actualSha,
-              bytes: contentBytes
-            },
-            content,
-            status: parsed.status
-          });
+          if (!acceptSessionPayload(normalizedRemote, content)) break;
         } catch (entryErr) {
           lastErr = `failed fetching ${sessionId}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`;
         }
@@ -1715,6 +1791,43 @@ export class ClusterSessionStore {
         res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "not_found" }));
       }
+      return true;
+    }
+
+    if (req.method === "GET" && url.pathname === "/internal/sessions/batch") {
+      const rawIds = (url.searchParams.get("ids") || "")
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean)
+        .slice(0, 25);
+      await this.reconcileLocalDisk(false);
+      const items = nullProtoRecord<string>();
+      let totalBytes = 0;
+      for (const rawId of rawIds) {
+        if (!SESSION_ID_RE.test(rawId) || isWindowsReservedSegment(rawId)) continue;
+        const entry = Object.hasOwn(this.manifest.entries, rawId)
+          ? this.manifest.entries[rawId]
+          : undefined;
+        if (!entry || entry.deleted) continue;
+        try {
+          const abs = this.sessionFilePath(rawId);
+          const content = await readBoundedUtf8File(abs, this.sessionsDir, this.maxFileBytes);
+          const bytes = Buffer.byteLength(content, "utf8");
+          if (totalBytes + bytes > MAX_SYNC_BUFFER_BYTES) break;
+          items[rawId] = content;
+          totalBytes += bytes;
+        } catch {
+          continue;
+        }
+      }
+      const body = JSON.stringify({ items });
+      const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
+      res.end(body);
       return true;
     }
 

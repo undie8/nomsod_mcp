@@ -23,6 +23,7 @@ import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
+import { ClusterDashboard } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import {
   HEALTH_NONCE_RE,
@@ -331,6 +332,19 @@ const sshMeshStore = new ClusterSshMeshStore({
   onChange: nodes => hub.broadcastSshMeshState(nodes)
 });
 await sshMeshStore.initialize();
+const dashboard = new ClusterDashboard({
+  oauth,
+  nodeName,
+  clusterId,
+  version,
+  listDevices: () => hub.listDevices(),
+  isTunnelReady: () => localTunnelReady,
+  isRuntimeAlive: () => Boolean(runtimeManager.status().active?.alive),
+  profileStore,
+  sessionStore,
+  memoryStore,
+  sshMeshStore
+});
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -667,6 +681,72 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/cluster/health") {
+      const devices = hub.listDevices();
+      const onlineDevices = devices.filter(d => d.online);
+      const profileSt = profileStore.status();
+      const sessionsSt = sessionStore.status();
+      const memoriesSt = memoryStore.status();
+      const sshMeshSt = sshMeshStore.status();
+      const runtimeSt = runtimeManager.status();
+      const alerts: string[] = [];
+
+      if (!localTunnelReady) alerts.push("Cloudflare tunnel is not ready");
+      if (!runtimeSt.active?.alive) alerts.push("Active gateway runtime is not alive");
+      if (profileSt.lastSyncError) alerts.push(`Profile sync error: ${profileSt.lastSyncError}`);
+      if (sessionsSt.lastSyncError) alerts.push(`Session sync error: ${sessionsSt.lastSyncError}`);
+      if (memoriesSt.lastSyncError) alerts.push(`Memory sync error: ${memoriesSt.lastSyncError}`);
+      if (sshMeshSt.lastSyncError) alerts.push(`SSH Mesh sync error: ${sshMeshSt.lastSyncError}`);
+
+      const onlineVersions = Array.from(
+        new Set(onlineDevices.map(d => d.version).filter(Boolean))
+      );
+      if (onlineVersions.length > 1) {
+        alerts.push(`Version mismatch across online nodes: ${onlineVersions.join(", ")}`);
+      }
+      const offlineDevices = devices.filter(d => !d.online);
+      if (offlineDevices.length > 0) {
+        alerts.push(`Offline node(s): ${offlineDevices.map(d => d.displayName).join(", ")}`);
+      }
+
+      const ok = alerts.length === 0;
+      const summaryLine = ok
+        ? `Cluster: ${onlineDevices.length}/${devices.length} online | ${profileSt.skillCount} skills, ${sessionsSt.totalSessions} sess, ${memoriesSt.totalMemories} mem | OK`
+        : `Cluster: ${onlineDevices.length}/${devices.length} online | ${alerts.length} alert(s)`;
+
+      const detailLines = [
+        `Node: ${nodeName} (Cluster: ${clusterId})`,
+        `Tunnel: ${localTunnelReady ? "Ready" : "Not Ready"} | Runtime: ${runtimeSt.active?.alive ? "Alive" : "Down"}`,
+        "",
+        `Devices (${onlineDevices.length}/${devices.length} online):`,
+        ...devices.map(
+          d => `  - ${d.displayName} (${d.platform}/${d.arch}) v${d.version || "?"} [${d.online ? "ONLINE" : "OFFLINE"}]`
+        ),
+        "",
+        "Cluster Stores:",
+        `  - Profile: ${profileSt.skillCount} skills (${profileSt.lastSyncError ? "ERR: " + profileSt.lastSyncError : "OK"})`,
+        `  - Sessions: ${sessionsSt.activeSessions} active / ${sessionsSt.totalSessions} total (${sessionsSt.lastSyncError ? "ERR: " + sessionsSt.lastSyncError : "OK"})`,
+        `  - Memories: ${memoriesSt.totalMemories} items (${memoriesSt.lastSyncError ? "ERR: " + memoriesSt.lastSyncError : "OK"})`,
+        `  - SSH Mesh: ${sshMeshSt.activeNodes} active nodes (${sshMeshSt.lastSyncError ? "ERR: " + sshMeshSt.lastSyncError : "OK"})`
+      ];
+      if (alerts.length > 0) {
+        detailLines.push("", "Alerts:", ...alerts.map(a => `  ! ${a}`));
+      }
+
+      sendJson(res, 200, {
+        ok,
+        nodeName,
+        clusterId,
+        onlineDevices: onlineDevices.length,
+        totalDevices: devices.length,
+        tunnelReady: localTunnelReady,
+        alerts,
+        summaryLine,
+        detailText: detailLines.join("\n")
+      });
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/runtime") {
       sendJson(res, 200, {
         supervisorPid: process.pid,
@@ -766,6 +846,8 @@ const publicServer = http.createServer(async (req, res) => {
   }
 
   if (await oauth.handle(req, res, url)) return;
+
+  if (await dashboard.handle(req, res, url)) return;
 
   if (url.pathname === "/devices" && req.method === "GET") {
     if (!(await oauth.isAuthorized(req))) {

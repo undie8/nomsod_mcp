@@ -1011,7 +1011,76 @@ export class ClusterMemoryStore {
     let totalFetchedBytes = 0;
     const fetchedPayloads: Array<{ id: string; entry: MemoryManifestEntry; raw: string; sha: string }> = [];
 
-    for (const item of toFetch) {
+    const BATCH_SIZE = 25;
+    let batchSupported = toFetch.length > 1;
+    const remainingForSingle: Array<{ id: string; entry: MemoryManifestEntry }> = [];
+
+    if (batchSupported) {
+      for (let i = 0; i < toFetch.length && totalFetchedBytes < MAX_SYNC_BUFFER_BYTES; i += BATCH_SIZE) {
+        const chunk = toFetch.slice(i, i + BATCH_SIZE);
+        const idsParam = chunk.map(c => c.id).join(",");
+        const batchTarget = `/peer/memories/batch?ids=${encodeURIComponent(idsParam)}`;
+        const batchUrl = new URL(batchTarget, peerBase);
+        const { headers: batchHeaders, reqNonce: batchNonce } = createPeerRequestAuth(
+          this.clusterId,
+          this.clusterKey,
+          "GET",
+          peerBase,
+          batchTarget
+        );
+        const batchRes = await httpRequestBuffer(
+          batchUrl.toString(),
+          "GET",
+          MAX_SYNC_BUFFER_BYTES,
+          12_000,
+          batchHeaders
+        );
+        if (!batchRes || batchRes.status === 404) {
+          batchSupported = false;
+          remainingForSingle.push(...toFetch.slice(i));
+          break;
+        }
+        if (batchRes.status !== 200) {
+          remainingForSingle.push(...chunk);
+          continue;
+        }
+        const batchSig = verifyPeerResponseSig(
+          this.clusterId,
+          this.clusterKey,
+          batchNonce,
+          batchRes.status,
+          batchRes.body,
+          String(batchRes.headers["x-nomsod-res-sig"] || "")
+        );
+        if (!batchSig) {
+          remainingForSingle.push(...chunk);
+          continue;
+        }
+        try {
+          const parsedBatch = JSON.parse(decodeStrictUtf8Buffer(batchRes.body)) as {
+            items?: Record<string, string>;
+          };
+          const itemsMap = parsedBatch?.items && typeof parsedBatch.items === "object" ? parsedBatch.items : {};
+          for (const item of chunk) {
+            const raw = Object.hasOwn(itemsMap, item.id) ? itemsMap[item.id] : undefined;
+            if (typeof raw !== "string") continue;
+            const rawBytes = Buffer.byteLength(raw, "utf8");
+            if (rawBytes > this.maxFileBytes || totalFetchedBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) continue;
+            const sha = sha256Utf8(raw);
+            if (item.entry.sha256 && sha !== item.entry.sha256) continue;
+            if (!this.parseMemoryJson(raw, item.id)) continue;
+            totalFetchedBytes += rawBytes;
+            fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
+          }
+        } catch {
+          remainingForSingle.push(...chunk);
+        }
+      }
+    } else {
+      remainingForSingle.push(...toFetch);
+    }
+
+    for (const item of remainingForSingle) {
       if (totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
       const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
       const itemUrl = new URL(itemTarget, peerBase);
@@ -1166,6 +1235,45 @@ export class ClusterMemoryStore {
         return true;
       }
       const bodyBuf = Buffer.from(raw, "utf8");
+      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-res-sig": sig
+      });
+      res.end(bodyBuf);
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/peer/memories/batch") {
+      const rawIds = (url.searchParams.get("ids") || "")
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean)
+        .slice(0, 25);
+      const items = nullProtoRecord<string>();
+      let totalBytes = 0;
+      for (const rawId of rawIds) {
+        let validId: string;
+        try {
+          validId = validateMemoryId(rawId);
+        } catch {
+          continue;
+        }
+        const filePath = this.memoryFilePath(validId);
+        try {
+          await assertNoSymlinkInside(filePath, this.memoriesDir);
+        } catch {
+          continue;
+        }
+        const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
+        if (!raw) continue;
+        const rawBytes = Buffer.byteLength(raw, "utf8");
+        if (totalBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) break;
+        items[validId] = raw;
+        totalBytes += rawBytes;
+      }
+      const bodyBuf = Buffer.from(JSON.stringify({ items }), "utf8");
       const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",

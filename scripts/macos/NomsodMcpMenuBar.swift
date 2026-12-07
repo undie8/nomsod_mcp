@@ -16,11 +16,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuItem: NSMenuItem!
     private var deviceMenuItem: NSMenuItem!
     private var gatewayMenuItem: NSMenuItem!
+    private var clusterHealthMenuItem: NSMenuItem!
     private var restartAgentItem: NSMenuItem!
     private var restartSupervisorItem: NSMenuItem!
 
     private let repoRoot: String
     private var env: [String: String] = [:]
+    private var lastClusterHealthDetail: String = "Cluster health unavailable (Supervisor not running locally)."
     private var keysWindow: NSWindow?
     private var copyPayloads: [Int: (value: String, defaultTitle: String)] = [:]
     private var copyButtons: [Int: NSButton] = [:]
@@ -72,6 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         gatewayMenuItem = NSMenuItem(title: "Gateway: checking...", action: nil, keyEquivalent: "")
         gatewayMenuItem.isEnabled = false
         menu.addItem(gatewayMenuItem)
+
+        clusterHealthMenuItem = NSMenuItem(title: "Cluster: checking...", action: #selector(showClusterHealth), keyEquivalent: "")
+        clusterHealthMenuItem.target = self
+        menu.addItem(clusterHealthMenuItem)
 
         menu.addItem(.separator())
 
@@ -225,6 +231,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         deviceMenuItem.title = "Device: \(displayName) [\(shortId(deviceId))]"
         gatewayMenuItem.title = "Gateway: \(env["NOMSOD_GATEWAY_WS"] ?? "(not configured)")"
 
+        let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "34100") ?? 34100
+        let controlKey = env["NOMSOD_CONTROL_KEY"] ?? ""
+        if !controlKey.isEmpty,
+           let clusterJson = httpGet("http://127.0.0.1:\(controlPort)/cluster/health", controlKey: controlKey) {
+            let summary = stringValue(clusterJson, key: "summaryLine") ?? "Cluster: Connected"
+            let detail = stringValue(clusterJson, key: "detailText") ?? summary
+            clusterHealthMenuItem.title = summary
+            lastClusterHealthDetail = detail
+        } else {
+            clusterHealthMenuItem.title = "Cluster: Supervisor offline / Agent-only"
+            lastClusterHealthDetail = "Cluster health is only available on nodes running the Nomsod Supervisor."
+        }
+
         if let button = statusItem.button {
             button.image = createStatusIcon(state)
             button.imagePosition = .imageOnly
@@ -298,11 +317,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return String(id.prefix(12)) + "…"
     }
 
-    private func httpGet(_ urlString: String) -> [String: Any]? {
+    private func httpGet(_ urlString: String, controlKey: String? = nil) -> [String: Any]? {
         guard let url = URL(string: urlString) else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = ["-fsS", "--max-time", "2", url.absoluteString]
+        var args = ["-fsS", "--max-time", "2"]
+        if let key = controlKey, !key.isEmpty {
+            args.append(contentsOf: ["-H", "X-Nomsod-Control-Key: \(key)"])
+        }
+        args.append(url.absoluteString)
+        process.arguments = args
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = Pipe()
@@ -329,6 +353,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func mcpUrl() -> String { publicBaseUrl() + "/mcp" }
+
+    @objc private func showClusterHealth() {
+        refreshStatus()
+        let alert = NSAlert()
+        alert.messageText = "Nomsod MCP — Cluster Health"
+        alert.informativeText = lastClusterHealthDetail
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
 
     @objc private func showInfo() {
         refreshStatus()

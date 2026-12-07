@@ -21,6 +21,7 @@ export interface AuthCodeRecord {
 }
 
 export interface GoogleAuthStateRecord {
+  flow?: "oauth" | "dashboard";
   clientId: string;
   redirectUri: string;
   state: string;

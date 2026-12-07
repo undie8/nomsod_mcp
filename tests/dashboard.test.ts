@@ -1,0 +1,182 @@
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promises as fs } from "node:fs";
+import { URL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { OAuthService } from "../src/gateway/oauth.js";
+import { OAuthStore } from "../src/gateway/oauth-store.js";
+import { ClusterDashboard } from "../src/supervisor/dashboard.js";
+import { ClusterProfileStore } from "../src/supervisor/profile-store.js";
+import { ClusterSessionStore } from "../src/supervisor/session-store.js";
+import { ClusterMemoryStore } from "../src/supervisor/memory-store.js";
+import { ClusterSshMeshStore } from "../src/supervisor/ssh-mesh-store.js";
+
+const tempDirs: string[] = [];
+const servers: http.Server[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeFakeIdToken(payload: Record<string, unknown>): string {
+  const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+  const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${h}.${p}.sig`;
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const s = servers.pop()!;
+    await new Promise<void>(resolve => s.close(() => resolve()));
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
+  it("blocks unauthenticated API access, completes Google Sign-In via /oauth/google/callback, and serves read-only overview", async () => {
+    const root = await makeTempDir("nomsod-dash-test-");
+    const store = new OAuthStore(path.join(root, "oauth.json"), "cluster-key-123456");
+    await store.load();
+
+    let lastNonce = "";
+    const fakeFetch: typeof fetch = async (_input, _init) => {
+      const idToken = makeFakeIdToken({
+        iss: "https://accounts.google.com",
+        aud: "test-google-client-id",
+        exp: Math.floor(Date.now() / 1000) + 600,
+        nonce: lastNonce,
+        email_verified: true,
+        email: "owner@example.com"
+      });
+      return new Response(JSON.stringify({ id_token: idToken }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+
+    const profileStore = new ClusterProfileStore({ rootDir: root, nodeName: "Undie" });
+    const sessionStore = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+    const memoryStore = new ClusterMemoryStore({ rootDir: root, nodeName: "Undie" });
+    const sshMeshStore = new ClusterSshMeshStore({
+      rootDir: root,
+      nodeName: "Undie",
+      clusterId: "test-cluster",
+      clusterKey: "cluster-key-123456",
+      resolvePeers: async () => [],
+      enabled: false
+    });
+    await Promise.all([
+      profileStore.initialize(),
+      sessionStore.initialize(),
+      memoryStore.initialize(),
+      sshMeshStore.initialize()
+    ]);
+
+    await memoryStore.saveMemory({
+      memoryId: "sample-note",
+      title: "Sample Note",
+      category: "lesson",
+      content: "Safe non-secret lesson"
+    });
+
+    let baseUrl = "";
+    let oauth!: OAuthService;
+    let dashboard!: ClusterDashboard;
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url || "/", baseUrl);
+      if (await oauth.handle(req, res, url)) return;
+      if (await dashboard.handle(req, res, url)) return;
+      res.writeHead(404);
+      res.end("not_found");
+    });
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind");
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    oauth = new OAuthService(baseUrl, "owner-secret-key", store, {
+      googleAuth: {
+        clientId: "test-google-client-id",
+        clientSecret: "test-google-client-secret",
+        allowedEmails: ["owner@example.com"]
+      },
+      fetchImpl: fakeFetch
+    });
+    dashboard = new ClusterDashboard({
+      oauth,
+      nodeName: "Undie",
+      clusterId: "test-cluster",
+      version: "0.4.60",
+      listDevices: () => [
+        { deviceId: "d1", displayName: "Undie", platform: "win32", arch: "x64", version: "0.4.60", online: true, capabilities: ["fs.read"] }
+      ],
+      isTunnelReady: () => true,
+      isRuntimeAlive: () => true,
+      profileStore,
+      sessionStore,
+      memoryStore,
+      sshMeshStore
+    });
+
+    // 1. Unauthenticated / shows Sign In page, API returns 401
+    const homeRes = await fetch(`${baseUrl}/`);
+    expect(homeRes.status).toBe(200);
+    expect(await homeRes.text()).toContain("Sign in with Google");
+    expect(homeRes.headers.get("x-frame-options")).toBe("DENY");
+
+    const apiUnauth = await fetch(`${baseUrl}/dashboard/api/overview`);
+    expect(apiUnauth.status).toBe(401);
+
+    // 2. Start Google login -> capture redirect state, nonce, and nomsod_gauth cookie
+    const loginRes = await fetch(`${baseUrl}/dashboard/login`, { redirect: "manual" });
+    expect(loginRes.status).toBe(302);
+    const googleLoc = new URL(loginRes.headers.get("location")!);
+    expect(googleLoc.origin).toBe("https://accounts.google.com");
+    expect(googleLoc.searchParams.get("redirect_uri")).toBe(`${baseUrl}/oauth/google/callback`);
+    const gState = googleLoc.searchParams.get("state")!;
+    lastNonce = googleLoc.searchParams.get("nonce")!;
+    const bindCookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+
+    // 3. Complete callback -> receives HttpOnly nomsod_dash session cookie
+    const cbRes = await fetch(
+      `${baseUrl}/oauth/google/callback?code=fake-code&state=${encodeURIComponent(gState)}`,
+      { redirect: "manual", headers: { cookie: bindCookie } }
+    );
+    expect(cbRes.status).toBe(302);
+    expect(cbRes.headers.get("location")).toBe("/");
+    const setCookies = cbRes.headers.getSetCookie ? cbRes.headers.getSetCookie() : [cbRes.headers.get("set-cookie") || ""];
+    const dashCookieFull = setCookies.find(c => c.startsWith("nomsod_dash=")) || "";
+    expect(dashCookieFull).toContain("HttpOnly");
+    const dashCookie = dashCookieFull.split(";")[0];
+
+    // 4. Authenticated API returns cluster overview with zero secrets
+    const apiAuthed = await fetch(`${baseUrl}/dashboard/api/overview`, {
+      headers: { cookie: dashCookie }
+    });
+    expect(apiAuthed.status).toBe(200);
+    const overview = (await apiAuthed.json()) as any;
+    expect(overview.ok).toBe(true);
+    expect(overview.email).toBe("owner@example.com");
+    expect(overview.devices).toHaveLength(1);
+    expect(overview.memories).toHaveLength(1);
+    expect(JSON.stringify(overview)).not.toContain("owner-secret-key");
+    expect(JSON.stringify(overview)).not.toContain("test-google-client-secret");
+
+    // 5. Logout clears cookie
+    const logoutRes = await fetch(`${baseUrl}/dashboard/logout`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { cookie: dashCookie }
+    });
+    expect(logoutRes.status).toBe(302);
+    expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+});

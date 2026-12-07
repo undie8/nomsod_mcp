@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
+import { signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
 import { OAuthStore } from "./oauth-store.js";
 
 export interface GoogleAuthConfig {
@@ -357,6 +358,76 @@ ${authControls}
 
   isGoogleAuthEnabled(): boolean {
     return Boolean(this.googleAuth);
+  }
+
+  private dashboardSigningKey(): string {
+    return (process.env.NOMSOD_CLUSTER_KEY || this.ownerKey || "").trim();
+  }
+
+  private buildDashboardCookie(value: string, maxAgeSeconds: number): string {
+    const isHttps = this.publicBase.startsWith("https://");
+    return `nomsod_dash=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${
+      isHttps ? "; Secure" : ""
+    }`;
+  }
+
+  clearDashboardCookieHeader(): string {
+    return this.buildDashboardCookie("", 0);
+  }
+
+  verifyDashboardSession(req: IncomingMessage): { email: string } | null {
+    if (!this.googleAuth) return null;
+    const key = this.dashboardSigningKey();
+    if (!key) return null;
+    const cookies = parseCookies(req);
+    const token = cookies.nomsod_dash;
+    if (!token) return null;
+    const payload = verifyClusterToken<{ email?: string }>(token, "ndsh1", key);
+    const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";
+    if (!email || !this.googleAuth.allowedEmails.includes(email)) {
+      return null;
+    }
+    return { email };
+  }
+
+  startDashboardGoogleLogin(res: ServerResponse): void {
+    if (!this.googleAuth) {
+      res.writeHead(503, {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "no-store"
+      });
+      res.end("Google Email Sign-In is not configured on this node.");
+      return;
+    }
+    const oidcNonce = randomBytes(16).toString("base64url");
+    const browserBind = randomBytes(16).toString("base64url");
+    const gState = this.store.issueGoogleAuthState({
+      flow: "dashboard",
+      clientId: "nomsod-dashboard",
+      redirectUri: `${this.publicBase}/`,
+      state: "",
+      codeChallenge: "",
+      scope: "dashboard",
+      resource: `${this.publicBase}/`,
+      oidcNonce,
+      browserBind
+    });
+    const isHttps = this.publicBase.startsWith("https://");
+    const bindCookie = buildGoogleBindCookie(browserBind, isHttps, 600);
+    const googleUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    googleUrl.searchParams.set("client_id", this.googleAuth.clientId);
+    googleUrl.searchParams.set("redirect_uri", `${this.publicBase}/oauth/google/callback`);
+    googleUrl.searchParams.set("response_type", "code");
+    googleUrl.searchParams.set("scope", "openid email");
+    googleUrl.searchParams.set("state", gState);
+    googleUrl.searchParams.set("nonce", oidcNonce);
+    googleUrl.searchParams.set("prompt", "select_account");
+    res.writeHead(302, {
+      location: googleUrl.toString(),
+      "cache-control": "no-store",
+      "set-cookie": bindCookie
+    });
+    res.end();
   }
 
   async initialize(): Promise<void> {
@@ -911,6 +982,25 @@ ${authControls}
       }
 
       this.clearAuthFailures(clientIp);
+      if (stateRecord.flow === "dashboard") {
+        const key = this.dashboardSigningKey();
+        const normalizedEmail = String(email).trim().toLowerCase();
+        const dashToken = signClusterToken(
+          "ndsh1",
+          { email: normalizedEmail },
+          key,
+          12 * 3600
+        );
+        const dashCookie = this.buildDashboardCookie(dashToken, 12 * 3600);
+        res.writeHead(302, {
+          location: "/",
+          "cache-control": "no-store",
+          "set-cookie": [clearCookie, dashCookie]
+        });
+        res.end();
+        return true;
+      }
+
       await this.issueCodeAndRedirect(res, {
         clientId: stateRecord.clientId,
         redirectUri: stateRecord.redirectUri,

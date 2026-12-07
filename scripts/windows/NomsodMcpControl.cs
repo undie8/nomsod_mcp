@@ -21,9 +21,11 @@ namespace NomsodMcpControl
         private readonly ToolStripMenuItem deviceItem;
         private readonly ToolStripMenuItem gatewayItem;
         private readonly ToolStripMenuItem jobsItem;
+        private readonly ToolStripMenuItem clusterHealthItem;
         private readonly ToolStripMenuItem agentRestartItem;
         private readonly ToolStripMenuItem supervisorRestartItem;
         private readonly Icon appIcon;
+        private string lastClusterHealthDetail = "Cluster health unavailable (Supervisor not running locally).";
         private Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public NomsodApplicationContext(string projectRoot)
@@ -60,6 +62,10 @@ namespace NomsodMcpControl
             jobsItem = new ToolStripMenuItem("Active Jobs: checking...");
             jobsItem.Enabled = false;
             menu.Items.Add(jobsItem);
+
+            clusterHealthItem = new ToolStripMenuItem("Cluster: checking...");
+            clusterHealthItem.Click += delegate { ShowClusterHealth(); };
+            menu.Items.Add(clusterHealthItem);
 
             var liveMonitorItem = new ToolStripMenuItem("Active Jobs && Live Monitor...");
             liveMonitorItem.Click += delegate { ShowJobsMonitorForm(); };
@@ -171,6 +177,24 @@ namespace NomsodMcpControl
                 gatewayItem.Text = "Gateway: " + GetEnv("NOMSOD_GATEWAY_WS", "(not configured)");
                 jobsItem.Text = activeJobs > 0 ? "Active Jobs: " + activeJobs + " running" : "Active Jobs: None";
 
+                int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", "34100"), 34100);
+                string controlKey = GetEnv("NOMSOD_CONTROL_KEY", "");
+                string clusterJson = !String.IsNullOrWhiteSpace(controlKey)
+                    ? HttpGet("http://127.0.0.1:" + controlPort + "/cluster/health", 1500, controlKey)
+                    : null;
+                if (clusterJson != null)
+                {
+                    string summaryLine = JsonString(clusterJson, "summaryLine");
+                    string detailText = JsonString(clusterJson, "detailText");
+                    clusterHealthItem.Text = !String.IsNullOrWhiteSpace(summaryLine) ? summaryLine : "Cluster: Connected";
+                    lastClusterHealthDetail = !String.IsNullOrWhiteSpace(detailText) ? detailText.Replace("\\n", "\r\n") : summaryLine;
+                }
+                else
+                {
+                    clusterHealthItem.Text = "Cluster: Supervisor offline / Agent-only";
+                    lastClusterHealthDetail = "Cluster health is only available on nodes running the Nomsod Supervisor.";
+                }
+
                 tray.Icon = appIcon;
                 tray.Text = gatewayConnected ? "Nomsod MCP - Online" : "Nomsod MCP - Offline";
 
@@ -182,6 +206,12 @@ namespace NomsodMcpControl
                 statusItem.Text = "Status: Error";
                 tray.Icon = appIcon;
             }
+        }
+
+        private void ShowClusterHealth()
+        {
+            RefreshStatus();
+            MessageBox.Show(lastClusterHealthDetail, "Nomsod MCP - Cluster Health", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void ShowInfo()
@@ -723,7 +753,7 @@ namespace NomsodMcpControl
             return result;
         }
 
-        private static string HttpGet(string url, int timeoutMs)
+        private static string HttpGet(string url, int timeoutMs, string controlKey = null)
         {
             try
             {
@@ -731,6 +761,8 @@ namespace NomsodMcpControl
                 req.Method = "GET";
                 req.Timeout = timeoutMs;
                 req.ReadWriteTimeout = timeoutMs;
+                if (!String.IsNullOrWhiteSpace(controlKey))
+                    req.Headers["X-Nomsod-Control-Key"] = controlKey;
                 using (var res = (HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
                     return sr.ReadToEnd();

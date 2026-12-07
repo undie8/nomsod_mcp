@@ -182,6 +182,9 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("get_memory");
     expect(tools.map(t => t.name)).toContain("save_memory");
     expect(tools.map(t => t.name)).toContain("delete_memory");
+    expect(tools.map(t => t.name)).toContain("list_file_backups");
+    expect(tools.map(t => t.name)).toContain("restore_file_backup");
+    expect(tools.map(t => t.name)).toContain("transfer_file");
     expect(tools.map(t => t.name)).toContain("windows_autologon");
     for (const desktopName of [
       "desktop_status",
@@ -245,6 +248,12 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_memory")?.destructiveHint).toBe(false);
     expect(byName.get("delete_memory")?.readOnlyHint).toBe(false);
     expect(byName.get("delete_memory")?.destructiveHint).toBe(true);
+    expect(byName.get("list_file_backups")?.readOnlyHint).toBe(true);
+    expect(byName.get("list_file_backups")?.destructiveHint).toBe(false);
+    expect(byName.get("restore_file_backup")?.readOnlyHint).toBe(false);
+    expect(byName.get("restore_file_backup")?.destructiveHint).toBe(false);
+    expect(byName.get("transfer_file")?.readOnlyHint).toBe(false);
+    expect(byName.get("transfer_file")?.destructiveHint).toBe(false);
     expect(byName.get("windows_autologon")?.readOnlyHint).toBe(false);
     expect(byName.get("windows_autologon")?.destructiveHint).toBe(true);
     for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {

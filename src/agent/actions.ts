@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
+import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
 import {
   desktopClick,
   desktopFocusWindow,
@@ -178,6 +180,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         applied.push({ oldText: effectiveOldText, expectedOccurrences, actualOccurrences });
       }
 
+      const backup = await captureFileBackup(target, "fs.patch");
       const result = await writeUtf8TextFile(target, content, {
         expectedSha256,
         preserveBom: true
@@ -186,6 +189,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       return {
         ...result,
         replacementsApplied: applied.length,
+        ...(backup ? { backupId: backup.backupId } : {}),
         ...(lineEndingNormalized ? { lineEndingNormalized: true } : {})
       };
     }
@@ -210,7 +214,206 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         );
       }
 
-      return writeUtf8TextFile(target, content, { expectedSha256, preserveBom: true });
+      const backup = exists ? await captureFileBackup(target, "fs.write") : null;
+      const written = await writeUtf8TextFile(target, content, { expectedSha256, preserveBom: true });
+      return {
+        ...written,
+        ...(backup ? { backupId: backup.backupId } : {})
+      };
+    }
+
+    case "fs.list_backups": {
+      const targetPath = typeof params.path === "string" && params.path ? params.path : undefined;
+      const limit = typeof params.limit === "number" ? params.limit : undefined;
+      return listFileBackups({ path: targetPath, limit });
+    }
+
+    case "fs.restore_backup": {
+      const backupId = requiredString(params, "backupId");
+      const targetPath = typeof params.targetPath === "string" && params.targetPath ? params.targetPath : undefined;
+      return restoreFileBackup(backupId, { targetPath });
+    }
+
+    case "fs.read_chunk": {
+      const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
+      const MAX_CHUNK_BYTES = 512 * 1024;
+      const target = path.resolve(requiredString(params, "path"));
+      const offset = typeof params.offset === "number" && Number.isFinite(params.offset)
+        ? Math.max(0, Math.trunc(params.offset))
+        : 0;
+      const length = typeof params.length === "number" && Number.isFinite(params.length)
+        ? Math.min(Math.max(Math.trunc(params.length), 1), MAX_CHUNK_BYTES)
+        : MAX_CHUNK_BYTES;
+
+      const stat = await fs.lstat(target);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Source must be a regular file (not a symlink or directory): ${target}`);
+      }
+      if (stat.size > MAX_TRANSFER_BYTES) {
+        throw new Error(`File exceeds maximum transfer size of ${MAX_TRANSFER_BYTES} bytes (${stat.size} bytes).`);
+      }
+
+      const toRead = Math.min(length, Math.max(0, stat.size - offset));
+      const buf = Buffer.allocUnsafe(toRead);
+      if (toRead > 0) {
+        const fh = await fs.open(target, "r");
+        try {
+          const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+          if (bytesRead !== toRead) {
+            throw new Error(`Short read at offset ${offset}: expected ${toRead}, got ${bytesRead}`);
+          }
+        } finally {
+          await fh.close();
+        }
+      }
+
+      const nextOffset = offset + toRead;
+      const eof = nextOffset >= stat.size;
+      let fileSha256: string | undefined;
+      if (offset === 0) {
+        const hash = createHash("sha256");
+        const fullHandle = await fs.open(target, "r");
+        try {
+          const hBuf = Buffer.allocUnsafe(256 * 1024);
+          let pos = 0;
+          while (pos < stat.size) {
+            const { bytesRead } = await fullHandle.read(hBuf, 0, hBuf.length, pos);
+            if (bytesRead <= 0) break;
+            hash.update(hBuf.subarray(0, bytesRead));
+            pos += bytesRead;
+          }
+        } finally {
+          await fullHandle.close();
+        }
+        fileSha256 = hash.digest("hex");
+      }
+
+      return {
+        path: target,
+        offset,
+        bytesRead: toRead,
+        nextOffset,
+        totalBytes: stat.size,
+        eof,
+        dataBase64: buf.toString("base64"),
+        ...(fileSha256 ? { fileSha256 } : {})
+      };
+    }
+
+    case "fs.write_chunk": {
+      const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
+      const target = path.resolve(requiredString(params, "path"));
+      const tempId = requiredString(params, "tempId");
+      if (!/^[a-z0-9]{8,48}$/i.test(tempId)) {
+        throw new Error(`Invalid transfer tempId: ${tempId}`);
+      }
+      const offset = typeof params.offset === "number" && Number.isFinite(params.offset)
+        ? Math.max(0, Math.trunc(params.offset))
+        : 0;
+      const totalBytes = typeof params.totalBytes === "number" && Number.isFinite(params.totalBytes)
+        ? Math.max(0, Math.trunc(params.totalBytes))
+        : 0;
+      if (totalBytes > MAX_TRANSFER_BYTES) {
+        throw new Error(`Transfer exceeds maximum size of ${MAX_TRANSFER_BYTES} bytes.`);
+      }
+      const dataBase64 = typeof params.dataBase64 === "string" ? params.dataBase64 : "";
+      const overwrite = params.overwrite === true;
+      const finalize = params.finalize === true;
+      const expectedFileSha256 =
+        typeof params.expectedFileSha256 === "string" && params.expectedFileSha256
+          ? params.expectedFileSha256.trim().toLowerCase()
+          : undefined;
+
+      const targetDir = path.dirname(target);
+      await fs.mkdir(targetDir, { recursive: true });
+      const tempPath = path.join(targetDir, `.nomsod-xfer-${tempId}.tmp`);
+
+      if (offset === 0) {
+        let destExists = false;
+        try {
+          const st = await fs.lstat(target);
+          if (st.isSymbolicLink() || st.isDirectory()) {
+            throw new Error(`Refusing to overwrite directory or symlink: ${target}`);
+          }
+          destExists = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+        if (destExists && !overwrite) {
+          throw new Error(
+            `Target file already exists: ${target}. Pass overwrite=true to replace it.`
+          );
+        }
+        await fs.writeFile(tempPath, Buffer.alloc(0));
+      }
+
+      const chunk = dataBase64 ? Buffer.from(dataBase64, "base64") : Buffer.alloc(0);
+      if (offset + chunk.length > MAX_TRANSFER_BYTES) {
+        await fs.unlink(tempPath).catch(() => undefined);
+        throw new Error(`Transfer exceeds maximum size of ${MAX_TRANSFER_BYTES} bytes.`);
+      }
+
+      if (chunk.length > 0) {
+        const fh = await fs.open(tempPath, "r+");
+        try {
+          await fh.write(chunk, 0, chunk.length, offset);
+        } finally {
+          await fh.close();
+        }
+      }
+
+      if (!finalize) {
+        return {
+          ok: true,
+          finalized: false,
+          bytesWritten: offset + chunk.length
+        };
+      }
+
+      try {
+        const tmpStat = await fs.lstat(tempPath);
+        if (tmpStat.size !== totalBytes) {
+          throw new Error(
+            `Transfer size mismatch: expected ${totalBytes} bytes, got ${tmpStat.size} bytes.`
+          );
+        }
+
+        const hash = createHash("sha256");
+        const fh = await fs.open(tempPath, "r");
+        try {
+          const hBuf = Buffer.allocUnsafe(256 * 1024);
+          let pos = 0;
+          while (pos < tmpStat.size) {
+            const { bytesRead } = await fh.read(hBuf, 0, hBuf.length, pos);
+            if (bytesRead <= 0) break;
+            hash.update(hBuf.subarray(0, bytesRead));
+            pos += bytesRead;
+          }
+        } finally {
+          await fh.close();
+        }
+        const actualSha256 = hash.digest("hex");
+
+        if (expectedFileSha256 && actualSha256 !== expectedFileSha256) {
+          throw new Error(
+            `Transfer SHA-256 mismatch: expected ${expectedFileSha256}, got ${actualSha256}.`
+          );
+        }
+
+        const backup = overwrite ? await captureFileBackup(target, "fs.transfer") : null;
+        await fs.rename(tempPath, target);
+        return {
+          ok: true,
+          finalized: true,
+          path: target,
+          bytes: tmpStat.size,
+          sha256: actualSha256,
+          ...(backup ? { backupId: backup.backupId } : {})
+        };
+      } catch (err) {
+        await fs.unlink(tempPath).catch(() => undefined);
+        throw err;
+      }
     }
 
     case "shell.exec": {

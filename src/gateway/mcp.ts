@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { McpServer, createMcpHandler, requireScopes } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getNomsodVersion } from "../shared/version.js";
@@ -25,6 +26,8 @@ export interface NomsodMcpHandlerOptions {
 const MUTATING_WORK_TOOLS = new Set([
   "write_text_file",
   "patch_text_file",
+  "restore_file_backup",
+  "transfer_file",
   "execute_command",
   "execute_command_async",
   "save_global_policy",
@@ -2020,6 +2023,137 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             expectedSha256
           })
         )
+    );
+
+    server.registerTool(
+      "list_file_backups",
+      securedToolConfig(
+        {
+          title: "List automatic file backups",
+          description:
+            "List recent automatic pre-edit backups captured on a connected computer before write_text_file, patch_text_file, or transfer_file overwrites.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            path: z.string().min(1).optional(),
+            limit: z.number().int().min(1).max(100).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, path, limit }) =>
+        textResult(
+          await hub.request(deviceId, "fs.list_backups", {
+            path,
+            limit
+          })
+        )
+    );
+
+    server.registerTool(
+      "restore_file_backup",
+      securedToolConfig(
+        {
+          title: "Restore a file from automatic backup",
+          description:
+            "Restore a file on a connected computer from an automatic backup by backupId, verifying SHA-256 integrity and saving a pre-restore safety backup.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            backupId: z.string().min(1).max(80),
+            targetPath: z.string().min(1).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, backupId, targetPath }) =>
+        textResult(
+          await hub.request(deviceId, "fs.restore_backup", {
+            backupId,
+            targetPath
+          })
+        )
+    );
+
+    server.registerTool(
+      "transfer_file",
+      securedToolConfig(
+        {
+          title: "Transfer a file between connected computers",
+          description:
+            "Transfer any regular file (binary, image, archive, or text up to 50 MB) directly between two connected computers in 512 KB chunks with end-to-end SHA-256 verification and atomic write, without loading file contents into chat context.",
+          inputSchema: z.object({
+            sourceDeviceId: z.string().min(1),
+            sourcePath: z.string().min(1),
+            targetDeviceId: z.string().min(1),
+            targetPath: z.string().min(1),
+            overwrite: z.boolean().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ sourceDeviceId, sourcePath, targetDeviceId, targetPath, overwrite }) => {
+        const tempId = randomBytes(12).toString("hex");
+        let offset = 0;
+        let totalBytes = 0;
+        let fileSha256 = "";
+        let chunksTransferred = 0;
+        let finalWrite: any = null;
+
+        while (true) {
+          const readRes = (await hub.request(
+            sourceDeviceId,
+            "fs.read_chunk",
+            { path: sourcePath, offset, length: 512 * 1024 },
+            60_000
+          )) as {
+            bytesRead: number;
+            nextOffset: number;
+            totalBytes: number;
+            eof: boolean;
+            dataBase64: string;
+            fileSha256?: string;
+          };
+
+          if (offset === 0) {
+            totalBytes = readRes.totalBytes;
+            fileSha256 = readRes.fileSha256 || "";
+          }
+
+          const writeRes = await hub.request(
+            targetDeviceId,
+            "fs.write_chunk",
+            {
+              path: targetPath,
+              tempId,
+              offset,
+              totalBytes,
+              dataBase64: readRes.dataBase64,
+              overwrite: Boolean(overwrite),
+              expectedFileSha256: fileSha256 || undefined,
+              finalize: readRes.eof
+            },
+            60_000
+          );
+
+          chunksTransferred += 1;
+          if (readRes.eof) {
+            finalWrite = writeRes;
+            break;
+          }
+          offset = readRes.nextOffset;
+        }
+
+        return textResult({
+          ok: true,
+          sourceDeviceId,
+          sourcePath,
+          targetDeviceId,
+          targetPath: finalWrite?.path || targetPath,
+          bytes: finalWrite?.bytes ?? totalBytes,
+          sha256: finalWrite?.sha256 || fileSha256,
+          chunksTransferred,
+          ...(finalWrite?.backupId ? { targetBackupId: finalWrite.backupId } : {})
+        });
+      }
     );
 
     server.registerTool(
