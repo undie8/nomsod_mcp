@@ -81,6 +81,7 @@ describe("windows_autologon helper & bridge", () => {
 describe("Windows boot-mode & LSA secret safety contracts", () => {
   const autologonSrc = readFileSync(path.resolve("scripts/windows/autologon.ps1"), "utf8");
   const bootRunnerSrc = readFileSync(path.resolve("scripts/windows/boot-runner.ps1"), "utf8");
+  const setupBootSrc = readFileSync(path.resolve("scripts/windows/setup-boot-mode.ps1"), "utf8");
   const installSrc = readFileSync(path.resolve("scripts/windows/install.ps1"), "utf8");
 
   it("stores credentials strictly in Windows LSA Secrets and never writes plaintext DefaultPassword registry value", () => {
@@ -90,6 +91,11 @@ describe("Windows boot-mode & LSA secret safety contracts", () => {
     expect(autologonSrc).toContain('Remove-ItemProperty -Path $winlogonReg -Name "DefaultPassword"');
     expect(autologonSrc).not.toMatch(/Set-ItemProperty\s+-Path\s+\$winlogonReg\s+-Name\s+"DefaultPassword"/);
     expect(autologonSrc).toContain('Set-ItemProperty -Path $winlogonReg -Name "AutoLogonCount" -Value 1 -Type DWord');
+    expect(autologonSrc).toContain("SyncForegroundPolicy");
+    expect(autologonSrc).toContain("Installed (SYSTEM)");
+    expect(setupBootSrc).toContain('if ($Domain) { $setArgs += @("-Domain", $Domain) }');
+    expect(setupBootSrc).toContain("NOMSOD_IDENTITY_PATH");
+    expect(bootRunnerSrc).toContain('envMapForAgent["NOMSOD_IDENTITY_PATH"]');
   });
 
   it("resolves VERSION dynamically and auto-disarms on interactive logon or 180s failsafe in boot-runner.ps1", () => {

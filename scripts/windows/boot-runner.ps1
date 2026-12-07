@@ -271,6 +271,13 @@ try {
         }
         $workerExe = Resolve-RoleExecutable "Nomsod MCP Worker.exe"
         if ($workerExe) { $psi.EnvironmentVariables["NOMSOD_WORKER_EXECUTABLE"] = $workerExe }
+        $envMapForAgent = Get-DotEnvMap
+        $resolvedIdentityPath = ""
+        if ($envMapForAgent["NOMSOD_IDENTITY_PATH"]) {
+          $resolvedIdentityPath = [string]$envMapForAgent["NOMSOD_IDENTITY_PATH"]
+        } elseif (Test-Path (Join-Path $dataDir "device.json")) {
+          $resolvedIdentityPath = Join-Path $dataDir "device.json"
+        }
         if (Test-Path $ownerMetaPath) {
           try {
             $owner = ([IO.File]::ReadAllText($ownerMetaPath, [Text.Encoding]::UTF8) | ConvertFrom-Json)
@@ -278,13 +285,16 @@ try {
               $psi.EnvironmentVariables["USERPROFILE"] = [string]$owner.userProfile
               $psi.EnvironmentVariables["HOME"] = [string]$owner.userProfile
             }
-            if ($owner.identityPath) {
-              $psi.EnvironmentVariables["NOMSOD_IDENTITY_PATH"] = [string]$owner.identityPath
+            if (-not $resolvedIdentityPath -and $owner.identityPath) {
+              $resolvedIdentityPath = [string]$owner.identityPath
             }
             if ($owner.username) {
               $psi.EnvironmentVariables["NOMSOD_SSH_USER"] = [string]$owner.username
             }
           } catch {}
+        }
+        if ($resolvedIdentityPath) {
+          $psi.EnvironmentVariables["NOMSOD_IDENTITY_PATH"] = $resolvedIdentityPath
         }
         $psi.FileName = $exe
         $psi.Arguments = '"dist\bootstrap\agent.js"'

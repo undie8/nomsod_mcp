@@ -24,6 +24,7 @@ $metaPath = Join-Path $dataDir "autologon-meta.json"
 $armedPath = Join-Path $dataDir "autologon-armed.json"
 $lockFlagPath = Join-Path $dataDir "autologon-lock-once.flag"
 $winlogonReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+$winlogonPolicyReg = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Winlogon"
 $passwordLessReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device"
 $vaultSecretName = "L`$NomsodMcpAutoLogon"
 $winlogonSecretName = "DefaultPassword"
@@ -253,11 +254,21 @@ function Write-JsonAtomic([string]$path, $obj) {
 
 function Get-BootTasksStatus {
   $result = [ordered]@{}
+  $isElevated = Test-IsElevated
   foreach ($name in @("NomsodMCP-BootAgent", "NomsodMCP-BootSupervisor", "NomsodMCP-BootCloudflared")) {
     try {
       $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
       if ($task) {
         $result[$name] = [string]$task.State
+      } elseif (-not $isElevated) {
+        $probe = (& schtasks.exe /Query /TN $name 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0) {
+          $result[$name] = "Installed"
+        } elseif ($probe -match 'Access is denied') {
+          $result[$name] = "Installed (SYSTEM)"
+        } else {
+          $result[$name] = "NotInstalled"
+        }
       } else {
         $result[$name] = "NotInstalled"
       }
@@ -368,6 +379,10 @@ switch ($Action) {
       if (-not $SkipVerify) {
         $verifyDomain = if ($Domain -eq "MicrosoftAccount") { "" } else { $Domain }
         $verifyCode = [NomsodLsaSecret]::VerifyCredentials($Username.Trim(), $verifyDomain, $secretPwd)
+        if ($verifyCode -ne 0 -and $principalSource -eq "MicrosoftAccount") {
+          $altCode = [NomsodLsaSecret]::VerifyCredentials($Username.Trim(), "MicrosoftAccount", $secretPwd)
+          if ($altCode -eq 0) { $verifyCode = 0 }
+        }
       }
 
       [NomsodLsaSecret]::SetSecret($vaultSecretName, $secretPwd)
@@ -440,6 +455,27 @@ switch ($Action) {
 
       $targetUser = [string]$meta.username
       $targetDomain = if ($null -ne $meta.domain) { [string]$meta.domain } else { "" }
+      $isMsa = ([string]$meta.principalSource -eq "MicrosoftAccount") -or ($targetUser -match '@')
+      if (-not $targetDomain -and $isMsa) {
+        $targetDomain = "MicrosoftAccount"
+      }
+
+      # On Wi-Fi / USB-Wi-Fi machines using a Microsoft Account, Winlogon may try to
+      # authenticate before Wi-Fi is up (Event 4625 SubStatus 0xC000023C). Temporarily
+      # set SyncForegroundPolicy=1 so Windows waits for network before logon, then restore on disarm.
+      $prevSyncPolicy = $null
+      $syncPolicyExisted = $false
+      if ($isMsa) {
+        $pol = Get-ItemProperty -Path $winlogonPolicyReg -ErrorAction SilentlyContinue
+        if ($null -ne $pol -and $null -ne $pol.SyncForegroundPolicy) {
+          $syncPolicyExisted = $true
+          $prevSyncPolicy = [int]$pol.SyncForegroundPolicy
+        }
+        if (-not (Test-Path $winlogonPolicyReg)) {
+          New-Item -Path $winlogonPolicyReg -Force | Out-Null
+        }
+        Set-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -Value 1 -Type DWord
+      }
 
       Set-ItemProperty -Path $winlogonReg -Name "DefaultUserName" -Value $targetUser -Type String
       Set-ItemProperty -Path $winlogonReg -Name "DefaultDomainName" -Value $targetDomain -Type String
@@ -457,6 +493,9 @@ switch ($Action) {
         armedAt = [DateTime]::UtcNow.ToString("o")
         armedAtUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         previousPasswordLessValue = $prevPl
+        syncPolicyModified = $isMsa
+        previousSyncForegroundPolicyExisted = $syncPolicyExisted
+        previousSyncForegroundPolicy = $prevSyncPolicy
         lockAfterLogon = [bool]$LockAfterLogon
       })
     } finally {
@@ -508,6 +547,13 @@ switch ($Action) {
     if ($null -ne $restorePl -and (Test-Path $passwordLessReg)) {
       Set-ItemProperty -Path $passwordLessReg -Name "DevicePasswordLessBuildVersion" -Value $restorePl -Type DWord
     }
+    if ($armedInfo -and $armedInfo.syncPolicyModified -eq $true -and (Test-Path $winlogonPolicyReg)) {
+      if ($armedInfo.previousSyncForegroundPolicyExisted -eq $true -and $null -ne $armedInfo.previousSyncForegroundPolicy) {
+        Set-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -Value ([int]$armedInfo.previousSyncForegroundPolicy) -Type DWord
+      } else {
+        Remove-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -ErrorAction SilentlyContinue
+      }
+    }
 
     Remove-Item -LiteralPath $armedPath -Force -ErrorAction SilentlyContinue
     if (-not $KeepLockFlag) {
@@ -545,6 +591,13 @@ switch ($Action) {
     }
     if ($null -ne $restorePl -and (Test-Path $passwordLessReg)) {
       Set-ItemProperty -Path $passwordLessReg -Name "DevicePasswordLessBuildVersion" -Value $restorePl -Type DWord
+    }
+    if ($armedInfo -and $armedInfo.syncPolicyModified -eq $true -and (Test-Path $winlogonPolicyReg)) {
+      if ($armedInfo.previousSyncForegroundPolicyExisted -eq $true -and $null -ne $armedInfo.previousSyncForegroundPolicy) {
+        Set-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -Value ([int]$armedInfo.previousSyncForegroundPolicy) -Type DWord
+      } else {
+        Remove-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -ErrorAction SilentlyContinue
+      }
     }
 
     Remove-Item -LiteralPath $armedPath -Force -ErrorAction SilentlyContinue

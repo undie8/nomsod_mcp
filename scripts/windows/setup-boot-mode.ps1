@@ -63,6 +63,19 @@ if ($Role -eq "Auto") {
 $ownerUser = if ($LocalUsername.Trim()) { $LocalUsername.Trim() } else { $env:USERNAME }
 $ownerProfile = $env:USERPROFILE
 $ownerIdentity = Join-Path $ownerProfile ".nomsod-mcp\device.json"
+$envPathForIdentity = Join-Path $Root ".env"
+if (Test-Path $envPathForIdentity) {
+  foreach ($line in [IO.File]::ReadAllLines($envPathForIdentity, [Text.Encoding]::UTF8)) {
+    if ($line -match '^\s*NOMSOD_IDENTITY_PATH=(.+)$') {
+      $val = $Matches[1].Trim().Trim('"').Trim("'")
+      if ($val) { $ownerIdentity = $val; break }
+    }
+  }
+}
+if ($ownerIdentity -eq (Join-Path $ownerProfile ".nomsod-mcp\device.json")) {
+  $dataIdentity = Join-Path $dataDir "device.json"
+  if (Test-Path $dataIdentity) { $ownerIdentity = $dataIdentity }
+}
 
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $ownerMeta = [ordered]@{
@@ -174,10 +187,10 @@ if ($shouldConfigureAutoLogon) {
       "-Action", "set",
       "-Root", $Root,
       "-Username", $Username,
-      "-Domain", $Domain,
       "-LocalUsername", $ownerUser,
       "-PasswordEnvVar", $envName
     )
+    if ($Domain) { $setArgs += @("-Domain", $Domain) }
     if ($SkipVerify) { $setArgs += "-SkipVerify" }
     $out = (& powershell.exe @setArgs | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) {
