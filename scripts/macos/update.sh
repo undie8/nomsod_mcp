@@ -1,8 +1,27 @@
 #!/bin/sh
 set -eu
 
-ROOT=${1:-}
-MANIFEST_URL=${2:-https://mcp.nomsod.net/releases/latest/macos.json}
+ROOT=
+MANIFEST_URL=
+SKIP_CUA_DRIVER=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-cua-driver)
+      SKIP_CUA_DRIVER=1
+      ;;
+    *)
+      if [ -z "$ROOT" ]; then
+        ROOT=$1
+      elif [ -z "$MANIFEST_URL" ]; then
+        MANIFEST_URL=$1
+      fi
+      ;;
+  esac
+  shift
+done
+
+MANIFEST_URL=${MANIFEST_URL:-https://mcp.nomsod.net/releases/latest/macos.json}
 
 if [ -z "$ROOT" ]; then
   ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -167,7 +186,11 @@ case "$ROLE" in
   *) ROLE=agent ;;
 esac
 
-NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$ROLE"
+if [ "$SKIP_CUA_DRIVER" -eq 1 ]; then
+  NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$ROLE" --skip-cua-driver
+else
+  NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$ROLE"
+fi
 
 INSTALLED=$(tr -d ' \r\n\t' < "$ROOT/VERSION")
 if [ "$INSTALLED" != "$LATEST" ]; then

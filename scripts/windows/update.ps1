@@ -1,7 +1,8 @@
 param(
   [string]$Root = "",
   [string]$ManifestUrl = "https://mcp.nomsod.net/releases/latest/windows.json",
-  [switch]$Force
+  [switch]$Force,
+  [switch]$SkipCuaDriver
 )
 
 $ErrorActionPreference = "Stop"
@@ -145,7 +146,14 @@ try {
     $oldUpdateFlag = $env:NOMSOD_UPDATE_IN_PROGRESS
     $env:NOMSOD_UPDATE_IN_PROGRESS = "1"
     try {
-      & powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File (Join-Path $Root "scripts\windows\install.ps1") -Mode $role
+      $installArgs = @(
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+        "-ExecutionPolicy", "Bypass",
+        "-File", (Join-Path $Root "scripts\windows\install.ps1"),
+        "-Mode", $role
+      )
+      if ($SkipCuaDriver) { $installArgs += "-SkipCuaDriver" }
+      & powershell.exe @installArgs
     } finally {
       if ($null -eq $oldUpdateFlag) {
         Remove-Item Env:NOMSOD_UPDATE_IN_PROGRESS -ErrorAction SilentlyContinue

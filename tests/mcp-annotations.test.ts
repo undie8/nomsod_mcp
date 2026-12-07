@@ -176,6 +176,20 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("get_session");
     expect(tools.map(t => t.name)).toContain("save_session_checkpoint");
     expect(tools.map(t => t.name)).toContain("close_session");
+    for (const cuaName of [
+      "cua_status",
+      "cua_list_windows",
+      "cua_window_state",
+      "cua_verify_state",
+      "cua_click",
+      "cua_set_value",
+      "cua_invoke_menu",
+      "cua_run_steps",
+      "cua_run_script",
+      "cua_call"
+    ]) {
+      expect(tools.map(t => t.name)).toContain(cuaName);
+    }
     for (const tool of tools) {
       expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       expect(tool.annotations.destructiveHint, tool.name).toBe(false);
@@ -211,5 +225,17 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_session_checkpoint")?.destructiveHint).toBe(false);
     expect(byName.get("close_session")?.readOnlyHint).toBe(false);
     expect(byName.get("close_session")?.destructiveHint).toBe(false);
+    for (const ro of ["cua_status", "cua_list_windows", "cua_window_state", "cua_verify_state"]) {
+      expect(byName.get(ro)?.readOnlyHint, ro).toBe(true);
+      expect(byName.get(ro)?.destructiveHint, ro).toBe(false);
+    }
+    for (const wr of ["cua_click", "cua_set_value", "cua_invoke_menu"]) {
+      expect(byName.get(wr)?.readOnlyHint, wr).toBe(false);
+      expect(byName.get(wr)?.destructiveHint, wr).toBe(false);
+    }
+    for (const ds of ["cua_run_steps", "cua_run_script", "cua_call"]) {
+      expect(byName.get(ds)?.readOnlyHint, ds).toBe(false);
+      expect(byName.get(ds)?.destructiveHint, ds).toBe(true);
+    }
   });
 });

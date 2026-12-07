@@ -10,7 +10,8 @@ describe("background script safety", () => {
   it.each([
     "scripts/windows/update.ps1",
     "scripts/windows/sync-distribution.ps1",
-    "scripts/windows/cloudflared-watchdog.ps1"
+    "scripts/windows/cloudflared-watchdog.ps1",
+    "scripts/windows/ensure-cua-driver.ps1"
   ])("bounds every PowerShell web call in %s", file => {
     const calls = read(file).split(/\r?\n/).filter(line => /Invoke-(RestMethod|WebRequest)\b/.test(line));
     expect(calls.length).toBeGreaterThan(0);
@@ -19,7 +20,8 @@ describe("background script safety", () => {
 
   it.each([
     "scripts/macos/update.sh",
-    "scripts/macos/sync-distribution.sh"
+    "scripts/macos/sync-distribution.sh",
+    "scripts/macos/ensure-cua-driver.sh"
   ])("bounds every curl in %s", file => {
     const source = read(file).replace(/\\\r?\n/g, " ");
     const calls = source.split(/\r?\n/).filter(line => /\bcurl\b/.test(line));
@@ -80,5 +82,14 @@ describe("background script safety", () => {
     expect(sup).toMatch(/publicServer\.closeAllConnections\?\.\(\)/);
     expect(sup).toMatch(/controlServer\.closeAllConnections\?\.\(\)/);
     expect(sup).toMatch(/forceExitTimer/);
+  });
+
+  it("exposes skip flags and best-effort Cua Driver wiring in install and update scripts", () => {
+    expect(read("scripts/windows/install.ps1")).toMatch(/\[switch\]\$SkipCuaDriver/);
+    expect(read("scripts/windows/install.ps1")).toMatch(/ensure-cua-driver\.ps1/);
+    expect(read("scripts/windows/update.ps1")).toMatch(/\[switch\]\$SkipCuaDriver/);
+    expect(read("scripts/macos/install.sh")).toMatch(/--skip-cua-driver\)/);
+    expect(read("scripts/macos/install.sh")).toMatch(/ensure-cua-driver\.sh/);
+    expect(read("scripts/macos/update.sh")).toMatch(/--skip-cua-driver\)/);
   });
 });

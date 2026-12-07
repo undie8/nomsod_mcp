@@ -6,6 +6,7 @@ NO_START=0
 SYSTEM_SUPERVISOR=0
 DRY_RUN=0
 SKIP_CONFIG_CHECK=0
+SKIP_CUA_DRIVER=0
 
 if [ "$#" -gt 0 ]; then
   case "$1" in
@@ -22,6 +23,7 @@ while [ "$#" -gt 0 ]; do
     --system-supervisor) SYSTEM_SUPERVISOR=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --skip-config-check) SKIP_CONFIG_CHECK=1 ;;
+    --skip-cua-driver) SKIP_CUA_DRIVER=1 ;;
     *)
       echo "Unknown option: $1" >&2
       exit 2
@@ -489,6 +491,22 @@ for LEGACY_LABEL in com.nomsod.mcp.updater com.nomsod.mcp.watchdog; do
     /bin/launchctl bootout "$DOMAIN/$LEGACY_LABEL" >/dev/null 2>&1 || true
   fi
 done
+
+if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
+  CUA_ENSURE="$ROOT/scripts/macos/ensure-cua-driver.sh"
+  SKIP_CUA_ENV=$(printf '%s' "${NOMSOD_SKIP_CUA_INSTALL:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n\t')
+  if [ "$SKIP_CUA_DRIVER" -eq 1 ] || [ "$SKIP_CUA_ENV" = "1" ] || [ "$SKIP_CUA_ENV" = "true" ] || [ "$SKIP_CUA_ENV" = "yes" ] || [ "$SKIP_CUA_ENV" = "on" ]; then
+    echo "Skipping Cua Driver install."
+  elif [ -f "$CUA_ENSURE" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] would ensure Cua Driver (best-effort) via $CUA_ENSURE"
+    else
+      if ! /bin/sh "$CUA_ENSURE"; then
+        echo "WARN: best-effort Cua Driver install failed; continuing Nomsod MCP setup." >&2
+      fi
+    fi
+  fi
+fi
 
 if [ "$DRY_RUN" -ne 1 ]; then
   printf '%s\n' "$MODE" > "$ROOT/data/install-role.txt"

@@ -1,6 +1,7 @@
 import { McpServer, createMcpHandler, requireScopes } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getNomsodVersion } from "../shared/version.js";
+import type { CuaToolCallResult } from "../shared/cua-types.js";
 import type { ComputerHub } from "./hub-client.js";
 import type { ToolAuditLogger } from "./audit-log.js";
 
@@ -1149,6 +1150,527 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         textResult(
           await hub.request(deviceId, "desktop.focus_window", { id, title, processName })
         )
+    );
+
+    const formatCuaToolResult = async (
+      res: CuaToolCallResult,
+      previewOptions?: { previewTtlSeconds?: number; oneTimeView?: boolean; previewMaxViews?: number },
+      defaultFilename = "cua-window.png"
+    ) => {
+      const images = Array.isArray(res?.images) ? res.images : [];
+      const previews: Array<{
+        index: number;
+        mimeType: string;
+        bytes: number;
+        previewUrl?: string;
+        previewExpiresAt?: string;
+        previewTtlSeconds?: number;
+        previewMaxViews?: number;
+      }> = [];
+
+      for (let i = 0; i < images.length; i++) {
+        const img = images[i];
+        const ext = img.mimeType === "image/jpeg" ? "jpg" : "png";
+        const filename =
+          images.length === 1
+            ? defaultFilename.replace(/\.[^.]+$/, `.${ext}`)
+            : defaultFilename.replace(/\.[^.]+$/, `-${i + 1}.${ext}`);
+        const preview = await tryCreatePreviewLink(img.data, img.mimeType, filename, previewOptions);
+        previews.push({
+          index: i,
+          mimeType: img.mimeType,
+          bytes: img.bytes,
+          ...preview
+        });
+      }
+
+      const { images: _omittedImages, ...meta } = res && typeof res === "object"
+        ? res
+        : ({ ok: false, tool: "unknown", isError: true, text: String(res), images: [], durationMs: 0 } as CuaToolCallResult);
+
+      const singlePreview = previews.length === 1 ? previews[0] : undefined;
+      const payload = {
+        ...meta,
+        imageCount: images.length,
+        ...(singlePreview?.previewUrl
+          ? {
+              previewUrl: singlePreview.previewUrl,
+              previewExpiresAt: singlePreview.previewExpiresAt,
+              previewTtlSeconds: singlePreview.previewTtlSeconds,
+              ...(singlePreview.previewMaxViews !== undefined
+                ? { previewMaxViews: singlePreview.previewMaxViews }
+                : {})
+            }
+          : {}),
+        ...(previews.length > 1 ? { previews } : {})
+      };
+
+      const content: Array<
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      > = [
+        {
+          type: "text" as const,
+          text: JSON.stringify(payload, null, 2)
+        }
+      ];
+
+      for (const img of images) {
+        content.push({
+          type: "image" as const,
+          data: img.data,
+          mimeType: img.mimeType
+        });
+      }
+
+      return {
+        content,
+        ...(meta.isError ? { isError: true } : {})
+      };
+    };
+
+    server.registerTool(
+      "cua_status",
+      securedToolConfig(
+        {
+          title: "Check Cua Driver status and permissions",
+          description:
+            "Check whether Cua Driver (background desktop automation via accessibility tree) is installed, connected, and authorized on the target computer. Optionally include full health_report diagnostics or the live list of Cua Driver MCP tools.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            includeHealthReport: z.boolean().optional(),
+            includeTools: z.boolean().optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, includeHealthReport, includeTools }) =>
+        textResult(
+          await hub.request(
+            deviceId,
+            "cua.status",
+            { includeHealthReport, includeTools },
+            45_000
+          )
+        )
+    );
+
+    server.registerTool(
+      "cua_list_windows",
+      securedToolConfig(
+        {
+          title: "List desktop windows via Cua Driver",
+          description:
+            "List top-level application windows (including minimized, hidden, or other-Space windows) with exact pid and window_id for Cua Driver background actions. Set includeApps=true to also return running and installed applications.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            app: z.string().min(1).max(200).optional(),
+            pid: z.number().int().positive().optional(),
+            onScreenOnly: z.boolean().optional(),
+            includeApps: z.boolean().optional(),
+            session: z.string().min(1).max(64).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, app, pid, onScreenOnly, includeApps, session }) =>
+        textResult(
+          await hub.request(
+            deviceId,
+            "cua.list_windows",
+            { app, pid, onScreenOnly, includeApps, session },
+            45_000
+          )
+        )
+    );
+
+    server.registerTool(
+      "cua_window_state",
+      securedToolConfig(
+        {
+          title: "Inspect window accessibility tree and screenshot",
+          description:
+            "Capture a window snapshot via Cua Driver containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            pid: z.number().int().positive(),
+            windowId: z.number().int(),
+            includeScreenshot: z.boolean().optional(),
+            includeAccessibilityTree: z.boolean().optional(),
+            treeFormat: z.string().min(1).max(40).optional(),
+            query: z.string().min(1).max(200).optional(),
+            since: z.string().min(1).max(64).nullable().optional(),
+            maxElements: z.number().int().min(1).max(2000).optional(),
+            maxDepth: z.number().int().min(1).max(50).optional(),
+            maxImageDimension: z.number().int().min(64).max(4096).optional(),
+            session: z.string().min(1).max(64).optional(),
+            ...previewLinkInputFields
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({
+        deviceId,
+        pid,
+        windowId,
+        includeScreenshot,
+        includeAccessibilityTree,
+        treeFormat,
+        query,
+        since,
+        maxElements,
+        maxDepth,
+        maxImageDimension,
+        session,
+        previewTtlSeconds,
+        oneTimeView,
+        previewMaxViews
+      }) => {
+        if (includeScreenshot === false && includeAccessibilityTree === false) {
+          throw new Error("includeScreenshot and includeAccessibilityTree cannot both be false.");
+        }
+        const res = (await hub.request(
+          deviceId,
+          "cua.window_state",
+          {
+            pid,
+            windowId,
+            includeScreenshot,
+            includeAccessibilityTree,
+            treeFormat,
+            query,
+            since,
+            maxElements,
+            maxDepth,
+            maxImageDimension,
+            session
+          },
+          45_000
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(
+          res,
+          { previewTtlSeconds, oneTimeView, previewMaxViews },
+          `cua-window-${pid}-${windowId}.png`
+        );
+      }
+    );
+
+    server.registerTool(
+      "cua_verify_state",
+      securedToolConfig(
+        {
+          title: "Verify window UI predicates via Cua Driver",
+          description:
+            "Deterministically verify 1 to 8 bounded accessibility/window predicates (logical AND) against a target window without changing UI state. Each item in `expect` is e.g. { element: { selector: { role, label_contains }, exists: true } } or { window: { exists: true } }.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            pid: z.number().int().positive(),
+            windowId: z.number().int(),
+            expect: z.array(z.record(z.string(), z.unknown())).min(1).max(8),
+            includeScreenshot: z.boolean().optional(),
+            stableSamples: z.number().int().min(1).max(5).optional(),
+            timeoutMs: z.number().int().min(0).max(10_000).optional(),
+            session: z.string().min(1).max(64).optional(),
+            ...previewLinkInputFields
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({
+        deviceId,
+        pid,
+        windowId,
+        expect: expectList,
+        includeScreenshot,
+        stableSamples,
+        timeoutMs,
+        session,
+        previewTtlSeconds,
+        oneTimeView,
+        previewMaxViews
+      }) => {
+        const res = (await hub.request(
+          deviceId,
+          "cua.verify_state",
+          { pid, windowId, expect: expectList, includeScreenshot, stableSamples, timeoutMs, session },
+          35_000
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(
+          res,
+          { previewTtlSeconds, oneTimeView, previewMaxViews },
+          `cua-verify-${pid}-${windowId}.png`
+        );
+      }
+    );
+
+    server.registerTool(
+      "cua_click",
+      securedToolConfig(
+        {
+          title: "Click UI element or window coordinate via Cua Driver",
+          description:
+            "Perform a background-first click, double-click, or right-click using a fresh elementToken from cua_window_state (preferred) or window-local screenshot coordinates without stealing user focus.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            targetKind: z.enum(["window", "desktop"]).optional(),
+            elementToken: z.string().min(1).max(128).optional(),
+            x: z.number().optional(),
+            y: z.number().optional(),
+            action: z.enum(["click", "double_click", "right_click"]).optional(),
+            button: z.enum(["left", "right", "middle"]).optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            session: z.string().min(1).max(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({
+        deviceId,
+        pid,
+        windowId,
+        targetKind,
+        elementToken,
+        x,
+        y,
+        action,
+        button,
+        deliveryMode,
+        session
+      }) => {
+        if (!elementToken && (x === undefined || y === undefined)) {
+          throw new Error("Provide either elementToken or both x and y coordinates.");
+        }
+        if ((action === "double_click" || action === "right_click") && pid === undefined) {
+          throw new Error(`${action} requires pid (targetKind='desktop' is only supported with action='click').`);
+        }
+        if (targetKind !== "desktop" && pid === undefined) {
+          throw new Error("Provide pid (with optional windowId) or set targetKind='desktop'.");
+        }
+        const res = (await hub.request(
+          deviceId,
+          "cua.click",
+          { pid, windowId, targetKind, elementToken, x, y, action, button, deliveryMode, session },
+          45_000
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(res);
+      }
+    );
+
+    server.registerTool(
+      "cua_set_value",
+      securedToolConfig(
+        {
+          title: "Set UI element value via accessibility API",
+          description:
+            "Write a value directly into a control identified by elementToken using OS accessibility APIs in the background, without moving the pointer or disturbing the system keyboard layout.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            pid: z.number().int().positive(),
+            elementToken: z.string().min(1).max(128),
+            value: z.string(),
+            windowId: z.number().int().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            session: z.string().min(1).max(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, pid, windowId, elementToken, value, deliveryMode, session }) => {
+        const res = (await hub.request(
+          deviceId,
+          "cua.set_value",
+          { pid, windowId, elementToken, value, deliveryMode, session },
+          45_000
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(res);
+      }
+    );
+
+    server.registerTool(
+      "cua_invoke_menu",
+      securedToolConfig(
+        {
+          title: "Invoke native application menu item via Cua Driver",
+          description:
+            "Resolve and trigger an exact native application menu path (e.g. [\"File\", \"New Card\"]) through accessibility APIs in the background.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            pid: z.number().int().positive(),
+            windowId: z.number().int().positive(),
+            path: z.array(z.string().min(1).max(200)).min(1).max(16),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            session: z.string().min(1).max(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, pid, windowId, path, deliveryMode, session }) => {
+        const res = (await hub.request(
+          deviceId,
+          "cua.invoke_menu",
+          { pid, windowId, path, deliveryMode, session },
+          45_000
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(res);
+      }
+    );
+
+    server.registerTool(
+      "cua_run_steps",
+      securedToolConfig(
+        {
+          title: "Run batched Cua Driver desktop steps",
+          description:
+            "Execute 1 to 64 ordered Cua Driver actions in a single call, stopping at the first failure. Supports role/name targeting without a prior read, optional wait_for/expect checks, and an end-of-batch observe snapshot (e.g. {} for diff since latest).",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            steps: z.array(z.record(z.string(), z.unknown())).min(1).max(64),
+            app: z.string().min(1).max(200).optional(),
+            window: z.string().min(1).max(200).optional(),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            foregroundFallback: z.boolean().optional(),
+            delayMs: z.number().int().min(0).max(2000).optional(),
+            observe: z.record(z.string(), z.unknown()).optional(),
+            session: z.string().min(1).max(64).optional(),
+            timeoutMs: z.number().int().min(1000).max(240_000).optional(),
+            ...previewLinkInputFields
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({
+        deviceId,
+        steps,
+        app,
+        window,
+        pid,
+        windowId,
+        deliveryMode,
+        foregroundFallback,
+        delayMs,
+        observe,
+        session,
+        timeoutMs,
+        previewTtlSeconds,
+        oneTimeView,
+        previewMaxViews
+      }) => {
+        const rpcTimeout = Math.min((timeoutMs ?? 150_000) + 15_000, 260_000);
+        const res = (await hub.request(
+          deviceId,
+          "cua.run_steps",
+          {
+            steps,
+            app,
+            window,
+            pid,
+            windowId,
+            deliveryMode,
+            foregroundFallback,
+            delayMs,
+            observe,
+            session,
+            timeoutMs
+          },
+          rpcTimeout
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(
+          res,
+          { previewTtlSeconds, oneTimeView, previewMaxViews },
+          "cua-steps-observe.png"
+        );
+      }
+    );
+
+    server.registerTool(
+      "cua_run_script",
+      securedToolConfig(
+        {
+          title: "Run sandboxed JavaScript in Cua Driver",
+          description:
+            "Run an async JavaScript body inside Cua Driver's QuickJS sandbox (no filesystem, network, process, timers, or env; only the `cua` API) for loops, conditions, and checks between background UI actions in one call. Max 64 KiB script, 120s timeout, 500 calls.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            script: z.string().min(1).max(65_536),
+            timeoutMs: z.number().int().min(1000).max(120_000).optional(),
+            maxCalls: z.number().int().min(1).max(500).optional(),
+            session: z.string().min(1).max(64).optional(),
+            ...previewLinkInputFields
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({
+        deviceId,
+        script,
+        timeoutMs,
+        maxCalls,
+        session,
+        previewTtlSeconds,
+        oneTimeView,
+        previewMaxViews
+      }) => {
+        if (Buffer.byteLength(script, "utf8") > 65_536) {
+          throw new Error("script exceeds the 65536-byte QuickJS limit.");
+        }
+        const rpcTimeout = Math.min((timeoutMs ?? 30_000) + 45_000, 195_000);
+        const res = (await hub.request(
+          deviceId,
+          "cua.run_script",
+          { script, timeoutMs, maxCalls, session },
+          rpcTimeout
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(
+          res,
+          { previewTtlSeconds, oneTimeView, previewMaxViews },
+          "cua-script.png"
+        );
+      }
+    );
+
+    server.registerTool(
+      "cua_call",
+      securedToolConfig(
+        {
+          title: "Call any Cua Driver MCP tool directly",
+          description:
+            "Direct passthrough to any tool exposed by Cua Driver's stdio MCP server (e.g. launch_app, kill_app, bring_to_front, set_window_frame, type_text, press_key, hotkey, scroll, drag, clipboard_read, clipboard_write, agent_display, start_recording, get_guide, browser_*). Use cua_status with includeTools=true to discover available tools.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            tool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+            arguments: z.record(z.string(), z.unknown()).optional(),
+            timeoutMs: z.number().int().min(1000).max(240_000).optional(),
+            ...previewLinkInputFields
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({
+        deviceId,
+        tool,
+        arguments: args,
+        timeoutMs,
+        previewTtlSeconds,
+        oneTimeView,
+        previewMaxViews
+      }) => {
+        const rpcTimeout = Math.min((timeoutMs ?? 60_000) + 15_000, 260_000);
+        const res = (await hub.request(
+          deviceId,
+          "cua.call",
+          { tool, arguments: args, timeoutMs },
+          rpcTimeout
+        )) as CuaToolCallResult;
+        return formatCuaToolResult(
+          res,
+          { previewTtlSeconds, oneTimeView, previewMaxViews },
+          `cua-${tool}.png`
+        );
+      }
     );
 
     server.registerTool(

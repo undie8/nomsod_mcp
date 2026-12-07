@@ -9,6 +9,7 @@ import { prepareShellInvocation } from "./shell-helper.js";
 import { getProjectContext } from "./project-context.js";
 import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
+import { cuaManager } from "./cua-helper.js";
 import {
   desktopClick,
   desktopFocusWindow,
@@ -412,6 +413,208 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const title = typeof params.title === "string" ? params.title : undefined;
       const processName = typeof params.processName === "string" ? params.processName : undefined;
       return desktopFocusWindow({ id, title, processName });
+    }
+
+    case "cua.status": {
+      return cuaManager.status({
+        includeHealthReport: params.includeHealthReport === true,
+        includeTools: params.includeTools === true
+      });
+    }
+
+    case "cua.list_windows": {
+      return cuaManager.listWindows({
+        app: typeof params.app === "string" && params.app ? params.app : undefined,
+        pid: typeof params.pid === "number" ? Math.trunc(params.pid) : undefined,
+        onScreenOnly: typeof params.onScreenOnly === "boolean" ? params.onScreenOnly : undefined,
+        includeApps: params.includeApps === true,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.window_state": {
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
+      if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
+      if (!Number.isInteger(windowId)) throw new Error("windowId must be an integer");
+      return cuaManager.windowState({
+        pid,
+        windowId,
+        includeScreenshot:
+          typeof params.includeScreenshot === "boolean" ? params.includeScreenshot : undefined,
+        includeAccessibilityTree:
+          typeof params.includeAccessibilityTree === "boolean"
+            ? params.includeAccessibilityTree
+            : undefined,
+        treeFormat: typeof params.treeFormat === "string" && params.treeFormat ? params.treeFormat : undefined,
+        query: typeof params.query === "string" && params.query ? params.query : undefined,
+        since:
+          params.since === null
+            ? null
+            : typeof params.since === "string" && params.since
+              ? params.since
+              : undefined,
+        maxElements: typeof params.maxElements === "number" ? Math.trunc(params.maxElements) : undefined,
+        maxDepth: typeof params.maxDepth === "number" ? Math.trunc(params.maxDepth) : undefined,
+        maxImageDimension:
+          typeof params.maxImageDimension === "number" ? Math.trunc(params.maxImageDimension) : undefined,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.verify_state": {
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
+      if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
+      if (!Number.isInteger(windowId)) throw new Error("windowId must be an integer");
+      const expectList = Array.isArray(params.expect)
+        ? params.expect.filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === "object" && !Array.isArray(item))
+          )
+        : [];
+      return cuaManager.verifyState({
+        pid,
+        windowId,
+        expect: expectList,
+        includeScreenshot:
+          typeof params.includeScreenshot === "boolean" ? params.includeScreenshot : undefined,
+        stableSamples:
+          typeof params.stableSamples === "number" ? Math.trunc(params.stableSamples) : undefined,
+        timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.click": {
+      const action =
+        params.action === "double_click" || params.action === "right_click"
+          ? params.action
+          : "click";
+      const button =
+        params.button === "left" || params.button === "right" || params.button === "middle"
+          ? params.button
+          : undefined;
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const targetKind =
+        params.targetKind === "window" || params.targetKind === "desktop"
+          ? params.targetKind
+          : undefined;
+      return cuaManager.click({
+        pid: typeof params.pid === "number" ? Math.trunc(params.pid) : undefined,
+        windowId: typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined,
+        targetKind,
+        elementToken:
+          typeof params.elementToken === "string" && params.elementToken
+            ? params.elementToken
+            : undefined,
+        x: typeof params.x === "number" ? params.x : undefined,
+        y: typeof params.y === "number" ? params.y : undefined,
+        action,
+        button,
+        deliveryMode,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.set_value": {
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
+      if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
+      const elementToken = requiredString(params, "elementToken");
+      const value =
+        typeof params.value === "string"
+          ? params.value
+          : (() => { throw new Error("value is required"); })();
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      return cuaManager.setValue({
+        pid,
+        windowId: typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined,
+        elementToken,
+        value,
+        deliveryMode,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.invoke_menu": {
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
+      if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
+      if (!Number.isInteger(windowId) || windowId < 1) throw new Error("windowId must be a positive integer");
+      const menuPath = Array.isArray(params.path)
+        ? params.path.filter((item): item is string => typeof item === "string" && item.length > 0)
+        : [];
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      return cuaManager.invokeMenu({
+        pid,
+        windowId,
+        path: menuPath,
+        deliveryMode,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.run_steps": {
+      const steps = Array.isArray(params.steps)
+        ? params.steps.filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === "object" && !Array.isArray(item))
+          )
+        : [];
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const observe =
+        params.observe && typeof params.observe === "object" && !Array.isArray(params.observe)
+          ? (params.observe as Record<string, unknown>)
+          : undefined;
+      return cuaManager.runSteps({
+        steps,
+        app: typeof params.app === "string" && params.app ? params.app : undefined,
+        window: typeof params.window === "string" && params.window ? params.window : undefined,
+        pid: typeof params.pid === "number" ? Math.trunc(params.pid) : undefined,
+        windowId: typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined,
+        deliveryMode,
+        foregroundFallback:
+          typeof params.foregroundFallback === "boolean" ? params.foregroundFallback : undefined,
+        delayMs: typeof params.delayMs === "number" ? Math.trunc(params.delayMs) : undefined,
+        observe,
+        session: typeof params.session === "string" && params.session ? params.session : undefined,
+        timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined
+      });
+    }
+
+    case "cua.run_script": {
+      const script = requiredString(params, "script");
+      return cuaManager.runScript({
+        script,
+        timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined,
+        maxCalls: typeof params.maxCalls === "number" ? Math.trunc(params.maxCalls) : undefined,
+        session: typeof params.session === "string" && params.session ? params.session : undefined
+      });
+    }
+
+    case "cua.call": {
+      const tool = requiredString(params, "tool");
+      const args =
+        params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      return cuaManager.rawCall({
+        tool,
+        arguments: args,
+        timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined
+      });
     }
 
     default:

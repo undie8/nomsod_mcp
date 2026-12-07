@@ -3,7 +3,8 @@ param(
   [string]$Mode = "Both",
   [switch]$DryRun,
   [switch]$NoStart,
-  [switch]$SkipConfigCheck
+  [switch]$SkipConfigCheck,
+  [switch]$SkipCuaDriver
 )
 
 $ErrorActionPreference = "Stop"
@@ -488,6 +489,27 @@ if ($tunnelId) {
     & powershell.exe @tunnelArgs
     if ($LASTEXITCODE -ne 0) {
       throw "Failed to configure hidden Cloudflare tunnel tasks."
+    }
+  }
+}
+
+if ($Mode -in @("Both", "Agent")) {
+  $cuaEnsureScript = Join-Path $Root "scripts\windows\ensure-cua-driver.ps1"
+  $skipCuaEnv = ([string]$env:NOMSOD_SKIP_CUA_INSTALL).Trim().ToLowerInvariant()
+  if ($SkipCuaDriver -or $skipCuaEnv -in @("1", "true", "yes", "on")) {
+    Write-Host "Skipping Cua Driver install."
+  } elseif (Test-Path $cuaEnsureScript) {
+    if ($DryRun) {
+      Write-Host "[dry-run] would ensure Cua Driver (best-effort) via $cuaEnsureScript"
+    } else {
+      try {
+        & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $cuaEnsureScript -Root $Root | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+          Write-Warning "Best-effort Cua Driver install exited with code $LASTEXITCODE; continuing Nomsod MCP setup."
+        }
+      } catch {
+        Write-Warning ("Best-effort Cua Driver install failed; continuing Nomsod MCP setup: " + $_.Exception.Message)
+      }
     }
   }
 }

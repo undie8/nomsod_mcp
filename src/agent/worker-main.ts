@@ -2,6 +2,7 @@ import http from "node:http";
 import { URL } from "node:url";
 import { getNomsodVersion } from "../shared/version.js";
 import { executeAction } from "./actions.js";
+import { cuaManager } from "./cua-helper.js";
 
 const host = "127.0.0.1";
 const port = Number(process.env.NOMSOD_AGENT_WORKER_PORT || 3230);
@@ -69,21 +70,30 @@ server.listen(port, host, () => {
   console.log(`[agent-worker] listening on http://${host}:${port}`);
 });
 
+let shuttingDown = false;
+function shutdownWorker(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  const forceTimer = setTimeout(() => process.exit(0), 2_500);
+  forceTimer.unref();
+
+  void cuaManager.close().catch(() => {}).finally(() => {
+    server.close(() => process.exit(0));
+  });
+}
+
 function exitWhenParentDisconnects(label: string): void {
   if (!process.connected) return;
 
   process.once("disconnect", () => {
     console.warn(`[${label}] parent IPC disconnected; exiting to avoid orphan process`);
-
-    const forceTimer = setTimeout(() => process.exit(0), 2_000);
-    forceTimer.unref();
-
-    server.close(() => process.exit(0));
+    shutdownWorker();
   });
 }
 
 exitWhenParentDisconnects("agent-worker");
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.on(signal, () => server.close(() => process.exit(0)));
+  process.on(signal, () => shutdownWorker());
 }
