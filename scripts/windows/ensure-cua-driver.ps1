@@ -78,7 +78,8 @@ try {
 
   $installed = Find-CuaDriverBinary
   if ($installed) {
-    Write-Info "Installed successfully: $installed"
+    try { & $installed telemetry disable 1>$null 2>$null } catch {}
+    Write-Info "Installed successfully (telemetry disabled): $installed"
     exit 0
   }
 

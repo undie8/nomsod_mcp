@@ -371,6 +371,55 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "desktop.click": {
+      const elementToken =
+        typeof params.elementToken === "string" && params.elementToken
+          ? params.elementToken
+          : undefined;
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
+      const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined;
+      const targetKind =
+        params.targetKind === "window" || params.targetKind === "desktop"
+          ? params.targetKind
+          : undefined;
+      const deliveryMode =
+        params.deliveryMode === "background" || params.deliveryMode === "foreground"
+          ? params.deliveryMode
+          : undefined;
+      const explicitAction =
+        params.action === "click" ||
+        params.action === "double_click" ||
+        params.action === "right_click"
+          ? params.action
+          : undefined;
+      const useBackgroundEngine =
+        params.engine !== "legacy" &&
+        (Boolean(elementToken) ||
+          pid !== undefined ||
+          targetKind !== undefined ||
+          deliveryMode !== undefined ||
+          explicitAction !== undefined);
+
+      if (useBackgroundEngine) {
+        const button =
+          params.button === "left" || params.button === "right" || params.button === "middle"
+            ? params.button
+            : undefined;
+        const action =
+          explicitAction ?? (params.double === true ? "double_click" : "click");
+        return cuaManager.click({
+          pid,
+          windowId,
+          targetKind,
+          elementToken,
+          x: typeof params.x === "number" ? params.x : undefined,
+          y: typeof params.y === "number" ? params.y : undefined,
+          action,
+          button,
+          deliveryMode,
+          session: typeof params.session === "string" && params.session ? params.session : undefined
+        });
+      }
+
       const x = typeof params.x === "number" ? params.x : undefined;
       const y = typeof params.y === "number" ? params.y : undefined;
       const button = params.button === "right" || params.button === "middle" ? params.button : "left";
@@ -404,8 +453,67 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "desktop.list_windows": {
-      const filter = typeof params.filter === "string" ? params.filter : undefined;
-      return desktopListWindows({ filter });
+      const filter = typeof params.filter === "string" && params.filter ? params.filter : undefined;
+      const app = typeof params.app === "string" && params.app ? params.app : undefined;
+      const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
+      const onScreenOnly = typeof params.onScreenOnly === "boolean" ? params.onScreenOnly : undefined;
+      const includeApps = params.includeApps === true;
+      const session = typeof params.session === "string" && params.session ? params.session : undefined;
+
+      if (params.engine === "legacy") {
+        const legacy = await desktopListWindows({ filter: filter ?? app });
+        return { ...legacy, engine: "legacy" };
+      }
+
+      try {
+        const bg = await cuaManager.listWindows({
+          app,
+          pid,
+          onScreenOnly,
+          includeApps,
+          session
+        });
+        if (bg.ok) {
+          const structured =
+            (bg.windows.structuredContent as { windows?: unknown[] } | undefined) ??
+            (bg.windows.parsedText as { windows?: unknown[] } | undefined);
+          const rawList = Array.isArray(structured?.windows) ? structured.windows : [];
+          let normalized = rawList
+            .filter((w): w is Record<string, unknown> => Boolean(w && typeof w === "object"))
+            .map(w => ({
+              id: w.window_id as number | string,
+              windowId: w.window_id as number | string,
+              title: typeof w.title === "string" ? w.title : "",
+              processName: typeof w.app_name === "string" ? w.app_name : "",
+              pid: typeof w.pid === "number" ? w.pid : undefined,
+              bounds: w.bounds,
+              isOnScreen: typeof w.is_on_screen === "boolean" ? w.is_on_screen : undefined,
+              minimized: typeof w.minimized === "boolean" ? w.minimized : undefined,
+              zIndex: typeof w.z_index === "number" ? w.z_index : null
+            }));
+          if (filter) {
+            const needle = filter.toLowerCase();
+            normalized = normalized.filter(
+              w =>
+                w.title.toLowerCase().includes(needle) ||
+                w.processName.toLowerCase().includes(needle)
+            );
+          }
+          return {
+            ok: true,
+            engine: "background",
+            windows: normalized,
+            ...(bg.apps ? { apps: bg.apps.structuredContent ?? bg.apps.parsedText ?? bg.apps.text } : {})
+          };
+        }
+      } catch (err) {
+        if (params.engine === "background") {
+          throw err;
+        }
+      }
+
+      const fallback = await desktopListWindows({ filter: filter ?? app });
+      return { ...fallback, engine: "legacy" };
     }
 
     case "desktop.focus_window": {
@@ -415,23 +523,15 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       return desktopFocusWindow({ id, title, processName });
     }
 
+    case "desktop.status":
     case "cua.status": {
       return cuaManager.status({
         includeHealthReport: params.includeHealthReport === true,
-        includeTools: params.includeTools === true
+        includeTools: params.includeActions === true || params.includeTools === true
       });
     }
 
-    case "cua.list_windows": {
-      return cuaManager.listWindows({
-        app: typeof params.app === "string" && params.app ? params.app : undefined,
-        pid: typeof params.pid === "number" ? Math.trunc(params.pid) : undefined,
-        onScreenOnly: typeof params.onScreenOnly === "boolean" ? params.onScreenOnly : undefined,
-        includeApps: params.includeApps === true,
-        session: typeof params.session === "string" && params.session ? params.session : undefined
-      });
-    }
-
+    case "desktop.inspect_window":
     case "cua.window_state": {
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
@@ -462,6 +562,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
+    case "desktop.verify_window":
     case "cua.verify_state": {
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
@@ -486,40 +587,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
-    case "cua.click": {
-      const action =
-        params.action === "double_click" || params.action === "right_click"
-          ? params.action
-          : "click";
-      const button =
-        params.button === "left" || params.button === "right" || params.button === "middle"
-          ? params.button
-          : undefined;
-      const deliveryMode =
-        params.deliveryMode === "background" || params.deliveryMode === "foreground"
-          ? params.deliveryMode
-          : undefined;
-      const targetKind =
-        params.targetKind === "window" || params.targetKind === "desktop"
-          ? params.targetKind
-          : undefined;
-      return cuaManager.click({
-        pid: typeof params.pid === "number" ? Math.trunc(params.pid) : undefined,
-        windowId: typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined,
-        targetKind,
-        elementToken:
-          typeof params.elementToken === "string" && params.elementToken
-            ? params.elementToken
-            : undefined,
-        x: typeof params.x === "number" ? params.x : undefined,
-        y: typeof params.y === "number" ? params.y : undefined,
-        action,
-        button,
-        deliveryMode,
-        session: typeof params.session === "string" && params.session ? params.session : undefined
-      });
-    }
-
+    case "desktop.set_value":
     case "cua.set_value": {
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
       if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
@@ -542,6 +610,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
+    case "desktop.invoke_menu":
     case "cua.invoke_menu": {
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
@@ -563,6 +632,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
+    case "desktop.run_steps":
     case "cua.run_steps": {
       const steps = Array.isArray(params.steps)
         ? params.steps.filter(
@@ -594,6 +664,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
+    case "desktop.run_script":
     case "cua.run_script": {
       const script = requiredString(params, "script");
       return cuaManager.runScript({
@@ -604,8 +675,12 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     }
 
+    case "desktop.action":
     case "cua.call": {
-      const tool = requiredString(params, "tool");
+      const tool =
+        typeof params.action === "string" && params.action
+          ? params.action
+          : requiredString(params, "tool");
       const args =
         params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
           ? (params.arguments as Record<string, unknown>)

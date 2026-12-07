@@ -1005,27 +1005,171 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
+    const formatDesktopEngineResult = async (
+      res: CuaToolCallResult,
+      previewOptions?: { previewTtlSeconds?: number; oneTimeView?: boolean; previewMaxViews?: number },
+      defaultFilename = "desktop-window.png"
+    ) => {
+      const images = Array.isArray(res?.images) ? res.images : [];
+      const previews: Array<{
+        index: number;
+        mimeType: string;
+        bytes: number;
+        previewUrl?: string;
+        previewExpiresAt?: string;
+        previewTtlSeconds?: number;
+        previewMaxViews?: number;
+      }> = [];
+
+      for (let i = 0; i < images.length; i++) {
+        const img = images[i];
+        const ext = img.mimeType === "image/jpeg" ? "jpg" : "png";
+        const filename =
+          images.length === 1
+            ? defaultFilename.replace(/\.[^.]+$/, `.${ext}`)
+            : defaultFilename.replace(/\.[^.]+$/, `-${i + 1}.${ext}`);
+        const preview = await tryCreatePreviewLink(img.data, img.mimeType, filename, previewOptions);
+        previews.push({
+          index: i,
+          mimeType: img.mimeType,
+          bytes: img.bytes,
+          ...preview
+        });
+      }
+
+      const { images: _omittedImages, ...meta } = res && typeof res === "object"
+        ? res
+        : ({ ok: false, tool: "unknown", isError: true, text: String(res), images: [], durationMs: 0 } as CuaToolCallResult);
+
+      const singlePreview = previews.length === 1 ? previews[0] : undefined;
+      const payload = {
+        ...meta,
+        imageCount: images.length,
+        ...(singlePreview?.previewUrl
+          ? {
+              previewUrl: singlePreview.previewUrl,
+              previewExpiresAt: singlePreview.previewExpiresAt,
+              previewTtlSeconds: singlePreview.previewTtlSeconds,
+              ...(singlePreview.previewMaxViews !== undefined
+                ? { previewMaxViews: singlePreview.previewMaxViews }
+                : {})
+            }
+          : {}),
+        ...(previews.length > 1 ? { previews } : {})
+      };
+
+      const content: Array<
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      > = [
+        {
+          type: "text" as const,
+          text: JSON.stringify(payload, null, 2)
+        }
+      ];
+
+      for (const img of images) {
+        content.push({
+          type: "image" as const,
+          data: img.data,
+          mimeType: img.mimeType
+        });
+      }
+
+      return {
+        content,
+        ...(meta.isError ? { isError: true } : {})
+      };
+    };
+
     server.registerTool(
       "desktop_click",
       securedToolConfig(
         {
-          title: "Click mouse at desktop coordinates",
+          title: "Click desktop UI element or coordinates",
           description:
-            "Move mouse to (x, y) coordinates and perform mouse click (left, right, or middle, single or double click) on the target computer. Works across Windows and macOS.",
+            "Unified Nomsod desktop click. Pass elementToken (from desktop_inspect_window) or pid/windowId for background-first clicks without stealing user focus; or pass (x, y) alone for direct foreground screen clicks. Works across Windows and macOS.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
+            elementToken: z.string().min(1).max(128).optional(),
+            pid: z.number().int().positive().optional(),
+            windowId: z.number().int().optional(),
+            targetKind: z.enum(["window", "desktop"]).optional(),
             x: z.number().optional(),
             y: z.number().optional(),
+            action: z.enum(["click", "double_click", "right_click"]).optional(),
             button: z.enum(["left", "right", "middle"]).optional(),
-            double: z.boolean().optional()
+            double: z.boolean().optional(),
+            deliveryMode: z.enum(["background", "foreground"]).optional(),
+            engine: z.enum(["auto", "background", "legacy"]).optional(),
+            session: z.string().min(1).max(64).optional()
           })
         },
         writeAnnotations
       ),
-      async ({ deviceId, x, y, button, double }) =>
-        textResult(
-          await hub.request(deviceId, "desktop.click", { x, y, button, double })
-        )
+      async ({
+        deviceId,
+        elementToken,
+        pid,
+        windowId,
+        targetKind,
+        x,
+        y,
+        action,
+        button,
+        double,
+        deliveryMode,
+        engine,
+        session
+      }) => {
+        const wantsBackground =
+          engine !== "legacy" &&
+          (Boolean(elementToken) ||
+            pid !== undefined ||
+            targetKind !== undefined ||
+            deliveryMode !== undefined ||
+            action !== undefined ||
+            engine === "background");
+
+        if (wantsBackground) {
+          if (!elementToken && (x === undefined || y === undefined)) {
+            throw new Error("Provide either elementToken or both x and y coordinates.");
+          }
+          if ((action === "double_click" || action === "right_click") && pid === undefined) {
+            throw new Error(`${action} requires pid (targetKind='desktop' is only supported with action='click').`);
+          }
+          if (targetKind !== "desktop" && pid === undefined) {
+            throw new Error("Provide pid (with optional windowId) or set targetKind='desktop'.");
+          }
+          const res = (await hub.request(
+            deviceId,
+            "desktop.click",
+            {
+              elementToken,
+              pid,
+              windowId,
+              targetKind,
+              x,
+              y,
+              action,
+              button,
+              double,
+              deliveryMode,
+              engine,
+              session
+            },
+            45_000
+          )) as CuaToolCallResult;
+          if (res && typeof res === "object" && "images" in res) {
+            return formatDesktopEngineResult(res);
+          }
+          return textResult(res);
+        }
+
+        return textResult(
+          await hub.request(deviceId, "desktop.click", { x, y, button, double, engine })
+        );
+      }
     );
 
     server.registerTool(
@@ -1114,19 +1258,30 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       "desktop_list_windows",
       securedToolConfig(
         {
-          title: "List active application windows",
+          title: "List desktop application windows",
           description:
-            "List visible application windows on the desktop with window title, process name, PID, HWND/ID, and window screen bounds (x, y, width, height).",
+            "List top-level application windows (including minimized, hidden, and other-Space windows when the background engine is available) with title, processName, pid, windowId/id, and bounds. Automatically falls back to the legacy foreground helper when needed.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            filter: z.string().optional()
+            filter: z.string().optional(),
+            app: z.string().min(1).max(200).optional(),
+            pid: z.number().int().positive().optional(),
+            onScreenOnly: z.boolean().optional(),
+            includeApps: z.boolean().optional(),
+            engine: z.enum(["auto", "background", "legacy"]).optional(),
+            session: z.string().min(1).max(64).optional()
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, filter }) =>
+      async ({ deviceId, filter, app, pid, onScreenOnly, includeApps, engine, session }) =>
         textResult(
-          await hub.request(deviceId, "desktop.list_windows", { filter })
+          await hub.request(
+            deviceId,
+            "desktop.list_windows",
+            { filter, app, pid, onScreenOnly, includeApps, engine, session },
+            45_000
+          )
         )
     );
 
@@ -1152,145 +1307,39 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         )
     );
 
-    const formatCuaToolResult = async (
-      res: CuaToolCallResult,
-      previewOptions?: { previewTtlSeconds?: number; oneTimeView?: boolean; previewMaxViews?: number },
-      defaultFilename = "cua-window.png"
-    ) => {
-      const images = Array.isArray(res?.images) ? res.images : [];
-      const previews: Array<{
-        index: number;
-        mimeType: string;
-        bytes: number;
-        previewUrl?: string;
-        previewExpiresAt?: string;
-        previewTtlSeconds?: number;
-        previewMaxViews?: number;
-      }> = [];
-
-      for (let i = 0; i < images.length; i++) {
-        const img = images[i];
-        const ext = img.mimeType === "image/jpeg" ? "jpg" : "png";
-        const filename =
-          images.length === 1
-            ? defaultFilename.replace(/\.[^.]+$/, `.${ext}`)
-            : defaultFilename.replace(/\.[^.]+$/, `-${i + 1}.${ext}`);
-        const preview = await tryCreatePreviewLink(img.data, img.mimeType, filename, previewOptions);
-        previews.push({
-          index: i,
-          mimeType: img.mimeType,
-          bytes: img.bytes,
-          ...preview
-        });
-      }
-
-      const { images: _omittedImages, ...meta } = res && typeof res === "object"
-        ? res
-        : ({ ok: false, tool: "unknown", isError: true, text: String(res), images: [], durationMs: 0 } as CuaToolCallResult);
-
-      const singlePreview = previews.length === 1 ? previews[0] : undefined;
-      const payload = {
-        ...meta,
-        imageCount: images.length,
-        ...(singlePreview?.previewUrl
-          ? {
-              previewUrl: singlePreview.previewUrl,
-              previewExpiresAt: singlePreview.previewExpiresAt,
-              previewTtlSeconds: singlePreview.previewTtlSeconds,
-              ...(singlePreview.previewMaxViews !== undefined
-                ? { previewMaxViews: singlePreview.previewMaxViews }
-                : {})
-            }
-          : {}),
-        ...(previews.length > 1 ? { previews } : {})
-      };
-
-      const content: Array<
-        | { type: "text"; text: string }
-        | { type: "image"; data: string; mimeType: string }
-      > = [
-        {
-          type: "text" as const,
-          text: JSON.stringify(payload, null, 2)
-        }
-      ];
-
-      for (const img of images) {
-        content.push({
-          type: "image" as const,
-          data: img.data,
-          mimeType: img.mimeType
-        });
-      }
-
-      return {
-        content,
-        ...(meta.isError ? { isError: true } : {})
-      };
-    };
-
     server.registerTool(
-      "cua_status",
+      "desktop_status",
       securedToolConfig(
         {
-          title: "Check Cua Driver status and permissions",
+          title: "Check Nomsod background desktop engine status",
           description:
-            "Check whether Cua Driver (background desktop automation via accessibility tree) is installed, connected, and authorized on the target computer. Optionally include full health_report diagnostics or the live list of Cua Driver MCP tools.",
+            "Check whether Nomsod's background desktop automation engine is installed, connected, and authorized (accessibility & screen recording permissions) on the target computer. Optionally include healthReport diagnostics or all supported low-level action names.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             includeHealthReport: z.boolean().optional(),
-            includeTools: z.boolean().optional()
+            includeActions: z.boolean().optional()
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, includeHealthReport, includeTools }) =>
+      async ({ deviceId, includeHealthReport, includeActions }) =>
         textResult(
           await hub.request(
             deviceId,
-            "cua.status",
-            { includeHealthReport, includeTools },
+            "desktop.status",
+            { includeHealthReport, includeActions },
             45_000
           )
         )
     );
 
     server.registerTool(
-      "cua_list_windows",
-      securedToolConfig(
-        {
-          title: "List desktop windows via Cua Driver",
-          description:
-            "List top-level application windows (including minimized, hidden, or other-Space windows) with exact pid and window_id for Cua Driver background actions. Set includeApps=true to also return running and installed applications.",
-          inputSchema: z.object({
-            deviceId: z.string().min(1),
-            app: z.string().min(1).max(200).optional(),
-            pid: z.number().int().positive().optional(),
-            onScreenOnly: z.boolean().optional(),
-            includeApps: z.boolean().optional(),
-            session: z.string().min(1).max(64).optional()
-          })
-        },
-        readOnlyAnnotations
-      ),
-      async ({ deviceId, app, pid, onScreenOnly, includeApps, session }) =>
-        textResult(
-          await hub.request(
-            deviceId,
-            "cua.list_windows",
-            { app, pid, onScreenOnly, includeApps, session },
-            45_000
-          )
-        )
-    );
-
-    server.registerTool(
-      "cua_window_state",
+      "desktop_inspect_window",
       securedToolConfig(
         {
           title: "Inspect window accessibility tree and screenshot",
           description:
-            "Capture a window snapshot via Cua Driver containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes.",
+            "Capture a background window snapshot containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             pid: z.number().int().positive(),
@@ -1331,7 +1380,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         }
         const res = (await hub.request(
           deviceId,
-          "cua.window_state",
+          "desktop.inspect_window",
           {
             pid,
             windowId,
@@ -1347,19 +1396,19 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           },
           45_000
         )) as CuaToolCallResult;
-        return formatCuaToolResult(
+        return formatDesktopEngineResult(
           res,
           { previewTtlSeconds, oneTimeView, previewMaxViews },
-          `cua-window-${pid}-${windowId}.png`
+          `desktop-window-${pid}-${windowId}.png`
         );
       }
     );
 
     server.registerTool(
-      "cua_verify_state",
+      "desktop_verify_window",
       securedToolConfig(
         {
-          title: "Verify window UI predicates via Cua Driver",
+          title: "Verify window UI predicates",
           description:
             "Deterministically verify 1 to 8 bounded accessibility/window predicates (logical AND) against a target window without changing UI state. Each item in `expect` is e.g. { element: { selector: { role, label_contains }, exists: true } } or { window: { exists: true } }.",
           inputSchema: z.object({
@@ -1391,80 +1440,25 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       }) => {
         const res = (await hub.request(
           deviceId,
-          "cua.verify_state",
+          "desktop.verify_window",
           { pid, windowId, expect: expectList, includeScreenshot, stableSamples, timeoutMs, session },
           35_000
         )) as CuaToolCallResult;
-        return formatCuaToolResult(
+        return formatDesktopEngineResult(
           res,
           { previewTtlSeconds, oneTimeView, previewMaxViews },
-          `cua-verify-${pid}-${windowId}.png`
+          `desktop-verify-${pid}-${windowId}.png`
         );
       }
     );
 
     server.registerTool(
-      "cua_click",
+      "desktop_set_value",
       securedToolConfig(
         {
-          title: "Click UI element or window coordinate via Cua Driver",
+          title: "Set UI element value in background",
           description:
-            "Perform a background-first click, double-click, or right-click using a fresh elementToken from cua_window_state (preferred) or window-local screenshot coordinates without stealing user focus.",
-          inputSchema: z.object({
-            deviceId: z.string().min(1),
-            pid: z.number().int().positive().optional(),
-            windowId: z.number().int().optional(),
-            targetKind: z.enum(["window", "desktop"]).optional(),
-            elementToken: z.string().min(1).max(128).optional(),
-            x: z.number().optional(),
-            y: z.number().optional(),
-            action: z.enum(["click", "double_click", "right_click"]).optional(),
-            button: z.enum(["left", "right", "middle"]).optional(),
-            deliveryMode: z.enum(["background", "foreground"]).optional(),
-            session: z.string().min(1).max(64).optional()
-          })
-        },
-        writeAnnotations
-      ),
-      async ({
-        deviceId,
-        pid,
-        windowId,
-        targetKind,
-        elementToken,
-        x,
-        y,
-        action,
-        button,
-        deliveryMode,
-        session
-      }) => {
-        if (!elementToken && (x === undefined || y === undefined)) {
-          throw new Error("Provide either elementToken or both x and y coordinates.");
-        }
-        if ((action === "double_click" || action === "right_click") && pid === undefined) {
-          throw new Error(`${action} requires pid (targetKind='desktop' is only supported with action='click').`);
-        }
-        if (targetKind !== "desktop" && pid === undefined) {
-          throw new Error("Provide pid (with optional windowId) or set targetKind='desktop'.");
-        }
-        const res = (await hub.request(
-          deviceId,
-          "cua.click",
-          { pid, windowId, targetKind, elementToken, x, y, action, button, deliveryMode, session },
-          45_000
-        )) as CuaToolCallResult;
-        return formatCuaToolResult(res);
-      }
-    );
-
-    server.registerTool(
-      "cua_set_value",
-      securedToolConfig(
-        {
-          title: "Set UI element value via accessibility API",
-          description:
-            "Write a value directly into a control identified by elementToken using OS accessibility APIs in the background, without moving the pointer or disturbing the system keyboard layout.",
+            "Write a value directly into a control identified by elementToken (from desktop_inspect_window) using OS accessibility APIs in the background, without moving the pointer or disturbing the keyboard layout.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             pid: z.number().int().positive(),
@@ -1480,19 +1474,19 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       async ({ deviceId, pid, windowId, elementToken, value, deliveryMode, session }) => {
         const res = (await hub.request(
           deviceId,
-          "cua.set_value",
+          "desktop.set_value",
           { pid, windowId, elementToken, value, deliveryMode, session },
           45_000
         )) as CuaToolCallResult;
-        return formatCuaToolResult(res);
+        return formatDesktopEngineResult(res);
       }
     );
 
     server.registerTool(
-      "cua_invoke_menu",
+      "desktop_invoke_menu",
       securedToolConfig(
         {
-          title: "Invoke native application menu item via Cua Driver",
+          title: "Invoke native application menu item",
           description:
             "Resolve and trigger an exact native application menu path (e.g. [\"File\", \"New Card\"]) through accessibility APIs in the background.",
           inputSchema: z.object({
@@ -1509,21 +1503,21 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       async ({ deviceId, pid, windowId, path, deliveryMode, session }) => {
         const res = (await hub.request(
           deviceId,
-          "cua.invoke_menu",
+          "desktop.invoke_menu",
           { pid, windowId, path, deliveryMode, session },
           45_000
         )) as CuaToolCallResult;
-        return formatCuaToolResult(res);
+        return formatDesktopEngineResult(res);
       }
     );
 
     server.registerTool(
-      "cua_run_steps",
+      "desktop_run_steps",
       securedToolConfig(
         {
-          title: "Run batched Cua Driver desktop steps",
+          title: "Run batched background desktop steps",
           description:
-            "Execute 1 to 64 ordered Cua Driver actions in a single call, stopping at the first failure. Supports role/name targeting without a prior read, optional wait_for/expect checks, and an end-of-batch observe snapshot (e.g. {} for diff since latest).",
+            "Execute 1 to 64 ordered background desktop actions in a single call, stopping at the first failure. Supports role/name targeting without a prior read, optional wait_for/expect checks, and an end-of-batch observe snapshot (e.g. {} for diff since latest).",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             steps: z.array(z.record(z.string(), z.unknown())).min(1).max(64),
@@ -1562,7 +1556,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const rpcTimeout = Math.min((timeoutMs ?? 150_000) + 15_000, 260_000);
         const res = (await hub.request(
           deviceId,
-          "cua.run_steps",
+          "desktop.run_steps",
           {
             steps,
             app,
@@ -1578,21 +1572,21 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           },
           rpcTimeout
         )) as CuaToolCallResult;
-        return formatCuaToolResult(
+        return formatDesktopEngineResult(
           res,
           { previewTtlSeconds, oneTimeView, previewMaxViews },
-          "cua-steps-observe.png"
+          "desktop-steps-observe.png"
         );
       }
     );
 
     server.registerTool(
-      "cua_run_script",
+      "desktop_run_script",
       securedToolConfig(
         {
-          title: "Run sandboxed JavaScript in Cua Driver",
+          title: "Run sandboxed desktop automation script",
           description:
-            "Run an async JavaScript body inside Cua Driver's QuickJS sandbox (no filesystem, network, process, timers, or env; only the `cua` API) for loops, conditions, and checks between background UI actions in one call. Max 64 KiB script, 120s timeout, 500 calls.",
+            "Run an async JavaScript body inside an isolated QuickJS sandbox (no filesystem, network, process, timers, or env; drives UI via the built-in `cua` API) for loops, conditions, and checks between background desktop actions in one call. Max 64 KiB script, 120s timeout, 500 calls.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             script: z.string().min(1).max(65_536),
@@ -1620,28 +1614,28 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const rpcTimeout = Math.min((timeoutMs ?? 30_000) + 45_000, 195_000);
         const res = (await hub.request(
           deviceId,
-          "cua.run_script",
+          "desktop.run_script",
           { script, timeoutMs, maxCalls, session },
           rpcTimeout
         )) as CuaToolCallResult;
-        return formatCuaToolResult(
+        return formatDesktopEngineResult(
           res,
           { previewTtlSeconds, oneTimeView, previewMaxViews },
-          "cua-script.png"
+          "desktop-script.png"
         );
       }
     );
 
     server.registerTool(
-      "cua_call",
+      "desktop_action",
       securedToolConfig(
         {
-          title: "Call any Cua Driver MCP tool directly",
+          title: "Run any low-level background desktop action",
           description:
-            "Direct passthrough to any tool exposed by Cua Driver's stdio MCP server (e.g. launch_app, kill_app, bring_to_front, set_window_frame, type_text, press_key, hotkey, scroll, drag, clipboard_read, clipboard_write, agent_display, start_recording, get_guide, browser_*). Use cua_status with includeTools=true to discover available tools.",
+            "Direct passthrough to any action supported by Nomsod's native background desktop engine (e.g. launch_app, kill_app, bring_to_front, set_window_frame, type_text, press_key, hotkey, scroll, drag, clipboard_read, clipboard_write, agent_display, start_recording, get_guide). Use desktop_status with includeActions=true to discover all available actions.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            tool: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+            action: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
             arguments: z.record(z.string(), z.unknown()).optional(),
             timeoutMs: z.number().int().min(1000).max(240_000).optional(),
             ...previewLinkInputFields
@@ -1651,7 +1645,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       ),
       async ({
         deviceId,
-        tool,
+        action,
         arguments: args,
         timeoutMs,
         previewTtlSeconds,
@@ -1661,14 +1655,14 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         const rpcTimeout = Math.min((timeoutMs ?? 60_000) + 15_000, 260_000);
         const res = (await hub.request(
           deviceId,
-          "cua.call",
-          { tool, arguments: args, timeoutMs },
+          "desktop.action",
+          { action, arguments: args, timeoutMs },
           rpcTimeout
         )) as CuaToolCallResult;
-        return formatCuaToolResult(
+        return formatDesktopEngineResult(
           res,
           { previewTtlSeconds, oneTimeView, previewMaxViews },
-          `cua-${tool}.png`
+          `desktop-${action}.png`
         );
       }
     );

@@ -90,7 +90,8 @@ info "Running Cua Driver installer..."
 
 INSTALLED=$(find_cua_driver 2>/dev/null || true)
 if [ -n "$INSTALLED" ]; then
-  info "Installed successfully: $INSTALLED"
+  "$INSTALLED" telemetry disable >/dev/null 2>&1 || true
+  info "Installed successfully (telemetry disabled): $INSTALLED"
   info "Note: On macOS, grant Accessibility & Screen Recording once via: cua-driver permissions grant"
   exit 0
 fi

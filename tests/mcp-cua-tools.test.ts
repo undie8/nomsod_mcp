@@ -17,16 +17,17 @@ async function startFixture(overrides?: Partial<ComputerHub>) {
 
   const request = vi.fn(async (deviceId: string, method: string, params?: unknown, timeoutMs?: number) => {
     calls.push({ deviceId, method, params, timeoutMs });
-    if (method === "cua.status") {
+    if (method === "desktop.status") {
       return { ok: true, enabled: true, installed: true, connected: true, platform: "win32", arch: "x64" };
     }
-    if (method === "cua.list_windows") {
+    if (method === "desktop.list_windows") {
       return {
         ok: true,
-        windows: { ok: true, tool: "list_windows", isError: false, text: "[]", images: [], durationMs: 5 }
+        engine: "background",
+        windows: [{ id: 200, windowId: 200, title: "Notepad", processName: "notepad.exe", pid: 100 }]
       };
     }
-    if (method === "cua.window_state") {
+    if (method === "desktop.inspect_window") {
       return {
         ok: true,
         tool: "get_window_state",
@@ -37,7 +38,10 @@ async function startFixture(overrides?: Partial<ComputerHub>) {
         durationMs: 25
       };
     }
-    if (method === "cua.call" && (params as { tool?: string })?.tool === "broken_tool") {
+    if (method === "desktop.click" && !(params as Record<string, unknown>)?.elementToken && !(params as Record<string, unknown>)?.pid) {
+      return { ok: true, x: 10, y: 20, button: "left", double: false };
+    }
+    if (method === "desktop.action" && (params as { action?: string })?.action === "broken_tool") {
       return {
         ok: false,
         tool: "broken_tool",
@@ -50,7 +54,7 @@ async function startFixture(overrides?: Partial<ComputerHub>) {
     }
     return {
       ok: true,
-      tool: method.replace("cua.", ""),
+      tool: method.replace("desktop.", ""),
       isError: false,
       text: "ok",
       images: [],
@@ -111,42 +115,44 @@ async function startFixture(overrides?: Partial<ComputerHub>) {
   return { callTool, calls, request, createTempMedia, tinyPng };
 }
 
-describe("MCP Cua Driver tools", () => {
-  it("routes all 10 cua_* tools to their exact agent methods with appropriate timeouts", async () => {
+describe("Unified Nomsod desktop_* MCP tools", () => {
+  it("routes all unified desktop_* tools to exact desktop.* agent methods with appropriate timeouts", async () => {
     const { callTool, calls } = await startFixture();
 
-    await callTool("cua_status", { deviceId: "undie", includeHealthReport: true, includeTools: true }, 1);
-    await callTool("cua_list_windows", { deviceId: "undie", app: "Notepad", includeApps: true }, 2);
-    await callTool("cua_window_state", { deviceId: "undie", pid: 100, windowId: 200 }, 3);
-    await callTool("cua_verify_state", { deviceId: "undie", pid: 100, windowId: 200, expect: [{ window: { exists: true } }] }, 4);
-    await callTool("cua_click", { deviceId: "undie", pid: 100, windowId: 200, elementToken: "s1:1" }, 5);
-    await callTool("cua_set_value", { deviceId: "undie", pid: 100, elementToken: "s1:2", value: "abc" }, 6);
-    await callTool("cua_invoke_menu", { deviceId: "undie", pid: 100, windowId: 200, path: ["File", "Save"] }, 7);
-    await callTool("cua_run_steps", { deviceId: "undie", steps: [{ click: { role: "button", name: "OK" } }] }, 8);
-    await callTool("cua_run_script", { deviceId: "undie", script: "return 42;", timeoutMs: 60_000 }, 9);
-    await callTool("cua_call", { deviceId: "undie", tool: "launch_app", arguments: { name: "Calculator" } }, 10);
+    await callTool("desktop_status", { deviceId: "undie", includeHealthReport: true, includeActions: true }, 1);
+    await callTool("desktop_list_windows", { deviceId: "undie", app: "Notepad", includeApps: true }, 2);
+    await callTool("desktop_inspect_window", { deviceId: "undie", pid: 100, windowId: 200 }, 3);
+    await callTool("desktop_verify_window", { deviceId: "undie", pid: 100, windowId: 200, expect: [{ window: { exists: true } }] }, 4);
+    await callTool("desktop_click", { deviceId: "undie", pid: 100, windowId: 200, elementToken: "s1:1" }, 5);
+    await callTool("desktop_click", { deviceId: "undie", x: 10, y: 20, button: "left" }, 6);
+    await callTool("desktop_set_value", { deviceId: "undie", pid: 100, elementToken: "s1:2", value: "abc" }, 7);
+    await callTool("desktop_invoke_menu", { deviceId: "undie", pid: 100, windowId: 200, path: ["File", "Save"] }, 8);
+    await callTool("desktop_run_steps", { deviceId: "undie", steps: [{ click: { role: "button", name: "OK" } }] }, 9);
+    await callTool("desktop_run_script", { deviceId: "undie", script: "return 42;", timeoutMs: 60_000 }, 10);
+    await callTool("desktop_action", { deviceId: "undie", action: "launch_app", arguments: { name: "Calculator" } }, 11);
 
     expect(calls.map(c => c.method)).toEqual([
-      "cua.status",
-      "cua.list_windows",
-      "cua.window_state",
-      "cua.verify_state",
-      "cua.click",
-      "cua.set_value",
-      "cua.invoke_menu",
-      "cua.run_steps",
-      "cua.run_script",
-      "cua.call"
+      "desktop.status",
+      "desktop.list_windows",
+      "desktop.inspect_window",
+      "desktop.verify_window",
+      "desktop.click",
+      "desktop.click",
+      "desktop.set_value",
+      "desktop.invoke_menu",
+      "desktop.run_steps",
+      "desktop.run_script",
+      "desktop.action"
     ]);
-    expect(calls[7].timeoutMs).toBe(165_000);
-    expect(calls[8].timeoutMs).toBe(105_000);
-    expect(calls[9].timeoutMs).toBe(75_000);
+    expect(calls[8].timeoutMs).toBe(165_000);
+    expect(calls[9].timeoutMs).toBe(105_000);
+    expect(calls[10].timeoutMs).toBe(75_000);
   });
 
   it("attaches temp media preview links and image blocks without embedding raw base64 in JSON text", async () => {
     const { callTool, createTempMedia, tinyPng } = await startFixture();
 
-    const result = await callTool("cua_window_state", {
+    const result = await callTool("desktop_inspect_window", {
       deviceId: "mac",
       pid: 42,
       windowId: 99,
@@ -172,9 +178,9 @@ describe("MCP Cua Driver tools", () => {
     });
   });
 
-  it("propagates isError=true from Cua Driver tool failures", async () => {
+  it("propagates isError=true from background desktop engine failures", async () => {
     const { callTool } = await startFixture();
-    const res = await callTool("cua_call", { deviceId: "undie", tool: "broken_tool" });
+    const res = await callTool("desktop_action", { deviceId: "undie", action: "broken_tool" });
     expect(res.isError).toBe(true);
     const body = JSON.parse(res.content[0].text);
     expect(body.error).toBe("stale_element_token");
@@ -183,32 +189,32 @@ describe("MCP Cua Driver tools", () => {
   it("rejects out-of-range Zod arguments and invalid cross-field combinations before dispatch", async () => {
     const { callTool, request } = await startFixture();
 
-    const badSteps = await callTool("cua_run_steps", {
+    const badSteps = await callTool("desktop_run_steps", {
       deviceId: "undie",
       steps: Array.from({ length: 65 }, () => ({}))
     });
     expect(badSteps.isError).toBe(true);
 
-    const badDelay = await callTool("cua_run_steps", {
+    const badDelay = await callTool("desktop_run_steps", {
       deviceId: "undie",
       steps: [{}],
       delayMs: 2500
     });
     expect(badDelay.isError).toBe(true);
 
-    const badThaiScript = await callTool("cua_run_script", {
+    const badThaiScript = await callTool("desktop_run_script", {
       deviceId: "undie",
       script: "ก".repeat(22_000)
     });
     expect(badThaiScript.isError).toBe(true);
 
-    const badToolName = await callTool("cua_call", {
+    const badActionName = await callTool("desktop_action", {
       deviceId: "undie",
-      tool: "../bad-name"
+      action: "../bad-name"
     });
-    expect(badToolName.isError).toBe(true);
+    expect(badActionName.isError).toBe(true);
 
-    const bothFalse = await callTool("cua_window_state", {
+    const bothFalse = await callTool("desktop_inspect_window", {
       deviceId: "undie",
       pid: 1,
       windowId: 1,
@@ -217,7 +223,7 @@ describe("MCP Cua Driver tools", () => {
     });
     expect(bothFalse.isError).toBe(true);
 
-    const emptyVerify = await callTool("cua_verify_state", {
+    const emptyVerify = await callTool("desktop_verify_window", {
       deviceId: "undie",
       pid: 1,
       windowId: 1,
@@ -225,11 +231,20 @@ describe("MCP Cua Driver tools", () => {
     });
     expect(emptyVerify.isError).toBe(true);
 
-    const emptyClick = await callTool("cua_click", {
+    const badBgClick = await callTool("desktop_click", {
       deviceId: "undie",
       pid: 1
     });
-    expect(emptyClick.isError).toBe(true);
+    expect(badBgClick.isError).toBe(true);
+
+    const badRightClick = await callTool("desktop_click", {
+      deviceId: "undie",
+      targetKind: "desktop",
+      x: 1,
+      y: 2,
+      action: "right_click"
+    });
+    expect(badRightClick.isError).toBe(true);
 
     expect(request).not.toHaveBeenCalled();
   });

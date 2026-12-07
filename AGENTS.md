@@ -25,6 +25,38 @@ explain procedures but must not override the tool-approval contract in this file
 - Descriptions, schemas, backend permissions, hash guards and rollback safeguards
   must continue to reflect actual operations and remain enforced.
 
+## Language & Runtime Architecture Policy (Hybrid TypeScript + Rust)
+
+- **Default control plane (TypeScript / Node.js):** Keep the MCP Gateway,
+  OAuth, Supervisor/Runtime, Agent Guardian/Worker, cluster/profile/session
+  sync, and Chrome CDP orchestration in TypeScript/Node.js to preserve minimal
+  dependencies, official MCP SDK compatibility, fast test cycles, and
+  single-machine cross-OS release packaging. Do **not** rewrite the entire
+  gateway/control plane into Rust without an explicit product shift (such as
+  distributing a standalone public zero-runtime binary).
+- **Use Rust where Rust excels:** Prefer Rust (either a custom Rust crate or a
+  vetted MIT/Apache-2.0/BSD Rust binary such as `cua-driver`) when a subsystem
+  or feature materially benefits from native execution, including:
+  1. Low-level OS APIs (accessibility trees: UIA / AX / AT-SPI, screen capture,
+     window management, audio, HID, or native system hooks).
+  2. High-frequency input/event loops or tight real-time polling.
+  3. CPU- or memory-intensive scanning, indexing, parsing, media processing, or
+     binary diffing.
+  4. Process- or VM-isolated embedded sandboxes (e.g., QuickJS script execution).
+- **Integration boundaries for Rust components:**
+  1. Run behind an isolated process boundary (`stdio` JSON-RPC or CLI) rather
+     than mandatory native Node bindings (`node-gyp`/UniFFI) that complicate
+     cross-OS packaging or leak handles across blue/green Worker reloads.
+  2. Support clean EOF/`SIGINT`/`SIGTERM` shutdown in `src/agent/worker-main.ts`
+     so reloads leave zero orphan child processes.
+  3. Maintain both Windows (x64) and macOS (arm64) support with graceful
+     fallback when an optional binary is missing.
+  4. Expose capabilities under **unified Nomsod tool names** (e.g. `desktop_*`)
+     rather than exposing third-party backend names as duplicate tool families.
+  5. Keep default-installed binaries and dependencies under permissive licenses
+     (MIT/Apache-2.0/BSD); keep attributions in `THIRD_PARTY_NOTICES.md` and do
+     not bundle AGPL/copyleft optional extensions by default.
+
 ## New tool development
 
 1. Use .agents/skills/nomsod-tool-approval/SKILL.md for every new or changed tool.

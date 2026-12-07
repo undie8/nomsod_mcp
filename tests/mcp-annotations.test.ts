@@ -176,20 +176,21 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("get_session");
     expect(tools.map(t => t.name)).toContain("save_session_checkpoint");
     expect(tools.map(t => t.name)).toContain("close_session");
-    for (const cuaName of [
-      "cua_status",
-      "cua_list_windows",
-      "cua_window_state",
-      "cua_verify_state",
-      "cua_click",
-      "cua_set_value",
-      "cua_invoke_menu",
-      "cua_run_steps",
-      "cua_run_script",
-      "cua_call"
+    for (const desktopName of [
+      "desktop_status",
+      "desktop_list_windows",
+      "desktop_inspect_window",
+      "desktop_verify_window",
+      "desktop_click",
+      "desktop_set_value",
+      "desktop_invoke_menu",
+      "desktop_run_steps",
+      "desktop_run_script",
+      "desktop_action"
     ]) {
-      expect(tools.map(t => t.name)).toContain(cuaName);
+      expect(tools.map(t => t.name)).toContain(desktopName);
     }
+    expect(tools.filter(t => t.name.startsWith("cua_"))).toEqual([]);
     for (const tool of tools) {
       expect(tool.annotations.readOnlyHint, tool.name).toBe(true);
       expect(tool.annotations.destructiveHint, tool.name).toBe(false);
@@ -225,15 +226,15 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_session_checkpoint")?.destructiveHint).toBe(false);
     expect(byName.get("close_session")?.readOnlyHint).toBe(false);
     expect(byName.get("close_session")?.destructiveHint).toBe(false);
-    for (const ro of ["cua_status", "cua_list_windows", "cua_window_state", "cua_verify_state"]) {
+    for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {
       expect(byName.get(ro)?.readOnlyHint, ro).toBe(true);
       expect(byName.get(ro)?.destructiveHint, ro).toBe(false);
     }
-    for (const wr of ["cua_click", "cua_set_value", "cua_invoke_menu"]) {
+    for (const wr of ["desktop_click", "desktop_set_value", "desktop_invoke_menu"]) {
       expect(byName.get(wr)?.readOnlyHint, wr).toBe(false);
       expect(byName.get(wr)?.destructiveHint, wr).toBe(false);
     }
-    for (const ds of ["cua_run_steps", "cua_run_script", "cua_call"]) {
+    for (const ds of ["desktop_run_steps", "desktop_run_script", "desktop_action"]) {
       expect(byName.get(ds)?.readOnlyHint, ds).toBe(false);
       expect(byName.get(ds)?.destructiveHint, ds).toBe(true);
     }

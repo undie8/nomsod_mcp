@@ -62,7 +62,8 @@ function Copy-SharedFiles([string]$stage) {
     ".editorconfig",
     ".gitattributes",
     ".env.example",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
   )) {
     $source = Join-Path $Root $name
     if(Test-Path $source){ Copy-Item $source (Join-Path $stage $name) -Force }
