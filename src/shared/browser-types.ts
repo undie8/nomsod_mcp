@@ -39,12 +39,19 @@ export interface BrowserConsoleLog {
 
 export interface BrowserSnapshotParams {
   maxDepth?: number;
+  selector?: string;
+  textOnly?: boolean;
+  maxChars?: number;
 }
 
 export interface BrowserSnapshotResult {
   url: string;
   title: string;
   htmlSnippet: string;
+  textContent?: string;
+  truncated?: boolean;
+  totalChars?: number;
+  selectorMatched?: boolean;
   consoleLogs: BrowserConsoleLog[];
   hasErrors: boolean;
 }

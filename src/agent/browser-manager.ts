@@ -376,9 +376,44 @@ export class BrowserManager {
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
     await this.ensureBrowser();
     const maxDepth = params.maxDepth || 4;
+    const textOnly = params.textOnly === true;
+    const selector = typeof params.selector === "string" && params.selector.trim()
+      ? params.selector.trim()
+      : null;
+    const defaultMaxChars = textOnly ? 32_000 : 4_000;
+    const maxChars = typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
+      ? Math.min(Math.max(Math.trunc(params.maxChars), 200), 100_000)
+      : defaultMaxChars;
 
     const expr = `
       (function() {
+        const selector = ${JSON.stringify(selector)};
+        const textOnly = ${textOnly ? "true" : "false"};
+        const maxChars = ${maxChars};
+        const root = selector ? document.querySelector(selector) : document.body;
+        if (!root) {
+          return {
+            title: document.title,
+            url: location.href,
+            selectorMatched: false,
+            htmlSnippet: '',
+            textContent: textOnly ? '' : undefined,
+            truncated: false,
+            totalChars: 0
+          };
+        }
+        if (textOnly) {
+          const raw = (root.innerText || '').replace(/\\r\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+          return {
+            title: document.title,
+            url: location.href,
+            selectorMatched: true,
+            htmlSnippet: '',
+            textContent: raw.slice(0, maxChars),
+            truncated: raw.length > maxChars,
+            totalChars: raw.length
+          };
+        }
         function getTree(node, depth) {
           if (depth > ${maxDepth}) return '';
           if (!node) return '';
@@ -407,10 +442,14 @@ export class BrowserManager {
           }
           return '';
         }
+        const html = getTree(root, 0);
         return {
           title: document.title,
           url: location.href,
-          htmlSnippet: document.body ? getTree(document.body, 0).slice(0, 4000) : ''
+          selectorMatched: true,
+          htmlSnippet: html.slice(0, maxChars),
+          truncated: html.length > maxChars,
+          totalChars: html.length
         };
       })()
     `;
@@ -418,13 +457,26 @@ export class BrowserManager {
     const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
     const val = res?.result?.value || {};
 
-    return {
+    const result: BrowserSnapshotResult = {
       url: val.url || "",
       title: val.title || "",
       htmlSnippet: val.htmlSnippet || "",
       consoleLogs: [...this.consoleLogs],
       hasErrors: this.hasErrors
     };
+    if (textOnly) {
+      result.textContent = typeof val.textContent === "string" ? val.textContent : "";
+    }
+    if (selector !== null) {
+      result.selectorMatched = Boolean(val.selectorMatched);
+    }
+    if (typeof val.truncated === "boolean") {
+      result.truncated = val.truncated;
+    }
+    if (typeof val.totalChars === "number") {
+      result.totalChars = val.totalChars;
+    }
+    return result;
   }
 
   public async screenshot(params: BrowserScreenshotParams = {}): Promise<BrowserScreenshotResult> {

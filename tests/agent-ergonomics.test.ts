@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeAction } from "../src/agent/actions.js";
 import { DEFAULT_MAX_FILE_SIZE, searchFiles } from "../src/agent/search-helper.js";
-import { prepareShellInvocation } from "../src/agent/shell-helper.js";
+import { prepareShellInvocation, truncateShellOutput } from "../src/agent/shell-helper.js";
 import { readUtf8TextFile } from "../src/shared/text-codec.js";
 
 const tempDirs: string[] = [];
@@ -71,6 +71,41 @@ describe("shell-helper and Windows long PowerShell scripts", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("สวัสดี_LONG_SCRIPT_OK");
+  });
+
+  it("caps oversized stdout/stderr output via truncateShellOutput and shell.exec maxOutputChars", async () => {
+    const shortRes = truncateShellOutput("hello world", 1024);
+    expect(shortRes.truncated).toBe(false);
+    expect(shortRes.text).toBe("hello world");
+    expect(shortRes.totalChars).toBe(11);
+
+    const bigText = "HEAD_MARKER_" + "x".repeat(5_000) + "_TAIL_MARKER";
+    const capRes = truncateShellOutput(bigText, 1_024);
+    expect(capRes.truncated).toBe(true);
+    expect(capRes.totalChars).toBe(bigText.length);
+    expect(capRes.text).toContain("HEAD_MARKER_");
+    expect(capRes.text).toContain("_TAIL_MARKER");
+    expect(capRes.text).toContain("output truncated");
+    expect(capRes.text.length).toBeLessThan(2_000);
+
+    const cmd = process.platform === "win32"
+      ? "Write-Output ('START_' + ('A' * 3000) + '_END')"
+      : "python3 -c \"print('START_' + 'A' * 3000 + '_END')\"";
+    const execRes = (await executeAction("shell.exec", {
+      command: cmd,
+      maxOutputChars: 1024
+    })) as {
+      exitCode: number;
+      stdout: string;
+      stdoutTruncated?: boolean;
+      stdoutTotalChars?: number;
+    };
+    expect(execRes.exitCode).toBe(0);
+    expect(execRes.stdoutTruncated).toBe(true);
+    expect(execRes.stdoutTotalChars).toBeGreaterThan(3000);
+    expect(execRes.stdout).toContain("START_");
+    expect(execRes.stdout).toContain("_END");
+    expect(execRes.stdout).toContain("output truncated");
   });
 });
 

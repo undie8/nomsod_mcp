@@ -5,7 +5,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { readUtf8TextFile, writeUtf8TextFile } from "../shared/text-codec.js";
 import { searchFiles } from "./search-helper.js";
-import { prepareShellInvocation } from "./shell-helper.js";
+import {
+  DEFAULT_MAX_SHELL_OUTPUT_CHARS,
+  prepareShellInvocation,
+  truncateShellOutput
+} from "./shell-helper.js";
 import { getProjectContext } from "./project-context.js";
 import { captureScreenshot, readImageFile } from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
@@ -215,7 +219,25 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         ? Math.min(Math.max(params.timeoutMs, 1_000), 300_000)
         : 120_000;
       const requestedShell = typeof params.shell === "string" ? params.shell : undefined;
+      const maxOutputChars =
+        typeof params.maxOutputChars === "number" && Number.isFinite(params.maxOutputChars)
+          ? params.maxOutputChars
+          : DEFAULT_MAX_SHELL_OUTPUT_CHARS;
       const invocation = await prepareShellInvocation({ command, requestedShell });
+
+      const buildShellResult = (exitCode: number, rawStdout: string, rawStderr: string) => {
+        const out = truncateShellOutput(rawStdout, maxOutputChars);
+        const errOut = truncateShellOutput(rawStderr, maxOutputChars);
+        return {
+          exitCode,
+          stdout: out.text,
+          stderr: errOut.text,
+          ...(out.truncated ? { stdoutTruncated: true, stdoutTotalChars: out.totalChars } : {}),
+          ...(errOut.truncated ? { stderrTruncated: true, stderrTotalChars: errOut.totalChars } : {}),
+          shell: invocation.executable,
+          encoding: "utf-8"
+        };
+      };
 
       try {
         const { stdout, stderr } = await execFileAsync(invocation.executable, invocation.args, {
@@ -230,16 +252,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             LC_ALL: process.env.LC_ALL || "C.UTF-8"
           }
         });
-        return { exitCode: 0, stdout, stderr, shell: invocation.executable, encoding: "utf-8" };
+        return buildShellResult(0, stdout, stderr);
       } catch (error) {
         const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string };
-        return {
-          exitCode: typeof err.code === "number" ? err.code : 1,
-          stdout: err.stdout ?? "",
-          stderr: err.stderr ?? err.message,
-          shell: invocation.executable,
-          encoding: "utf-8"
-        };
+        return buildShellResult(
+          typeof err.code === "number" ? err.code : 1,
+          err.stdout ?? "",
+          err.stderr ?? err.message
+        );
       } finally {
         await invocation.cleanup();
       }
@@ -358,7 +378,12 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "browser.snapshot": {
       const maxDepth = typeof params.maxDepth === "number" ? params.maxDepth : undefined;
-      return browserManager.snapshot({ maxDepth });
+      const selector = typeof params.selector === "string" && params.selector.trim()
+        ? params.selector.trim()
+        : undefined;
+      const textOnly = typeof params.textOnly === "boolean" ? params.textOnly : undefined;
+      const maxChars = typeof params.maxChars === "number" ? params.maxChars : undefined;
+      return browserManager.snapshot({ maxDepth, selector, textOnly, maxChars });
     }
 
     case "browser.screenshot": {

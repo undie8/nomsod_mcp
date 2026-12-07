@@ -12,6 +12,41 @@ const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 // so large inline scripts never fail with ENAMETOOLONG.
 export const MAX_POWERSHELL_ENCODED_CHARS = 6_000;
 
+// Cap individual stdout/stderr streams returned by shell.exec so huge minified
+// files or runaway grep output cannot blow past MCP host token limits.
+export const DEFAULT_MAX_SHELL_OUTPUT_CHARS = 65_536;
+export const MIN_SHELL_OUTPUT_CHARS = 1_024;
+export const MAX_SHELL_OUTPUT_CHARS = 262_144;
+
+export interface TruncatedShellOutput {
+  text: string;
+  truncated: boolean;
+  totalChars: number;
+}
+
+export function truncateShellOutput(
+  text: string,
+  maxChars: number = DEFAULT_MAX_SHELL_OUTPUT_CHARS
+): TruncatedShellOutput {
+  const totalChars = text.length;
+  const limit = Math.min(
+    Math.max(Math.trunc(Number.isFinite(maxChars) ? maxChars : DEFAULT_MAX_SHELL_OUTPUT_CHARS), MIN_SHELL_OUTPUT_CHARS),
+    MAX_SHELL_OUTPUT_CHARS
+  );
+  if (totalChars <= limit) {
+    return { text, truncated: false, totalChars };
+  }
+  const headChars = Math.floor(limit * 0.75);
+  const tailChars = Math.max(0, limit - headChars);
+  const omitted = totalChars - headChars - tailChars;
+  const marker = `\n\n...[output truncated: omitted ${omitted} of ${totalChars} chars; showing first ${headChars} and last ${tailChars} chars]...\n\n`;
+  return {
+    text: `${text.slice(0, headChars)}${marker}${tailChars > 0 ? text.slice(totalChars - tailChars) : ""}`,
+    truncated: true,
+    totalChars
+  };
+}
+
 const POWERSHELL_UTF8_PRELUDE = [
   "$ProgressPreference = \"SilentlyContinue\";",
   "$__nomsodUtf8 = New-Object System.Text.UTF8Encoding($false);",

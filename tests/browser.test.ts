@@ -22,6 +22,16 @@ describe("Browser Automation CDP", () => {
       expect(snapshot.title).toBe("Nomsod Test");
       expect(snapshot.htmlSnippet).toContain("Hello World");
 
+      const textSnap = await browserManager.snapshot({ textOnly: true, selector: "h1", maxChars: 500 });
+      expect(textSnap.selectorMatched).toBe(true);
+      expect(textSnap.textContent).toBe("Hello World");
+      expect(textSnap.htmlSnippet).toBe("");
+      expect(textSnap.truncated).toBe(false);
+
+      const missingSnap = await browserManager.snapshot({ textOnly: true, selector: "#does-not-exist" });
+      expect(missingSnap.selectorMatched).toBe(false);
+      expect(missingSnap.textContent).toBe("");
+
       const typeRes = await browserManager.type({ selector: "#inp", text: "testing 123" });
       expect(typeRes.ok).toBe(true);
       expect(typeRes.textLength).toBe(11);

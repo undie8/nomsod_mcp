@@ -912,18 +912,24 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Get browser page and console snapshot",
           description:
-            "Retrieve page title, URL, simplified DOM HTML snippet, and accumulated browser console logs/JavaScript errors.",
+            "Retrieve page title, URL, simplified DOM HTML snippet (or plain visible text with textOnly=true, optionally scoped to a CSS selector), and accumulated browser console logs/JavaScript errors.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
-            maxDepth: z.number().int().min(1).max(10).optional()
+            maxDepth: z.number().int().min(1).max(10).optional(),
+            selector: z.string().min(1).optional(),
+            textOnly: z.boolean().optional(),
+            maxChars: z.number().int().min(200).max(100000).optional()
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, maxDepth }) =>
+      async ({ deviceId, maxDepth, selector, textOnly, maxChars }) =>
         textResult(
           await hub.request(deviceId, "browser.snapshot", {
-            maxDepth
+            maxDepth,
+            selector,
+            textOnly,
+            maxChars
           })
         )
     );
@@ -1739,17 +1745,18 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             command: z.string().min(1),
             cwd: z.string().optional(),
             shell: z.string().optional(),
-            timeoutMs: z.number().int().min(1000).max(300000).optional()
+            timeoutMs: z.number().int().min(1000).max(300000).optional(),
+            maxOutputChars: z.number().int().min(1024).max(262144).optional()
           })
         },
         destructiveAnnotations
       ),
-      async ({ deviceId, command, cwd, shell, timeoutMs }) =>
+      async ({ deviceId, command, cwd, shell, timeoutMs, maxOutputChars }) =>
         textResult(
           await hub.request(
             deviceId,
             "shell.exec",
-            { command, cwd, shell, timeoutMs },
+            { command, cwd, shell, timeoutMs, maxOutputChars },
             timeoutMs
           )
         )
