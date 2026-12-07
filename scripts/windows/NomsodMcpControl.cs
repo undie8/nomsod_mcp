@@ -16,6 +16,7 @@ namespace NomsodMcpControl
         private readonly string root;
         private readonly NotifyIcon tray;
         private readonly Timer timer;
+        private readonly ToolStripMenuItem headerItem;
         private readonly ToolStripMenuItem statusItem;
         private readonly ToolStripMenuItem deviceItem;
         private readonly ToolStripMenuItem gatewayItem;
@@ -37,11 +38,12 @@ namespace NomsodMcpControl
 
             var menu = new ContextMenuStrip();
             menu.Font = new Font("Segoe UI", 9.5f);
+            menu.Opening += delegate { RefreshStatus(); };
 
-            var header = new ToolStripMenuItem("Nomsod MCP v" + GetVersion());
-            header.Enabled = false;
-            header.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            menu.Items.Add(header);
+            headerItem = new ToolStripMenuItem("Nomsod MCP v" + GetVersion());
+            headerItem.Enabled = false;
+            headerItem.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            menu.Items.Add(headerItem);
 
             statusItem = new ToolStripMenuItem("Status: checking...");
             statusItem.Enabled = false;
@@ -59,7 +61,7 @@ namespace NomsodMcpControl
             jobsItem.Enabled = false;
             menu.Items.Add(jobsItem);
 
-            var liveMonitorItem = new ToolStripMenuItem("Active Jobs & Live Monitor...");
+            var liveMonitorItem = new ToolStripMenuItem("Active Jobs && Live Monitor...");
             liveMonitorItem.Click += delegate { ShowJobsMonitorForm(); };
             menu.Items.Add(liveMonitorItem);
 
@@ -69,7 +71,7 @@ namespace NomsodMcpControl
             infoItem.Click += delegate { ShowInfo(); };
             menu.Items.Add(infoItem);
 
-            var revealKeysItem = new ToolStripMenuItem("Setup info & keys (Protected)...");
+            var revealKeysItem = new ToolStripMenuItem("Setup info && keys (Protected)...");
             revealKeysItem.Click += delegate { ShowProtectedSetupInfo(); };
             menu.Items.Add(revealKeysItem);
 
@@ -163,6 +165,7 @@ namespace NomsodMcpControl
                 if (String.IsNullOrWhiteSpace(displayName)) displayName = GetEnv("NOMSOD_DEVICE_NAME", Environment.MachineName);
                 if (String.IsNullOrWhiteSpace(deviceId)) deviceId = "(not paired)";
 
+                headerItem.Text = "Nomsod MCP v" + GetVersion();
                 statusItem.Text = gatewayConnected ? "Status: Online" : guardianOk ? "Status: Agent running / Gateway offline" : "Status: Offline";
                 deviceItem.Text = "Device: " + displayName + "  [" + ShortId(deviceId) + "]";
                 gatewayItem.Text = "Gateway: " + GetEnv("NOMSOD_GATEWAY_WS", "(not configured)");

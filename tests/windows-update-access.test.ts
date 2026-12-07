@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
 const helper = path.resolve("scripts/windows/task-access.ps1");
+const driftHelper = path.resolve("scripts/windows/install-drift.ps1");
 const read = (relative: string) => readFileSync(path.resolve(relative), "utf8");
 
 // SDDL observed on UNDIE 2026-11-27 for every Nomsod scheduled task.
@@ -98,5 +100,129 @@ describe("update.ps1 tray safety", () => {
   it("grants the installing user write access after creating scheduled tasks", () => {
     expect(read("scripts/windows/install.ps1")).toMatch(/Grant-NomsodTaskUserAccess/);
     expect(read("scripts/windows/install-cloudflared-background.ps1")).toMatch(/Grant-NomsodTaskUserAccess/);
+  });
+
+  it("checks for drifted role binaries, tasks, and snapshots when VERSION matches latest", () => {
+    expect(update).toMatch(/install-drift\.ps1/);
+    expect(update).toMatch(/\$latestVersion -eq \$currentVersion/);
+    expect(update).toMatch(/Get-NomsodInstallDriftReasons/);
+    expect(update).toMatch(/update-repair-last\.txt/);
+    expect(update).toMatch(/repairing drifted installation/);
+  });
+});
+
+describe("tray/menubar version refresh and local deploy guardrails", () => {
+  it("refreshes Windows tray header version on status tick and menu open, and escapes ampersands", () => {
+    const cs = read("scripts/windows/NomsodMcpControl.cs");
+    expect(cs).toMatch(/menu\.Opening \+= delegate \{ RefreshStatus\(\); \};/);
+    expect(cs).toMatch(/headerItem\.Text = "Nomsod MCP v" \+ GetVersion\(\);/);
+    expect(cs).toContain('"Active Jobs && Live Monitor..."');
+    expect(cs).toContain('"Setup info && keys (Protected)..."');
+  });
+
+  it("refreshes macOS menu bar header version on status tick", () => {
+    const swift = read("scripts/macos/NomsodMcpMenuBar.swift");
+    expect(swift).toContain('headerMenuItem.title = "Nomsod MCP v\\(appVersion())"');
+  });
+
+  it("runs install.ps1 by default in scripts/deploy-local.ps1 to avoid partial-copy drift", () => {
+    const deploy = read("scripts/deploy-local.ps1");
+    expect(deploy).toMatch(/scripts\\windows\\install\.ps1/);
+    expect(deploy).toMatch(/\[switch\]\$FilesOnly/);
+    expect(deploy).toMatch(/\[switch\]\$RestartServices/);
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("install-drift.ps1 Get-NomsodInstallDriftReasons", () => {
+  async function checkDrift(root: string, version: string, role: string, tasks: Record<string, string>): Promise<string[]> {
+    const entries = Object.entries(tasks)
+      .map(([k, v]) => `'${k}'='${v.replaceAll("'", "''")}'`)
+      .join(";");
+    const command = `. '${driftHelper}'; $r = @(Get-NomsodInstallDriftReasons -Root '${root.replaceAll("'", "''")}' -TargetVersion '${version}' -Role '${role}' -TaskExecutables @{${entries}}); $r -join '|'`;
+    const { stdout } = await run("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
+      encoding: "utf8",
+      windowsHide: true
+    });
+    const trimmed = stdout.trim();
+    return trimmed ? trimmed.split("|") : [];
+  }
+
+  function createCleanInstall(ver: string): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "nomsod-drift-"));
+    const roleDir = path.join(dir, ".runtime", "roles", ver);
+    const bgDir = path.join(dir, "build", "windows", "background", ver);
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(bgDir, { recursive: true });
+    for (const exe of [
+      "Nomsod MCP Supervisor.exe",
+      "Nomsod MCP Gateway.exe",
+      "Nomsod MCP Agent.exe",
+      "Nomsod MCP Worker.exe"
+    ]) {
+      writeFileSync(path.join(roleDir, exe), "");
+    }
+    writeFileSync(path.join(bgDir, "Nomsod MCP Background.exe"), "");
+    mkdirSync(path.join(dir, "data", "releases", "rel-1"), { recursive: true });
+    mkdirSync(path.join(dir, "data", "agent-releases", "arel-1"), { recursive: true });
+    writeFileSync(path.join(dir, "data", "releases", "rel-1", "VERSION"), `${ver}\n`);
+    writeFileSync(path.join(dir, "data", "agent-releases", "arel-1", "VERSION"), `${ver}\n`);
+    writeFileSync(path.join(dir, "data", "runtime-state.json"), JSON.stringify({ lastGoodReleaseId: "rel-1" }));
+    writeFileSync(path.join(dir, "data", "agent-runtime-state.json"), JSON.stringify({ lastGoodReleaseId: "arel-1" }));
+    return dir;
+  }
+
+  it("returns empty list when roles, background helper, tasks, and snapshots match target version", async () => {
+    const dir = createCleanInstall("0.4.48");
+    try {
+      const reasons = await checkDrift(dir, "0.4.48", "Both", {
+        "NomsodMCP-Supervisor": path.join(dir, ".runtime", "roles", "0.4.48", "Nomsod MCP Supervisor.exe"),
+        "NomsodMCP-Agent": path.join(dir, ".runtime", "roles", "0.4.48", "Nomsod MCP Agent.exe"),
+        "NomsodMCP-Updater": path.join(dir, "build", "windows", "background", "0.4.48", "Nomsod MCP Background.exe"),
+        "NomsodMCP-Watchdog": path.join(dir, "build", "windows", "background", "0.4.48", "Nomsod MCP Background.exe")
+      });
+      expect(reasons).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects missing role/background binaries, stale task paths, and stale worker/gateway snapshots", async () => {
+    const dir = createCleanInstall("0.4.45");
+    try {
+      writeFileSync(path.join(dir, "data", "agent-releases", "arel-1", "VERSION"), "0.4.46\n");
+      const reasons = await checkDrift(dir, "0.4.48", "Both", {
+        "NomsodMCP-Supervisor": path.join(dir, ".runtime", "roles", "0.4.45", "Nomsod MCP Supervisor.exe"),
+        "NomsodMCP-Agent": path.join(dir, ".runtime", "roles", "0.4.45", "Nomsod MCP Agent.exe"),
+        "NomsodMCP-Updater": path.join(dir, "build", "windows", "background", "0.4.45", "Nomsod MCP Background.exe"),
+        "NomsodMCP-Watchdog": path.join(dir, "build", "windows", "background", "0.4.45", "Nomsod MCP Background.exe")
+      });
+      expect(reasons).toContain("missing-role-exe:Nomsod MCP Supervisor.exe");
+      expect(reasons).toContain("missing-role-exe:Nomsod MCP Agent.exe");
+      expect(reasons).toContain("missing-background-exe");
+      expect(reasons).toContain("task-drift:NomsodMCP-Supervisor");
+      expect(reasons).toContain("task-drift:NomsodMCP-Agent");
+      expect(reasons).toContain("task-drift:NomsodMCP-Updater");
+      expect(reasons).toContain("task-drift:NomsodMCP-Watchdog");
+      expect(reasons).toContain("gateway-release-drift:0.4.45");
+      expect(reasons).toContain("agent-release-drift:0.4.46");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not report snapshot drift while state files are absent during fresh restart", async () => {
+    const dir = createCleanInstall("0.4.48");
+    try {
+      rmSync(path.join(dir, "data", "runtime-state.json"));
+      rmSync(path.join(dir, "data", "agent-runtime-state.json"));
+      const reasons = await checkDrift(dir, "0.4.48", "Agent", {
+        "NomsodMCP-Agent": path.join(dir, ".runtime", "roles", "0.4.48", "Nomsod MCP Agent.exe"),
+        "NomsodMCP-Updater": path.join(dir, "build", "windows", "background", "0.4.48", "Nomsod MCP Background.exe"),
+        "NomsodMCP-Watchdog": path.join(dir, "build", "windows", "background", "0.4.48", "Nomsod MCP Background.exe")
+      });
+      expect(reasons).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

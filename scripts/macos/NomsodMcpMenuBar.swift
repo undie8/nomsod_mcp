@@ -11,6 +11,7 @@ enum NomsodState {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var headerMenuItem: NSMenuItem!
     private var statusMenuItem: NSMenuItem!
     private var deviceMenuItem: NSMenuItem!
     private var gatewayMenuItem: NSMenuItem!
@@ -52,9 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        let header = NSMenuItem(title: "Nomsod MCP v\(appVersion())", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        headerMenuItem = NSMenuItem(title: "Nomsod MCP v\(appVersion())", action: nil, keyEquivalent: "")
+        headerMenuItem.isEnabled = false
+        menu.addItem(headerMenuItem)
 
         statusMenuItem = NSMenuItem(title: "Status: checking...", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
@@ -194,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshStatus() {
+        headerMenuItem.title = "Nomsod MCP v\(appVersion())"
         env = readEnv()
         let port = Int(env["NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"] ?? "34122") ?? 34122
         let agentJson = httpGet("http://127.0.0.1:\(port)/health")

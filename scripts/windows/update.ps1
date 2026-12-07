@@ -64,8 +64,37 @@ try {
 
   Sync-DistributionBestEffort
 
+  $roleFile = Join-Path $Root "data\install-role.txt"
+  $role = if (Test-Path $roleFile) { ([IO.File]::ReadAllText($roleFile)).Trim() } else { "Agent" }
+  if ($role -notin @("Agent", "Supervisor", "Both")) { $role = "Agent" }
+
+  $driftReasons = @()
+  if (-not $Force -and $latestVersion -eq $currentVersion) {
+    $driftScript = Join-Path $PSScriptRoot "install-drift.ps1"
+    if (Test-Path $driftScript) {
+      . $driftScript
+      $driftReasons = @(Get-NomsodInstallDriftReasons -Root $Root -TargetVersion ([string]$manifest.version) -Role $role)
+    }
+  }
+
+  $repairMarker = Join-Path $Root "data\update-repair-last.txt"
   if (-not $Force -and $latestVersion -le $currentVersion) {
-    exit 0
+    if ($driftReasons.Count -eq 0) {
+      Remove-Item $repairMarker -Force -ErrorAction SilentlyContinue
+      exit 0
+    }
+    $expectedKey = "{0}:{1}" -f $manifest.version, ($driftReasons -join ",")
+    if (Test-Path $repairMarker) {
+      try {
+        $parts = ([IO.File]::ReadAllText($repairMarker)).Trim().Split("|", 2)
+        if ($parts.Count -eq 2 -and $parts[1] -eq $expectedKey) {
+          $lastAttempt = [DateTimeOffset]::Parse($parts[0], [Globalization.CultureInfo]::InvariantCulture)
+          if (([DateTimeOffset]::UtcNow - $lastAttempt).TotalSeconds -lt 600) {
+            exit 0
+          }
+        }
+      } catch {}
+    }
   }
 
   $logDir = Join-Path $Root "data\logs"
@@ -93,7 +122,13 @@ try {
   }
   Remove-Item $blockedMarker -Force -ErrorAction SilentlyContinue
 
-  Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] updating {1} -> {2}" -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version)
+  if (-not $Force -and $latestVersion -eq $currentVersion -and $driftReasons.Count -gt 0) {
+    $repairEntry = "{0}|{1}:{2}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($driftReasons -join ",")
+    [IO.File]::WriteAllText($repairMarker, $repairEntry + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+    Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] repairing drifted installation version={1} reasons={2}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($driftReasons -join ", "))
+  } else {
+    Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] updating {1} -> {2}" -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version)
+  }
 
   $updateRoot = Join-Path $Root "data\update-staging"
   $temp = Join-Path $updateRoot ([guid]::NewGuid().ToString("N"))
@@ -198,6 +233,7 @@ try {
     }
 
     $updateCommitted = $true
+    Remove-Item $repairMarker -Force -ErrorAction SilentlyContinue
     Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version)
   } finally {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
