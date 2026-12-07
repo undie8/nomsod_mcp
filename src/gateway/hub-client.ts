@@ -18,6 +18,16 @@ import type {
   SessionSaveParams,
   SessionSaveResult
 } from "../shared/session-types.js";
+import type {
+  MemoryDeleteParams,
+  MemoryDeleteResult,
+  MemoryGetParams,
+  MemoryGetResult,
+  MemorySaveParams,
+  MemorySaveResult,
+  MemorySearchParams,
+  MemorySearchResult
+} from "../shared/memory-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -50,6 +60,10 @@ export interface ComputerHub {
   getSession?(params?: SessionGetParams): Promise<SessionGetResult>;
   saveSessionCheckpoint?(params: SessionSaveParams): Promise<SessionSaveResult>;
   closeSession?(params: SessionCloseParams): Promise<SessionCloseResult>;
+  searchMemories?(params?: MemorySearchParams): Promise<MemorySearchResult>;
+  getMemory?(params: MemoryGetParams): Promise<MemoryGetResult>;
+  saveMemory?(params: MemorySaveParams): Promise<MemorySaveResult>;
+  deleteMemory?(params: MemoryDeleteParams): Promise<MemoryDeleteResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -151,6 +165,7 @@ export class RemoteComputerHub implements ComputerHub {
     const query = new URLSearchParams();
     if (params?.status) query.set("status", params.status);
     if (params?.tag) query.set("tag", params.tag);
+    if (params?.query) query.set("query", params.query);
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
     return this.call(`/sessions${qs ? `?${qs}` : ""}`);
@@ -179,6 +194,35 @@ export class RemoteComputerHub implements ComputerHub {
 
   async closeSession(params: SessionCloseParams): Promise<SessionCloseResult> {
     return this.call("/sessions/close", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async searchMemories(params?: MemorySearchParams): Promise<MemorySearchResult> {
+    const query = new URLSearchParams();
+    if (params?.query) query.set("query", params.query);
+    if (params?.category) query.set("category", params.category);
+    if (params?.tag) query.set("tag", params.tag);
+    if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return this.call(`/memories${qs ? `?${qs}` : ""}`);
+  }
+
+  async getMemory(params: MemoryGetParams): Promise<MemoryGetResult> {
+    const query = new URLSearchParams({ memoryId: params.memoryId });
+    return this.call(`/memories/get?${query.toString()}`);
+  }
+
+  async saveMemory(params: MemorySaveParams): Promise<MemorySaveResult> {
+    return this.call("/memories/save", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteMemory(params: MemoryDeleteParams): Promise<MemoryDeleteResult> {
+    return this.call("/memories/delete", {
       method: "POST",
       body: JSON.stringify(params)
     });

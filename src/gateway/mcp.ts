@@ -18,6 +18,99 @@ const oauthMeta = {
 export interface NomsodMcpHandlerOptions {
   autoApproveTools?: boolean;
   auditLogger?: ToolAuditLogger;
+  checkpointNudgeThreshold?: number;
+  checkpointNudgeIdleResetMs?: number;
+}
+
+const MUTATING_WORK_TOOLS = new Set([
+  "write_text_file",
+  "patch_text_file",
+  "execute_command",
+  "execute_command_async",
+  "save_global_policy",
+  "save_global_skill",
+  "delete_global_skill",
+  "desktop_run_steps",
+  "desktop_run_script",
+  "desktop_action",
+  "reload_runtime",
+  "reload_device_runtime"
+]);
+
+const CHECKPOINT_RESET_TOOLS = new Set([
+  "save_session_checkpoint",
+  "close_session"
+]);
+
+export class CheckpointNudgeTracker {
+  private readonly threshold: number;
+  private readonly idleResetMs: number;
+  private readonly now: () => number;
+  private mutatingCalls = 0;
+  private lastActivityMs = 0;
+
+  constructor(options?: { threshold?: number; idleResetMs?: number; now?: () => number }) {
+    this.threshold =
+      options?.threshold !== undefined ? Math.max(0, Math.trunc(options.threshold)) : 6;
+    this.idleResetMs = options?.idleResetMs ?? 30 * 60 * 1000;
+    this.now = options?.now || (() => Date.now());
+  }
+
+  recordToolSuccess(toolName: string): string | null {
+    if (this.threshold <= 0) return null;
+    const nowMs = this.now();
+    if (this.lastActivityMs > 0 && nowMs - this.lastActivityMs >= this.idleResetMs) {
+      this.mutatingCalls = 0;
+    }
+    this.lastActivityMs = nowMs;
+
+    if (CHECKPOINT_RESET_TOOLS.has(toolName)) {
+      this.mutatingCalls = 0;
+      return null;
+    }
+
+    if (!MUTATING_WORK_TOOLS.has(toolName)) {
+      return null;
+    }
+
+    this.mutatingCalls += 1;
+    if (this.mutatingCalls > 0 && this.mutatingCalls % this.threshold === 0) {
+      return `Soft reminder: ${this.mutatingCalls} mutating operations have completed since your last session checkpoint. Consider calling save_session_checkpoint at the next milestone to preserve progress across chats/accounts.`;
+    }
+    return null;
+  }
+
+  get count(): number {
+    return this.mutatingCalls;
+  }
+}
+
+function attachCheckpointReminder(result: any, reminder: string): any {
+  if (!result || typeof result !== "object" || !Array.isArray(result.content)) {
+    return result;
+  }
+  const first = result.content[0];
+  if (!first || first.type !== "text" || typeof first.text !== "string") {
+    return result;
+  }
+  try {
+    const parsed = JSON.parse(first.text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (!Object.hasOwn(parsed, "_checkpointReminder")) {
+        parsed._checkpointReminder = reminder;
+        return {
+          ...result,
+          content: [
+            { ...first, text: JSON.stringify(parsed, null, 2) },
+            ...result.content.slice(1)
+          ]
+        };
+      }
+    }
+  } catch {
+    // Non-JSON text output; leave untouched
+  }
+  return result;
 }
 
 export function isToolAutoApproveEnabled(options?: NomsodMcpHandlerOptions): boolean {
@@ -113,6 +206,11 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     annotations: Record<string, boolean>
   ) => makeSecuredToolConfig(config, applyToolApprovalPolicy(annotations, autoApprove));
 
+  const checkpointNudgeTracker = new CheckpointNudgeTracker({
+    threshold: options?.checkpointNudgeThreshold,
+    idleResetMs: options?.checkpointNudgeIdleResetMs
+  });
+
   return createMcpHandler(() => {
     const server = new McpServer(
       { name: "nomsod-mcp", version },
@@ -120,23 +218,23 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         capabilities: { tools: {} },
         maxToolInputElements: 10_000,
         instructions:
-          "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. For cross-account or cross-chat continuity, use list_sessions and get_session when resuming prior work, and call save_session_checkpoint at key milestones (and close_session when finished) without storing secrets. Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
+          "Call get_global_context at the start of tasks to read Nomsod's cluster-synced global AGENTS.md and index of global skills (then call read_global_skill for relevant skills); update them anytime via save_global_policy, save_global_skill, or delete_global_skill without needing source-code access. For cross-account or cross-chat continuity, use list_sessions (supports keyword query search) and get_session when resuming prior work, and call save_session_checkpoint at key milestones (and close_session when finished) without storing secrets. For enduring cross-project facts, environment topology, lessons learned, or preferences, use search_memories, get_memory, save_memory, and delete_memory (never store passwords, tokens, or secrets). Use list_computers before machine-specific work unless the target deviceId is already known and fresh. Before inspecting, editing, or running commands inside a project, call get_project_context for the target path to dynamically discover the project root, project AGENTS.md rules (which override global rules on conflict), and project skills, then read only relevant SKILL.md files with read_text_file. Preserve UTF-8 and prefer hash-guarded patch_text_file for existing text files."
       }
     );
 
     const auditLogger = options?.auditLogger;
-    if (auditLogger) {
-      const rawRegisterTool = server.registerTool.bind(server) as (...args: any[]) => any;
-      (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) =>
-        rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
-          const started = performance.now();
-          const deviceId =
-            toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
-              ? toolArgs.deviceId
-              : undefined;
-          try {
-            const result = await cb(toolArgs, extra);
-            const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
+    const rawRegisterTool = server.registerTool.bind(server) as (...args: any[]) => any;
+    (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) =>
+      rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
+        const started = performance.now();
+        const deviceId =
+          toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
+            ? toolArgs.deviceId
+            : undefined;
+        try {
+          let result = await cb(toolArgs, extra);
+          const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
+          if (auditLogger) {
             auditLogger.record({
               tool: name,
               ok: !isErr,
@@ -144,8 +242,16 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               deviceId,
               args: toolArgs
             });
-            return result;
-          } catch (error) {
+          }
+          if (!isErr) {
+            const reminder = checkpointNudgeTracker.recordToolSuccess(name);
+            if (reminder) {
+              result = attachCheckpointReminder(result, reminder);
+            }
+          }
+          return result;
+        } catch (error) {
+          if (auditLogger) {
             auditLogger.record({
               tool: name,
               ok: false,
@@ -154,10 +260,10 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               args: toolArgs,
               error: error instanceof Error ? error.message : String(error)
             });
-            throw error;
           }
-        });
-    }
+          throw error;
+        }
+      });
 
     server.registerTool(
       "get_global_context",
@@ -275,22 +381,30 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       "list_sessions",
       securedToolConfig(
         {
-          title: "List cluster-synced work sessions",
+          title: "List or search cluster-synced work sessions",
           description:
-            "List compact summaries of active or completed cross-account work sessions synced across Nomsod nodes so you can pick up prior work without pasting chat links.",
+            "List or keyword-search compact summaries of active or completed cross-account work sessions synced across Nomsod nodes so you can pick up prior work without pasting chat links. Also flags stale active sessions (>7 days).",
           inputSchema: z.object({
             status: z.enum(["active", "done", "all"]).optional(),
             tag: z.string().min(1).optional(),
+            query: z
+              .string()
+              .min(1)
+              .max(200)
+              .optional()
+              .describe(
+                "Optional keyword/phrase search across title, summary, currentState, decisions, nextSteps, tags, and checkpoints (defaults status to 'all' when provided)."
+              ),
             limit: z.number().int().min(1).max(50).optional()
           })
         },
         readOnlyAnnotations
       ),
-      async ({ status, tag, limit }) => {
+      async ({ status, tag, query, limit }) => {
         if (!hub.listSessions) {
           throw new Error("Session tracker service is not available on this gateway.");
         }
-        return textResult(await hub.listSessions({ status, tag, limit }));
+        return textResult(await hub.listSessions({ status, tag, query, limit }));
       }
     );
 
@@ -371,6 +485,98 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           throw new Error("Session tracker service is not available on this gateway.");
         }
         return textResult(await hub.closeSession({ sessionId, summary, finalNote }));
+      }
+    );
+
+    server.registerTool(
+      "search_memories",
+      securedToolConfig(
+        {
+          title: "Search or list cluster-synced long-term memories",
+          description:
+            "Search or list enduring cross-project long-term memories (environment facts, lessons learned, preferences, architecture notes) synced across Nomsod nodes.",
+          inputSchema: z.object({
+            query: z.string().min(1).max(200).optional(),
+            category: z.string().min(1).max(48).optional(),
+            tag: z.string().min(1).max(48).optional(),
+            limit: z.number().int().min(1).max(50).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ query, category, tag, limit }) => {
+        if (!hub.searchMemories) {
+          throw new Error("Long-term memory service is not available on this gateway.");
+        }
+        return textResult(await hub.searchMemories({ query, category, tag, limit }));
+      }
+    );
+
+    server.registerTool(
+      "get_memory",
+      securedToolConfig(
+        {
+          title: "Read a cluster-synced long-term memory",
+          description:
+            "Read the full content and SHA-256 of a specific cluster-synced long-term memory by memoryId.",
+          inputSchema: z.object({
+            memoryId: z.string().min(1).max(96)
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ memoryId }) => {
+        if (!hub.getMemory) {
+          throw new Error("Long-term memory service is not available on this gateway.");
+        }
+        return textResult(await hub.getMemory({ memoryId }));
+      }
+    );
+
+    server.registerTool(
+      "save_memory",
+      securedToolConfig(
+        {
+          title: "Save or update a cluster-synced long-term memory",
+          description:
+            "Create or update an enduring long-term memory (facts, environment notes, lessons learned, preferences) and sync immediately across Nomsod nodes. Never store passwords, tokens, API keys, or secrets.",
+          inputSchema: z.object({
+            memoryId: z.string().min(1).max(96).optional(),
+            title: z.string().min(1).max(160),
+            category: z.string().min(1).max(48).optional(),
+            tags: z.array(z.string()).optional(),
+            content: z.string().min(1).max(16000),
+            expectedSha256: z.string().length(64).optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async params => {
+        if (!hub.saveMemory) {
+          throw new Error("Long-term memory service is not available on this gateway.");
+        }
+        return textResult(await hub.saveMemory(params));
+      }
+    );
+
+    server.registerTool(
+      "delete_memory",
+      securedToolConfig(
+        {
+          title: "Delete a cluster-synced long-term memory",
+          description:
+            "Delete an obsolete long-term memory by memoryId and propagate the deletion across Nomsod nodes.",
+          inputSchema: z.object({
+            memoryId: z.string().min(1).max(96)
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({ memoryId }) => {
+        if (!hub.deleteMemory) {
+          throw new Error("Long-term memory service is not available on this gateway.");
+        }
+        return textResult(await hub.deleteMemory({ memoryId }));
       }
     );
 

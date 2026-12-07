@@ -178,6 +178,10 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("get_session");
     expect(tools.map(t => t.name)).toContain("save_session_checkpoint");
     expect(tools.map(t => t.name)).toContain("close_session");
+    expect(tools.map(t => t.name)).toContain("search_memories");
+    expect(tools.map(t => t.name)).toContain("get_memory");
+    expect(tools.map(t => t.name)).toContain("save_memory");
+    expect(tools.map(t => t.name)).toContain("delete_memory");
     expect(tools.map(t => t.name)).toContain("windows_autologon");
     for (const desktopName of [
       "desktop_status",
@@ -233,6 +237,14 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("save_session_checkpoint")?.destructiveHint).toBe(false);
     expect(byName.get("close_session")?.readOnlyHint).toBe(false);
     expect(byName.get("close_session")?.destructiveHint).toBe(false);
+    expect(byName.get("search_memories")?.readOnlyHint).toBe(true);
+    expect(byName.get("search_memories")?.destructiveHint).toBe(false);
+    expect(byName.get("get_memory")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_memory")?.destructiveHint).toBe(false);
+    expect(byName.get("save_memory")?.readOnlyHint).toBe(false);
+    expect(byName.get("save_memory")?.destructiveHint).toBe(false);
+    expect(byName.get("delete_memory")?.readOnlyHint).toBe(false);
+    expect(byName.get("delete_memory")?.destructiveHint).toBe(true);
     expect(byName.get("windows_autologon")?.readOnlyHint).toBe(false);
     expect(byName.get("windows_autologon")?.destructiveHint).toBe(true);
     for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {

@@ -52,11 +52,16 @@ export interface SessionListItem {
   checkpointCount: number;
   updatedAtMs: number;
   originNode: string;
+  matchScore?: number;
+  matchSnippet?: string;
+  matchedFields?: string[];
+  staleDays?: number;
 }
 
 export interface SessionListParams {
   status?: "active" | "done" | "all";
   tag?: string;
+  query?: string;
   limit?: number;
 }
 
@@ -64,6 +69,9 @@ export interface SessionListResult {
   nodeName: string;
   total: number;
   activeCount: number;
+  query?: string;
+  staleActiveCount?: number;
+  staleActiveSessionIds?: string[];
   sessions: SessionListItem[];
 }
 

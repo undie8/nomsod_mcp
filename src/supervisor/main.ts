@@ -22,6 +22,7 @@ import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdo
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
+import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import {
   HEALTH_NONCE_RE,
@@ -306,6 +307,16 @@ const sessionStore = new ClusterSessionStore({
   maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED")
 });
 await sessionStore.initialize();
+const memoryStore = new ClusterMemoryStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  memoriesDir: process.env.NOMSOD_MEMORIES_DIR || undefined,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_MEMORY_SYNC_MS") ?? 30_000
+});
+await memoryStore.initialize();
 const sshMeshEnabled = !["0", "false", "no", "off"].includes(
   (process.env.NOMSOD_SSH_MESH_ENABLED || "").trim().toLowerCase()
 );
@@ -518,6 +529,7 @@ const controlServer = http.createServer(async (req, res) => {
           ? statusRaw
           : undefined;
       const tag = url.searchParams.get("tag") || undefined;
+      const queryText = url.searchParams.get("query") || undefined;
       const limitRaw = Number(url.searchParams.get("limit") || "");
       sendJson(
         res,
@@ -525,6 +537,7 @@ const controlServer = http.createServer(async (req, res) => {
         await sessionStore.listSessions({
           status,
           tag,
+          query: queryText,
           limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
         })
       );
@@ -577,6 +590,64 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/memories") {
+      const queryText = url.searchParams.get("query") || undefined;
+      const category = url.searchParams.get("category") || undefined;
+      const tag = url.searchParams.get("tag") || undefined;
+      const limitRaw = Number(url.searchParams.get("limit") || "");
+      sendJson(
+        res,
+        200,
+        await memoryStore.searchMemories({
+          query: queryText,
+          category,
+          tag,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/memories/get") {
+      const memoryId = url.searchParams.get("memoryId") || "";
+      sendJson(res, 200, await memoryStore.getMemory({ memoryId }));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/memories/save") {
+      const body = await readJsonBody(req, 512 * 1024);
+      sendJson(
+        res,
+        200,
+        await memoryStore.saveMemory({
+          memoryId: typeof body.memoryId === "string" ? body.memoryId : undefined,
+          title: typeof body.title === "string" ? body.title : "",
+          category: typeof body.category === "string" ? body.category : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+          content: typeof body.content === "string" ? body.content : "",
+          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/memories/delete") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(
+        res,
+        200,
+        await memoryStore.deleteMemory({
+          memoryId: String(body.memoryId || "")
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/memories/sync") {
+      sendJson(res, 200, await memoryStore.syncWithPeers());
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/ssh-mesh/status") {
       sendJson(res, 200, {
         ...sshMeshStore.status(),
@@ -603,6 +674,7 @@ const controlServer = http.createServer(async (req, res) => {
         cluster: clusterMonitor.current(),
         profile: profileStore.status(),
         sessions: sessionStore.status(),
+        memories: memoryStore.status(),
         sshMesh: sshMeshStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
@@ -810,6 +882,8 @@ function createPeerServer(): http.Server {
 
       if (await sessionStore.servePeerHttp(req, res, url)) return;
 
+      if (await memoryStore.servePeerHttp(req, res, url)) return;
+
       if (await sshMeshStore.servePeerHttp(req, res, url)) return;
 
       sendJson(res, 404, { error: "not_found" });
@@ -855,6 +929,7 @@ else peerListener.start();
 clusterMonitor.start();
 profileStore.start();
 sessionStore.start();
+memoryStore.start();
 sshMeshStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
@@ -885,7 +960,7 @@ async function shutdown(): Promise<void> {
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), sshMeshStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop()]);
   await runtimeManager.shutdown();
 
   const forceExitTimer = setTimeout(() => {

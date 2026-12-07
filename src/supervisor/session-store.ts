@@ -76,6 +76,99 @@ const COMPACT_STATE_CHARS = 1_600;
 const COMPACT_DEFAULT_CHECKPOINTS = 5;
 const COMPACT_LIST_ITEMS = 10;
 const COMPACT_LIST_ITEM_CHARS = 240;
+const STALE_ACTIVE_SESSION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_STALE_IDS_REPORTED = 20;
+
+export interface SessionQueryMatch {
+  score: number;
+  matchedFields: string[];
+  snippet: string;
+}
+
+function extractMatchSnippet(text: string, tokenLower: string, maxChars = 160): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const idx = clean.toLowerCase().indexOf(tokenLower);
+  if (idx < 0) return clipTextSafe(clean, maxChars);
+  const start = Math.max(0, idx - 48);
+  const end = Math.min(clean.length, start + maxChars);
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < clean.length ? "..." : "";
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+}
+
+export function scoreSessionQuery(rec: SessionRecord, rawQuery: string): SessionQueryMatch | null {
+  const normalized = rawQuery.trim().toLowerCase();
+  if (!normalized) return null;
+  const tokens = Array.from(
+    new Set(
+      normalized
+        .split(/\s+/)
+        .map(t => t.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 12);
+  if (tokens.length === 0) return null;
+
+  const checkpointsNewestFirst = [...rec.checkpoints].reverse().map(c => c.note);
+  const fieldBuckets: Array<{ field: string; weight: number; values: string[] }> = [
+    { field: "title", weight: 10, values: [rec.title] },
+    { field: "tags", weight: 8, values: rec.tags },
+    { field: "summary", weight: 5, values: [rec.summary] },
+    { field: "currentState", weight: 4, values: [rec.currentState] },
+    { field: "decisions", weight: 4, values: rec.decisions },
+    { field: "nextSteps", weight: 3, values: rec.nextSteps },
+    { field: "relatedRepos", weight: 3, values: rec.relatedRepos },
+    { field: "devices", weight: 2, values: rec.devices },
+    { field: "checkpoints", weight: 3, values: checkpointsNewestFirst }
+  ];
+
+  const matchedTokens = new Set<string>();
+  const matchedFields: string[] = [];
+  let score = 0;
+  let bestSnippet = "";
+  let bestSnippetWeight = -1;
+
+  for (const bucket of fieldBuckets) {
+    let bucketMatched = false;
+    for (const val of bucket.values) {
+      if (!val) continue;
+      const lower = val.toLowerCase();
+      let valueHitToken = "";
+      for (const tok of tokens) {
+        if (lower.includes(tok)) {
+          matchedTokens.add(tok);
+          score += bucket.weight;
+          bucketMatched = true;
+          if (!valueHitToken) valueHitToken = tok;
+        }
+      }
+      if (tokens.length > 1 && lower.includes(normalized)) {
+        score += Math.ceil(bucket.weight * 0.6);
+        bucketMatched = true;
+        valueHitToken = normalized;
+      }
+      if (valueHitToken && bucket.weight > bestSnippetWeight) {
+        bestSnippetWeight = bucket.weight;
+        bestSnippet = extractMatchSnippet(val, valueHitToken, 160);
+      }
+    }
+    if (bucketMatched) {
+      matchedFields.push(bucket.field);
+    }
+  }
+
+  if (matchedTokens.size < tokens.length) {
+    return null;
+  }
+
+  return {
+    score,
+    matchedFields,
+    snippet: bestSnippet || clipTextSafe(rec.summary || rec.title, 160)
+  };
+}
 
 /** Shared production query parser for GET /sessions/get (exported for direct testing). */
 export function parseSessionGetQuery(url: URL): SessionGetParams {
@@ -1011,11 +1104,12 @@ export class ClusterSessionStore {
 
   async listSessions(params?: SessionListParams): Promise<SessionListResult> {
     await this.reconcileLocalDisk();
-    const statusFilter = params?.status || "active";
+    const queryText = params?.query?.trim() || "";
+    const statusFilter = params?.status || (queryText ? "all" : "active");
     const tagFilter = params?.tag?.trim().toLowerCase() || "";
     const limit = clampInt(params?.limit, 10, 1, 50);
 
-    // Pre-sort manifest entries newest-first to avoid unnecessary full reads when statusCache matches
+    // Pre-sort manifest entries newest-first
     const manifestEntries = Object.values(this.manifest.entries)
       .filter(e => !e.deleted)
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -1027,31 +1121,72 @@ export class ClusterSessionStore {
     }
 
     allRecords.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-    const activeCount = allRecords.filter(r => r.status === "active").length;
+    const nowMs = this.now();
+    const activeRecords = allRecords.filter(r => r.status === "active");
+    const activeCount = activeRecords.length;
+    const staleActiveRecords = activeRecords.filter(
+      r => nowMs - r.updatedAtMs >= STALE_ACTIVE_SESSION_MS
+    );
 
-    const filtered = allRecords.filter(rec => {
-      if (statusFilter !== "all" && rec.status !== statusFilter) return false;
-      if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) return false;
-      return true;
+    const scored: Array<{ rec: SessionRecord; match: SessionQueryMatch | null }> = [];
+    for (const rec of allRecords) {
+      if (statusFilter !== "all" && rec.status !== statusFilter) continue;
+      if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) continue;
+      if (queryText) {
+        const match = scoreSessionQuery(rec, queryText);
+        if (!match) continue;
+        scored.push({ rec, match });
+      } else {
+        scored.push({ rec, match: null });
+      }
+    }
+
+    if (queryText) {
+      scored.sort((a, b) => {
+        const scoreDiff = (b.match?.score || 0) - (a.match?.score || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+        return b.rec.updatedAtMs - a.rec.updatedAtMs;
+      });
+    }
+
+    const sessions: SessionListItem[] = scored.slice(0, limit).map(({ rec, match }) => {
+      const item: SessionListItem = {
+        sessionId: rec.sessionId,
+        title: rec.title,
+        status: rec.status,
+        tags: rec.tags,
+        summaryPreview: clipTextSafe(rec.summary, 160),
+        checkpointCount: rec.checkpoints.length,
+        updatedAtMs: rec.updatedAtMs,
+        originNode: rec.originNode
+      };
+      if (match) {
+        item.matchScore = match.score;
+        item.matchSnippet = match.snippet;
+        item.matchedFields = match.matchedFields;
+      }
+      if (rec.status === "active" && nowMs - rec.updatedAtMs >= STALE_ACTIVE_SESSION_MS) {
+        item.staleDays = Math.floor((nowMs - rec.updatedAtMs) / (24 * 60 * 60 * 1000));
+      }
+      return item;
     });
 
-    const sessions: SessionListItem[] = filtered.slice(0, limit).map(rec => ({
-      sessionId: rec.sessionId,
-      title: rec.title,
-      status: rec.status,
-      tags: rec.tags,
-      summaryPreview: clipTextSafe(rec.summary, 160),
-      checkpointCount: rec.checkpoints.length,
-      updatedAtMs: rec.updatedAtMs,
-      originNode: rec.originNode
-    }));
-
-    return {
+    const result: SessionListResult = {
       nodeName: this.nodeName,
-      total: filtered.length,
+      total: scored.length,
       activeCount,
       sessions
     };
+    if (queryText) {
+      result.query = queryText;
+    }
+    if (staleActiveRecords.length > 0) {
+      result.staleActiveCount = staleActiveRecords.length;
+      result.staleActiveSessionIds = staleActiveRecords
+        .slice(0, MAX_STALE_IDS_REPORTED)
+        .map(r => r.sessionId);
+    }
+    return result;
   }
 
   async getSession(params?: SessionGetParams): Promise<SessionGetResult> {

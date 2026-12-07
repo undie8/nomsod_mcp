@@ -1,0 +1,1073 @@
+import { randomBytes } from "node:crypto";
+import { promises as fs } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+import { URL } from "node:url";
+import type {
+  MemoryDeleteParams,
+  MemoryDeleteResult,
+  MemoryGetParams,
+  MemoryGetResult,
+  MemoryListItem,
+  MemoryManifest,
+  MemoryManifestEntry,
+  MemoryRecord,
+  MemorySaveParams,
+  MemorySaveResult,
+  MemorySearchParams,
+  MemorySearchResult,
+  MemorySyncStatus
+} from "../shared/memory-types.js";
+import {
+  AsyncMutex,
+  SHA256_HEX_RE,
+  assertNoSymlinkInside,
+  atomicWriteUtf8,
+  clampInt,
+  clipTextSafe,
+  createPeerRequestAuth,
+  decodeStrictUtf8Buffer,
+  httpRequestBuffer,
+  isValidRemoteTimestamp,
+  isWindowsReservedSegment,
+  nullProtoRecord,
+  readBoundedUtf8File,
+  safeUnlink,
+  sha256Utf8,
+  signPeerResponse,
+  verifyPeerAuthRequest,
+  verifyPeerResponseSig
+} from "./cluster-sync-utils.js";
+
+export type MemoryPeerProvider = () => Promise<string[]>;
+
+export interface ClusterMemoryStoreOptions {
+  rootDir: string;
+  nodeName: string;
+  clusterId?: string;
+  clusterKey?: string;
+  memoriesDir?: string;
+  resolvePeers?: MemoryPeerProvider;
+  syncIntervalMs?: number;
+  maxContentChars?: number;
+  maxTitleChars?: number;
+  maxTags?: number;
+  maxFileBytes?: number;
+  maxMemories?: number;
+  tombstoneRetentionDays?: number;
+  now?: () => number;
+  log?: (level: "info" | "warn", message: string) => void;
+}
+
+const MANIFEST_FILENAME = ".memories-manifest.json";
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+const MAX_REMOTE_MANIFEST_ENTRIES = 2_000;
+const MAX_SYNC_BATCH_FILES = 200;
+const MAX_SYNC_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_TOMBSTONES = 1_500;
+const MEMORY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
+const CATEGORY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+export interface MemoryQueryMatch {
+  score: number;
+  matchedFields: string[];
+  snippet: string;
+}
+
+export function validateMemoryId(raw: string): string {
+  const normalized = (raw || "").trim().toLowerCase();
+  if (!MEMORY_ID_RE.test(normalized) || isWindowsReservedSegment(normalized)) {
+    throw new Error(
+      `Invalid memoryId "${raw}": must match /^[a-z0-9][a-z0-9_-]{0,95}$/ and not be a reserved name.`
+    );
+  }
+  return normalized;
+}
+
+function normalizeCategory(raw?: string): string {
+  const cleaned = (raw || "general")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (!cleaned || !CATEGORY_RE.test(cleaned)) return "general";
+  return cleaned;
+}
+
+function generateMemoryId(title: string, category: string): string {
+  const slugBase = `${category}-${title}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  const rand = randomBytes(4).toString("hex");
+  const candidate = slugBase ? `${slugBase}-${rand}` : `mem-${rand}`;
+  return validateMemoryId(candidate);
+}
+
+function extractMatchSnippet(text: string, tokenLower: string, maxChars = 160): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const idx = clean.toLowerCase().indexOf(tokenLower);
+  if (idx < 0) return clipTextSafe(clean, maxChars);
+  const start = Math.max(0, idx - 48);
+  const end = Math.min(clean.length, start + maxChars);
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < clean.length ? "..." : "";
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+}
+
+export function scoreMemoryQuery(rec: MemoryRecord, rawQuery: string): MemoryQueryMatch | null {
+  const normalized = rawQuery.trim().toLowerCase();
+  if (!normalized) return null;
+  const tokens = Array.from(
+    new Set(
+      normalized
+        .split(/\s+/)
+        .map(t => t.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 12);
+  if (tokens.length === 0) return null;
+
+  const fieldBuckets: Array<{ field: string; weight: number; values: string[] }> = [
+    { field: "title", weight: 10, values: [rec.title] },
+    { field: "memoryId", weight: 8, values: [rec.memoryId] },
+    { field: "tags", weight: 8, values: rec.tags },
+    { field: "category", weight: 6, values: [rec.category] },
+    { field: "content", weight: 4, values: [rec.content] }
+  ];
+
+  const matchedTokens = new Set<string>();
+  const matchedFields: string[] = [];
+  let score = 0;
+  let bestSnippet = "";
+  let bestSnippetWeight = -1;
+
+  for (const bucket of fieldBuckets) {
+    let bucketMatched = false;
+    for (const val of bucket.values) {
+      if (!val) continue;
+      const lower = val.toLowerCase();
+      let valueHitToken = "";
+      for (const tok of tokens) {
+        if (lower.includes(tok)) {
+          matchedTokens.add(tok);
+          score += bucket.weight;
+          bucketMatched = true;
+          if (!valueHitToken) valueHitToken = tok;
+        }
+      }
+      if (tokens.length > 1 && lower.includes(normalized)) {
+        score += Math.ceil(bucket.weight * 0.6);
+        bucketMatched = true;
+        valueHitToken = normalized;
+      }
+      if (valueHitToken && bucket.weight > bestSnippetWeight) {
+        bestSnippetWeight = bucket.weight;
+        bestSnippet = extractMatchSnippet(val, valueHitToken, 160);
+      }
+    }
+    if (bucketMatched) {
+      matchedFields.push(bucket.field);
+    }
+  }
+
+  if (matchedTokens.size < tokens.length) {
+    return null;
+  }
+
+  return {
+    score,
+    matchedFields,
+    snippet: bestSnippet || clipTextSafe(rec.content || rec.title, 160)
+  };
+}
+
+function sendJson(res: ServerResponse, status: number, value: unknown): void {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store"
+  });
+  res.end(JSON.stringify(value));
+}
+
+function isRemoteNewer(
+  remote: { updatedAtMs: number; originNode: string; sha256: string; deleted?: boolean },
+  local: { updatedAtMs: number; originNode: string; sha256: string; deleted?: boolean } | undefined
+): boolean {
+  if (!local) return true;
+  if (remote.updatedAtMs !== local.updatedAtMs) {
+    return remote.updatedAtMs > local.updatedAtMs;
+  }
+  if (Boolean(remote.deleted) !== Boolean(local.deleted)) {
+    return Boolean(remote.deleted);
+  }
+  if (remote.originNode !== local.originNode) {
+    return remote.originNode > local.originNode;
+  }
+  return remote.sha256 > local.sha256;
+}
+
+export class ClusterMemoryStore {
+  readonly memoriesDir: string;
+  private readonly nodeName: string;
+  private readonly clusterId: string;
+  private readonly clusterKey: string;
+  private readonly resolvePeers: MemoryPeerProvider;
+  private readonly syncIntervalMs: number;
+  private readonly maxContentChars: number;
+  private readonly maxTitleChars: number;
+  private readonly maxTags: number;
+  private readonly maxFileBytes: number;
+  private readonly maxMemories: number;
+  private readonly tombstoneRetentionMs: number;
+  private readonly now: () => number;
+  private readonly log: (level: "info" | "warn", message: string) => void;
+  private readonly mutex = new AsyncMutex();
+
+  private manifest: MemoryManifest;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private initialSyncTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
+
+  private lastSyncAt: string | null = null;
+  private lastSyncPeersReached = 0;
+  private lastSyncApplied = 0;
+  private lastSyncError: string | null = null;
+
+  constructor(options: ClusterMemoryStoreOptions) {
+    this.memoriesDir = path.resolve(
+      options.memoriesDir || path.join(options.rootDir, "data", "memories")
+    );
+    this.nodeName = (options.nodeName || "node").trim() || "node";
+    this.clusterId = (options.clusterId || "nomsod-main-v1").trim();
+    this.clusterKey = (options.clusterKey || "").trim();
+    this.resolvePeers = options.resolvePeers || (async () => []);
+    this.syncIntervalMs = clampInt(options.syncIntervalMs, 30_000, 1_000, 3_600_000);
+    this.maxContentChars = clampInt(options.maxContentChars, 16_000, 256, 65_536);
+    this.maxTitleChars = clampInt(options.maxTitleChars, 160, 16, 512);
+    this.maxTags = clampInt(options.maxTags, 20, 1, 50);
+    this.maxFileBytes = clampInt(options.maxFileBytes, 64 * 1024, 4 * 1024, 512 * 1024);
+    this.maxMemories = clampInt(options.maxMemories, 500, 10, 2_000);
+    this.tombstoneRetentionMs =
+      clampInt(options.tombstoneRetentionDays, 90, 1, 3650) * 24 * 60 * 60 * 1000;
+    this.now = options.now || (() => Date.now());
+    this.log =
+      options.log ||
+      ((level, msg) => {
+        if (level === "warn") console.warn(`[memory-store] ${msg}`);
+        else console.log(`[memory-store] ${msg}`);
+      });
+
+    this.manifest = {
+      version: 1,
+      nodeName: this.nodeName,
+      updatedAtMs: 0,
+      entries: nullProtoRecord<MemoryManifestEntry>()
+    };
+  }
+
+  private get manifestPath(): string {
+    return path.join(this.memoriesDir, MANIFEST_FILENAME);
+  }
+
+  private memoryFilePath(memoryId: string): string {
+    const valid = validateMemoryId(memoryId);
+    return path.join(this.memoriesDir, `${valid}.json`);
+  }
+
+  private async tryReadBounded(absPath: string, maxBytes: number): Promise<string | null> {
+    try {
+      return await readBoundedUtf8File(absPath, this.memoriesDir, maxBytes);
+    } catch {
+      return null;
+    }
+  }
+
+  async initialize(): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.mutex.runExclusive(async () => {
+      if (this.initialized) return;
+      await this.initializeLocked();
+    });
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async initializeLocked(): Promise<void> {
+    if (this.initialized) return;
+    await fs.mkdir(this.memoriesDir, { recursive: true });
+    await this.loadManifestLocked();
+    await this.reconcileLocalDiskLocked();
+    this.initialized = true;
+  }
+
+  start(): void {
+    this.stopped = false;
+    this.initialSyncTimer = setTimeout(() => {
+      if (!this.stopped) {
+        void this.syncWithPeers().catch(err =>
+          this.log("warn", `initial sync failed: ${err instanceof Error ? err.message : String(err)}`)
+        );
+      }
+    }, 5_000);
+    this.initialSyncTimer.unref();
+
+    this.timer = setInterval(() => {
+      if (!this.stopped) {
+        void this.syncWithPeers().catch(err =>
+          this.log("warn", `periodic sync failed: ${err instanceof Error ? err.message : String(err)}`)
+        );
+      }
+    }, this.syncIntervalMs);
+    this.timer.unref();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.initialSyncTimer) {
+      clearTimeout(this.initialSyncTimer);
+      this.initialSyncTimer = null;
+    }
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    await this.mutex.runExclusive(async () => {});
+  }
+
+  private async loadManifestLocked(): Promise<void> {
+    const raw = await this.tryReadBounded(this.manifestPath, MAX_MANIFEST_BYTES);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as Partial<MemoryManifest>;
+      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
+        const clean = nullProtoRecord<MemoryManifestEntry>();
+        for (const [key, entry] of Object.entries(parsed.entries)) {
+          if (!entry || typeof entry !== "object") continue;
+          let validId: string;
+          try {
+            validId = validateMemoryId(key);
+          } catch {
+            continue;
+          }
+          if (
+            typeof entry.updatedAtMs === "number" &&
+            Number.isFinite(entry.updatedAtMs) &&
+            typeof entry.originNode === "string"
+          ) {
+            clean[validId] = {
+              memoryId: validId,
+              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
+              bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
+              updatedAtMs: entry.updatedAtMs,
+              originNode: entry.originNode,
+              ...(entry.deleted ? { deleted: true } : {})
+            };
+          }
+        }
+        this.manifest = {
+          version: 1,
+          nodeName: this.nodeName,
+          updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
+          entries: clean
+        };
+      }
+    } catch {
+      // Corrupt manifest will be rebuilt from disk on reconcile
+    }
+  }
+
+  private async saveManifestLocked(): Promise<void> {
+    this.pruneTombstonesLocked();
+    this.manifest.nodeName = this.nodeName;
+    this.manifest.updatedAtMs = this.now();
+    await atomicWriteUtf8(this.manifestPath, JSON.stringify(this.manifest, null, 2));
+  }
+
+  private pruneTombstonesLocked(): void {
+    const cutoff = this.now() - this.tombstoneRetentionMs;
+    const tombstones: Array<[string, MemoryManifestEntry]> = [];
+    for (const [id, entry] of Object.entries(this.manifest.entries)) {
+      if (!entry.deleted) continue;
+      if (entry.updatedAtMs < cutoff) {
+        delete this.manifest.entries[id];
+      } else {
+        tombstones.push([id, entry]);
+      }
+    }
+    if (tombstones.length > MAX_TOMBSTONES) {
+      tombstones.sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
+      const excess = tombstones.length - MAX_TOMBSTONES;
+      for (let i = 0; i < excess; i++) {
+        delete this.manifest.entries[tombstones[i][0]];
+      }
+    }
+  }
+
+  private async reconcileLocalDisk(): Promise<void> {
+    await this.mutex.runExclusive(async () => {
+      await this.initializeLocked();
+      await this.reconcileLocalDiskLocked();
+    });
+  }
+
+  private async reconcileLocalDiskLocked(): Promise<void> {
+    await fs.mkdir(this.memoriesDir, { recursive: true });
+    let names: string[] = [];
+    try {
+      names = await fs.readdir(this.memoriesDir);
+    } catch {
+      return;
+    }
+
+    const foundOnDisk = new Set<string>();
+    let changed = false;
+
+    for (const file of names) {
+      if (!file.endsWith(".json") || file === MANIFEST_FILENAME) continue;
+      const base = file.slice(0, -5);
+      let validId: string;
+      try {
+        validId = validateMemoryId(base);
+      } catch {
+        continue;
+      }
+      const fullPath = path.join(this.memoriesDir, file);
+      const raw = await this.tryReadBounded(fullPath, this.maxFileBytes);
+      if (!raw) continue;
+      const rec = this.parseMemoryJson(raw, validId);
+      if (!rec) continue;
+
+      foundOnDisk.add(validId);
+      const sha = sha256Utf8(raw);
+      const bytes = Buffer.byteLength(raw, "utf8");
+      const existing = Object.hasOwn(this.manifest.entries, validId)
+        ? this.manifest.entries[validId]
+        : undefined;
+      if (!existing || existing.deleted || existing.sha256 !== sha) {
+        this.manifest.entries[validId] = {
+          memoryId: validId,
+          sha256: sha,
+          bytes,
+          updatedAtMs: rec.updatedAtMs,
+          originNode: rec.originNode
+        };
+        changed = true;
+      }
+    }
+
+    for (const [id, entry] of Object.entries(this.manifest.entries)) {
+      if (!entry.deleted && !foundOnDisk.has(id)) {
+        this.manifest.entries[id] = {
+          memoryId: id,
+          sha256: "",
+          bytes: 0,
+          updatedAtMs: this.now(),
+          originNode: this.nodeName,
+          deleted: true
+        };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await this.saveManifestLocked();
+    }
+  }
+
+  private parseMemoryJson(raw: string, expectedId?: string): MemoryRecord | null {
+    try {
+      const parsed = JSON.parse(raw) as Partial<MemoryRecord>;
+      if (!parsed || parsed.version !== 1) return null;
+      if (typeof parsed.memoryId !== "string") return null;
+      const validId = validateMemoryId(parsed.memoryId);
+      if (expectedId && validId !== expectedId) return null;
+      if (typeof parsed.title !== "string" || typeof parsed.content !== "string") return null;
+      return {
+        version: 1,
+        memoryId: validId,
+        title: parsed.title,
+        category: normalizeCategory(typeof parsed.category === "string" ? parsed.category : "general"),
+        tags: Array.isArray(parsed.tags)
+          ? parsed.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+          : [],
+        content: parsed.content,
+        createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0,
+        updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
+        originNode: typeof parsed.originNode === "string" ? parsed.originNode : this.nodeName
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async readMemoryRecord(
+    memoryId: string
+  ): Promise<{ record: MemoryRecord; sha256: string } | null> {
+    const filePath = this.memoryFilePath(memoryId);
+    const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
+    if (!raw) return null;
+    const record = this.parseMemoryJson(raw, memoryId);
+    if (!record) return null;
+    return { record, sha256: sha256Utf8(raw) };
+  }
+
+  status(): MemorySyncStatus {
+    const activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
+    return {
+      nodeName: this.nodeName,
+      memoriesDir: this.memoriesDir,
+      totalMemories: activeCount,
+      lastSyncAt: this.lastSyncAt,
+      lastSyncPeersReached: this.lastSyncPeersReached,
+      lastSyncApplied: this.lastSyncApplied,
+      lastSyncError: this.lastSyncError
+    };
+  }
+
+  async searchMemories(params?: MemorySearchParams): Promise<MemorySearchResult> {
+    await this.reconcileLocalDisk();
+    const queryText = params?.query?.trim() || "";
+    const categoryFilter = params?.category ? normalizeCategory(params.category) : "";
+    const tagFilter = params?.tag?.trim().toLowerCase() || "";
+    const limit = clampInt(params?.limit, 20, 1, 50);
+
+    const manifestEntries = Object.values(this.manifest.entries)
+      .filter(e => !e.deleted)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+    const allRecords: MemoryRecord[] = [];
+    for (const entry of manifestEntries) {
+      const loaded = await this.readMemoryRecord(entry.memoryId);
+      if (loaded) allRecords.push(loaded.record);
+    }
+    allRecords.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+    const scored: Array<{ rec: MemoryRecord; match: MemoryQueryMatch | null }> = [];
+    for (const rec of allRecords) {
+      if (categoryFilter && rec.category !== categoryFilter) continue;
+      if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) continue;
+      if (queryText) {
+        const match = scoreMemoryQuery(rec, queryText);
+        if (!match) continue;
+        scored.push({ rec, match });
+      } else {
+        scored.push({ rec, match: null });
+      }
+    }
+
+    if (queryText) {
+      scored.sort((a, b) => {
+        const diff = (b.match?.score || 0) - (a.match?.score || 0);
+        if (diff !== 0) return diff;
+        return b.rec.updatedAtMs - a.rec.updatedAtMs;
+      });
+    }
+
+    const memories: MemoryListItem[] = scored.slice(0, limit).map(({ rec, match }) => {
+      const item: MemoryListItem = {
+        memoryId: rec.memoryId,
+        title: rec.title,
+        category: rec.category,
+        tags: rec.tags,
+        preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
+        updatedAtMs: rec.updatedAtMs,
+        originNode: rec.originNode
+      };
+      if (match) {
+        item.matchScore = match.score;
+        item.matchSnippet = match.snippet;
+        item.matchedFields = match.matchedFields;
+      }
+      return item;
+    });
+
+    const result: MemorySearchResult = {
+      nodeName: this.nodeName,
+      total: scored.length,
+      memories
+    };
+    if (queryText) result.query = queryText;
+    return result;
+  }
+
+  async getMemory(params: MemoryGetParams): Promise<MemoryGetResult> {
+    await this.reconcileLocalDisk();
+    const validId = validateMemoryId(params.memoryId);
+    const entry = Object.hasOwn(this.manifest.entries, validId)
+      ? this.manifest.entries[validId]
+      : undefined;
+    if (!entry || entry.deleted) {
+      return { found: false, memory: null };
+    }
+    const loaded = await this.readMemoryRecord(validId);
+    if (!loaded) {
+      return { found: false, memory: null };
+    }
+    return { found: true, memory: loaded.record, sha256: loaded.sha256 };
+  }
+
+  async saveMemory(params: MemorySaveParams): Promise<MemorySaveResult> {
+    const truncatedFields: string[] = [];
+    const rawTitle = (params.title || "").trim();
+    if (!rawTitle) {
+      throw new Error("title is required to save a memory.");
+    }
+    const rawContent = (params.content || "").trim();
+    if (!rawContent) {
+      throw new Error("content is required to save a memory.");
+    }
+
+    const title =
+      rawTitle.length > this.maxTitleChars
+        ? (truncatedFields.push("title"), clipTextSafe(rawTitle, this.maxTitleChars))
+        : rawTitle;
+    const content =
+      rawContent.length > this.maxContentChars
+        ? (truncatedFields.push("content"), clipTextSafe(rawContent, this.maxContentChars))
+        : rawContent;
+    const category = normalizeCategory(params.category);
+    const cleanTags = Array.from(
+      new Set(
+        (params.tags || [])
+          .map(t => t.trim().toLowerCase())
+          .filter(Boolean)
+          .map(t => t.slice(0, 48))
+      )
+    );
+    if (cleanTags.length > this.maxTags) {
+      truncatedFields.push("tags");
+      cleanTags.length = this.maxTags;
+    }
+
+    const saved = await this.mutex.runExclusive(async () => {
+      await this.initializeLocked();
+      const memoryId = params.memoryId
+        ? validateMemoryId(params.memoryId)
+        : generateMemoryId(title, category);
+
+      const existingEntry = Object.hasOwn(this.manifest.entries, memoryId)
+        ? this.manifest.entries[memoryId]
+        : undefined;
+      const existing =
+        existingEntry && !existingEntry.deleted ? await this.readMemoryRecord(memoryId) : null;
+
+      if (params.expectedSha256) {
+        const expected = params.expectedSha256.trim().toLowerCase();
+        if (!SHA256_HEX_RE.test(expected)) {
+          throw new Error("expectedSha256 must be a 64-character lowercase hex SHA-256 string.");
+        }
+        if (!existing || existing.sha256 !== expected) {
+          throw new Error(
+            `SHA-256 mismatch for memory "${memoryId}": expected ${expected}, actual ${existing?.sha256 || "missing"}. Re-read with get_memory before overwriting.`
+          );
+        }
+      }
+
+      if (!existing) {
+        const activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
+        if (activeCount >= this.maxMemories) {
+          throw new Error(
+            `Memory limit reached (${this.maxMemories}). Delete obsolete memories before adding new ones.`
+          );
+        }
+      }
+
+      const nowMs = this.now();
+      const record: MemoryRecord = {
+        version: 1,
+        memoryId,
+        title,
+        category,
+        tags: params.tags !== undefined ? cleanTags : existing?.record.tags || [],
+        content,
+        createdAtMs: existing?.record.createdAtMs || nowMs,
+        updatedAtMs: nowMs,
+        originNode: this.nodeName
+      };
+
+      const serialized = JSON.stringify(record, null, 2);
+      const bytes = Buffer.byteLength(serialized, "utf8");
+      if (bytes > this.maxFileBytes) {
+        throw new Error(`Memory record exceeds maxFileBytes (${this.maxFileBytes}).`);
+      }
+
+      const filePath = this.memoryFilePath(memoryId);
+      await atomicWriteUtf8(filePath, serialized);
+      const sha = sha256Utf8(serialized);
+
+      this.manifest.entries[memoryId] = {
+        memoryId,
+        sha256: sha,
+        bytes,
+        updatedAtMs: nowMs,
+        originNode: this.nodeName
+      };
+      await this.saveManifestLocked();
+
+      return {
+        created: !existing,
+        memoryId,
+        title,
+        category,
+        updatedAtMs: nowMs,
+        sha256: sha
+      };
+    });
+
+    const syncedPeers = await this.notifyPeers();
+    return {
+      ok: true,
+      ...saved,
+      truncatedFields,
+      syncedPeers
+    };
+  }
+
+  async deleteMemory(params: MemoryDeleteParams): Promise<MemoryDeleteResult> {
+    const validId = validateMemoryId(params.memoryId);
+    const deleted = await this.mutex.runExclusive(async () => {
+      await this.initializeLocked();
+      const existing = Object.hasOwn(this.manifest.entries, validId)
+        ? this.manifest.entries[validId]
+        : undefined;
+      if (!existing || existing.deleted) {
+        return false;
+      }
+
+      const filePath = this.memoryFilePath(validId);
+      await safeUnlink(filePath);
+      this.manifest.entries[validId] = {
+        memoryId: validId,
+        sha256: "",
+        bytes: 0,
+        updatedAtMs: this.now(),
+        originNode: this.nodeName,
+        deleted: true
+      };
+      await this.saveManifestLocked();
+      return true;
+    });
+
+    const syncedPeers = deleted ? await this.notifyPeers() : 0;
+    return {
+      ok: true,
+      deleted,
+      memoryId: validId,
+      syncedPeers
+    };
+  }
+
+  async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
+    const peers = await this.resolvePeers();
+    if (!this.clusterKey || peers.length === 0) {
+      this.lastSyncAt = new Date(this.now()).toISOString();
+      this.lastSyncPeersReached = 0;
+      this.lastSyncApplied = 0;
+      this.lastSyncError = null;
+      return { peersReached: 0, applied: 0 };
+    }
+
+    let peersReached = 0;
+    let applied = 0;
+    let lastErr: string | null = null;
+
+    for (const peerBase of peers) {
+      try {
+        const res = await this.pullFromPeer(peerBase);
+        if (res.reached) {
+          peersReached += 1;
+          applied += res.applied;
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    this.lastSyncAt = new Date(this.now()).toISOString();
+    this.lastSyncPeersReached = peersReached;
+    this.lastSyncApplied = applied;
+    this.lastSyncError = lastErr;
+    return { peersReached, applied };
+  }
+
+  private async notifyPeers(): Promise<number> {
+    if (!this.clusterKey) return 0;
+    const peers = await this.resolvePeers();
+    if (peers.length === 0) return 0;
+
+    let reached = 0;
+    await Promise.all(
+      peers.map(async peerBase => {
+        try {
+          const targetPath = "/peer/memories/notify";
+          const url = new URL(targetPath, peerBase);
+          const { headers } = createPeerRequestAuth(
+            this.clusterId,
+            this.clusterKey,
+            "POST",
+            peerBase,
+            targetPath
+          );
+          const res = await httpRequestBuffer(url.toString(), "POST", 64 * 1024, 8_000, headers);
+          if (res && res.status >= 200 && res.status < 300) {
+            reached += 1;
+          }
+        } catch {
+          // Best-effort push; periodic sync will reconcile
+        }
+      })
+    );
+    return reached;
+  }
+
+  private async pullFromPeer(peerBase: string): Promise<{ reached: boolean; applied: number }> {
+    const manifestPath = "/peer/memories/manifest";
+    const manifestUrl = new URL(manifestPath, peerBase);
+    const { headers: reqHeaders, reqNonce } = createPeerRequestAuth(
+      this.clusterId,
+      this.clusterKey,
+      "GET",
+      peerBase,
+      manifestPath
+    );
+    const manifestRes = await httpRequestBuffer(
+      manifestUrl.toString(),
+      "GET",
+      MAX_MANIFEST_BYTES,
+      10_000,
+      reqHeaders
+    );
+
+    if (!manifestRes || manifestRes.status !== 200) {
+      return { reached: false, applied: 0 };
+    }
+    const providedSig = String(manifestRes.headers["x-nomsod-res-sig"] || "");
+    const sigOk = verifyPeerResponseSig(
+      this.clusterId,
+      this.clusterKey,
+      reqNonce,
+      manifestRes.status,
+      manifestRes.body,
+      providedSig
+    );
+    if (!sigOk) {
+      throw new Error(`Invalid peer manifest signature from ${peerBase}`);
+    }
+
+    const remoteText = decodeStrictUtf8Buffer(manifestRes.body);
+    const remoteManifest = JSON.parse(remoteText) as Partial<MemoryManifest>;
+    if (!remoteManifest || remoteManifest.version !== 1 || !remoteManifest.entries) {
+      return { reached: true, applied: 0 };
+    }
+
+    const remoteEntries = Object.entries(remoteManifest.entries).slice(
+      0,
+      MAX_REMOTE_MANIFEST_ENTRIES
+    );
+
+    const toFetch: Array<{ id: string; entry: MemoryManifestEntry }> = [];
+    const toDelete: Array<{ id: string; entry: MemoryManifestEntry }> = [];
+
+    await this.mutex.runExclusive(async () => {
+      await this.initializeLocked();
+      for (const [rawId, entry] of remoteEntries) {
+        if (!entry || typeof entry !== "object") continue;
+        let validId: string;
+        try {
+          validId = validateMemoryId(rawId);
+        } catch {
+          continue;
+        }
+        if (!isValidRemoteTimestamp(entry.updatedAtMs, this.now())) continue;
+        const local = Object.hasOwn(this.manifest.entries, validId)
+          ? this.manifest.entries[validId]
+          : undefined;
+        if (!isRemoteNewer(entry, local)) continue;
+        if (entry.deleted) {
+          toDelete.push({ id: validId, entry });
+        } else if (toFetch.length < MAX_SYNC_BATCH_FILES) {
+          toFetch.push({ id: validId, entry });
+        }
+      }
+    });
+
+    let applied = 0;
+    let totalFetchedBytes = 0;
+    const fetchedPayloads: Array<{ id: string; entry: MemoryManifestEntry; raw: string; sha: string }> = [];
+
+    for (const item of toFetch) {
+      if (totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
+      const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
+      const itemUrl = new URL(itemTarget, peerBase);
+      const { headers: itemHeaders, reqNonce: itemNonce } = createPeerRequestAuth(
+        this.clusterId,
+        this.clusterKey,
+        "GET",
+        peerBase,
+        itemTarget
+      );
+      const itemRes = await httpRequestBuffer(
+        itemUrl.toString(),
+        "GET",
+        this.maxFileBytes,
+        10_000,
+        itemHeaders
+      );
+      if (!itemRes || itemRes.status !== 200) {
+        continue;
+      }
+      const itemSig = verifyPeerResponseSig(
+        this.clusterId,
+        this.clusterKey,
+        itemNonce,
+        itemRes.status,
+        itemRes.body,
+        String(itemRes.headers["x-nomsod-res-sig"] || "")
+      );
+      if (!itemSig) continue;
+
+      const raw = decodeStrictUtf8Buffer(itemRes.body);
+      const sha = sha256Utf8(raw);
+      if (item.entry.sha256 && sha !== item.entry.sha256) continue;
+      if (!this.parseMemoryJson(raw, item.id)) continue;
+
+      totalFetchedBytes += itemRes.body.length;
+      fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
+    }
+
+    if (fetchedPayloads.length > 0 || toDelete.length > 0) {
+      await this.mutex.runExclusive(async () => {
+        let dirty = false;
+        for (const p of fetchedPayloads) {
+          const local = Object.hasOwn(this.manifest.entries, p.id)
+            ? this.manifest.entries[p.id]
+            : undefined;
+          if (!isRemoteNewer(p.entry, local)) continue;
+          await atomicWriteUtf8(this.memoryFilePath(p.id), p.raw);
+          this.manifest.entries[p.id] = {
+            memoryId: p.id,
+            sha256: p.sha,
+            bytes: Buffer.byteLength(p.raw, "utf8"),
+            updatedAtMs: p.entry.updatedAtMs,
+            originNode: p.entry.originNode
+          };
+          applied += 1;
+          dirty = true;
+        }
+        for (const d of toDelete) {
+          const local = Object.hasOwn(this.manifest.entries, d.id)
+            ? this.manifest.entries[d.id]
+            : undefined;
+          if (!isRemoteNewer(d.entry, local)) continue;
+          await safeUnlink(this.memoryFilePath(d.id));
+          this.manifest.entries[d.id] = {
+            memoryId: d.id,
+            sha256: "",
+            bytes: 0,
+            updatedAtMs: d.entry.updatedAtMs,
+            originNode: d.entry.originNode,
+            deleted: true
+          };
+          applied += 1;
+          dirty = true;
+        }
+        if (dirty) {
+          await this.saveManifestLocked();
+        }
+      });
+    }
+
+    return { reached: true, applied };
+  }
+
+  async servePeerHttp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL
+  ): Promise<boolean> {
+    if (!url.pathname.startsWith("/peer/memories/")) {
+      return false;
+    }
+    if (!this.clusterKey) {
+      sendJson(res, 503, { error: "cluster_sync_not_configured" });
+      return true;
+    }
+
+    const method = (req.method || "GET").toUpperCase();
+    const requestTarget = `${url.pathname}${url.search}`;
+    const auth = verifyPeerAuthRequest(req, requestTarget, this.clusterId, this.clusterKey);
+    if (!auth.ok) {
+      sendJson(res, 403, { error: "unauthorized_peer" });
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/peer/memories/manifest") {
+      await this.reconcileLocalDisk();
+      const bodyBuf = Buffer.from(JSON.stringify(this.manifest), "utf8");
+      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-res-sig": sig
+      });
+      res.end(bodyBuf);
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/peer/memories/item") {
+      const rawId = url.searchParams.get("id") || "";
+      let validId: string;
+      try {
+        validId = validateMemoryId(rawId);
+      } catch {
+        sendJson(res, 400, { error: "invalid_memory_id" });
+        return true;
+      }
+      const filePath = this.memoryFilePath(validId);
+      try {
+        await assertNoSymlinkInside(filePath, this.memoriesDir);
+      } catch {
+        sendJson(res, 404, { error: "not_found" });
+        return true;
+      }
+      const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
+      if (!raw) {
+        sendJson(res, 404, { error: "not_found" });
+        return true;
+      }
+      const bodyBuf = Buffer.from(raw, "utf8");
+      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-res-sig": sig
+      });
+      res.end(bodyBuf);
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/peer/memories/notify") {
+      sendJson(res, 200, { ok: true });
+      if (!this.stopped) {
+        void this.syncWithPeers().catch(err =>
+          this.log("warn", `notify sync failed: ${err instanceof Error ? err.message : String(err)}`)
+        );
+      }
+      return true;
+    }
+
+    sendJson(res, 404, { error: "not_found" });
+    return true;
+  }
+}
