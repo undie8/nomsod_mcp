@@ -32,6 +32,9 @@ export interface MemoryListItem {
   category: string;
   tags: string[];
   preview: string;
+  content?: string;
+  contentTruncated?: boolean;
+  sha256?: string;
   updatedAtMs: number;
   originNode: string;
   matchScore?: number;
@@ -44,6 +47,7 @@ export interface MemorySearchParams {
   category?: string;
   tag?: string;
   limit?: number;
+  includeContent?: boolean;
 }
 
 export interface MemorySearchResult {

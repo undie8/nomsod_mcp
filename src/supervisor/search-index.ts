@@ -6,10 +6,50 @@ export interface WeightedFieldBucket {
   values: string[];
 }
 
+export interface PreparedFieldValue {
+  raw: string;
+  lower: string;
+  grams?: Set<string>;
+}
+
+export interface PreparedFieldBucket {
+  field: string;
+  weight: number;
+  values: PreparedFieldValue[];
+}
+
+export interface PreparedSearchDocument {
+  buckets: PreparedFieldBucket[];
+  combinedLower: string;
+}
+
 export interface SearchableDocument<T> {
   item: T;
-  buckets: WeightedFieldBucket[];
+  buckets?: WeightedFieldBucket[];
   fallbackText: string;
+  prepared?: PreparedSearchDocument;
+}
+
+const MAX_PERSISTENT_TRIGRAM_CHARS = 512;
+
+/** Precompute lowercase strings and combined text so repeated queries skip redundant work. */
+export function prepareSearchDocument(buckets: WeightedFieldBucket[]): PreparedSearchDocument {
+  const preparedBuckets: PreparedFieldBucket[] = [];
+  const parts: string[] = [];
+  for (const b of buckets) {
+    const vals: PreparedFieldValue[] = [];
+    for (const v of b.values) {
+      if (!v) continue;
+      const lower = v.toLowerCase();
+      vals.push({ raw: v, lower });
+      parts.push(lower);
+    }
+    preparedBuckets.push({ field: b.field, weight: b.weight, values: vals });
+  }
+  return {
+    buckets: preparedBuckets,
+    combinedLower: parts.join("\n")
+  };
 }
 
 export interface SearchMatchResult<T> {
@@ -93,19 +133,11 @@ export function searchWeightedDocuments<T>(
   const df = new Map<string, number>();
   for (const tok of tokens) df.set(tok, 0);
 
-  const docCombinedLower = docs.map(doc => {
-    const parts: string[] = [];
-    for (const b of doc.buckets) {
-      for (const v of b.values) {
-        if (v) parts.push(v.toLowerCase());
-      }
-    }
-    return parts.join("\n");
-  });
+  const preparedDocs = docs.map(doc => doc.prepared || prepareSearchDocument(doc.buckets || []));
 
-  for (const combined of docCombinedLower) {
+  for (const prep of preparedDocs) {
     for (const tok of tokens) {
-      if (combined.includes(tok)) {
+      if (prep.combinedLower.includes(tok)) {
         df.set(tok, (df.get(tok) || 0) + 1);
       }
     }
@@ -118,33 +150,27 @@ export function searchWeightedDocuments<T>(
     idf.set(tok, Math.log(1 + (docCount - n + 0.5) / (n + 0.5)) + 0.5);
   }
 
-  const results: Array<SearchMatchResult<T>> = [];
+  const exactResults: Array<SearchMatchResult<T>> = [];
+  const partialCandidates: Array<SearchMatchResult<T>> = [];
+  const allowPartialFallback = tokens.length >= 3;
+  const minPartialTokens = allowPartialFallback
+    ? Math.max(2, Math.ceil(tokens.length * 0.6))
+    : tokens.length;
 
   for (let i = 0; i < docs.length; i++) {
     const doc = docs[i];
+    const prep = preparedDocs[i];
     const matchedTokens = new Set<string>();
     const matchedFields: string[] = [];
     let score = 0;
     let bestSnippet = "";
     let bestSnippetScore = -1;
+    let queryGramsCache: Map<PreparedFieldValue, Set<string>> | null = null;
 
-    // Lazy trigram cache for this doc's values only when needed
-    let docGramsCache: Map<string, Set<string>> | null = null;
-    const getGrams = (valLower: string): Set<string> => {
-      if (!docGramsCache) docGramsCache = new Map();
-      let g = docGramsCache.get(valLower);
-      if (!g) {
-        g = buildTrigrams(valLower);
-        docGramsCache.set(valLower, g);
-      }
-      return g;
-    };
-
-    for (const bucket of doc.buckets) {
+    for (const bucket of prep.buckets) {
       let bucketMatched = false;
-      for (const val of bucket.values) {
-        if (!val) continue;
-        const lower = val.toLowerCase();
+      for (const entry of bucket.values) {
+        const lower = entry.lower;
         let valueScore = 0;
         let valueHitNeedle = "";
 
@@ -168,7 +194,22 @@ export function searchWeightedDocuments<T>(
             // Trigram fallback for tokens >= 4 chars (handles Thai compound variations & mild typos)
             const qGrams = tokenTrigrams.get(tok);
             if (qGrams && lower.length >= 3) {
-              const sim = trigramContainment(qGrams, getGrams(lower));
+              let targetGrams: Set<string>;
+              if (lower.length <= MAX_PERSISTENT_TRIGRAM_CHARS) {
+                if (!entry.grams) {
+                  entry.grams = buildTrigrams(lower);
+                }
+                targetGrams = entry.grams;
+              } else {
+                if (!queryGramsCache) queryGramsCache = new Map();
+                let tempGrams = queryGramsCache.get(entry);
+                if (!tempGrams) {
+                  tempGrams = buildTrigrams(lower);
+                  queryGramsCache.set(entry, tempGrams);
+                }
+                targetGrams = tempGrams;
+              }
+              const sim = trigramContainment(qGrams, targetGrams);
               if (sim >= 0.65) {
                 matchedTokens.add(tok);
                 valueScore += bucket.weight * tokIdf * sim * 0.6;
@@ -198,7 +239,7 @@ export function searchWeightedDocuments<T>(
           score += valueScore;
           if (valueScore > bestSnippetScore) {
             bestSnippetScore = valueScore;
-            bestSnippet = extractMatchSnippet(val, valueHitNeedle, 160);
+            bestSnippet = extractMatchSnippet(entry.raw, valueHitNeedle, 160);
           }
         }
       }
@@ -207,17 +248,23 @@ export function searchWeightedDocuments<T>(
       }
     }
 
-    if (matchedTokens.size < tokens.length) {
-      continue;
+    if (matchedTokens.size === tokens.length) {
+      exactResults.push({
+        item: doc.item,
+        score: Math.round(score * 100) / 100,
+        matchedFields,
+        snippet: bestSnippet || clipTextSafe(doc.fallbackText, 160)
+      });
+    } else if (allowPartialFallback && matchedTokens.size >= minPartialTokens) {
+      const coverage = matchedTokens.size / tokens.length;
+      partialCandidates.push({
+        item: doc.item,
+        score: Math.round(score * coverage * 0.5 * 100) / 100,
+        matchedFields,
+        snippet: bestSnippet || clipTextSafe(doc.fallbackText, 160)
+      });
     }
-
-    results.push({
-      item: doc.item,
-      score: Math.round(score * 100) / 100,
-      matchedFields,
-      snippet: bestSnippet || clipTextSafe(doc.fallbackText, 160)
-    });
   }
 
-  return results;
+  return exactResults.length > 0 ? exactResults : partialCandidates;
 }

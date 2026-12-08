@@ -502,16 +502,22 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             query: z.string().min(1).max(200).optional(),
             category: z.string().min(1).max(48).optional(),
             tag: z.string().min(1).max(48).optional(),
-            limit: z.number().int().min(1).max(50).optional()
+            limit: z.number().int().min(1).max(50).optional(),
+            includeContent: z
+              .boolean()
+              .optional()
+              .describe(
+                "Include full memory content and sha256 inline (bounded to 32k total chars) to avoid a follow-up get_memory call."
+              )
           })
         },
         readOnlyAnnotations
       ),
-      async ({ query, category, tag, limit }) => {
+      async ({ query, category, tag, limit, includeContent }) => {
         if (!hub.searchMemories) {
           throw new Error("Long-term memory service is not available on this gateway.");
         }
-        return textResult(await hub.searchMemories({ query, category, tag, limit }));
+        return textResult(await hub.searchMemories({ query, category, tag, limit, includeContent }));
       }
     );
 

@@ -217,6 +217,7 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.category) query.set("category", params.category);
     if (params?.tag) query.set("tag", params.tag);
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    if (params?.includeContent) query.set("includeContent", "1");
     const qs = query.toString();
     return this.call(`/memories${qs ? `?${qs}` : ""}`);
   }

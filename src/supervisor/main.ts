@@ -664,6 +664,8 @@ const controlServer = http.createServer(async (req, res) => {
       const category = url.searchParams.get("category") || undefined;
       const tag = url.searchParams.get("tag") || undefined;
       const limitRaw = Number(url.searchParams.get("limit") || "");
+      const includeContentParam = (url.searchParams.get("includeContent") || "").toLowerCase();
+      const includeContent = includeContentParam === "1" || includeContentParam === "true";
       sendJson(
         res,
         200,
@@ -671,7 +673,8 @@ const controlServer = http.createServer(async (req, res) => {
           query: queryText,
           category,
           tag,
-          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
+          includeContent
         })
       );
       return;
