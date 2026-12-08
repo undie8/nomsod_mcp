@@ -59,6 +59,7 @@ function clampCallTimeoutMs(raw?: number): number {
 
 export class UpstreamMcpManager {
   private readonly sessions = new Map<string, ActiveStdioSession>();
+  private readonly pendingSessions = new Map<string, Promise<ActiveStdioSession>>();
   private reaperTimer: NodeJS.Timeout | undefined;
 
   constructor() {
@@ -151,13 +152,47 @@ export class UpstreamMcpManager {
       await existing.readyPromise;
       return existing;
     }
+
+    const inFlight = this.pendingSessions.get(spec.id);
+    if (inFlight) {
+      const session = await inFlight;
+      if (!session.closed && session.specHash === specHash) {
+        session.lastUsedAtMs = Date.now();
+        return session;
+      }
+    }
+
+    const launchPromise = this.spawnSession(spec, specHash);
+    this.pendingSessions.set(spec.id, launchPromise);
+    try {
+      return await launchPromise;
+    } finally {
+      if (this.pendingSessions.get(spec.id) === launchPromise) {
+        this.pendingSessions.delete(spec.id);
+      }
+    }
+  }
+
+  private async spawnSession(spec: StdioMcpSpec, specHash: string): Promise<ActiveStdioSession> {
+    const existing = this.sessions.get(spec.id);
+    if (existing && !existing.closed && existing.specHash === specHash) {
+      existing.lastUsedAtMs = Date.now();
+      await existing.readyPromise;
+      return existing;
+    }
     if (existing) {
       this.closeSession(spec.id, "config changed");
     }
 
     let { resolved, missingVars } = resolveEnvPlaceholders(spec.env);
     if (missingVars.length > 0) {
-      const dotEnv = await readDotEnvFile().catch(() => undefined);
+      let dotEnv: { file: string; values: Record<string, string> } | undefined;
+      try {
+        dotEnv = await readDotEnvFile();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to read .env fallback for upstream MCP "${spec.id}": ${msg}`);
+      }
       if (dotEnv) {
         const mergedEnv: NodeJS.ProcessEnv = { ...dotEnv.values };
         for (const [k, v] of Object.entries(process.env)) {

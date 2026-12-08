@@ -133,7 +133,13 @@ export async function callHttpUpstreamMcp(
   }
   let { resolved, missingVars } = resolveEnvPlaceholders(record.headers);
   if (missingVars.length > 0) {
-    const dotEnv = await readDotEnvFile().catch(() => undefined);
+    let dotEnv: { file: string; values: Record<string, string> } | undefined;
+    try {
+      dotEnv = await readDotEnvFile();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to read .env fallback for upstream MCP "${record.id}": ${msg}`);
+    }
     if (dotEnv) {
       const mergedEnv: NodeJS.ProcessEnv = { ...dotEnv.values };
       for (const [k, v] of Object.entries(process.env)) {

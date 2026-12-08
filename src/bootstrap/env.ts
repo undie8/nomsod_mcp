@@ -10,12 +10,22 @@ function parseValue(raw: string): string {
   ) {
     const inner = value.slice(1, -1);
     return value.startsWith('"')
-      ? inner
-          .replaceAll("\\n", "\n")
-          .replaceAll("\\r", "\r")
-          .replaceAll("\\t", "\t")
-          .replaceAll('\\"', '"')
-          .replaceAll("\\\\", "\\")
+      ? inner.replace(/\\([nrt"\\])/g, (_m, ch: string) => {
+          switch (ch) {
+            case "n":
+              return "\n";
+            case "r":
+              return "\r";
+            case "t":
+              return "\t";
+            case '"':
+              return '"';
+            case "\\":
+              return "\\";
+            default:
+              return ch;
+          }
+        })
       : inner;
   }
 
@@ -38,7 +48,7 @@ export async function readDotEnvFile(
   }
 
   const values: Record<string, string> = {};
-  for (const rawLine of content.split(/\r\n|\n|\r/)) {
+  for (const rawLine of content.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
 

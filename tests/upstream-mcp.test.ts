@@ -322,6 +322,42 @@ rl.on("line", line => {
       )) as any;
       expect(stdioRes.content[0].text).toBe("from-dotenv-stdio-888");
       expect(process.env.NOMSOD_TEST_DOTENV_STDIO_TOKEN).toBeUndefined();
+
+      // 3) UTF-8 BOM on line 1, single-pass \\n escape, process.env precedence, and concurrent stdio spawn dedup
+      await fs.writeFile(
+        envFile,
+        "\uFEFFNOMSOD_TEST_BOM_KEY=\"literal\\\\nvalue\"\nNOMSOD_TEST_PRECEDENCE=from-dotenv\n",
+        "utf8"
+      );
+      process.env.NOMSOD_TEST_PRECEDENCE = "from-process-env";
+      try {
+        const [r1, r2] = (await Promise.all([
+          manager.callTool(
+            {
+              id: "dotenv-concurrent",
+              command: process.execPath,
+              args: [mockScript],
+              env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_BOM_KEY}|${NOMSOD_TEST_PRECEDENCE}" }
+            },
+            "read_env",
+            {}
+          ),
+          manager.callTool(
+            {
+              id: "dotenv-concurrent",
+              command: process.execPath,
+              args: [mockScript],
+              env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_BOM_KEY}|${NOMSOD_TEST_PRECEDENCE}" }
+            },
+            "read_env",
+            {}
+          )
+        ])) as any[];
+        expect(r1.content[0].text).toBe("literal\\nvalue|from-process-env");
+        expect(r2.content[0].text).toBe("literal\\nvalue|from-process-env");
+      } finally {
+        delete process.env.NOMSOD_TEST_PRECEDENCE;
+      }
     } finally {
       if (prevEnvFile === undefined) delete process.env.NOMSOD_ENV_FILE;
       else process.env.NOMSOD_ENV_FILE = prevEnvFile;
