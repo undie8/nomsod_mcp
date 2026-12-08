@@ -3,7 +3,95 @@ import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-export type WindowsAutoLogonAction = "status" | "arm_and_reboot" | "arm_only" | "disarm";
+export type WindowsAutoLogonAction =
+  | "status"
+  | "arm_and_reboot"
+  | "arm_only"
+  | "disarm"
+  | "reconnect_console";
+
+export interface WindowsSessionRow {
+  sessionId: number;
+  sessionName: string;
+  username: string;
+  state: string;
+  isCurrent: boolean;
+}
+
+export function parseQuerySessionOutput(
+  stdout: string,
+  targetUsername?: string
+): WindowsSessionRow[] {
+  const rows: WindowsSessionRow[] = [];
+  const targetLower = targetUsername?.trim().toLowerCase();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^SESSIONNAME\b/i.test(trimmed)) continue;
+    const isCurrent = rawLine.trimStart().startsWith(">");
+    const clean = isCurrent ? trimmed.slice(1).trim() : trimmed;
+    // Formats:
+    //  console           gunnc                     1  Active
+    //  rdp-tcp#0         gunnc                     2  Active
+    //                    gunnc                     2  Disc
+    const matchWithName = clean.match(/^(\S+)\s+(\S+)\s+(\d+)\s+(\S+)/);
+    const matchDisconnected = clean.match(/^(\S+)\s+(\d+)\s+(Disc|Active)/i);
+    let sessionName = "";
+    let username = "";
+    let sessionId = NaN;
+    let state = "";
+    if (matchWithName) {
+      sessionName = matchWithName[1];
+      username = matchWithName[2];
+      sessionId = Number(matchWithName[3]);
+      state = matchWithName[4];
+    } else if (matchDisconnected) {
+      // Avoid misclassifying an empty-username console/services row (e.g. "console  1  Active")
+      if (/^(console|services|rdp-tcp)/i.test(matchDisconnected[1])) continue;
+      username = matchDisconnected[1];
+      sessionId = Number(matchDisconnected[2]);
+      state = matchDisconnected[3];
+    } else {
+      continue;
+    }
+    if (!Number.isInteger(sessionId) || sessionId <= 0) continue;
+    if (targetLower && username.toLowerCase() !== targetLower) continue;
+    rows.push({ sessionId, sessionName, username, state, isCurrent });
+  }
+  return rows;
+}
+
+function runWinCmd(
+  command: string,
+  args: string[],
+  timeoutMs = 10_000
+): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
+  return new Promise(resolve => {
+    try {
+      execFile(
+        command,
+        args,
+        { encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 },
+        (error, stdout, stderr) => {
+          const exitCode =
+            error && typeof (error as any).code === "number" ? (error as any).code : error ? 1 : 0;
+          resolve({
+            ok: !error,
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : "",
+            code: exitCode
+          });
+        }
+      );
+    } catch (error) {
+      resolve({
+        ok: false,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        code: 1
+      });
+    }
+  });
+}
 
 export interface WindowsAutoLogonParams {
   action: WindowsAutoLogonAction;
@@ -15,7 +103,8 @@ const VALID_ACTIONS = new Set<WindowsAutoLogonAction>([
   "status",
   "arm_and_reboot",
   "arm_only",
-  "disarm"
+  "disarm",
+  "reconnect_console"
 ]);
 
 function mapScriptAction(action: WindowsAutoLogonAction): string {
@@ -126,7 +215,9 @@ export async function executeWindowsAutoLogon(
 
   const action = String(rawParams.action || "").trim() as WindowsAutoLogonAction;
   if (!VALID_ACTIONS.has(action)) {
-    throw new Error("Invalid action. Expected one of: status, arm_and_reboot, arm_only, disarm.");
+    throw new Error(
+      "Invalid action. Expected one of: status, arm_and_reboot, arm_only, disarm, reconnect_console."
+    );
   }
 
   const rawDelay = typeof rawParams.rebootDelaySeconds === "number" && Number.isFinite(rawParams.rebootDelaySeconds)

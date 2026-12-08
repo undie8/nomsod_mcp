@@ -231,5 +231,32 @@ describe("Slice 3: Chunked Cross-Node Binary File Transfer", () => {
         finalize: true
       })
     ).rejects.toThrow(/already exists/i);
+
+    // Allows transfer sizes > 50 MB (up to 100 MB) and rejects > 100 MB
+    const bigTarget = path.join(dir, "big.bin");
+    const bigTempId = randomBytes(12).toString("hex");
+    const sixtyMbRes = (await executeAction("fs.write_chunk", {
+      path: bigTarget,
+      tempId: bigTempId,
+      offset: 0,
+      totalBytes: 60 * 1024 * 1024,
+      dataBase64: Buffer.from("abcd").toString("base64"),
+      overwrite: true,
+      finalize: false
+    })) as any;
+    expect(sixtyMbRes.ok).toBe(true);
+    expect(sixtyMbRes.finalized).toBe(false);
+
+    await expect(
+      executeAction("fs.write_chunk", {
+        path: bigTarget,
+        tempId: randomBytes(12).toString("hex"),
+        offset: 0,
+        totalBytes: 100 * 1024 * 1024 + 1,
+        dataBase64: Buffer.from("abcd").toString("base64"),
+        overwrite: true,
+        finalize: false
+      })
+    ).rejects.toThrow(/exceeds maximum size of 104857600 bytes/i);
   });
 });

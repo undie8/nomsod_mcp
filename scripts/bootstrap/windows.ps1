@@ -12,7 +12,8 @@ param(
   [string]$EnrollmentToken = "",
   [string]$RecoveryBundleRoot = "",
   [switch]$PrepareOnly,
-  [switch]$RecoveryMode
+  [switch]$RecoveryMode,
+  [switch]$NoElevate
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,74 @@ if (-not $ClusterId) {
   $ClusterId = if ($env:NOMSOD_CLUSTER_ID) { $env:NOMSOD_CLUSTER_ID.Trim() } else { "nomsod-main-v1" }
 }
 $ExpectedClusterId = $ClusterId
+
+if (-not $PrepareOnly -and -not $NoElevate) {
+  $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $currentPrincipal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
+  if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "Requesting Administrator privileges so Nomsod MCP installs all components (including UAC Secure Desktop & boot mode) in one step..."
+    $targetScript = $PSCommandPath
+    $tempElevatedScript = ""
+    if (-not $targetScript -or -not (Test-Path $targetScript)) {
+      $tempElevatedScript = Join-Path $env:TEMP ("nomsod-mcp-bootstrap-" + [guid]::NewGuid().ToString("N") + ".ps1")
+      $bootstrapUrl = $PublicBaseUrl.TrimEnd("/") + "/install/windows.ps1"
+      Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "Nomsod-MCP-Bootstrap"; "Cache-Control" = "no-cache" } -Uri $bootstrapUrl -OutFile $tempElevatedScript
+      $targetScript = $tempElevatedScript
+    }
+
+    $forwardArgs = New-Object Collections.Generic.List[string]
+    $forwardArgs.Add("-NoLogo")
+    $forwardArgs.Add("-NoProfile")
+    $forwardArgs.Add("-ExecutionPolicy")
+    $forwardArgs.Add("Bypass")
+    $forwardArgs.Add("-File")
+    $forwardArgs.Add('"' + $targetScript + '"')
+
+    $resolvedEnroll = if ($EnrollmentToken) { $EnrollmentToken } elseif ($env:NOMSOD_ENROLLMENT_TOKEN) { $env:NOMSOD_ENROLLMENT_TOKEN } else { "" }
+    $resolvedRecovery = if ($RecoveryBundleRoot) { $RecoveryBundleRoot } elseif ($env:NOMSOD_RECOVERY_ROOT) { $env:NOMSOD_RECOVERY_ROOT } else { "" }
+    $resolvedPairing = if ($PairingKey) { $PairingKey } elseif ($env:NOMSOD_PAIRING_TOKEN) { $env:NOMSOD_PAIRING_TOKEN } else { "" }
+    $resolvedOwner = if ($OwnerKey) { $OwnerKey } elseif ($env:NOMSOD_OWNER_KEY) { $env:NOMSOD_OWNER_KEY } else { "" }
+    $resolvedClusterKey = if ($ClusterKey) { $ClusterKey } elseif ($env:NOMSOD_CLUSTER_KEY) { $env:NOMSOD_CLUSTER_KEY } else { "" }
+
+    $kvPairs = [ordered]@{
+      Role = $Role
+      InstallRoot = $InstallRoot
+      GatewayWs = $GatewayWs
+      PublicBaseUrl = $PublicBaseUrl
+      PairingKey = $resolvedPairing
+      OwnerKey = $resolvedOwner
+      ClusterKey = $resolvedClusterKey
+      ClusterId = $ClusterId
+      DeviceName = $DeviceName
+      EnrollmentToken = $resolvedEnroll
+      RecoveryBundleRoot = $resolvedRecovery
+    }
+    foreach ($k in $kvPairs.Keys) {
+      $v = [string]$kvPairs[$k]
+      if ($v) {
+        $escapedV = $v.Replace('"', '\"')
+        $forwardArgs.Add("-$k")
+        $forwardArgs.Add('"' + $escapedV + '"')
+      }
+    }
+    if ($RecoveryMode) { $forwardArgs.Add("-RecoveryMode") }
+
+    try {
+      $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList ($forwardArgs -join " ") -PassThru -Wait
+      $code = if ($proc) { $proc.ExitCode } else { 1 }
+      if ($code -ne 0) {
+        throw "Elevated Nomsod MCP installer exited with code $code."
+      }
+      return
+    } catch {
+      throw ("Administrator elevation was canceled or failed. Re-run as Administrator for full setup (or pass -NoElevate for limited user install). Details: " + $_.Exception.Message)
+    } finally {
+      if ($tempElevatedScript -and (Test-Path $tempElevatedScript)) {
+        Remove-Item -LiteralPath $tempElevatedScript -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+}
 
 $GatewayWsList = $GatewayWs
 
@@ -100,6 +169,9 @@ $PeerPort = 34104
 $CloudflareTunnelId = ""
 $CloudflareCredentialsBase64 = ""
 $CloudflareHealthUrl = ""
+$GoogleAuthClientId = ""
+$GoogleAuthClientSecret = ""
+$GoogleAuthOwnerEmails = ""
 $RecoveryDistribution = ""
 
 if ($RecoveryBundleRoot) {
@@ -203,6 +275,12 @@ if ($EnrollmentToken) {
     $CloudflareTunnelId = [string]$EnrollmentBundle.cloudflare.tunnelId
     $CloudflareCredentialsBase64 = [string]$EnrollmentBundle.cloudflare.credentialsBase64
     $CloudflareHealthUrl = [string]$EnrollmentBundle.cloudflare.healthUrl
+  }
+
+  if ($EnrollmentBundle.googleAuth) {
+    $GoogleAuthClientId = [string]$EnrollmentBundle.googleAuth.clientId
+    $GoogleAuthClientSecret = [string]$EnrollmentBundle.googleAuth.clientSecret
+    $GoogleAuthOwnerEmails = [string]$EnrollmentBundle.googleAuth.ownerEmails
   }
 
   Write-Host "Enrollment accepted. Installing this computer as Gateway + Agent."
@@ -329,6 +407,11 @@ try {
       $lines.Add("NOMSOD_PUBLIC_BASE_URL=$PublicBaseUrl")
       $lines.Add("NOMSOD_OWNER_KEY=$OwnerKey")
       if ($ClusterKey) { $lines.Add("NOMSOD_CLUSTER_KEY=$ClusterKey") }
+      if ($GoogleAuthClientId -and $GoogleAuthClientSecret -and $GoogleAuthOwnerEmails) {
+        $lines.Add("NOMSOD_GOOGLE_AUTH_CLIENT_ID=$GoogleAuthClientId")
+        $lines.Add("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET=$GoogleAuthClientSecret")
+        $lines.Add("NOMSOD_OWNER_EMAILS=$GoogleAuthOwnerEmails")
+      }
       $lines.Add("NOMSOD_RUNTIME_PORT_A=$($GatewayPort + 1)")
       $lines.Add("NOMSOD_CONTROL_PORT=$($GatewayPort + 2)")
       $lines.Add("NOMSOD_RUNTIME_PORT_B=$($GatewayPort + 3)")

@@ -1,5 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import type { GoogleAuthConfig } from "../gateway/oauth.js";
+import { resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
 
 export type EnrollmentPlatform = "windows" | "macos" | "any";
@@ -25,6 +27,11 @@ export interface EnrollmentBootstrap {
     credentialsBase64: string;
     healthUrl: string;
   };
+  googleAuth?: {
+    clientId: string;
+    clientSecret: string;
+    ownerEmails: string;
+  };
 }
 
 export class EnrollmentService {
@@ -37,7 +44,8 @@ export class EnrollmentService {
     private readonly ownerKey: string,
     private readonly clusterId: string,
     private readonly gatewayPort: number,
-    private readonly peerPort: number
+    private readonly peerPort: number,
+    private readonly getGoogleAuth?: () => GoogleAuthConfig | undefined
   ) {}
 
   createInvite(platform: EnrollmentPlatform, ttlSeconds = 600): {
@@ -128,6 +136,15 @@ export class EnrollmentService {
         // A node can still enroll as Gateway+Agent even if it cannot provision
         // the public tunnel connector. Another active connector remains usable.
       }
+    }
+
+    const googleAuth = this.getGoogleAuth?.() ?? resolveGoogleAuthConfig();
+    if (googleAuth) {
+      bundle.googleAuth = {
+        clientId: googleAuth.clientId,
+        clientSecret: googleAuth.clientSecret,
+        ownerEmails: googleAuth.allowedEmails.join(",")
+      };
     }
 
     return bundle;

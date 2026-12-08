@@ -134,6 +134,9 @@ if [ -n "$ENROLLMENT_TOKEN" ]; then
   CLOUDFLARE_TUNNEL_ID=$(enroll_value cloudflare.tunnelId)
   CLOUDFLARE_CREDENTIALS_B64=$(enroll_value cloudflare.credentialsBase64)
   CLOUDFLARE_HEALTH_URL=$(enroll_value cloudflare.healthUrl)
+  GOOGLE_AUTH_CLIENT_ID=$(enroll_value googleAuth.clientId)
+  GOOGLE_AUTH_CLIENT_SECRET=$(enroll_value googleAuth.clientSecret)
+  GOOGLE_AUTH_OWNER_EMAILS=$(enroll_value googleAuth.ownerEmails)
   rm -f "$ENROLL_JSON"
 
   if [ -z "$PAIRING_KEY" ] || [ -z "$OWNER_KEY" ] || [ -z "$CLUSTER_KEY" ] || [ -z "$ENROLLMENT_CLUSTER_ID" ]; then
@@ -247,6 +250,11 @@ if [ ! -f "$ENVFILE" ]; then
       printf '%s\n' "NOMSOD_PUBLIC_BASE_URL=$PUBLIC_BASE"
       printf '%s\n' "NOMSOD_OWNER_KEY=$OWNER_KEY"
       if [ -n "$CLUSTER_KEY" ]; then printf '%s\n' "NOMSOD_CLUSTER_KEY=$CLUSTER_KEY"; fi
+      if [ -n "$GOOGLE_AUTH_CLIENT_ID" ] && [ -n "$GOOGLE_AUTH_CLIENT_SECRET" ] && [ -n "$GOOGLE_AUTH_OWNER_EMAILS" ]; then
+        printf '%s\n' "NOMSOD_GOOGLE_AUTH_CLIENT_ID=$GOOGLE_AUTH_CLIENT_ID"
+        printf '%s\n' "NOMSOD_GOOGLE_AUTH_CLIENT_SECRET=$GOOGLE_AUTH_CLIENT_SECRET"
+        printf '%s\n' "NOMSOD_OWNER_EMAILS=$GOOGLE_AUTH_OWNER_EMAILS"
+      fi
       printf '%s\n' "NOMSOD_RUNTIME_PORT_A=$((GATEWAY_PORT + 1))"
       printf '%s\n' "NOMSOD_CONTROL_PORT=$((GATEWAY_PORT + 2))"
       printf '%s\n' "NOMSOD_RUNTIME_PORT_B=$((GATEWAY_PORT + 3))"

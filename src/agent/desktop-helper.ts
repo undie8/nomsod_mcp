@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { dispatchSecureDesktopBridge, isSecureDesktopCommand } from "./windows-secure-desktop.js";
 import type {
   DesktopClickParams,
   DesktopClickResult,
@@ -22,7 +23,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-function findWindowsDesktopBinary(): string | undefined {
+export function findWindowsDesktopBinary(): string | undefined {
   const envPath = process.env.NOMSOD_DESKTOP_BIN;
   if (envPath && fs.existsSync(envPath)) return envPath;
 
@@ -51,54 +52,65 @@ function findWindowsDesktopBinary(): string | undefined {
 
 async function runWindowsDesktopCommand(args: string[]): Promise<any> {
   const bin = findWindowsDesktopBinary();
+  let parsed: any;
   if (bin) {
     const { stdout } = await execFileAsync(bin, args, {
       encoding: "utf8",
       windowsHide: true,
       timeout: 15_000
     });
-    return JSON.parse(stdout.trim());
+    parsed = JSON.parse(stdout.trim());
+  } else {
+    // Fallback to inline PowerShell with attached user desktop
+    const csSourcePath = path.join(process.cwd(), "scripts", "windows", "NomsodDesktopWin.cs");
+    if (!fs.existsSync(csSourcePath)) {
+      throw new Error("Desktop automation binary and source not found.");
+    }
+
+    // Compile on the fly to temporary exe or run directly
+    const tempExe = path.join(os.tmpdir(), "nomsod-desktop-fallback.exe");
+    if (!fs.existsSync(tempExe)) {
+      const csc = path.join(
+        process.env.WINDIR || "C:\\Windows",
+        "Microsoft.NET",
+        "Framework64",
+        "v4.0.30319",
+        "csc.exe"
+      );
+      await execFileAsync(
+        csc,
+        [
+          "/nologo",
+          "/target:exe",
+          "/optimize+",
+          "/reference:System.dll",
+          "/reference:System.Core.dll",
+          "/reference:System.Drawing.dll",
+          "/reference:System.Windows.Forms.dll",
+          `/out:${tempExe}`,
+          csSourcePath
+        ],
+        { windowsHide: true, timeout: 20_000 }
+      );
+    }
+
+    const { stdout } = await execFileAsync(tempExe, args, {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 15_000
+    });
+    parsed = JSON.parse(stdout.trim());
   }
 
-  // Fallback to inline PowerShell with attached user desktop
-  const csSourcePath = path.join(process.cwd(), "scripts", "windows", "NomsodDesktopWin.cs");
-  if (!fs.existsSync(csSourcePath)) {
-    throw new Error("Desktop automation binary and source not found.");
+  if (parsed?.secureDesktopBlocked === true && args.length > 0 && isSecureDesktopCommand(args[0])) {
+    const bridged = await dispatchSecureDesktopBridge(process.cwd(), args[0], args.slice(1));
+    if (bridged?.ok === false && typeof bridged.error === "string") {
+      throw new Error(bridged.error);
+    }
+    return bridged;
   }
 
-  // Compile on the fly to temporary exe or run directly
-  const tempExe = path.join(os.tmpdir(), "nomsod-desktop-fallback.exe");
-  if (!fs.existsSync(tempExe)) {
-    const csc = path.join(
-      process.env.WINDIR || "C:\\Windows",
-      "Microsoft.NET",
-      "Framework64",
-      "v4.0.30319",
-      "csc.exe"
-    );
-    await execFileAsync(
-      csc,
-      [
-        "/nologo",
-        "/target:exe",
-        "/optimize+",
-        "/reference:System.dll",
-        "/reference:System.Core.dll",
-        "/reference:System.Drawing.dll",
-        "/reference:System.Windows.Forms.dll",
-        `/out:${tempExe}`,
-        csSourcePath
-      ],
-      { windowsHide: true, timeout: 20_000 }
-    );
-  }
-
-  const { stdout } = await execFileAsync(tempExe, args, {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 15_000
-  });
-  return JSON.parse(stdout.trim());
+  return parsed;
 }
 
 async function runMacJxa(code: string): Promise<any> {

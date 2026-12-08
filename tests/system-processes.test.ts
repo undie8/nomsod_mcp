@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { executeAction, parsePosixPsOutput } from "../src/agent/actions.js";
+import { executeAction, parseNvidiaSmiOutput, parsePosixPsOutput } from "../src/agent/actions.js";
+import { parseQuerySessionOutput } from "../src/agent/windows-autologon.js";
 
 interface ProcessListResult {
   platform: string;
@@ -87,6 +88,44 @@ describe("system.processes action", () => {
       { pid: 101, name: "Google Chrome Helper", memoryMB: 50, cpu: 12.5 },
       { pid: 2, name: "[kworker/0:1-events]", memoryMB: 0, cpu: 0 },
       { pid: 333, name: "node", memoryMB: 100, cpu: 3.75 }
+    ]);
+  });
+
+  it("parses nvidia-smi GPU stats CSV output cleanly", () => {
+    const sample = [
+      "0, NVIDIA GeForce RTX 4090, 4096, 24576, 35, 58",
+      "1, NVIDIA T4, 512, 15360, 0, [N/A]"
+    ].join("\n");
+    expect(parseNvidiaSmiOutput(sample)).toEqual([
+      {
+        index: 0,
+        name: "NVIDIA GeForce RTX 4090",
+        memoryUsedMB: 4096,
+        memoryTotalMB: 24576,
+        utilizationPercent: 35,
+        temperatureC: 58
+      },
+      {
+        index: 1,
+        name: "NVIDIA T4",
+        memoryUsedMB: 512,
+        memoryTotalMB: 15360,
+        utilizationPercent: 0
+      }
+    ]);
+  });
+
+  it("parses Windows query session output for reconnect_console", () => {
+    const sample = [
+      " SESSIONNAME       USERNAME                 ID  STATE   TYPE        DEVICE",
+      " services                                    0  Disc",
+      ">rdp-tcp#0         gunnc                     2  Active  rdpwd",
+      "                   gunnc                     3  Disc"
+    ].join("\r\n");
+    const rows = parseQuerySessionOutput(sample, "gunnc");
+    expect(rows).toEqual([
+      { sessionId: 2, sessionName: "rdp-tcp#0", username: "gunnc", state: "Active", isCurrent: true },
+      { sessionId: 3, sessionName: "", username: "gunnc", state: "Disc", isCurrent: false }
     ]);
   });
 });

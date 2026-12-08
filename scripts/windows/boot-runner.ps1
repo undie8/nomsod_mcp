@@ -208,6 +208,133 @@ function Process-AutoLogonBridgeRequest {
   }
 }
 
+function Resolve-DesktopWinExecutable {
+  $candidates = @(
+    (Join-Path $Root "NomsodDesktopWin.exe"),
+    (Join-Path $Root "build\windows\NomsodDesktopWin.exe")
+  )
+  foreach ($c in $candidates) {
+    if (Test-Path $c) { return $c }
+  }
+  $bgDir = Join-Path $Root "background"
+  if (Test-Path $bgDir) {
+    $dirs = Get-ChildItem -LiteralPath $bgDir -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+      Sort-Object { [version]$_.Name } -Descending
+    foreach ($d in $dirs) {
+      $candidate = Join-Path $d.FullName "NomsodDesktopWin.exe"
+      if (Test-Path $candidate) { return $candidate }
+    }
+  }
+  return $null
+}
+
+function Process-SecureDesktopBridgeRequest {
+  $reqPath = Join-Path $dataDir "secure-desktop-request.json"
+  $resPath = Join-Path $dataDir "secure-desktop-response.json"
+  if (-not (Test-Path $reqPath)) { return }
+
+  $raw = ""
+  try {
+    $raw = [IO.File]::ReadAllText($reqPath, [Text.Encoding]::UTF8)
+  } catch {
+    return
+  } finally {
+    Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue
+  }
+
+  if (-not $raw.Trim()) { return }
+  $nonce = ""
+  $resultJsonPath = ""
+  try {
+    $req = $raw | ConvertFrom-Json
+    $nonce = [string]$req.nonce
+    if (-not $nonce -or $nonce.Length -gt 128) {
+      throw "Invalid secure desktop bridge nonce."
+    }
+    $reqAt = [int64]$req.requestedAtMs
+    $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $reqAt
+    if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
+      throw "Stale secure desktop request expired (ageMs=$ageMs)."
+    }
+    $cmd = ([string]$req.command).Trim().ToLowerInvariant()
+    $allowedCmds = @("screenshot", "windows", "pos", "move", "click", "key", "type", "focus")
+    if ($cmd -notin $allowedCmds) {
+      throw "Unsupported secure desktop command: $cmd"
+    }
+    $desktopExe = Resolve-DesktopWinExecutable
+    if (-not $desktopExe) {
+      throw "NomsodDesktopWin.exe not found under $Root."
+    }
+
+    $reqArgs = @()
+    if ($null -ne $req.args) {
+      foreach ($a in @($req.args)) {
+        $reqArgs += [string]$a
+      }
+    }
+    if ($reqArgs.Count -gt 8) {
+      throw "Too many secure desktop arguments."
+    }
+
+    $shotsDir = Join-Path $dataDir "secure-shots"
+    New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
+    $safeNonce = ($nonce -replace '[^a-zA-Z0-9_-]', '')
+    if (-not $safeNonce) { $safeNonce = [guid]::NewGuid().ToString("N") }
+    $resultJsonPath = Join-Path $shotsDir ("res-" + $safeNonce + ".json")
+
+    $execArgs = @("session-run", $resultJsonPath, $cmd)
+    if ($cmd -eq "screenshot") {
+      $screenMode = if ($reqArgs.Count -ge 1 -and $reqArgs[0] -eq "virtual") { "virtual" } else { "primary" }
+      $format = if ($reqArgs.Count -ge 2 -and $reqArgs[1] -eq "jpeg") { "jpeg" } else { "png" }
+      $maxEdge = if ($reqArgs.Count -ge 3) { $reqArgs[2] } else { "0" }
+      $quality = if ($reqArgs.Count -ge 4) { $reqArgs[3] } else { "82" }
+      $ext = if ($format -eq "jpeg") { ".jpg" } else { ".png" }
+      $shotOutPath = Join-Path $shotsDir ("shot-" + $safeNonce + $ext)
+      $execArgs += @($shotOutPath, $screenMode, $format, $maxEdge, $quality)
+    } else {
+      $execArgs += $reqArgs
+    }
+
+    Write-BootLog "processing secure desktop bridge cmd=$cmd"
+    $stdout = (& $desktopExe @execArgs 2>&1 | Out-String).Trim()
+    $lastLine = ($stdout -split "\r?\n" | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1)
+    $parsed = $null
+    if ($lastLine) {
+      $parsed = $lastLine | ConvertFrom-Json
+    } elseif (Test-Path $resultJsonPath) {
+      $parsed = ([IO.File]::ReadAllText($resultJsonPath, [Text.Encoding]::UTF8)).Trim() | ConvertFrom-Json
+    }
+    if ($null -eq $parsed) {
+      throw ("NomsodDesktopWin session-run returned non-JSON output: " + $stdout)
+    }
+
+    $envelope = [ordered]@{
+      nonce = $nonce
+      completedAt = [DateTime]::UtcNow.ToString("o")
+      result = $parsed
+    }
+    $tmp = "$resPath.$([guid]::NewGuid().ToString('N')).tmp"
+    [IO.File]::WriteAllText($tmp, ($envelope | ConvertTo-Json -Depth 8) + "`n", $utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $resPath -Force
+  } catch {
+    $envelope = [ordered]@{
+      nonce = $nonce
+      completedAt = [DateTime]::UtcNow.ToString("o")
+      result = [ordered]@{ ok = $false; error = $_.Exception.Message }
+    }
+    try {
+      $tmp = "$resPath.$([guid]::NewGuid().ToString('N')).tmp"
+      [IO.File]::WriteAllText($tmp, ($envelope | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+      Move-Item -LiteralPath $tmp -Destination $resPath -Force
+    } catch {}
+  } finally {
+    if ($resultJsonPath -and (Test-Path $resultJsonPath)) {
+      Remove-Item -LiteralPath $resultJsonPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Stop-ManagedChild($proc) {
   if ($null -eq $proc) { return }
   try {
@@ -230,13 +357,26 @@ try {
   $child = $null
   $ownerMetaPath = Join-Path $dataDir "boot-owner.json"
   $lastLoggedStandby = $false
+  $lastFullCheckMs = [int64]0
+  $userLoggedIn = $false
 
   while ($true) {
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($Role -eq "Agent") {
+      Process-AutoLogonBridgeRequest
+      Process-SecureDesktopBridgeRequest
+    }
+
+    $needFullCheck = ($nowMs - $lastFullCheckMs) -ge 2000
+    if (-not $needFullCheck -and $lastLoggedStandby -and $Role -eq "Agent") {
+      Start-Sleep -Milliseconds 150
+      continue
+    }
+    $lastFullCheckMs = $nowMs
     $userLoggedIn = Test-InteractiveUserLoggedIn
 
     if ($Role -eq "Agent") {
       Check-AutoDisarm -userLoggedIn $userLoggedIn
-      Process-AutoLogonBridgeRequest
     }
 
     $shouldYield = $false
@@ -258,7 +398,11 @@ try {
         Write-BootLog "interactive session active; standing by"
         $lastLoggedStandby = $true
       }
-      Start-Sleep -Seconds 2
+      if ($Role -eq "Agent") {
+        Start-Sleep -Milliseconds 150
+      } else {
+        Start-Sleep -Seconds 2
+      }
       continue
     }
 

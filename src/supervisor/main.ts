@@ -350,9 +350,52 @@ const clusterSecretsStore = new ClusterSecretsStore({
   clusterId,
   clusterKey,
   resolvePeers: resolveAuthenticatedPeers,
-  syncIntervalMs: envOptionalInt("NOMSOD_CLUSTER_SECRETS_SYNC_MS") ?? 30_000
+  syncIntervalMs: envOptionalInt("NOMSOD_CLUSTER_SECRETS_SYNC_MS") ?? 30_000,
+  onChange: async () => {
+    const syncedMap = await clusterSecretsStore.getDecryptedMap();
+    const nextAuth = resolveGoogleAuthConfig(process.env, syncedMap);
+    const wasEnabled = oauth.isGoogleAuthEnabled();
+    oauth.setGoogleAuth(nextAuth);
+    if (!wasEnabled && nextAuth) {
+      console.log(
+        `[supervisor] Google email auth activated via cluster-secrets sync for ${nextAuth.allowedEmails.length} owner email(s)`
+      );
+    }
+  }
 });
 await clusterSecretsStore.initialize();
+// Auto-seed cluster-wide Google Email Sign-In keys from local .env into encrypted cluster secrets
+// so every node behind the shared public URL receives them automatically.
+if (clusterKey) {
+  const localGoogleAuth = resolveGoogleAuthConfig(process.env);
+  if (localGoogleAuth) {
+    const existingSecrets = await clusterSecretsStore.getDecryptedMap();
+    const desired: Array<[string, string]> = [
+      ["NOMSOD_GOOGLE_AUTH_CLIENT_ID", localGoogleAuth.clientId],
+      ["NOMSOD_GOOGLE_AUTH_CLIENT_SECRET", localGoogleAuth.clientSecret],
+      ["NOMSOD_OWNER_EMAILS", localGoogleAuth.allowedEmails.join(",")]
+    ];
+    for (const [k, v] of desired) {
+      if (!existingSecrets[k]) {
+        try {
+          await clusterSecretsStore.set(k, v);
+        } catch (err) {
+          console.warn(
+            `[supervisor] failed to auto-seed cluster secret ${k}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+  } else {
+    const syncedGoogleAuth = resolveGoogleAuthConfig(process.env, await clusterSecretsStore.getDecryptedMap());
+    if (syncedGoogleAuth) {
+      oauth.setGoogleAuth(syncedGoogleAuth);
+      console.log(
+        `[supervisor] Google email auth loaded from encrypted cluster secrets for ${syncedGoogleAuth.allowedEmails.length} owner email(s)`
+      );
+    }
+  }
+}
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -369,7 +412,8 @@ const enrollment = new EnrollmentService(
   ownerKey,
   clusterId,
   port,
-  peerPort
+  peerPort,
+  () => oauth.getGoogleAuthConfig()
 );
 const dashboard = new ClusterDashboard({
   oauth,

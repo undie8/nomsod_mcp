@@ -36,6 +36,7 @@ export interface ClusterSecretsStoreOptions {
   syncIntervalMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
+  onChange?: () => void | Promise<void>;
 }
 
 export interface ClusterSecretEnvelope {
@@ -105,6 +106,19 @@ const RESERVED_NODE_KEYS = new Set([
   "HOST"
 ]);
 
+export const CLUSTER_SHARED_NOMSOD_KEYS = new Set([
+  "NOMSOD_GOOGLE_AUTH_CLIENT_ID",
+  "NOMSOD_GOOGLE_AUTH_CLIENT_SECRET",
+  "NOMSOD_OWNER_EMAILS"
+]);
+
+export function isAllowedClusterSecretKey(key: string): boolean {
+  if (!KEY_RE.test(key) || isWindowsReservedSegment(key)) return false;
+  if (RESERVED_NODE_KEYS.has(key)) return false;
+  if (key.startsWith("NOMSOD_") && !CLUSTER_SHARED_NOMSOD_KEYS.has(key)) return false;
+  return true;
+}
+
 export function validateClusterSecretKey(raw: string): string {
   const key = String(raw || "").trim();
   if (!KEY_RE.test(key) || isWindowsReservedSegment(key)) {
@@ -112,7 +126,7 @@ export function validateClusterSecretKey(raw: string): string {
       `Invalid cluster secret key "${key}": must match /^[A-Z][A-Z0-9_]{1,63}$/.`
     );
   }
-  if (key.startsWith("NOMSOD_") || RESERVED_NODE_KEYS.has(key)) {
+  if ((key.startsWith("NOMSOD_") && !CLUSTER_SHARED_NOMSOD_KEYS.has(key)) || RESERVED_NODE_KEYS.has(key)) {
     throw new Error(
       `Secret key "${key}" is node-specific and cannot be synced across the cluster. Keep NOMSOD_* and OS variables in local .env.`
     );
@@ -218,6 +232,7 @@ export class ClusterSecretsStore {
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
   private readonly mutex = new AsyncMutex();
+  private readonly onChange?: () => void | Promise<void>;
 
   private initialized = false;
   private stopped = false;
@@ -244,6 +259,16 @@ export class ClusterSecretsStore {
     this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 30_000);
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (() => undefined);
+    this.onChange = options.onChange;
+  }
+
+  private async emitChange(): Promise<void> {
+    if (!this.onChange) return;
+    try {
+      await this.onChange();
+    } catch (err) {
+      this.log("warn", `cluster-secrets onChange hook failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private manifestPath(): string {
@@ -410,6 +435,7 @@ export class ClusterSecretsStore {
       await this.saveManifestLocked();
     });
 
+    await this.emitChange();
     const syncedPeers = await this.notifyPeers();
     return { ok: true, key, updatedAtMs, syncedPeers };
   }
@@ -436,6 +462,9 @@ export class ClusterSecretsStore {
       await this.saveManifestLocked();
       return true;
     });
+    if (deleted) {
+      await this.emitChange();
+    }
     const syncedPeers = deleted ? await this.notifyPeers() : 0;
     return { ok: true, deleted, key, syncedPeers };
   }
@@ -579,7 +608,7 @@ export class ClusterSecretsStore {
         peersReached += 1;
 
         for (const [key, remoteEntry] of Object.entries(remote.entries)) {
-          if (!KEY_RE.test(key) || key.startsWith("NOMSOD_") || RESERVED_NODE_KEYS.has(key) || !remoteEntry) continue;
+          if (!isAllowedClusterSecretKey(key) || !remoteEntry) continue;
           if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) continue;
           const local = this.manifest.entries[key];
           if (!isRemoteNewer(local, remoteEntry)) continue;
@@ -633,6 +662,9 @@ export class ClusterSecretsStore {
     this.lastSyncPeersReached = peersReached;
     this.lastSyncApplied = applied;
     this.lastSyncError = lastErr;
+    if (applied > 0) {
+      await this.emitChange();
+    }
     return { peersReached, applied };
   }
 
@@ -656,7 +688,7 @@ export class ClusterSecretsStore {
 
     if (req.method === "GET" && url.pathname === "/internal/cluster-secrets/file") {
       const key = (url.searchParams.get("key") || "").trim();
-      if (!KEY_RE.test(key) || key.startsWith("NOMSOD_") || RESERVED_NODE_KEYS.has(key)) {
+      if (!isAllowedClusterSecretKey(key)) {
         res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "invalid_key" }));
         return true;

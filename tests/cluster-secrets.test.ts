@@ -9,6 +9,7 @@ import {
   encryptClusterSecret,
   validateClusterSecretKey
 } from "../src/supervisor/cluster-secrets-store.js";
+import { resolveGoogleAuthConfig } from "../src/gateway/oauth.js";
 import { callHttpUpstreamMcp } from "../src/supervisor/upstream-mcp-store.js";
 import type { UpstreamMcpRecord } from "../src/shared/upstream-mcp-types.js";
 
@@ -49,6 +50,65 @@ describe("Encrypted Cluster Secrets Store", () => {
     expect(() => validateClusterSecretKey("PATH")).toThrow(/node-specific/i);
     expect(() => validateClusterSecretKey("bad-key")).toThrow(/Invalid cluster secret key/);
     expect(validateClusterSecretKey("CLOUDFLARE_API_TOKEN")).toBe("CLOUDFLARE_API_TOKEN");
+    expect(validateClusterSecretKey("NOMSOD_GOOGLE_AUTH_CLIENT_ID")).toBe("NOMSOD_GOOGLE_AUTH_CLIENT_ID");
+    expect(validateClusterSecretKey("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET")).toBe("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET");
+    expect(validateClusterSecretKey("NOMSOD_OWNER_EMAILS")).toBe("NOMSOD_OWNER_EMAILS");
+  });
+
+  it("syncs cluster-wide Google Email Sign-In keys across peers and triggers onChange", async () => {
+    const dirA = await makeTempDir("nomsod-gauth-a-");
+    const dirB = await makeTempDir("nomsod-gauth-b-");
+    let peerUrlA = "";
+    let onChangeCalls = 0;
+
+    const storeA = new ClusterSecretsStore({
+      rootDir: dirA,
+      nodeName: "UNDIE",
+      clusterId: CLUSTER_ID,
+      clusterKey: CLUSTER_KEY
+    });
+    const storeB = new ClusterSecretsStore({
+      rootDir: dirB,
+      nodeName: "GUN",
+      clusterId: CLUSTER_ID,
+      clusterKey: CLUSTER_KEY,
+      resolvePeers: async () => [peerUrlA],
+      onChange: () => {
+        onChangeCalls += 1;
+      }
+    });
+    await storeA.initialize();
+    await storeB.initialize();
+
+    const serverA = http.createServer(async (req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      if (await storeA.servePeerHttp(req, res, url)) return;
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>(resolve => serverA.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      serverA.closeAllConnections();
+      await new Promise<void>(resolve => serverA.close(() => resolve()));
+    });
+    const addr = serverA.address();
+    if (!addr || typeof addr === "string") throw new Error("Missing peer server port");
+    peerUrlA = `http://127.0.0.1:${addr.port}`;
+
+    await storeA.set("NOMSOD_GOOGLE_AUTH_CLIENT_ID", "cid-123.apps.googleusercontent.com");
+    await storeA.set("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET", "gsec-xyz");
+    await storeA.set("NOMSOD_OWNER_EMAILS", "owner@example.com");
+
+    const syncRes = await storeB.syncWithPeers();
+    expect(syncRes.applied).toBe(3);
+    expect(onChangeCalls).toBe(1);
+
+    const resolved = resolveGoogleAuthConfig({}, await storeB.getDecryptedMap());
+    expect(resolved).toEqual({
+      clientId: "cid-123.apps.googleusercontent.com",
+      clientSecret: "gsec-xyz",
+      allowedEmails: ["owner@example.com"]
+    });
   });
 
   it("imports shared keys from local .env while skipping NOMSOD_* keys and never exposing plaintext", async () => {

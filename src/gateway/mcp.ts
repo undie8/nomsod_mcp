@@ -1033,28 +1033,41 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Capture screenshot",
           description:
-            "Capture a screenshot of the connected computer's screen and return standard MCP image content for visual UI review.",
+            "Capture a screenshot of the connected computer's screen and return standard MCP image content plus desktopGeometry for coordinate mapping. Supports optional maxEdge downscaling (e.g. 1568 for vision models) and JPEG format.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             screenMode: z.enum(["primary", "virtual"]).optional(),
+            maxEdge: z.number().int().min(0).max(8192).optional(),
+            format: z.enum(["png", "jpeg"]).optional(),
+            quality: z.number().int().min(1).max(100).optional(),
             ...previewLinkInputFields
           })
         },
         readOnlyAnnotations
       ),
-      async ({ deviceId, screenMode, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
-        const res = (await hub.request(deviceId, "desktop.screenshot", { screenMode })) as {
+      async ({ deviceId, screenMode, maxEdge, format, quality, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
+        const res = (await hub.request(deviceId, "desktop.screenshot", {
+          screenMode,
+          maxEdge,
+          format,
+          quality
+        })) as {
           base64: string;
           mimeType: string;
           bytes: number;
           width?: number;
           height?: number;
           capturedAt: number;
+          desktopGeometry?: unknown;
+          desktopName?: string;
+          secureDesktop?: boolean;
+          viaBootAgentBridge?: boolean;
         };
+        const previewFilename = res.mimeType === "image/jpeg" ? "screenshot.jpg" : "screenshot.png";
         const preview = await tryCreatePreviewLink(
           res.base64,
           res.mimeType,
-          "screenshot.png",
+          previewFilename,
           { previewTtlSeconds, oneTimeView, previewMaxViews }
         );
         return {
@@ -1064,10 +1077,15 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               text: JSON.stringify(
                 {
                   screenMode: screenMode || "primary",
+                  mimeType: res.mimeType,
                   bytes: res.bytes,
                   width: res.width,
                   height: res.height,
                   capturedAt: res.capturedAt,
+                  ...(res.desktopGeometry ? { desktopGeometry: res.desktopGeometry } : {}),
+                  ...(res.desktopName ? { desktopName: res.desktopName } : {}),
+                  ...(typeof res.secureDesktop === "boolean" ? { secureDesktop: res.secureDesktop } : {}),
+                  ...(res.viaBootAgentBridge ? { viaBootAgentBridge: true } : {}),
                   ...preview
                 },
                 null,
@@ -1536,6 +1554,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             targetKind: z.enum(["window", "desktop"]).optional(),
             x: z.number().optional(),
             y: z.number().optional(),
+            coordinateSpace: z.enum(["desktop", "image"]).optional(),
             action: z.enum(["click", "double_click", "right_click"]).optional(),
             button: z.enum(["left", "right", "middle"]).optional(),
             double: z.boolean().optional(),
@@ -1554,6 +1573,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         targetKind,
         x,
         y,
+        coordinateSpace,
         action,
         button,
         double,
@@ -1590,6 +1610,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               targetKind,
               x,
               y,
+              coordinateSpace,
               action,
               button,
               double,
@@ -1606,7 +1627,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         }
 
         return textResult(
-          await hub.request(deviceId, "desktop.click", { x, y, button, double, engine })
+          await hub.request(deviceId, "desktop.click", { x, y, coordinateSpace, button, double, engine })
         );
       }
     );
@@ -1622,6 +1643,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             deviceId: z.string().min(1),
             x: z.number(),
             y: z.number(),
+            coordinateSpace: z.enum(["desktop", "image"]).optional(),
             pid: z.number().int().positive().optional(),
             windowId: z.number().int().optional(),
             deliveryMode: z.enum(["background", "foreground"]).optional(),
@@ -1631,11 +1653,11 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         },
         writeAnnotations
       ),
-      async ({ deviceId, x, y, pid, windowId, deliveryMode, engine, session }) => {
+      async ({ deviceId, x, y, coordinateSpace, pid, windowId, deliveryMode, engine, session }) => {
         const res = (await hub.request(
           deviceId,
           "desktop.mouse_move",
-          { x, y, pid, windowId, deliveryMode, engine, session },
+          { x, y, coordinateSpace, pid, windowId, deliveryMode, engine, session },
           45_000
         )) as CuaToolCallResult;
         if (res && typeof res === "object" && "images" in res) {
@@ -1819,13 +1841,14 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Inspect window accessibility tree and screenshot",
           description:
-            "Capture a background window snapshot containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes.",
+            "Capture a background window snapshot containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes, or annotate=true to draw numbered Set-of-Mark bounding boxes on interactive UI elements.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             pid: z.number().int().positive(),
             windowId: z.number().int(),
             includeScreenshot: z.boolean().optional(),
             includeAccessibilityTree: z.boolean().optional(),
+            annotate: z.boolean().optional(),
             treeFormat: z.string().min(1).max(40).optional(),
             query: z.string().min(1).max(200).optional(),
             since: z.string().min(1).max(64).nullable().optional(),
@@ -1844,6 +1867,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         windowId,
         includeScreenshot,
         includeAccessibilityTree,
+        annotate,
         treeFormat,
         query,
         since,
@@ -1866,6 +1890,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             windowId,
             includeScreenshot,
             includeAccessibilityTree,
+            annotate,
             treeFormat,
             query,
             since,
@@ -2261,7 +2286,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Transfer a file between connected computers",
           description:
-            "Transfer any regular file (binary, image, archive, or text up to 50 MB) directly between two connected computers in 512 KB chunks with end-to-end SHA-256 verification and atomic write, without loading file contents into chat context.",
+            "Transfer any regular file (binary, image, archive, or text up to 100 MB) directly between two connected computers in 512 KB chunks with end-to-end SHA-256 verification and atomic write, without loading file contents into chat context.",
           inputSchema: z.object({
             sourceDeviceId: z.string().min(1),
             sourcePath: z.string().min(1),
@@ -2644,10 +2669,10 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         {
           title: "Windows one-shot auto-logon",
           description:
-            "Inspect or trigger on-demand one-shot Windows auto-logon using credentials pre-stored locally in Windows LSA Secrets (via setup-boot-mode.ps1). Never accepts or returns passwords. Normal reboots and physical logins still require a password/PIN. 'arm_and_reboot' arms AutoLogonCount=1, reboots once to create the interactive desktop session, and automatically disarms upon logon (or after a 180s failsafe timeout).",
+            "Inspect or trigger on-demand one-shot Windows auto-logon using credentials pre-stored locally in Windows LSA Secrets (via setup-boot-mode.ps1), or reconnect a disconnected RDP session back to console ('reconnect_console' via tscon to fix black screenshots). Never accepts or returns passwords. Normal reboots and physical logins still require a password/PIN.",
           inputSchema: {
             deviceId: z.string().min(1),
-            action: z.enum(["status", "arm_and_reboot", "arm_only", "disarm"]),
+            action: z.enum(["status", "arm_and_reboot", "arm_only", "disarm", "reconnect_console"]),
             rebootDelaySeconds: z.number().int().min(2).max(60).optional(),
             lockAfterLogon: z.boolean().optional()
           }

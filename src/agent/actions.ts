@@ -12,7 +12,14 @@ import {
   truncateShellOutput
 } from "./shell-helper.js";
 import { getProjectContext } from "./project-context.js";
-import { captureScreenshot, readImageFile } from "./visual-helper.js";
+import {
+  annotateImageWithBoxes,
+  captureScreenshot,
+  extractAnnotatableBoxes,
+  getImageDimensionsFromBase64,
+  mapImageToDesktopCoords,
+  readImageFile
+} from "./visual-helper.js";
 import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
@@ -41,6 +48,62 @@ function requiredString(obj: Record<string, unknown>, key: string): string {
   const value = obj[key];
   if (typeof value !== "string" || value.length === 0) throw new Error(`${key} is required`);
   return value;
+}
+
+export interface GpuInfo {
+  index: number;
+  name: string;
+  memoryUsedMB: number;
+  memoryTotalMB: number;
+  utilizationPercent: number;
+  temperatureC?: number;
+}
+
+export function parseNvidiaSmiOutput(stdout: string): GpuInfo[] {
+  const parseNum = (s: string | undefined): number => {
+    if (!s || !s.trim()) return NaN;
+    return Number(s.trim());
+  };
+  const gpus: GpuInfo[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(",").map(s => s.trim());
+    if (parts.length < 6) continue;
+    const index = parseNum(parts[0]);
+    const tail = parts.slice(-4);
+    const name = parts.slice(1, -4).join(", ");
+    const memoryUsedMB = parseNum(tail[0]);
+    const memoryTotalMB = parseNum(tail[1]);
+    const utilizationPercent = parseNum(tail[2]);
+    const temp = parseNum(tail[3]);
+    if (!Number.isFinite(index) || !name) continue;
+    gpus.push({
+      index,
+      name,
+      memoryUsedMB: Number.isFinite(memoryUsedMB) ? memoryUsedMB : 0,
+      memoryTotalMB: Number.isFinite(memoryTotalMB) ? memoryTotalMB : 0,
+      utilizationPercent: Number.isFinite(utilizationPercent) ? utilizationPercent : 0,
+      ...(Number.isFinite(temp) ? { temperatureC: temp } : {})
+    });
+  }
+  return gpus;
+}
+
+async function queryNvidiaGpus(): Promise<GpuInfo[]> {
+  try {
+    const { stdout } = await execFileAsync(
+      "nvidia-smi",
+      [
+        "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits"
+      ],
+      { windowsHide: true, timeout: 2_500, maxBuffer: 256 * 1024 }
+    );
+    return parseNvidiaSmiOutput(stdout);
+  } catch {
+    return [];
+  }
 }
 
 export interface ProcessEntry {
@@ -75,7 +138,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
   const params = asObject(rawParams);
 
   switch (method) {
-    case "system.info":
+    case "system.info": {
+      const gpus = await queryNvidiaGpus();
       return {
         hostname: os.hostname(),
         platform: process.platform,
@@ -87,8 +151,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           totalBytes: os.totalmem(),
           freeBytes: os.freemem()
         },
-        uptimeSeconds: os.uptime()
+        uptimeSeconds: os.uptime(),
+        ...(gpus.length > 0 ? { gpus } : {})
       };
+    }
 
     case "system.processes": {
       const sortBy = params.sortBy === "cpu" ? "cpu" : "memory";
@@ -351,7 +417,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "fs.read_chunk": {
-      const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
+      const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
       const MAX_CHUNK_BYTES = 512 * 1024;
       const target = path.resolve(requiredString(params, "path"));
       const offset = typeof params.offset === "number" && Number.isFinite(params.offset)
@@ -417,7 +483,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "fs.write_chunk": {
-      const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
+      const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
       const target = path.resolve(requiredString(params, "path"));
       const tempId = requiredString(params, "tempId");
       if (!/^[a-z0-9]{8,48}$/i.test(tempId)) {
@@ -911,7 +977,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "desktop.screenshot": {
       const screenMode = params.screenMode === "virtual" ? "virtual" : "primary";
-      return captureScreenshot({ screenMode });
+      const maxEdge = typeof params.maxEdge === "number" ? params.maxEdge : undefined;
+      const format = params.format === "jpeg" ? "jpeg" : params.format === "png" ? "png" : undefined;
+      const quality = typeof params.quality === "number" ? params.quality : undefined;
+      return captureScreenshot({ screenMode, maxEdge, format, quality });
     }
 
 
@@ -1044,6 +1113,32 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           deliveryMode !== undefined ||
           explicitAction !== undefined);
 
+      const rawX = typeof params.x === "number" ? params.x : undefined;
+      const rawY = typeof params.y === "number" ? params.y : undefined;
+      let mappedX = rawX;
+      let mappedY = rawY;
+      let mappedCoordinates:
+        | { imageX: number; imageY: number; desktopX: number; desktopY: number }
+        | undefined;
+      if (params.coordinateSpace === "image") {
+        if (elementToken || pid !== undefined || windowId !== undefined) {
+          throw new Error(
+            "coordinateSpace='image' is only supported for full-desktop coordinates (omit pid, windowId, and elementToken)."
+          );
+        }
+        if (rawX !== undefined && rawY !== undefined) {
+          const mapped = mapImageToDesktopCoords(rawX, rawY);
+          mappedX = mapped.desktopX;
+          mappedY = mapped.desktopY;
+          mappedCoordinates = {
+            imageX: rawX,
+            imageY: rawY,
+            desktopX: mapped.desktopX,
+            desktopY: mapped.desktopY
+          };
+        }
+      }
+
       if (useBackgroundEngine) {
         const button =
           params.button === "left" || params.button === "right" || params.button === "middle"
@@ -1056,8 +1151,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           windowId,
           targetKind,
           elementToken,
-          x: typeof params.x === "number" ? params.x : undefined,
-          y: typeof params.y === "number" ? params.y : undefined,
+          x: mappedX,
+          y: mappedY,
           action,
           button,
           deliveryMode,
@@ -1065,18 +1160,38 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         });
       }
 
-      const x = typeof params.x === "number" ? params.x : undefined;
-      const y = typeof params.y === "number" ? params.y : undefined;
       const button = params.button === "right" || params.button === "middle" ? params.button : "left";
       const double = Boolean(params.double);
-      return desktopClick({ x, y, button, double });
+      const clickResult = await desktopClick({ x: mappedX, y: mappedY, button, double });
+      return mappedCoordinates ? { ...clickResult, mappedCoordinates } : clickResult;
     }
 
     case "desktop.mouse_move": {
-      const x = typeof params.x === "number" ? params.x : 0;
-      const y = typeof params.y === "number" ? params.y : 0;
+      const rawX = typeof params.x === "number" ? params.x : 0;
+      const rawY = typeof params.y === "number" ? params.y : 0;
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : undefined;
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : undefined;
+      let x = rawX;
+      let y = rawY;
+      let mappedCoordinates:
+        | { imageX: number; imageY: number; desktopX: number; desktopY: number }
+        | undefined;
+      if (params.coordinateSpace === "image") {
+        if (pid !== undefined || windowId !== undefined) {
+          throw new Error(
+            "coordinateSpace='image' is only supported for full-desktop coordinates (omit pid and windowId)."
+          );
+        }
+        const mapped = mapImageToDesktopCoords(rawX, rawY);
+        x = mapped.desktopX;
+        y = mapped.desktopY;
+        mappedCoordinates = {
+          imageX: rawX,
+          imageY: rawY,
+          desktopX: mapped.desktopX,
+          desktopY: mapped.desktopY
+        };
+      }
       const deliveryMode =
         params.deliveryMode === "background" || params.deliveryMode === "foreground"
           ? params.deliveryMode
@@ -1094,7 +1209,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           session: typeof params.session === "string" && params.session ? params.session : undefined
         });
       }
-      return desktopMouseMove({ x, y });
+      const moveResult = await desktopMouseMove({ x, y });
+      return mappedCoordinates ? { ...moveResult, mappedCoordinates } : moveResult;
     }
 
     case "desktop.get_cursor":
@@ -1248,15 +1364,18 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
       if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
       if (!Number.isInteger(windowId)) throw new Error("windowId must be an integer");
-      return cuaManager.windowState({
+      const annotate = params.annotate === true;
+      const stateRes = await cuaManager.windowState({
         pid,
         windowId,
         includeScreenshot:
-          typeof params.includeScreenshot === "boolean" ? params.includeScreenshot : undefined,
+          annotate ? true : typeof params.includeScreenshot === "boolean" ? params.includeScreenshot : undefined,
         includeAccessibilityTree:
-          typeof params.includeAccessibilityTree === "boolean"
-            ? params.includeAccessibilityTree
-            : undefined,
+          annotate
+            ? true
+            : typeof params.includeAccessibilityTree === "boolean"
+              ? params.includeAccessibilityTree
+              : undefined,
         treeFormat: typeof params.treeFormat === "string" && params.treeFormat ? params.treeFormat : undefined,
         query: typeof params.query === "string" && params.query ? params.query : undefined,
         since:
@@ -1271,6 +1390,31 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           typeof params.maxImageDimension === "number" ? Math.trunc(params.maxImageDimension) : undefined,
         session: typeof params.session === "string" && params.session ? params.session : undefined
       });
+      if (annotate && stateRes.ok && stateRes.images && stateRes.images.length > 0) {
+        const firstImg = stateRes.images[0];
+        const dims = getImageDimensionsFromBase64(firstImg.data, firstImg.mimeType);
+        const treeSource = stateRes.structuredContent ?? stateRes.parsedText;
+        if (dims.width && dims.height && treeSource) {
+          const boxes = extractAnnotatableBoxes(treeSource, dims.width, dims.height);
+          if (boxes.length > 0) {
+            const overlaid = await annotateImageWithBoxes(firstImg.data, firstImg.mimeType, boxes);
+            if (overlaid.annotated) {
+              const updatedImages = [...stateRes.images];
+              updatedImages[0] = {
+                data: overlaid.base64,
+                mimeType: overlaid.mimeType,
+                bytes: Buffer.byteLength(overlaid.base64, "base64")
+              };
+              return {
+                ...stateRes,
+                images: updatedImages,
+                annotatedElements: boxes
+              };
+            }
+          }
+        }
+      }
+      return stateRes;
     }
 
     case "desktop.verify_window":

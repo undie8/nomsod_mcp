@@ -15,10 +15,15 @@ export interface OAuthServiceOptions {
   fetchImpl?: typeof fetch;
 }
 
-export function resolveGoogleAuthConfig(env: NodeJS.ProcessEnv = process.env): GoogleAuthConfig | undefined {
-  const clientId = (env.NOMSOD_GOOGLE_AUTH_CLIENT_ID || "").trim();
-  const clientSecret = (env.NOMSOD_GOOGLE_AUTH_CLIENT_SECRET || "").trim();
-  const allowedEmails = (env.NOMSOD_OWNER_EMAILS || "")
+export function resolveGoogleAuthConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackEnv?: Record<string, string>
+): GoogleAuthConfig | undefined {
+  const readVal = (key: string): string =>
+    (env[key] || fallbackEnv?.[key] || "").trim();
+  const clientId = readVal("NOMSOD_GOOGLE_AUTH_CLIENT_ID");
+  const clientSecret = readVal("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET");
+  const allowedEmails = readVal("NOMSOD_OWNER_EMAILS")
     .split(",")
     .map(v => v.trim().toLowerCase())
     .filter(v => v.length > 0 && v.includes("@"));
@@ -343,7 +348,7 @@ ${authControls}
     res.end();
   }
 
-  private readonly googleAuth?: GoogleAuthConfig;
+  private googleAuth?: GoogleAuthConfig;
   private readonly fetchImpl: typeof fetch;
 
   constructor(
@@ -358,6 +363,14 @@ ${authControls}
 
   isGoogleAuthEnabled(): boolean {
     return Boolean(this.googleAuth);
+  }
+
+  getGoogleAuthConfig(): GoogleAuthConfig | undefined {
+    return this.googleAuth;
+  }
+
+  setGoogleAuth(googleAuth?: GoogleAuthConfig): void {
+    this.googleAuth = googleAuth;
   }
 
   private dashboardSigningKey(): string {

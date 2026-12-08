@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet("status", "set", "arm", "arm_and_reboot", "disarm", "clear")]
+  [ValidateSet("status", "set", "arm", "arm_and_reboot", "disarm", "clear", "reconnect_console")]
   [string]$Action,
   [string]$Root = "",
   [string]$Username = "",
@@ -627,6 +627,110 @@ switch ($Action) {
       action = "clear"
       configured = $false
       armed = $false
+    })
+    exit 0
+  }
+
+  "reconnect_console" {
+    if (-not (Test-IsElevated)) {
+      throw "Administrator or SYSTEM privileges are required to reconnect a disconnected Windows session to console."
+    }
+    $wtsCode = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public class NomsodWtsSessionInfo {
+  public int SessionId;
+  public string WinStationName;
+  public string UserName;
+  public int State;
+}
+public static class NomsodWts {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct WTS_SESSION_INFO {
+    public int SessionId;
+    public IntPtr pWinStationName;
+    public int State;
+  }
+  [DllImport("wtsapi32.dll", SetLastError = true)]
+  private static extern bool WTSEnumerateSessions(IntPtr hServer, int Reserved, int Version, out IntPtr ppSessionInfo, out int pCount);
+  [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool WTSQuerySessionInformation(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out int pBytesReturned);
+  [DllImport("wtsapi32.dll")]
+  private static extern void WTSFreeMemory(IntPtr pMemory);
+
+  public static NomsodWtsSessionInfo[] ListSessions() {
+    var list = new List<NomsodWtsSessionInfo>();
+    IntPtr ppSessionInfo;
+    int count;
+    if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out ppSessionInfo, out count)) return list.ToArray();
+    try {
+      int dataSize = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+      for (int i = 0; i < count; i++) {
+        IntPtr current = new IntPtr(ppSessionInfo.ToInt64() + i * dataSize);
+        WTS_SESSION_INFO si = (WTS_SESSION_INFO)Marshal.PtrToStructure(current, typeof(WTS_SESSION_INFO));
+        if (si.SessionId <= 0) continue;
+        string station = si.pWinStationName != IntPtr.Zero ? Marshal.PtrToStringAnsi(si.pWinStationName) : "";
+        string user = "";
+        IntPtr pUser;
+        int bytes;
+        if (WTSQuerySessionInformation(IntPtr.Zero, si.SessionId, 5, out pUser, out bytes) && pUser != IntPtr.Zero) {
+          try { user = Marshal.PtrToStringUni(pUser) ?? ""; } finally { WTSFreeMemory(pUser); }
+        }
+        if (string.IsNullOrEmpty(user)) continue;
+        list.Add(new NomsodWtsSessionInfo { SessionId = si.SessionId, WinStationName = station ?? "", UserName = user, State = si.State });
+      }
+    } finally {
+      WTSFreeMemory(ppSessionInfo);
+    }
+    return list.ToArray();
+  }
+}
+"@
+    if (-not ("NomsodWts" -as [type])) {
+      Add-Type -TypeDefinition $wtsCode | Out-Null
+    }
+    $sessions = @([NomsodWts]::ListSessions())
+    # WTS_CONNECTSTATE_CLASS: 0=Active, 4=Disconnected
+    $target = $sessions | Where-Object { $_.State -eq 4 } | Select-Object -First 1
+    if (-not $target) {
+      $target = $sessions | Where-Object { $_.WinStationName -like "RDP-*" -and $_.State -eq 0 } | Select-Object -First 1
+    }
+    if (-not $target) {
+      $target = $sessions | Where-Object { $_.WinStationName -eq "Console" -and $_.State -eq 0 } | Select-Object -First 1
+    }
+    if (-not $target) {
+      throw "No interactive or disconnected Windows user session found to reconnect."
+    }
+    if ($target.WinStationName -eq "Console" -and $target.State -eq 0) {
+      Emit-Result ([ordered]@{
+        ok = $true
+        action = "reconnect_console"
+        alreadyOnConsole = $true
+        sessionId = $target.SessionId
+        username = $target.UserName
+        state = "Active"
+      })
+      exit 0
+    }
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $out = (& tscon.exe $target.SessionId /dest:console 2>&1 | Out-String).Trim()
+      $code = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+      throw "tscon failed for session $($target.SessionId) (exit $code): $out"
+    }
+    Emit-Result ([ordered]@{
+      ok = $true
+      action = "reconnect_console"
+      alreadyOnConsole = $false
+      sessionId = $target.SessionId
+      username = $target.UserName
+      previousSessionName = if ($target.WinStationName) { $target.WinStationName } else { "disconnected" }
     })
     exit 0
   }

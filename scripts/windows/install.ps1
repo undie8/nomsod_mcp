@@ -5,7 +5,8 @@ param(
   [switch]$NoStart,
   [switch]$SkipConfigCheck,
   [switch]$SkipCuaDriver,
-  [switch]$SkipSshMesh
+  [switch]$SkipSshMesh,
+  [switch]$SkipBootMode
 )
 
 $ErrorActionPreference = "Stop"
@@ -566,6 +567,25 @@ if (-not $DryRun) {
     $Mode + [Environment]::NewLine,
     (New-Object Text.UTF8Encoding($false))
   )
+}
+
+$bootSetupScript = Join-Path $Root "scripts\windows\setup-boot-mode.ps1"
+$skipBootEnv = ([string]$env:NOMSOD_SKIP_BOOT_MODE).Trim().ToLowerInvariant()
+if ($SkipBootMode -or $skipBootEnv -in @("1", "true", "yes", "on")) {
+  Write-Host "Skipping Windows Boot Mode / UAC Secure Desktop setup."
+} elseif ((Test-IsAdministrator) -and (Test-Path $bootSetupScript)) {
+  if ($DryRun) {
+    Write-Host "[dry-run] would configure Windows Boot Mode & UAC Secure Desktop bridge via $bootSetupScript"
+  } else {
+    try {
+      & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bootSetupScript -Root $Root -Role $Mode -BootOnly | Out-Host
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Boot Mode / UAC Secure Desktop setup exited with code $LASTEXITCODE; continuing Nomsod MCP setup."
+      }
+    } catch {
+      Write-Warning ("Boot Mode / UAC Secure Desktop setup failed; continuing Nomsod MCP setup: " + $_.Exception.Message)
+    }
+  }
 }
 
 if (-not $NoStart -and -not $DryRun) {
