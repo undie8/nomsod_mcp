@@ -36,6 +36,27 @@ function Test-TaskSddlWritable {
   return $allowed
 }
 
+function Test-CurrentTokenElevated {
+  try {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $false
+  }
+}
+
+function Test-TaskPrincipalRequiresElevation {
+  param(
+    [string]$UserId,
+    [int]$RunLevel = 0
+  )
+
+  if ($RunLevel -eq 1) { return $true }
+  if (-not $UserId) { return $false }
+  $normalized = $UserId.Trim().ToUpperInvariant()
+  return $normalized -in @("SYSTEM", "NT AUTHORITY\SYSTEM", "S-1-5-18")
+}
+
 function Get-CurrentTokenSids {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $sids = New-Object Collections.Generic.List[string]
@@ -72,6 +93,7 @@ function Get-NomsodTaskWriteBlockers {
   }
 
   $sids = Get-CurrentTokenSids
+  $isElevated = Test-CurrentTokenElevated
 
   foreach ($name in $TaskNames) {
     try {
@@ -80,9 +102,25 @@ function Get-NomsodTaskWriteBlockers {
       continue
     }
 
+    if (-not $isElevated) {
+      try {
+        $principal = $task.Definition.Principal
+        $taskUserId = if ($principal) { [string]$principal.UserId } else { "" }
+        $taskRunLevel = if ($principal) { [int]$principal.RunLevel } else { 0 }
+        if (Test-TaskPrincipalRequiresElevation -UserId $taskUserId -RunLevel $taskRunLevel) {
+          $blocked.Add($name)
+          continue
+        }
+      } catch {}
+    }
+
     try {
-      $sddl = $task.GetSecurityDescriptor(0xF)
+      # Request OWNER|GROUP|DACL (0x7), never SACL (0x8) which requires SeSecurityPrivilege.
+      $sddl = $task.GetSecurityDescriptor(0x7)
     } catch {
+      if (-not $isElevated) {
+        $blocked.Add($name)
+      }
       continue
     }
 

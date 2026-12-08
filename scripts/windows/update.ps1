@@ -235,8 +235,16 @@ try {
     }
 
     $updateCommitted = $true
-    Remove-Item $repairMarker -Force -ErrorAction SilentlyContinue
-    Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version)
+    $remainingDrift = @()
+    if ($driftReasons.Count -gt 0 -and (Get-Command Get-NomsodInstallDriftReasons -ErrorAction SilentlyContinue)) {
+      $remainingDrift = @(Get-NomsodInstallDriftReasons -Root $Root -TargetVersion ([string]$manifest.version) -Role $role)
+    }
+    if ($remainingDrift.Count -eq 0) {
+      Remove-Item $repairMarker -Force -ErrorAction SilentlyContinue
+      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version)
+    } else {
+      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1} (unresolved drift kept under cooldown: {2})" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($remainingDrift -join ", "))
+    }
   } finally {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
   }

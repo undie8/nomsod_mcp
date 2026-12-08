@@ -241,4 +241,32 @@ describe.skipIf(process.platform !== "win32")("install-drift.ps1 Get-NomsodInsta
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("flags SYSTEM and Highest-run-level tasks as requiring elevation and avoids SACL 0xF reads", async () => {
+    const taskAccessPath = path.resolve(process.cwd(), "scripts", "windows", "task-access.ps1");
+    const source = readFileSync(taskAccessPath, "utf8");
+    expect(source).toContain("GetSecurityDescriptor(0x7)");
+    expect(source).not.toContain("GetSecurityDescriptor(0xF)");
+
+    const script = `
+. '${taskAccessPath.replace(/'/g, "''")}'
+@{
+  systemUser = (Test-TaskPrincipalRequiresElevation -UserId 'SYSTEM' -RunLevel 0)
+  systemSid = (Test-TaskPrincipalRequiresElevation -UserId 'S-1-5-18' -RunLevel 0)
+  highestRun = (Test-TaskPrincipalRequiresElevation -UserId 'gunnc' -RunLevel 1)
+  normalUser = (Test-TaskPrincipalRequiresElevation -UserId 'gunnc' -RunLevel 0)
+} | ConvertTo-Json -Compress
+`;
+    const { stdout } = await run("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      script
+    ]);
+    const parsed = JSON.parse(stdout.trim());
+    expect(parsed.systemUser).toBe(true);
+    expect(parsed.systemSid).toBe(true);
+    expect(parsed.highestRun).toBe(true);
+    expect(parsed.normalUser).toBe(false);
+  });
 });
