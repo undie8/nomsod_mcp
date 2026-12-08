@@ -26,6 +26,7 @@ import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import { ClusterUpstreamMcpStore, callHttpUpstreamMcp } from "./upstream-mcp-store.js";
+import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   HEALTH_NONCE_RE,
@@ -343,6 +344,15 @@ const upstreamMcpStore = new ClusterUpstreamMcpStore({
   syncIntervalMs: envOptionalInt("NOMSOD_UPSTREAM_MCP_SYNC_MS") ?? 30_000
 });
 await upstreamMcpStore.initialize();
+const clusterSecretsStore = new ClusterSecretsStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_CLUSTER_SECRETS_SYNC_MS") ?? 30_000
+});
+await clusterSecretsStore.initialize();
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -739,9 +749,46 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/cluster-secrets") {
+      sendJson(res, 200, {
+        status: clusterSecretsStore.status(),
+        secrets: await clusterSecretsStore.list()
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/cluster-secrets/set") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(
+        res,
+        200,
+        await clusterSecretsStore.set(String(body.key || ""), String(body.value || ""))
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/cluster-secrets/delete") {
+      const body = await readJsonBody(req, 16 * 1024);
+      sendJson(res, 200, await clusterSecretsStore.delete(String(body.key || "")));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/cluster-secrets/import-from-dotenv") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const keys = Array.isArray(body.keys) ? body.keys.map(String) : undefined;
+      sendJson(res, 200, await clusterSecretsStore.importFromDotEnv(keys));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/cluster-secrets/sync") {
+      sendJson(res, 200, await clusterSecretsStore.syncWithPeers());
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/upstream-mcps") {
       sendJson(res, 200, {
         status: upstreamMcpStore.status(),
+        clusterSecrets: clusterSecretsStore.status(),
         mcps: await upstreamMcpStore.list()
       });
       return;
@@ -825,15 +872,17 @@ const controlServer = http.createServer(async (req, res) => {
       }
       const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : 60_000;
       if (record.transport === "http") {
+        const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
         if (url.pathname === "/upstream-mcps/tools") {
-          const tools = await callHttpUpstreamMcp(record, "list_tools", { timeoutMs });
+          const tools = await callHttpUpstreamMcp(record, "list_tools", { timeoutMs, fallbackEnv });
           sendJson(res, 200, { mcpId: record.id, transport: "http", tools });
           return;
         }
         if (url.pathname === "/upstream-mcps/describe") {
           const tool = await callHttpUpstreamMcp(record, "describe_tool", {
             toolName: String(body.toolName || ""),
-            timeoutMs
+            timeoutMs,
+            fallbackEnv
           });
           sendJson(res, 200, { mcpId: record.id, found: Boolean(tool), tool });
           return;
@@ -844,7 +893,8 @@ const controlServer = http.createServer(async (req, res) => {
             body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
               ? (body.arguments as Record<string, unknown>)
               : {},
-          timeoutMs
+          timeoutMs,
+          fallbackEnv
         });
         sendJson(res, 200, result);
         return;
@@ -1189,6 +1239,8 @@ function createPeerServer(): http.Server {
 
       if (await upstreamMcpStore.servePeerHttp(req, res, url)) return;
 
+      if (await clusterSecretsStore.servePeerHttp(req, res, url)) return;
+
       sendJson(res, 404, { error: "not_found" });
     } catch {
       if (!res.headersSent) {
@@ -1235,6 +1287,7 @@ sessionStore.start();
 memoryStore.start();
 sshMeshStore.start();
 upstreamMcpStore.start();
+clusterSecretsStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -1264,7 +1317,7 @@ async function shutdown(): Promise<void> {
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), clusterSecretsStore.stop()]);
   await runtimeManager.shutdown();
 
   const forceExitTimer = setTimeout(() => {

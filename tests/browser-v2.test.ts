@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
+import fs from "node:fs/promises";
 import http from "node:http";
-import { browserManager } from "../src/agent/browser-manager.js";
+import os from "node:os";
+import path from "node:path";
+import { WebSocketServer } from "ws";
+import { browserManager, parseDevToolsActivePort } from "../src/agent/browser-manager.js";
 import { launchBrowser, type LaunchedBrowser } from "../src/agent/browser-launcher.js";
 
 describe("Nomsod Browser V2", () => {
@@ -84,5 +88,86 @@ describe("Nomsod Browser V2", () => {
 
   it("rejects non-local / invalid CDP endpoints", async () => {
     await expect(browserManager.connect({ port: 80 })).rejects.toThrow("CDP port");
+  });
+
+  it("parses DevToolsActivePort strictly for matching port and browser path", () => {
+    expect(parseDevToolsActivePort("9222\n/devtools/browser/abc-123\n", 9222)).toBe(
+      "ws://127.0.0.1:9222/devtools/browser/abc-123"
+    );
+    expect(parseDevToolsActivePort("9223\n/devtools/browser/abc-123\n", 9222)).toBeNull();
+    expect(parseDevToolsActivePort("9222\n/devtools/page/abc-123\n", 9222)).toBeNull();
+  });
+
+  it("falls back to DevToolsActivePort when /json/list returns 404 (Chrome 136+ remote debugging)", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not Found");
+    });
+    const wss = new WebSocketServer({ server, path: "/devtools/browser/test-browser-id" });
+    const receivedSessions: Array<{ method: string; sessionId?: string }> = [];
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString());
+        receivedSessions.push({ method: msg.method, sessionId: msg.sessionId });
+        if (msg.method === "Target.getTargets") {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: {
+              targetInfos: [
+                { targetId: "tab-1", type: "page", title: "Tab One", url: "https://example.com/one?secret=1" },
+                { targetId: "tab-2", type: "page", title: "Tab Two", url: "https://dash.cloudflare.com/profile" }
+              ]
+            }
+          }));
+          return;
+        }
+        if (msg.method === "Target.attachToTarget") {
+          ws.send(JSON.stringify({
+            id: msg.id,
+            result: { sessionId: `sess-${msg.params.targetId}` }
+          }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing mock CDP port");
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-cdp-"));
+    const activePortFile = path.join(tmpDir, "DevToolsActivePort");
+    await fs.writeFile(activePortFile, `${address.port}\n/devtools/browser/test-browser-id\n`, "utf8");
+    const prevEnv = process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT;
+    process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT = activePortFile;
+
+    try {
+      const connected = await browserManager.connect({ port: address.port, urlContains: "cloudflare" });
+      expect(connected.ok).toBe(true);
+      expect(connected.targetId).toBe("tab-2");
+      expect(connected.title).toBe("Tab Two");
+
+      const tabs = await browserManager.listTabs();
+      expect(tabs.mode).toBe("attached");
+      expect(tabs.tabs).toHaveLength(2);
+      expect(tabs.tabs.find(t => t.id === "tab-2")?.selected).toBe(true);
+      expect(tabs.tabs.find(t => t.id === "tab-1")?.url).toBe("https://example.com/one");
+
+      const switched = await browserManager.selectTab("tab-1");
+      expect(switched.ok).toBe(true);
+      expect(switched.targetId).toBe("tab-1");
+
+      expect(receivedSessions.some(e => e.method === "Page.enable" && e.sessionId === "sess-tab-2")).toBe(true);
+      expect(receivedSessions.some(e => e.method === "Page.enable" && e.sessionId === "sess-tab-1")).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT;
+      else process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT = prevEnv;
+      await browserManager.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+      wss.close();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });

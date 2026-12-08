@@ -126,7 +126,12 @@ async function parseStreamableHttpRpcResponse(res: Response): Promise<any> {
 export async function callHttpUpstreamMcp(
   record: UpstreamMcpRecord,
   action: "list_tools" | "describe_tool" | "call_tool",
-  params?: { toolName?: string; arguments?: Record<string, unknown>; timeoutMs?: number }
+  params?: {
+    toolName?: string;
+    arguments?: Record<string, unknown>;
+    timeoutMs?: number;
+    fallbackEnv?: Record<string, string>;
+  }
 ): Promise<unknown> {
   if (record.transport !== "http" || !record.url) {
     throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
@@ -140,13 +145,14 @@ export async function callHttpUpstreamMcp(
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Failed to read .env fallback for upstream MCP "${record.id}": ${msg}`);
     }
-    if (dotEnv) {
-      const mergedEnv: NodeJS.ProcessEnv = { ...dotEnv.values };
-      for (const [k, v] of Object.entries(process.env)) {
-        if (v !== undefined && v !== "") mergedEnv[k] = v;
-      }
-      ({ resolved, missingVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
+    const mergedEnv: NodeJS.ProcessEnv = {
+      ...(params?.fallbackEnv || {}),
+      ...(dotEnv?.values || {})
+    };
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && v !== "") mergedEnv[k] = v;
     }
+    ({ resolved, missingVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
   }
   if (missingVars.length > 0) {
     throw new Error(

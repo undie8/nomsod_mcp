@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import type {
@@ -27,6 +28,64 @@ type BrowserNetworkRecord = {
   status?: number; error?: string; timestamp: number;
 };
 
+type BrowserTargetInfo = {
+  id: string;
+  type: string;
+  title: string;
+  url: string;
+  webSocketDebuggerUrl?: string;
+  viaBrowserSession?: boolean;
+};
+
+export function parseDevToolsActivePort(content: string, expectedPort: number): string | null {
+  const lines = content.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length < 2) return null;
+  const parsedPort = Number(lines[0]);
+  const wsPath = lines[1];
+  if (!Number.isInteger(parsedPort) || parsedPort !== expectedPort) return null;
+  if (!wsPath.startsWith("/devtools/browser/")) return null;
+  return `ws://127.0.0.1:${parsedPort}${wsPath}`;
+}
+
+function devToolsActivePortCandidates(): string[] {
+  const candidates: string[] = [];
+  const envOverride = process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT?.trim();
+  if (envOverride) candidates.push(envOverride);
+
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    candidates.push(
+      path.join(localAppData, "Google", "Chrome", "User Data", "DevToolsActivePort"),
+      path.join(localAppData, "Google", "Chrome Beta", "User Data", "DevToolsActivePort"),
+      path.join(localAppData, "Google", "Chrome SxS", "User Data", "DevToolsActivePort"),
+      path.join(localAppData, "Microsoft", "Edge", "User Data", "DevToolsActivePort"),
+      path.join(localAppData, "BraveSoftware", "Brave-Browser", "User Data", "DevToolsActivePort"),
+      path.join(localAppData, "Chromium", "User Data", "DevToolsActivePort")
+    );
+  } else if (process.platform === "darwin") {
+    const appSupport = path.join(home, "Library", "Application Support");
+    candidates.push(
+      path.join(appSupport, "Google", "Chrome", "DevToolsActivePort"),
+      path.join(appSupport, "Google", "Chrome Beta", "DevToolsActivePort"),
+      path.join(appSupport, "Google", "Chrome Canary", "DevToolsActivePort"),
+      path.join(appSupport, "Microsoft Edge", "DevToolsActivePort"),
+      path.join(appSupport, "BraveSoftware", "Brave-Browser", "DevToolsActivePort"),
+      path.join(appSupport, "Chromium", "DevToolsActivePort")
+    );
+  } else {
+    const configHome = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+    candidates.push(
+      path.join(configHome, "google-chrome", "DevToolsActivePort"),
+      path.join(configHome, "google-chrome-beta", "DevToolsActivePort"),
+      path.join(configHome, "chromium", "DevToolsActivePort"),
+      path.join(configHome, "microsoft-edge", "DevToolsActivePort"),
+      path.join(configHome, "BraveSoftware", "Brave-Browser", "DevToolsActivePort")
+    );
+  }
+  return candidates;
+}
+
 export class BrowserManager {
   private browser: LaunchedBrowser | null = null;
   private ws: WebSocket | null = null;
@@ -42,18 +101,108 @@ export class BrowserManager {
 
   private attachedPort: number | null = null;
   private activeTargetId: string | null = null;
+  private browserWsUrl: string | null = null;
+  private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
 
-  private async targets(port: number): Promise<Array<{
-    id: string; type: string; title: string; url: string; webSocketDebuggerUrl?: string;
-  }>> {
-    const res = await fetch("http://127.0.0.1:" + port + "/json/list", {
-      signal: AbortSignal.timeout(5000)
+  private async discoverBrowserWsUrl(port: number): Promise<string | null> {
+    for (const candidate of devToolsActivePortCandidates()) {
+      try {
+        const content = await fs.readFile(candidate, "utf8");
+        const wsUrl = parseDevToolsActivePort(content, port);
+        if (wsUrl) return wsUrl;
+      } catch {}
+    }
+    return null;
+  }
+
+  private async targetsViaBrowserWs(wsUrl: string): Promise<BrowserTargetInfo[]> {
+    const canReuseWs = this.browserWsUrl === wsUrl && this.ws && this.ws.readyState === WebSocket.OPEN;
+    if (canReuseWs) {
+      const res = await this.sendRaw("Target.getTargets", {}, 5000);
+      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+      return infos
+        .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
+        .map((item: any) => ({
+          id: item.targetId,
+          type: item.type,
+          title: typeof item.title === "string" ? item.title : "",
+          url: typeof item.url === "string" ? item.url : "",
+          viaBrowserSession: true
+        }));
+    }
+
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        reject(new Error("Timeout querying Chrome DevTools targets via DevToolsActivePort"));
+      }, 5000);
+
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ id: 1, method: "Target.getTargets", params: {} }));
+      });
+
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.id !== 1) return;
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          if (msg.error) {
+            reject(new Error(`CDP Error [Target.getTargets]: ${msg.error.message}`));
+            return;
+          }
+          const infos = Array.isArray(msg.result?.targetInfos) ? msg.result.targetInfos : [];
+          resolve(
+            infos
+              .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
+              .map((item: any) => ({
+                id: item.targetId,
+                type: item.type,
+                title: typeof item.title === "string" ? item.title : "",
+                url: typeof item.url === "string" ? item.url : "",
+                viaBrowserSession: true
+              }))
+          );
+        } catch (err) {
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          reject(err);
+        }
+      });
+
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
     });
-    if (!res.ok) throw new Error("Chrome DevTools not responding on localhost port " + port);
-    const body = await res.json();
-    if (!Array.isArray(body)) throw new Error("Unexpected Chrome DevTools targets response");
-    return body.filter((item: any) => item && item.type === "page" && typeof item.id === "string");
+  }
+
+  private async targets(port: number): Promise<BrowserTargetInfo[]> {
+    let httpOk = false;
+    try {
+      const res = await fetch("http://127.0.0.1:" + port + "/json/list", {
+        signal: AbortSignal.timeout(5000)
+      });
+      if (res.ok) {
+        httpOk = true;
+        const body = await res.json();
+        if (!Array.isArray(body)) throw new Error("Unexpected Chrome DevTools targets response");
+        return body.filter((item: any) => item && item.type === "page" && typeof item.id === "string");
+      }
+    } catch (err) {
+      if (httpOk) throw err;
+    }
+
+    const browserWsUrl = await this.discoverBrowserWsUrl(port);
+    if (browserWsUrl) {
+      const targets = await this.targetsViaBrowserWs(browserWsUrl);
+      this.browserWsUrl = browserWsUrl;
+      return targets;
+    }
+
+    throw new Error("Chrome DevTools not responding on localhost port " + port);
   }
 
   private safeUrl(raw: string): string {
@@ -153,7 +302,41 @@ export class BrowserManager {
     });
   }
 
-  private async connectTarget(target: { id: string; webSocketDebuggerUrl?: string }, port: number): Promise<void> {
+  private async connectTarget(target: BrowserTargetInfo, port: number): Promise<void> {
+    if (target.viaBrowserSession && this.browserWsUrl) {
+      const endpoint = new URL(this.browserWsUrl);
+      if (endpoint.protocol !== "ws:" ||
+          !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
+          Number(endpoint.port) !== port) {
+        throw new Error("Only loopback Chrome DevTools endpoints are allowed");
+      }
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (this.ws) {
+          const previous = this.ws;
+          this.ws = null;
+          previous.close();
+        }
+        await this.connectWs(endpoint.toString());
+      } else if (this.activeSessionId) {
+        try {
+          await this.sendRaw("Target.detachFromTarget", { sessionId: this.activeSessionId }, 5000);
+        } catch {}
+        this.activeSessionId = null;
+      }
+      const attached = await this.sendRaw("Target.attachToTarget", { targetId: target.id, flatten: true }, 10000);
+      if (!attached?.sessionId || typeof attached.sessionId !== "string") {
+        throw new Error("Failed to attach CDP session to selected Chrome tab");
+      }
+      this.activeSessionId = attached.sessionId;
+      this.activeTargetId = target.id;
+      this.registerDiagnostics();
+      await this.send("Page.enable");
+      await this.send("Runtime.enable");
+      await this.send("DOM.enable");
+      await this.send("Network.enable", { maxTotalBufferSize: 1000000 });
+      return;
+    }
+
     if (!target.webSocketDebuggerUrl) throw new Error("Selected Chrome tab does not expose a CDP endpoint");
     const endpoint = new URL(target.webSocketDebuggerUrl);
     if (endpoint.protocol !== "ws:" ||
@@ -161,6 +344,8 @@ export class BrowserManager {
         Number(endpoint.port) !== port) {
       throw new Error("Only loopback Chrome DevTools endpoints are allowed");
     }
+    this.browserWsUrl = null;
+    this.activeSessionId = null;
     if (this.ws) {
       const previous = this.ws;
       this.ws = null;
@@ -249,6 +434,9 @@ export class BrowserManager {
     }
 
     if (msg.method) {
+      if (this.activeSessionId && msg.sessionId && msg.sessionId !== this.activeSessionId) {
+        return;
+      }
       const listeners = this.eventListeners.get(msg.method);
       if (listeners) {
         for (const cb of listeners) {
@@ -261,12 +449,23 @@ export class BrowserManager {
   }
 
   private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<any> {
+    return this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined);
+  }
+
+  private async sendRaw(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30000,
+    sessionId?: string
+  ): Promise<any> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("CDP WebSocket is not connected");
     }
 
     const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params });
+    const envelope: Record<string, unknown> = { id, method, params };
+    if (sessionId) envelope.sessionId = sessionId;
+    const payload = JSON.stringify(envelope);
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -810,6 +1009,8 @@ export class BrowserManager {
 
     this.attachedPort = null;
     this.activeTargetId = null;
+    this.browserWsUrl = null;
+    this.activeSessionId = null;
     this.eventListeners.clear();
     this.consoleLogs = [];
     this.networkRequests = [];
