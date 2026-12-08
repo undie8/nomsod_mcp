@@ -24,7 +24,9 @@ namespace NomsodMcpControl
         private readonly ToolStripMenuItem clusterHealthItem;
         private readonly ToolStripMenuItem agentRestartItem;
         private readonly ToolStripMenuItem supervisorRestartItem;
+        private readonly ToolStripMenuItem checkUpdatesItem;
         private readonly Icon appIcon;
+        private bool isCheckingUpdates = false;
         private string lastClusterHealthDetail = "Cluster health unavailable (Supervisor not running locally).";
         private Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -102,6 +104,10 @@ namespace NomsodMcpControl
                 try { Process.Start(new ProcessStartInfo(GetPublicBaseUrl() + "/health") { UseShellExecute = true }); } catch { }
             };
             menu.Items.Add(healthItem);
+
+            checkUpdatesItem = new ToolStripMenuItem("Check for Updates...");
+            checkUpdatesItem.Click += delegate { CheckForUpdates(); };
+            menu.Items.Add(checkUpdatesItem);
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -212,6 +218,189 @@ namespace NomsodMcpControl
         {
             RefreshStatus();
             MessageBox.Show(lastClusterHealthDetail, "Nomsod MCP - Cluster Health", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void CheckForUpdates()
+        {
+            if (isCheckingUpdates) return;
+            isCheckingUpdates = true;
+            checkUpdatesItem.Enabled = false;
+            checkUpdatesItem.Text = "Checking for Updates...";
+
+            env = ReadEnv(Path.Combine(root, ".env"));
+            string current = GetVersion();
+            string manifestBaseUrl = GetPublicBaseUrl() + "/releases/latest/windows.json";
+            long unixSeconds = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            string fetchUrl = manifestBaseUrl + "?t=" + unixSeconds;
+            System.Threading.SynchronizationContext uiSync = System.Threading.SynchronizationContext.Current;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                string error;
+                string json = HttpGetNoCache(fetchUrl, 10000, "Nomsod-MCP-Control/" + current, out error);
+
+                Action onComplete = delegate {
+                    isCheckingUpdates = false;
+                    checkUpdatesItem.Enabled = true;
+                    checkUpdatesItem.Text = "Check for Updates...";
+
+                    if (String.IsNullOrWhiteSpace(json))
+                    {
+                        MessageBox.Show(
+                            "Could not check for updates.\r\n\r\n" + ValueOr(error, "Unable to reach release server."),
+                            "Nomsod MCP - Updates",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning
+                        );
+                        return;
+                    }
+
+                    string latest = JsonString(json, "version").Trim();
+                    if (String.IsNullOrWhiteSpace(latest))
+                    {
+                        MessageBox.Show(
+                            "Could not read the latest version from the release manifest.",
+                            "Nomsod MCP - Updates",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning
+                        );
+                        return;
+                    }
+
+                    int cmp = CompareSemver(latest, current);
+                    if (cmp > 0)
+                    {
+                        DialogResult answer = MessageBox.Show(
+                            "A new version of Nomsod MCP is available.\r\n\r\n" +
+                            "Current version: v" + current + "\r\n" +
+                            "Latest version: v" + latest + "\r\n\r\n" +
+                            "Download and install now? Nomsod MCP will restart automatically when complete.",
+                            "Nomsod MCP - Update Available",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information
+                        );
+                        if (answer == DialogResult.Yes)
+                        {
+                            StartBackgroundUpdate(manifestBaseUrl, latest);
+                        }
+                    }
+                    else if (cmp == 0)
+                    {
+                        MessageBox.Show(
+                            "You're up to date.\r\n\r\nNomsod MCP v" + current + " is the latest version.",
+                            "Nomsod MCP - Updates",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information
+                        );
+                    }
+                    else
+                    {
+                        MessageBox.Show(
+                            "You're up to date.\r\n\r\nNomsod MCP v" + current + " is newer than the latest published release (v" + latest + ").",
+                            "Nomsod MCP - Updates",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information
+                        );
+                    }
+                };
+
+                if (uiSync != null)
+                {
+                    uiSync.Post(delegate { onComplete(); }, null);
+                }
+                else
+                {
+                    onComplete();
+                }
+            });
+        }
+
+        private void StartBackgroundUpdate(string manifestUrl, string targetVersion)
+        {
+            try
+            {
+                string updateScript = Path.Combine(root, "scripts", "windows", "update.ps1");
+                if (File.Exists(updateScript))
+                {
+                    string args =
+                        "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File " +
+                        QuoteArg(updateScript) +
+                        " -Root " + QuoteArg(root) +
+                        " -ManifestUrl " + QuoteArg(manifestUrl);
+                    Process.Start(new ProcessStartInfo("powershell.exe", args) {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    });
+                }
+                else if (TaskExists("NomsodMCP-Updater"))
+                {
+                    int code = RunHidden("schtasks.exe", "/Run /TN \"NomsodMCP-Updater\"", 5000);
+                    if (code != 0)
+                        throw new InvalidOperationException("Failed to start NomsodMCP-Updater task (exit code " + code + ").");
+                }
+                else
+                {
+                    throw new FileNotFoundException("Updater script is not installed.", updateScript);
+                }
+
+                tray.ShowBalloonTip(
+                    3500,
+                    "Nomsod MCP",
+                    "Updating to v" + targetVersion + " in the background...",
+                    ToolTipIcon.Info
+                );
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Could not start the update.\r\n\r\n" + ex.Message,
+                    "Nomsod MCP - Updates",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+            }
+        }
+
+        private static string HttpGetNoCache(string url, int timeoutMs, string userAgent, out string error)
+        {
+            error = null;
+            try
+            {
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = userAgent;
+                req.Headers["Cache-Control"] = "no-cache";
+                req.Headers["Pragma"] = "no-cache";
+                using (var res = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return null;
+            }
+        }
+
+        private static int CompareSemver(string a, string b)
+        {
+            Version va, vb;
+            if (Version.TryParse(a, out va) && Version.TryParse(b, out vb))
+                return va.CompareTo(vb);
+
+            string[] pa = (a ?? "").Split('.');
+            string[] pb = (b ?? "").Split('.');
+            int len = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int na = i < pa.Length ? ParseInt(pa[i], 0) : 0;
+                int nb = i < pb.Length ? ParseInt(pb[i], 0) : 0;
+                if (na != nb) return na.CompareTo(nb);
+            }
+            return 0;
         }
 
         private void ShowInfo()

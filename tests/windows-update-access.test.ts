@@ -125,6 +125,22 @@ describe("tray/menubar version refresh and local deploy guardrails", () => {
     expect(swift).toContain('headerMenuItem.title = "Nomsod MCP v\\(appVersion())"');
   });
 
+  it("exposes Check for Updates in both Windows tray and macOS menu bar", () => {
+    const cs = read("scripts/windows/NomsodMcpControl.cs");
+    expect(cs).toContain('"Check for Updates..."');
+    expect(cs).toContain('"/releases/latest/windows.json"');
+    expect(cs).toContain("CompareSemver(");
+    expect(cs).toContain("StartBackgroundUpdate(");
+    expect(cs).toContain('"update.ps1"');
+
+    const swift = read("scripts/macos/NomsodMcpMenuBar.swift");
+    expect(swift).toContain('"Check for Updates…"');
+    expect(swift).toContain('"/releases/latest/macos.json"');
+    expect(swift).toContain("compareSemver(");
+    expect(swift).toContain("startBackgroundUpdate(");
+    expect(swift).toContain('"/scripts/macos/update.sh"');
+  });
+
   it("runs install.ps1 by default in scripts/deploy-local.ps1 to avoid partial-copy drift", () => {
     const deploy = read("scripts/deploy-local.ps1");
     expect(deploy).toMatch(/scripts\\windows\\install\.ps1/);

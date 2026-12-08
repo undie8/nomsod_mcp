@@ -19,9 +19,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clusterHealthMenuItem: NSMenuItem!
     private var restartAgentItem: NSMenuItem!
     private var restartSupervisorItem: NSMenuItem!
+    private var checkUpdatesItem: NSMenuItem!
 
     private let repoRoot: String
     private var env: [String: String] = [:]
+    private var isCheckingUpdates = false
     private var lastClusterHealthDetail: String = "Cluster health unavailable (Supervisor not running locally)."
     private var keysWindow: NSWindow?
     private var copyPayloads: [Int: (value: String, defaultTitle: String)] = [:]
@@ -110,6 +112,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let openHealth = NSMenuItem(title: "Open MCP health", action: #selector(openHealth), keyEquivalent: "")
         openHealth.target = self
         menu.addItem(openHealth)
+
+        checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        checkUpdatesItem.target = self
+        menu.addItem(checkUpdatesItem)
 
         menu.addItem(.separator())
 
@@ -794,6 +800,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let url = URL(string: publicBaseUrl() + "/health") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func checkForUpdates() {
+        guard !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        checkUpdatesItem.title = "Checking for Updates…"
+        checkUpdatesItem.isEnabled = false
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isCheckingUpdates = false
+                self.checkUpdatesItem.title = "Check for Updates…"
+                self.checkUpdatesItem.isEnabled = true
+            }
+
+            self.env = self.readEnv()
+            let current = self.appVersion()
+            let manifestBaseUrl = self.publicBaseUrl() + "/releases/latest/macos.json"
+            let fetchUrlString = "\(manifestBaseUrl)?t=\(Int(Date().timeIntervalSince1970))"
+
+            guard let url = URL(string: fetchUrlString) else {
+                self.showUpdateAlert(title: "Could not check for updates", message: "Invalid release manifest URL.", style: .warning)
+                return
+            }
+
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.httpMethod = "GET"
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
+            request.setValue("Nomsod-MCP-Control/\(current)", forHTTPHeaderField: "User-Agent")
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    self.showUpdateAlert(title: "Could not check for updates", message: "Release server returned HTTP \(http.statusCode).", style: .warning)
+                    return
+                }
+                guard
+                    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let rawVersion = json["version"] as? String
+                else {
+                    self.showUpdateAlert(title: "Could not check for updates", message: "Release manifest is missing a version field.", style: .warning)
+                    return
+                }
+
+                let latest = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !latest.isEmpty else {
+                    self.showUpdateAlert(title: "Could not check for updates", message: "Release manifest returned an empty version.", style: .warning)
+                    return
+                }
+
+                let cmp = self.compareSemver(latest, current)
+                if cmp > 0 {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let confirm = NSAlert()
+                    confirm.messageText = "Update available"
+                    confirm.informativeText = "Nomsod MCP v\(latest) is available (current: v\(current)).\n\nDownload and install now? Nomsod MCP will restart automatically when complete."
+                    confirm.alertStyle = .informational
+                    confirm.addButton(withTitle: "Update Now")
+                    confirm.addButton(withTitle: "Later")
+                    if confirm.runModal() == .alertFirstButtonReturn {
+                        self.startBackgroundUpdate(manifestUrl: manifestBaseUrl, currentVersion: current, targetVersion: latest)
+                    }
+                } else if cmp == 0 {
+                    self.showUpdateAlert(title: "You're up to date", message: "Nomsod MCP v\(current) is the latest version.", style: .informational)
+                } else {
+                    self.showUpdateAlert(title: "You're up to date", message: "Nomsod MCP v\(current) is newer than the latest published release (v\(latest)).", style: .informational)
+                }
+            } catch {
+                self.showUpdateAlert(title: "Could not check for updates", message: error.localizedDescription, style: .warning)
+            }
+        }
+    }
+
+    private func startBackgroundUpdate(manifestUrl: String, currentVersion: String, targetVersion: String) {
+        let script = repoRoot + "/scripts/macos/update.sh"
+        guard FileManager.default.fileExists(atPath: script) else {
+            showUpdateAlert(title: "Could not start update", message: "Updater script is not installed at \(script).", style: .warning)
+            return
+        }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [script, repoRoot, manifestUrl]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+
+        do {
+            try p.run()
+            showUpdateAlert(
+                title: "Update started",
+                message: "Updating Nomsod MCP from v\(currentVersion) to v\(targetVersion) in the background. It will restart automatically when complete.",
+                style: .informational
+            )
+        } catch {
+            showUpdateAlert(title: "Could not start update", message: error.localizedDescription, style: .warning)
+        }
+    }
+
+    private func showUpdateAlert(title: String, message: String, style: NSAlert.Style) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = style
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func compareSemver(_ a: String, _ b: String) -> Int {
+        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+        let len = max(pa.count, pb.count)
+        for i in 0..<len {
+            let na = i < pa.count ? pa[i] : 0
+            let nb = i < pb.count ? pb[i] : 0
+            if na != nb { return na < nb ? -1 : 1 }
+        }
+        return 0
     }
 
     @objc private func openLogs() {
