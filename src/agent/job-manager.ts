@@ -6,7 +6,8 @@ import {
   JobRecord,
   StartJobParams,
   StartJobResult,
-  CancelJobResult
+  CancelJobResult,
+  SendJobInputResult
 } from "../shared/job-types.js";
 import { prepareShellInvocation } from "./shell-helper.js";
 
@@ -24,10 +25,15 @@ interface InternalJob extends JobRecord {
   process?: ChildProcess;
   stdoutLines: string[];
   stderrLines: string[];
+  captureFullOutput: boolean;
   fullStdoutChunks: Buffer[];
   fullStderrChunks: Buffer[];
+  stdinQueue: Promise<unknown>;
   timeoutTimer?: NodeJS.Timeout;
 }
+
+const MAX_STDIN_INPUT_CHARS = 65_536;
+const STDIN_WRITE_TIMEOUT_MS = 10_000;
 
 export class JobManager {
   private jobs = new Map<string, InternalJob>();
@@ -41,12 +47,16 @@ export class JobManager {
     setInterval(() => this.pruneJobs(), 5 * 60 * 1000).unref();
   }
 
-  public async start(params: StartJobParams): Promise<StartJobResult> {
+  public async start(
+    params: StartJobParams,
+    internalOptions?: { captureFullOutput?: boolean }
+  ): Promise<StartJobResult> {
     const jobId = `job_${crypto.randomUUID()}`;
     const startedAt = Date.now();
     const command = params.command;
     const cwd = params.cwd;
     const shellParam = params.shell;
+    const captureFullOutput = internalOptions?.captureFullOutput === true;
 
     const isWin = process.platform === "win32";
     const invocation = await prepareShellInvocation({
@@ -61,8 +71,11 @@ export class JobManager {
       cwd,
       detached: !isWin,
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"]
     });
+
+    // Guard against unhandled EPIPE / ERR_STREAM_DESTROYED if child exits while stdin is open
+    child.stdin?.on("error", () => {});
 
     const internalJob: InternalJob = {
       jobId,
@@ -82,8 +95,10 @@ export class JobManager {
       process: child,
       stdoutLines: [],
       stderrLines: [],
+      captureFullOutput,
       fullStdoutChunks: [],
-      fullStderrChunks: []
+      fullStderrChunks: [],
+      stdinQueue: Promise.resolve()
     };
 
     if (params.timeoutMs && params.timeoutMs > 0) {
@@ -102,12 +117,16 @@ export class JobManager {
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      internalJob.fullStdoutChunks.push(chunk);
+      if (internalJob.captureFullOutput) {
+        internalJob.fullStdoutChunks.push(chunk);
+      }
       this.appendOutput(internalJob, chunk, false);
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      internalJob.fullStderrChunks.push(chunk);
+      if (internalJob.captureFullOutput) {
+        internalJob.fullStderrChunks.push(chunk);
+      }
       this.appendOutput(internalJob, chunk, true);
     });
 
@@ -120,6 +139,11 @@ export class JobManager {
       internalJob.stderrLines.push(`[job error] ${err.message}`);
       internalJob.totalStderrLines++;
       internalJob.stderrTail = internalJob.stderrLines.join("\n");
+      internalJob.process = undefined;
+      if (!internalJob.captureFullOutput) {
+        internalJob.fullStdoutChunks = [];
+        internalJob.fullStderrChunks = [];
+      }
     });
 
     child.on("close", (code, signal) => {
@@ -133,6 +157,10 @@ export class JobManager {
         internalJob.status = code === 0 ? "completed" : "failed";
       }
       internalJob.process = undefined;
+      if (!internalJob.captureFullOutput) {
+        internalJob.fullStdoutChunks = [];
+        internalJob.fullStderrChunks = [];
+      }
       this.enforceCompletedLimit();
     });
 
@@ -153,13 +181,17 @@ export class JobManager {
     shell: string;
     encoding: string;
   }> {
-    const started = await this.start(params);
+    const started = await this.start(params, { captureFullOutput: true });
     const job = this.jobs.get(started.jobId);
     if (!job || !job.process) {
       throw new Error(`Failed to start command: ${params.command}`);
     }
 
     const child = job.process;
+    // Close stdin immediately so sync commands never hang waiting for interactive input / EOF
+    try {
+      child.stdin?.end();
+    } catch {}
     return new Promise((resolve) => {
       child.on("close", (code) => {
         const fullStdout = Buffer.concat(job.fullStdoutChunks).toString("utf8");
@@ -268,9 +300,14 @@ export class JobManager {
       // Ignore if process already exited
     }
 
+    try {
+      job.process?.stdin?.destroy();
+    } catch {}
     job.finishedAt = Date.now();
     job.durationMs = job.finishedAt - job.startedAt;
     job.process = undefined;
+    job.fullStdoutChunks = [];
+    job.fullStderrChunks = [];
     this.enforceCompletedLimit();
 
     return {
@@ -278,6 +315,102 @@ export class JobManager {
       status: "cancelled",
       message: `Job ${jobId} cancelled successfully`
     };
+  }
+
+  public async sendInput(
+    jobId: string,
+    input: string,
+    options?: { appendNewline?: boolean; closeStdin?: boolean }
+  ): Promise<SendJobInputResult> {
+    if (input.length > MAX_STDIN_INPUT_CHARS) {
+      throw new Error(`Input exceeds maximum length of ${MAX_STDIN_INPUT_CHARS} characters`);
+    }
+    const job = this.jobs.get(jobId);
+    if (!job) {
+      throw new Error(`Job not found: ${jobId}`);
+    }
+
+    const run = async (): Promise<SendJobInputResult> => {
+      if (job.status !== "running" || !job.process) {
+        throw new Error(`Job ${jobId} is not running (status: ${job.status})`);
+      }
+
+      const child = job.process;
+      const stdin = child.stdin;
+      if (!stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) {
+        throw new Error(`Job ${jobId} stdin is closed or not writable`);
+      }
+
+      const appendNewline = options?.appendNewline ?? true;
+      const closeStdin = options?.closeStdin ?? false;
+      const payload = appendNewline ? `${input}\n` : input;
+      const bytesWritten = Buffer.byteLength(payload, "utf8");
+
+      if (bytesWritten > 0) {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finish = (err?: Error | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            stdin.off("error", onError);
+            stdin.off("close", onClose);
+            child.off("exit", onExit);
+            if (err) reject(err);
+            else resolve();
+          };
+          const onError = (err: Error) => finish(err);
+          const onClose = () => finish(new Error(`Job ${jobId} stdin closed while writing`));
+          const onExit = () => finish(new Error(`Job ${jobId} exited while writing to stdin`));
+          const timer = setTimeout(() => {
+            finish(new Error(`Timed out writing to stdin for job ${jobId}`));
+          }, STDIN_WRITE_TIMEOUT_MS);
+          timer.unref();
+
+          stdin.once("error", onError);
+          stdin.once("close", onClose);
+          child.once("exit", onExit);
+          stdin.write(payload, "utf8", (err) => finish(err));
+        });
+      }
+
+      if (closeStdin) {
+        await new Promise<void>((resolve) => {
+          if (stdin.destroyed || stdin.writableEnded) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            stdin.off("error", done);
+            stdin.off("close", done);
+            child.off("exit", done);
+            resolve();
+          };
+          const timer = setTimeout(done, STDIN_WRITE_TIMEOUT_MS);
+          timer.unref();
+
+          stdin.once("error", done);
+          stdin.once("close", done);
+          child.once("exit", done);
+          stdin.end(done);
+        });
+      }
+
+      return {
+        ok: true,
+        jobId,
+        bytesWritten,
+        stdinClosed: closeStdin || stdin.writableEnded || stdin.destroyed
+      };
+    };
+
+    const queued = job.stdinQueue.then(run, run);
+    job.stdinQueue = queued.catch(() => {});
+    return queued;
   }
 
   public listJobs(): JobRecord[] {

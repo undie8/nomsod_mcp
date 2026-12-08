@@ -185,6 +185,15 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("list_file_backups");
     expect(tools.map(t => t.name)).toContain("restore_file_backup");
     expect(tools.map(t => t.name)).toContain("transfer_file");
+    expect(tools.map(t => t.name)).toContain("read_multiple_files");
+    expect(tools.map(t => t.name)).toContain("get_file_info");
+    expect(tools.map(t => t.name)).toContain("create_directory");
+    expect(tools.map(t => t.name)).toContain("move_file");
+    expect(tools.map(t => t.name)).toContain("send_command_input");
+    expect(tools.map(t => t.name)).toContain("list_commands");
+    expect(tools.map(t => t.name)).toContain("list_processes");
+    expect(tools.map(t => t.name)).toContain("ping_device");
+    expect(tools.map(t => t.name)).toContain("get_recent_activity");
     expect(tools.map(t => t.name)).toContain("windows_autologon");
     for (const desktopName of [
       "desktop_status",
@@ -254,6 +263,24 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("restore_file_backup")?.destructiveHint).toBe(false);
     expect(byName.get("transfer_file")?.readOnlyHint).toBe(false);
     expect(byName.get("transfer_file")?.destructiveHint).toBe(false);
+    expect(byName.get("read_multiple_files")?.readOnlyHint).toBe(true);
+    expect(byName.get("read_multiple_files")?.destructiveHint).toBe(false);
+    expect(byName.get("get_file_info")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_file_info")?.destructiveHint).toBe(false);
+    expect(byName.get("create_directory")?.readOnlyHint).toBe(false);
+    expect(byName.get("create_directory")?.destructiveHint).toBe(false);
+    expect(byName.get("move_file")?.readOnlyHint).toBe(false);
+    expect(byName.get("move_file")?.destructiveHint).toBe(false);
+    expect(byName.get("send_command_input")?.readOnlyHint).toBe(false);
+    expect(byName.get("send_command_input")?.destructiveHint).toBe(true);
+    expect(byName.get("list_commands")?.readOnlyHint).toBe(true);
+    expect(byName.get("list_commands")?.destructiveHint).toBe(false);
+    expect(byName.get("list_processes")?.readOnlyHint).toBe(true);
+    expect(byName.get("list_processes")?.destructiveHint).toBe(false);
+    expect(byName.get("ping_device")?.readOnlyHint).toBe(true);
+    expect(byName.get("ping_device")?.destructiveHint).toBe(false);
+    expect(byName.get("get_recent_activity")?.readOnlyHint).toBe(true);
+    expect(byName.get("get_recent_activity")?.destructiveHint).toBe(false);
     expect(byName.get("windows_autologon")?.readOnlyHint).toBe(false);
     expect(byName.get("windows_autologon")?.destructiveHint).toBe(true);
     for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {

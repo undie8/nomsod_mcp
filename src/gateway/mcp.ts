@@ -4,7 +4,11 @@ import { z } from "zod";
 import { getNomsodVersion } from "../shared/version.js";
 import type { CuaToolCallResult } from "../shared/cua-types.js";
 import type { ComputerHub } from "./hub-client.js";
-import type { ToolAuditLogger } from "./audit-log.js";
+import {
+  readRecentAuditEntries,
+  resolveToolAuditPath,
+  type ToolAuditLogger
+} from "./audit-log.js";
 
 export const MCP_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 
@@ -28,8 +32,11 @@ const MUTATING_WORK_TOOLS = new Set([
   "patch_text_file",
   "restore_file_backup",
   "transfer_file",
+  "create_directory",
+  "move_file",
   "execute_command",
   "execute_command_async",
+  "send_command_input",
   "save_global_policy",
   "save_global_skill",
   "delete_global_skill",
@@ -603,6 +610,111 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     );
 
     server.registerTool(
+      "ping_device",
+      securedToolConfig(
+        {
+          title: "Ping connected device",
+          description:
+            "Measure live round-trip latency (latencyMs) to a connected computer's Agent Guardian (or all online computers when deviceId is omitted).",
+          inputSchema: z.object({
+            deviceId: z.string().min(1).optional(),
+            timeoutMs: z.number().int().min(1000).max(30_000).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, timeoutMs }) => {
+        const pingTimeoutMs = timeoutMs ?? 10_000;
+        const pingOne = async (targetId: string, displayName?: string) => {
+          const startedAt = performance.now();
+          try {
+            const res = (await hub.request(targetId, "agent.ping", undefined, pingTimeoutMs)) as {
+              pong?: boolean;
+              agentTime?: string;
+              uptimeSeconds?: number;
+            };
+            const latencyMs = Math.round((performance.now() - startedAt) * 100) / 100;
+            return {
+              ok: true,
+              deviceId: targetId,
+              ...(displayName ? { displayName } : {}),
+              latencyMs,
+              agentTime: res?.agentTime,
+              uptimeSeconds: res?.uptimeSeconds
+            };
+          } catch (err) {
+            const latencyMs = Math.round((performance.now() - startedAt) * 100) / 100;
+            return {
+              ok: false,
+              deviceId: targetId,
+              ...(displayName ? { displayName } : {}),
+              latencyMs,
+              error: err instanceof Error ? err.message : String(err)
+            };
+          }
+        };
+
+        if (deviceId) {
+          return textResult(await pingOne(deviceId));
+        }
+
+        const devices = (await hub.listDevices()) as Array<{
+          deviceId?: string;
+          displayName?: string;
+          online?: boolean;
+        }>;
+        const onlineDevices = Array.isArray(devices)
+          ? devices.filter(d => d && typeof d.deviceId === "string" && d.online !== false)
+          : [];
+        const results = await Promise.all(
+          onlineDevices.map(d => pingOne(d.deviceId!, d.displayName))
+        );
+        return textResult({
+          count: results.length,
+          results
+        });
+      }
+    );
+
+    server.registerTool(
+      "get_recent_activity",
+      securedToolConfig(
+        {
+          title: "Get recent MCP tool activity",
+          description:
+            "Read recent tool execution entries from the gateway's redacted JSONL audit log (read-only). Supports filtering by tool, deviceId, or errorsOnly.",
+          inputSchema: z.object({
+            limit: z.number().int().min(1).max(100).optional(),
+            errorsOnly: z.boolean().optional(),
+            tool: z.string().min(1).max(120).optional(),
+            deviceId: z.string().min(1).max(128).optional(),
+            includeArgs: z.boolean().optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ limit, errorsOnly, tool, deviceId, includeArgs }) => {
+        if (auditLogger) {
+          await auditLogger.flush();
+        }
+        const auditPath = auditLogger?.filePath || resolveToolAuditPath();
+        const rawEntries = await readRecentAuditEntries(auditPath, {
+          limit: limit ?? 25,
+          errorsOnly,
+          tool,
+          deviceId
+        });
+        const entries = includeArgs
+          ? rawEntries
+          : rawEntries.map(({ args: _args, ...rest }) => rest);
+        return textResult({
+          count: entries.length,
+          entries
+        });
+      }
+    );
+
+    server.registerTool(
       "get_system_info",
       securedToolConfig(
         {
@@ -615,6 +727,26 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         readOnlyAnnotations
       ),
       async ({ deviceId }) => textResult(await hub.request(deviceId, "system.info"))
+    );
+
+    server.registerTool(
+      "list_processes",
+      securedToolConfig(
+        {
+          title: "List running processes",
+          description:
+            "List running processes on a connected computer (read-only), sorted by memory or CPU usage. Excludes raw command-line arguments to protect secrets.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            sortBy: z.enum(["memory", "cpu"]).optional(),
+            limit: z.number().int().min(1).max(100).optional(),
+            filter: z.string().min(1).max(120).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, sortBy, limit, filter }) =>
+        textResult(await hub.request(deviceId, "system.processes", { sortBy, limit, filter }))
     );
 
     server.registerTool(
@@ -676,6 +808,50 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             maxLines
           })
         )
+    );
+
+    server.registerTool(
+      "read_multiple_files",
+      securedToolConfig(
+        {
+          title: "Read multiple UTF-8 text files",
+          description:
+            "Read multiple UTF-8 text files in a single call on a connected computer, returning per-file contents, SHA-256 hashes, or per-file errors within bounded byte limits.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            paths: z.array(z.string().min(1)).min(1).max(20),
+            maxBytesPerFile: z.number().int().min(1024).max(262144).optional(),
+            maxTotalBytes: z.number().int().min(4096).max(524288).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, paths, maxBytesPerFile, maxTotalBytes }) =>
+        textResult(
+          await hub.request(deviceId, "fs.read_multiple", {
+            paths,
+            maxBytesPerFile,
+            maxTotalBytes
+          })
+        )
+    );
+
+    server.registerTool(
+      "get_file_info",
+      securedToolConfig(
+        {
+          title: "Get file or directory info",
+          description:
+            "Inspect metadata (type, size, timestamps, permissions, and existence) for a file or directory on a connected computer without reading its contents.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            path: z.string().min(1)
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, path }) =>
+        textResult(await hub.request(deviceId, "fs.stat", { path }))
     );
 
     server.registerTool(
@@ -2163,6 +2339,56 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     );
 
     server.registerTool(
+      "create_directory",
+      securedToolConfig(
+        {
+          title: "Create directory",
+          description:
+            "Create a directory on a connected computer, optionally creating parent directories recursively.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            path: z.string().min(1),
+            recursive: z.boolean().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, path, recursive }) =>
+        textResult(
+          await hub.request(deviceId, "fs.mkdir", {
+            path,
+            recursive
+          })
+        )
+    );
+
+    server.registerTool(
+      "move_file",
+      securedToolConfig(
+        {
+          title: "Move or rename a file or directory",
+          description:
+            "Move or rename a file or directory on a connected computer, with optional overwrite control.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            sourcePath: z.string().min(1),
+            destinationPath: z.string().min(1),
+            overwrite: z.boolean().optional()
+          })
+        },
+        writeAnnotations
+      ),
+      async ({ deviceId, sourcePath, destinationPath, overwrite }) =>
+        textResult(
+          await hub.request(deviceId, "fs.move", {
+            sourcePath,
+            destinationPath,
+            overwrite
+          })
+        )
+    );
+
+    server.registerTool(
       "execute_command",
       securedToolConfig(
         {
@@ -2253,6 +2479,101 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         textResult(
           await hub.request(deviceId, "job.cancel", { jobId })
         )
+    );
+
+    server.registerTool(
+      "send_command_input",
+      securedToolConfig(
+        {
+          title: "Send input to asynchronous command",
+          description:
+            "Write UTF-8 text to stdin of a running asynchronous command job (pipe-based stdin: supports interactive [y/N] prompts, line-based CLIs, and pipe REPLs; not full-PTY apps like vim or sudo).",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            jobId: z.string().min(1),
+            input: z.string().max(65_536),
+            appendNewline: z.boolean().optional(),
+            closeStdin: z.boolean().optional()
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({ deviceId, jobId, input, appendNewline, closeStdin }) =>
+        textResult(
+          await hub.request(deviceId, "job.send_input", {
+            jobId,
+            input,
+            appendNewline,
+            closeStdin
+          })
+        )
+    );
+
+    server.registerTool(
+      "list_commands",
+      securedToolConfig(
+        {
+          title: "List asynchronous commands",
+          description:
+            "List running and recent asynchronous command jobs on a connected computer (compact metadata without output tails; use get_command_status for stdout/stderr).",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            status: z.enum(["all", "running", "completed", "failed", "cancelled"]).optional(),
+            limit: z.number().int().min(1).max(200).optional()
+          })
+        },
+        readOnlyAnnotations
+      ),
+      async ({ deviceId, status, limit }) => {
+        const res = (await hub.request(deviceId, "job.list")) as {
+          jobs?: Array<{
+            jobId: string;
+            command: string;
+            cwd?: string;
+            shell: string;
+            pid?: number;
+            status: string;
+            exitCode?: number | null;
+            signal?: string | null;
+            startedAt: number;
+            finishedAt?: number;
+            durationMs: number;
+            totalStdoutLines: number;
+            totalStderrLines: number;
+          }>;
+          lastAction?: unknown;
+        };
+        const allJobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        const filterStatus = status && status !== "all" ? status : undefined;
+        const maxItems = limit ?? 50;
+        const filtered = filterStatus ? allJobs.filter(j => j.status === filterStatus) : allJobs;
+        filtered.sort((a, b) => {
+          const aRunning = a.status === "running" ? 1 : 0;
+          const bRunning = b.status === "running" ? 1 : 0;
+          if (aRunning !== bRunning) return bRunning - aRunning;
+          return (b.startedAt || 0) - (a.startedAt || 0);
+        });
+        const jobs = filtered.slice(0, maxItems).map(j => ({
+          jobId: j.jobId,
+          command: j.command.length > 240 ? `${j.command.slice(0, 240)}...` : j.command,
+          cwd: j.cwd,
+          shell: j.shell,
+          pid: j.pid,
+          status: j.status,
+          exitCode: j.exitCode,
+          signal: j.signal,
+          startedAt: j.startedAt,
+          finishedAt: j.finishedAt,
+          durationMs: j.durationMs,
+          totalStdoutLines: j.totalStdoutLines,
+          totalStderrLines: j.totalStderrLines
+        }));
+        return textResult({
+          totalJobs: allJobs.length,
+          totalMatched: filtered.length,
+          jobs
+        });
+      }
     );
 
     server.registerTool(

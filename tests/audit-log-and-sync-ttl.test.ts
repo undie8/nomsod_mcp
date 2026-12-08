@@ -2,7 +2,13 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createToolAuditLogger, isToolAuditEnabled, redactAuditValue } from "../src/gateway/audit-log.js";
+import {
+  createToolAuditLogger,
+  isToolAuditEnabled,
+  readRecentAuditEntries,
+  redactAuditValue
+} from "../src/gateway/audit-log.js";
+import { createNomsodMcpHandler } from "../src/gateway/mcp.js";
 import {
   PEER_SYNC_MAX_FUTURE_SECONDS,
   PEER_SYNC_TOKEN_TTL_SECONDS,
@@ -18,14 +24,19 @@ describe("tool audit logger", () => {
     expect(isToolAuditEnabled({ NOMSOD_AUDIT_LOG: "off" })).toBe(false);
   });
 
-  it("redacts sensitive keys and clips long strings", () => {
+  it("redacts sensitive keys, inline string secrets, and clips long strings", () => {
     const out = redactAuditValue({
-      command: "echo hi",
+      command: "curl -H 'Authorization: Bearer super_secret_token_123' https://admin:s3cr3t@example.com?api_key=xyz999",
       token: "super-secret",
       nested: { owner_key: "abc", password: "xyz" },
       longText: "a".repeat(600)
     }) as Record<string, any>;
-    expect(out.command).toBe("echo hi");
+    expect(out.command).not.toContain("super_secret_token_123");
+    expect(out.command).not.toContain("s3cr3t");
+    expect(out.command).not.toContain("xyz999");
+    expect(out.command).toContain("Bearer [REDACTED]");
+    expect(out.command).toContain("https://admin:[REDACTED]@example.com");
+    expect(out.command).toContain("api_key=[REDACTED]");
     expect(out.token).toBe("[REDACTED]");
     expect(out.nested.owner_key).toBe("[REDACTED]");
     expect(out.nested.password).toBe("[REDACTED]");
@@ -55,6 +66,96 @@ describe("tool audit logger", () => {
       expect(lastLine.tool).toBe("list_directory");
       expect(lastLine.ok).toBe(true);
       expect(lastLine.args.api_key).toBe("[REDACTED]");
+
+      // Reading more entries than remain in active file falls back seamlessly to .1
+      const activeCount = active.trim().split("\n").length;
+      const combined = await readRecentAuditEntries(filePath, { limit: activeCount + 5 });
+      expect(combined.length).toBe(activeCount + 5);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("filters recent audit entries by tool, deviceId, and errorsOnly and serves get_recent_activity & ping_device over MCP", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-audit-mcp-"));
+    try {
+      const filePath = path.join(dir, "tool-audit.jsonl");
+      const logger = createToolAuditLogger({ filePath });
+      logger.record({ tool: "list_directory", ok: true, durationMs: 5, deviceId: "dev-a", args: { path: "/tmp", token: "secret" } });
+      logger.record({ tool: "execute_command", ok: false, durationMs: 42, deviceId: "dev-b", error: "boom" });
+      logger.record({ tool: "read_text_file", ok: true, durationMs: 8, deviceId: "dev-a", args: { path: "/etc/hosts" } });
+      await logger.flush();
+
+      const devAOnly = await readRecentAuditEntries(filePath, { deviceId: "dev-a" });
+      expect(devAOnly.map(e => e.tool)).toEqual(["read_text_file", "list_directory"]);
+
+      const errors = await readRecentAuditEntries(filePath, { errorsOnly: true });
+      expect(errors).toHaveLength(1);
+      expect(errors[0].tool).toBe("execute_command");
+
+      const handler = createNomsodMcpHandler(
+        {
+          listDevices: async () => [
+            { deviceId: "dev-a", displayName: "Undie", online: true },
+            { deviceId: "dev-off", displayName: "Mac", online: false }
+          ],
+          request: async (deviceId, method) => {
+            if (method === "agent.ping") {
+              return { pong: true, agentTime: "2026-12-08T12:00:00.000Z", uptimeSeconds: 120 };
+            }
+            throw new Error(`unexpected ${deviceId}:${method}`);
+          }
+        },
+        { auditLogger: logger }
+      );
+
+      const callTool = async (name: string, args: Record<string, unknown>) => {
+        const res = await handler.fetch(new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-06-18"
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args }
+          })
+        }));
+        const raw = await res.text();
+        const dataLine = raw.split(/\r?\n/).find(l => l.startsWith("data: "));
+        const parsed = JSON.parse(dataLine!.slice(6));
+        return JSON.parse(parsed.result.content[0].text);
+      };
+
+      try {
+        // get_recent_activity omits args by default
+        const compact = await callTool("get_recent_activity", { tool: "list_directory" });
+        expect(compact.count).toBe(1);
+        expect(compact.entries[0].tool).toBe("list_directory");
+        expect(compact.entries[0]).not.toHaveProperty("args");
+
+        // get_recent_activity with includeArgs=true returns redacted args
+        const withArgs = await callTool("get_recent_activity", { tool: "list_directory", includeArgs: true });
+        expect(withArgs.entries[0].args.token).toBe("[REDACTED]");
+
+        // ping_device single target
+        const singlePing = await callTool("ping_device", { deviceId: "dev-a" });
+        expect(singlePing.ok).toBe(true);
+        expect(singlePing.deviceId).toBe("dev-a");
+        expect(typeof singlePing.latencyMs).toBe("number");
+        expect(singlePing.uptimeSeconds).toBe(120);
+
+        // ping_device all online targets (skips offline dev-off)
+        const allPing = await callTool("ping_device", {});
+        expect(allPing.count).toBe(1);
+        expect(allPing.results[0].deviceId).toBe("dev-a");
+        expect(allPing.results[0].ok).toBe(true);
+      } finally {
+        await handler.close();
+      }
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

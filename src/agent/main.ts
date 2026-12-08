@@ -214,6 +214,14 @@ const workerManager = new AgentWorkerManager(
 const jobManager = new JobManager();
 
 async function handleRequest(request: AgentRequest): Promise<unknown> {
+  if (request.method === "agent.ping") {
+    return {
+      pong: true,
+      agentTime: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime())
+    };
+  }
+
   if (request.method === "agent.runtime_status") {
     return workerManager.status();
   }
@@ -259,6 +267,20 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
     return jobManager.cancel(String(params.jobId || ""));
   }
 
+  if (request.method === "job.send_input") {
+    const params = (request.params && typeof request.params === "object"
+      ? request.params
+      : {}) as Record<string, unknown>;
+    return jobManager.sendInput(
+      String(params.jobId || ""),
+      typeof params.input === "string" ? params.input : "",
+      {
+        appendNewline: typeof params.appendNewline === "boolean" ? params.appendNewline : undefined,
+        closeStdin: typeof params.closeStdin === "boolean" ? params.closeStdin : undefined
+      }
+    );
+  }
+
   if (request.method === "job.list") {
     return { jobs: jobManager.listJobs(), lastAction: jobManager.getLastAction() };
   }
@@ -272,7 +294,7 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
     : 120_000;
   // Route shell.exec through the replaceable action worker (with slight HTTP headroom
   // so actions.ts can return structured stdout/stderr on command timeout), while keeping
-  // long-running async jobs (job.start/status/cancel/list) in the Guardian.
+  // long-running async jobs (job.start/status/cancel/send_input/list) in the Guardian.
   const workerTimeoutMs = request.method === "shell.exec" ? timeoutMs + 5_000 : timeoutMs;
 
   try {

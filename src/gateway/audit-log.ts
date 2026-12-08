@@ -24,12 +24,23 @@ export interface ToolAuditLogger {
   readonly filePath: string;
 }
 
+function scrubSensitiveString(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
+    .replace(/(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
+    .replace(
+      /\b(password|passwd|secret|token|api[_-]?key|owner[_-]?key)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1$2[REDACTED]"
+    );
+}
+
 export function redactAuditValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
   if (depth >= MAX_DEPTH) return "[TRUNCATED]";
   if (typeof value === "string") {
-    if (value.length <= MAX_STRING_CHARS) return value;
-    return `${value.slice(0, MAX_STRING_CHARS)}...(${value.length} chars)`;
+    const scrubbed = scrubSensitiveString(value);
+    if (scrubbed.length <= MAX_STRING_CHARS) return scrubbed;
+    return `${scrubbed.slice(0, MAX_STRING_CHARS)}...(${scrubbed.length} chars)`;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) {
@@ -122,51 +133,73 @@ export function createToolAuditLogger(options?: {
 
 export async function readRecentAuditEntries(
   filePath: string,
-  options?: { limit?: number; errorsOnly?: boolean; maxTailBytes?: number }
+  options?: {
+    limit?: number;
+    errorsOnly?: boolean;
+    tool?: string;
+    deviceId?: string;
+    maxTailBytes?: number;
+  }
 ): Promise<ToolAuditEntry[]> {
-  const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 50)));
+  const rawLimit =
+    typeof options?.limit === "number" && Number.isFinite(options.limit) ? Math.trunc(options.limit) : 50;
+  const limit = Math.max(1, Math.min(200, rawLimit));
   const errorsOnly = Boolean(options?.errorsOnly);
+  const toolFilter = typeof options?.tool === "string" ? options.tool.trim().toLowerCase() : "";
+  const deviceFilter = typeof options?.deviceId === "string" ? options.deviceId.trim() : "";
   const maxTailBytes = Math.max(4096, Math.min(1024 * 1024, Math.trunc(options?.maxTailBytes ?? 256 * 1024)));
 
-  let fh: fs.FileHandle | undefined;
-  try {
-    fh = await fs.open(filePath, "r");
-    const stat = await fh.stat();
-    if (!stat.isFile() || stat.size === 0) return [];
-    const readBytes = Math.min(stat.size, maxTailBytes);
-    const offset = Math.max(0, stat.size - readBytes);
-    const buf = Buffer.alloc(readBytes);
-    const { bytesRead } = await fh.read(buf, 0, readBytes, offset);
-    const text = buf.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    if (offset > 0 && lines.length > 0) {
-      lines.shift(); // Drop potentially truncated leading line
-    }
-    const entries: ToolAuditEntry[] = [];
-    for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const parsed = JSON.parse(line) as Partial<ToolAuditEntry>;
-        if (!parsed || typeof parsed.tool !== "string" || typeof parsed.ts !== "string") continue;
-        if (errorsOnly && parsed.ok !== false) continue;
-        entries.push({
-          ts: parsed.ts,
-          tool: parsed.tool,
-          ok: Boolean(parsed.ok),
-          durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
-          ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
-          ...(parsed.args !== undefined ? { args: parsed.args } : {}),
-          ...(typeof parsed.error === "string" ? { error: parsed.error } : {})
-        });
-      } catch {
-        // Ignore malformed line
+  const readFromFile = async (targetPath: string, remaining: number): Promise<ToolAuditEntry[]> => {
+    if (remaining <= 0) return [];
+    let fh: fs.FileHandle | undefined;
+    try {
+      fh = await fs.open(targetPath, "r");
+      const stat = await fh.stat();
+      if (!stat.isFile() || stat.size === 0) return [];
+      const readBytes = Math.min(stat.size, maxTailBytes);
+      const offset = Math.max(0, stat.size - readBytes);
+      const buf = Buffer.alloc(readBytes);
+      const { bytesRead } = await fh.read(buf, 0, readBytes, offset);
+      const text = buf.subarray(0, bytesRead).toString("utf8");
+      const lines = text.split(/\r?\n/);
+      if (offset > 0 && lines.length > 0) {
+        lines.shift(); // Drop potentially truncated leading line
       }
+      const entries: ToolAuditEntry[] = [];
+      for (let i = lines.length - 1; i >= 0 && entries.length < remaining; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line) as Partial<ToolAuditEntry>;
+          if (!parsed || typeof parsed.tool !== "string" || typeof parsed.ts !== "string") continue;
+          if (errorsOnly && parsed.ok !== false) continue;
+          if (toolFilter && !parsed.tool.toLowerCase().includes(toolFilter)) continue;
+          if (deviceFilter && parsed.deviceId !== deviceFilter) continue;
+          entries.push({
+            ts: parsed.ts,
+            tool: parsed.tool,
+            ok: Boolean(parsed.ok),
+            durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
+            ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
+            ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+            ...(typeof parsed.error === "string" ? { error: parsed.error } : {})
+          });
+        } catch {
+          // Ignore malformed line
+        }
+      }
+      return entries;
+    } catch {
+      return [];
+    } finally {
+      await fh?.close().catch(() => undefined);
     }
-    return entries;
-  } catch {
-    return [];
-  } finally {
-    await fh?.close().catch(() => undefined);
+  };
+
+  const primary = await readFromFile(filePath, limit);
+  if (primary.length >= limit) {
+    return primary;
   }
+  const rotated = await readFromFile(`${filePath}.1`, limit - primary.length);
+  return rotated.length > 0 ? [...primary, ...rotated] : primary;
 }

@@ -43,6 +43,34 @@ function requiredString(obj: Record<string, unknown>, key: string): string {
   return value;
 }
 
+export interface ProcessEntry {
+  pid: number;
+  name: string;
+  memoryMB: number;
+  cpu: number;
+}
+
+export function parsePosixPsOutput(stdout: string): ProcessEntry[] {
+  const entries: ProcessEntry[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+([\d.,]+)\s+(.+)$/);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const rssKb = Number(match[2]);
+    const cpu = Number(match[3].replace(",", "."));
+    const rawComm = match[4].trim();
+    const isKernelThread = rawComm.startsWith("[") && rawComm.endsWith("]");
+    const name = isKernelThread ? rawComm : (path.basename(rawComm) || rawComm);
+    entries.push({
+      pid,
+      name,
+      memoryMB: Math.round((rssKb / 1024) * 10) / 10,
+      cpu: Number.isFinite(cpu) ? Math.round(cpu * 100) / 100 : 0
+    });
+  }
+  return entries;
+}
+
 export async function executeAction(method: string, rawParams: unknown): Promise<unknown> {
   const params = asObject(rawParams);
 
@@ -61,6 +89,91 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         },
         uptimeSeconds: os.uptime()
       };
+
+    case "system.processes": {
+      const sortBy = params.sortBy === "cpu" ? "cpu" : "memory";
+      const rawLimit =
+        typeof params.limit === "number" && Number.isFinite(params.limit)
+          ? Math.trunc(params.limit)
+          : 25;
+      const limit = Math.min(Math.max(rawLimit, 1), 100);
+      const filter = typeof params.filter === "string" ? params.filter.trim() : "";
+      const filterLower = filter.toLowerCase();
+      const isWin = process.platform === "win32";
+
+      const all: ProcessEntry[] = [];
+
+      if (isWin) {
+        const psScript = [
+          "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+          "$procs = Get-Process -ErrorAction SilentlyContinue | ForEach-Object {",
+          "  try {",
+          "    [PSCustomObject]@{",
+          "      pid = $_.Id",
+          "      name = $_.ProcessName",
+          "      memoryMB = if ($null -ne $_.WorkingSet64) { [math]::Round(($_.WorkingSet64 / 1MB), 1) } else { 0 }",
+          "      cpu = if ($null -ne $_.CPU) { [math]::Round($_.CPU, 2) } else { 0 }",
+          "    }",
+          "  } catch {}",
+          "}",
+          "@($procs) | ConvertTo-Json -Compress"
+        ].join("\n");
+
+        const { stdout } = await execFileAsync(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", psScript],
+          { windowsHide: true, timeout: 15_000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        const trimmed = stdout.trim();
+        if (trimmed) {
+          const parsed = JSON.parse(trimmed) as ProcessEntry | ProcessEntry[];
+          const rows = Array.isArray(parsed) ? parsed : [parsed];
+          for (const row of rows) {
+            if (!row || typeof row.pid !== "number" || typeof row.name !== "string") continue;
+            all.push({
+              pid: row.pid,
+              name: row.name,
+              memoryMB: typeof row.memoryMB === "number" && Number.isFinite(row.memoryMB) ? row.memoryMB : 0,
+              cpu: typeof row.cpu === "number" && Number.isFinite(row.cpu) ? row.cpu : 0
+            });
+          }
+        }
+      } else {
+        const { stdout } = await execFileAsync(
+          "ps",
+          ["-axo", "pid=,rss=,%cpu=,comm="],
+          {
+            timeout: 15_000,
+            maxBuffer: 4 * 1024 * 1024,
+            env: { ...process.env, LC_NUMERIC: "C" }
+          }
+        );
+        all.push(...parsePosixPsOutput(stdout));
+      }
+
+      const filtered = filterLower
+        ? all.filter(p => p.name.toLowerCase().includes(filterLower))
+        : all;
+
+      filtered.sort((a, b) => {
+        if (sortBy === "cpu") {
+          return b.cpu - a.cpu || b.memoryMB - a.memoryMB || a.pid - b.pid;
+        }
+        return b.memoryMB - a.memoryMB || b.cpu - a.cpu || a.pid - b.pid;
+      });
+
+      return {
+        platform: process.platform,
+        sortBy,
+        limit,
+        filter: filter || undefined,
+        memoryMetric: isWin ? "WorkingSet" : "RSS",
+        cpuMetric: isWin ? "cpuSeconds" : "cpuPercent",
+        totalProcesses: all.length,
+        totalMatched: filtered.length,
+        processes: filtered.slice(0, limit)
+      };
+    }
 
     case "fs.list": {
       const target = requiredString(params, "path");
@@ -417,6 +530,289 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         await fs.unlink(tempPath).catch(() => undefined);
         throw err;
       }
+    }
+
+    case "fs.read_multiple": {
+      if (!Array.isArray(params.paths) || params.paths.length === 0 || params.paths.length > 20) {
+        throw new Error("paths must be a non-empty array of 1 to 20 file paths");
+      }
+      const targetPaths: string[] = [];
+      for (const item of params.paths) {
+        if (typeof item !== "string" || item.trim().length === 0) {
+          throw new Error("paths must contain only non-empty strings");
+        }
+        targetPaths.push(item);
+      }
+
+      const maxBytesPerFile =
+        typeof params.maxBytesPerFile === "number" && Number.isFinite(params.maxBytesPerFile)
+          ? Math.min(Math.max(Math.trunc(params.maxBytesPerFile), 1024), 262_144)
+          : 65_536;
+      const maxTotalBytes =
+        typeof params.maxTotalBytes === "number" && Number.isFinite(params.maxTotalBytes)
+          ? Math.min(Math.max(Math.trunc(params.maxTotalBytes), 4096), 524_288)
+          : 262_144;
+
+      let succeeded = 0;
+      let failed = 0;
+      let totalBytesReturned = 0;
+      const files: Array<
+        | {
+            path: string;
+            ok: true;
+            encoding: "utf-8";
+            bom: boolean;
+            sha256: string;
+            bytes: number;
+            content: string;
+          }
+        | {
+            path: string;
+            ok: false;
+            bytes?: number;
+            error: string;
+          }
+      > = [];
+
+      for (const targetPath of targetPaths) {
+        try {
+          const stat = await fs.lstat(targetPath);
+          if (stat.isSymbolicLink() || !stat.isFile()) {
+            failed += 1;
+            files.push({
+              path: targetPath,
+              ok: false,
+              error: `Path must be a regular file (not a symlink or directory): ${targetPath}`
+            });
+            continue;
+          }
+
+          if (stat.size > maxBytesPerFile) {
+            failed += 1;
+            files.push({
+              path: targetPath,
+              ok: false,
+              bytes: stat.size,
+              error: `File exceeds maxBytesPerFile (${stat.size} > ${maxBytesPerFile} bytes)`
+            });
+            continue;
+          }
+
+          const remainingBytes = maxTotalBytes - totalBytesReturned;
+          if (stat.size > remainingBytes) {
+            failed += 1;
+            files.push({
+              path: targetPath,
+              ok: false,
+              bytes: stat.size,
+              error: `File exceeds remaining maxTotalBytes budget (${stat.size} > ${remainingBytes} bytes remaining)`
+            });
+            continue;
+          }
+
+          const text = await readUtf8TextFile(targetPath);
+          if (text.bytes > maxBytesPerFile) {
+            failed += 1;
+            files.push({
+              path: targetPath,
+              ok: false,
+              bytes: text.bytes,
+              error: `File exceeds maxBytesPerFile (${text.bytes} > ${maxBytesPerFile} bytes)`
+            });
+            continue;
+          }
+
+          const currentRemaining = maxTotalBytes - totalBytesReturned;
+          if (text.bytes > currentRemaining) {
+            failed += 1;
+            files.push({
+              path: targetPath,
+              ok: false,
+              bytes: text.bytes,
+              error: `File exceeds remaining maxTotalBytes budget (${text.bytes} > ${currentRemaining} bytes remaining)`
+            });
+            continue;
+          }
+
+          totalBytesReturned += text.bytes;
+          succeeded += 1;
+          files.push({
+            path: targetPath,
+            ok: true,
+            encoding: "utf-8",
+            bom: text.hadBom,
+            sha256: text.sha256,
+            bytes: text.bytes,
+            content: text.content
+          });
+        } catch (err) {
+          failed += 1;
+          files.push({
+            path: targetPath,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+
+      return {
+        totalRequested: targetPaths.length,
+        succeeded,
+        failed,
+        totalBytesReturned,
+        files
+      };
+    }
+
+    case "fs.stat": {
+      const target = requiredString(params, "path");
+      const resolvedPath = path.resolve(target);
+      try {
+        const stat = await fs.lstat(resolvedPath);
+        return {
+          path: resolvedPath,
+          exists: true,
+          type: stat.isSymbolicLink()
+            ? "symlink"
+            : stat.isDirectory()
+              ? "directory"
+              : stat.isFile()
+                ? "file"
+                : "other",
+          size: stat.size,
+          mode: (stat.mode & 0o777).toString(8).padStart(3, "0"),
+          isSymlink: stat.isSymbolicLink(),
+          mtime: stat.mtime.toISOString(),
+          birthtime: stat.birthtime.toISOString()
+        };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          return {
+            path: resolvedPath,
+            exists: false
+          };
+        }
+        throw err;
+      }
+    }
+
+    case "fs.mkdir": {
+      const target = requiredString(params, "path");
+      const resolvedPath = path.resolve(target);
+      const recursive = typeof params.recursive === "boolean" ? params.recursive : true;
+
+      let existedBefore = false;
+      try {
+        const existing = await fs.lstat(resolvedPath);
+        if (!existing.isDirectory()) {
+          throw new Error(`Path already exists and is not a directory: ${resolvedPath}`);
+        }
+        existedBefore = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+
+      if (!existedBefore) {
+        await fs.mkdir(resolvedPath, { recursive });
+      }
+      return {
+        ok: true,
+        path: resolvedPath,
+        created: !existedBefore
+      };
+    }
+
+    case "fs.move": {
+      const src = path.resolve(requiredString(params, "sourcePath"));
+      const dst = path.resolve(requiredString(params, "destinationPath"));
+      const overwrite = params.overwrite === true;
+
+      const srcStat = await fs.lstat(src, { bigint: true });
+
+      if (src === dst) {
+        throw new Error(`sourcePath and destinationPath resolve to the same path: ${src}`);
+      }
+
+      let dstStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+      try {
+        dstStat = await fs.lstat(dst, { bigint: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+
+      const isCaseOnlyRename =
+        dstStat !== null &&
+        srcStat.ino !== 0n &&
+        srcStat.dev === dstStat.dev &&
+        srcStat.ino === dstStat.ino &&
+        src.toLowerCase() === dst.toLowerCase();
+      const destExisted = dstStat !== null && !isCaseOnlyRename;
+      const destIsRegularFile =
+        destExisted && dstStat !== null && dstStat.isFile() && !dstStat.isSymbolicLink();
+
+      if (destExisted && !overwrite) {
+        throw new Error("Destination already exists; pass overwrite=true to replace.");
+      }
+
+      if (destExisted && dstStat !== null) {
+        if (dstStat.isDirectory()) {
+          throw new Error(
+            "Refusing to overwrite an existing directory; remove or move the destination directory first."
+          );
+        }
+        if (srcStat.isDirectory() && !dstStat.isDirectory()) {
+          throw new Error("Cannot overwrite a non-directory destination with a directory.");
+        }
+      }
+
+      const backup =
+        destExisted && overwrite && destIsRegularFile
+          ? await captureFileBackup(dst, "fs.write")
+          : null;
+
+      let crossDevice = false;
+      try {
+        await fs.rename(src, dst);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+          crossDevice = true;
+          if (srcStat.isSymbolicLink()) {
+            if (destExisted) await fs.unlink(dst);
+            const linkTarget = await fs.readlink(src);
+            await fs.symlink(linkTarget, dst);
+            await fs.unlink(src);
+          } else if (srcStat.isDirectory()) {
+            const rel = path.relative(src, dst);
+            if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+              throw new Error("Cannot move a directory into itself.");
+            }
+            await fs.cp(src, dst, {
+              recursive: true,
+              force: overwrite,
+              errorOnExist: !overwrite,
+              verbatimSymlinks: true
+            });
+            await fs.rm(src, { recursive: true, force: true });
+          } else {
+            if (destExisted && dstStat?.isSymbolicLink()) {
+              await fs.unlink(dst);
+            }
+            await fs.copyFile(src, dst);
+            await fs.unlink(src);
+          }
+        } else {
+          throw err;
+        }
+      }
+
+      return {
+        ok: true,
+        sourcePath: src,
+        destinationPath: dst,
+        overwritten: destExisted,
+        crossDevice,
+        ...(backup ? { backupId: backup.backupId } : {})
+      };
     }
 
     case "shell.exec": {

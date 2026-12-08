@@ -81,4 +81,73 @@ describe("JobManager", () => {
     expect(last?.durationMs).toBe(25);
     expect(last?.status).toBe("completed");
   });
+
+  it("should send UTF-8 input to stdin of a running async job and close stdin on EOF", async () => {
+    const manager = new JobManager();
+    const command = `node -e "process.stdin.setEncoding('utf8'); let s=''; process.stdin.on('data', d => { s += d; }); process.stdin.on('end', () => { console.log('GOT:' + s.trim().replace(/\\r?\\n/g, '|')); });"`;
+
+    const started = await manager.start({ command, timeoutMs: 15_000 });
+    expect(started.status).toBe("running");
+
+    const r1 = await manager.sendInput(started.jobId, "hello_line_1");
+    expect(r1.ok).toBe(true);
+    expect(r1.bytesWritten).toBe(Buffer.byteLength("hello_line_1\n", "utf8"));
+    expect(r1.stdinClosed).toBe(false);
+
+    const r2 = await manager.sendInput(started.jobId, "สวัสดี_line_2", {
+      appendNewline: true,
+      closeStdin: true
+    });
+    expect(r2.ok).toBe(true);
+    expect(r2.stdinClosed).toBe(true);
+
+    let status = manager.getStatus(started.jobId);
+    for (let i = 0; i < 60; i++) {
+      if (status?.status === "completed" || status?.status === "failed") break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      status = manager.getStatus(started.jobId);
+    }
+
+    expect(status?.status).toBe("completed");
+    expect(status?.stdoutTail).toContain("GOT:hello_line_1|สวัสดี_line_2");
+
+    // Sending input to a completed or missing job should fail cleanly
+    await expect(manager.sendInput(started.jobId, "late")).rejects.toThrow(/not running/i);
+    await expect(manager.sendInput("job_nonexistent", "x")).rejects.toThrow(/not found/i);
+  });
+
+  it("should close stdin immediately in executeSync so stdin-reading commands do not hang", async () => {
+    const manager = new JobManager();
+    const command = `node -e "process.stdin.resume(); process.stdin.on('end', () => console.log('SYNC_EOF_OK'));"`;
+
+    const result = await manager.executeSync({ command, timeoutMs: 10_000 });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("SYNC_EOF_OK");
+  });
+
+  it("supports appendNewline=false, pure EOF closeStdin, and rejects oversized input", async () => {
+    const manager = new JobManager();
+    const command = `node -e "process.stdin.setEncoding('utf8'); let s=''; process.stdin.on('data', d => { s += d; }); process.stdin.on('end', () => { console.log('RAW:' + s); });"`;
+
+    const started = await manager.start({ command, timeoutMs: 15_000 });
+    await expect(manager.sendInput(started.jobId, "x".repeat(70_000))).rejects.toThrow(/maximum length/i);
+
+    const w1 = await manager.sendInput(started.jobId, "AB", { appendNewline: false });
+    expect(w1.bytesWritten).toBe(2);
+    const w2 = await manager.sendInput(started.jobId, "CD", { appendNewline: false });
+    expect(w2.bytesWritten).toBe(2);
+    const eof = await manager.sendInput(started.jobId, "", { appendNewline: false, closeStdin: true });
+    expect(eof.bytesWritten).toBe(0);
+    expect(eof.stdinClosed).toBe(true);
+
+    let status = manager.getStatus(started.jobId);
+    for (let i = 0; i < 60; i++) {
+      if (status?.status === "completed" || status?.status === "failed") break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      status = manager.getStatus(started.jobId);
+    }
+
+    expect(status?.status).toBe("completed");
+    expect(status?.stdoutTail).toContain("RAW:ABCD");
+  });
 });

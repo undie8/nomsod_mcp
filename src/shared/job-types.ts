@@ -46,3 +46,17 @@ export interface CancelJobResult {
   status: "cancelled";
   message: string;
 }
+
+export interface SendJobInputParams {
+  jobId: string;
+  input: string;
+  appendNewline?: boolean;
+  closeStdin?: boolean;
+}
+
+export interface SendJobInputResult {
+  ok: true;
+  jobId: string;
+  bytesWritten: number;
+  stdinClosed: boolean;
+}
