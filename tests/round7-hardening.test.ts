@@ -231,7 +231,7 @@ describe("Round 7 hardening — OAuth, Audit, Cluster Sync, Upstream MCP, Script
     expect(autologon).toContain("rolled back armed auto-logon state");
 
     const watchdog = readRepoFile("scripts/windows/watchdog.ps1");
-    expect(watchdog).toContain("Local\\NomsodMcpUpdater");
+    expect(watchdog).toContain("updater.lock");
     expect(watchdog).toContain("[int]::TryParse");
 
     const macInstall = readRepoFile("scripts/macos/install.sh");

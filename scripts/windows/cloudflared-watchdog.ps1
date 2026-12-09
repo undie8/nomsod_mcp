@@ -50,11 +50,30 @@ $FailureThreshold = 3
 $ResumeGraceSeconds = 180
 $MaxBackoffSeconds = 1800
 
+function Invoke-TruncateLogIfOversize([string]$Path, [int64]$MaxBytes = 5242880) {
+  if ($DryRun) { return }
+  try {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $info = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if (-not $info -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -lt $MaxBytes) { return }
+    Copy-Item -LiteralPath $Path -Destination "$Path.1" -Force -ErrorAction SilentlyContinue
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try {
+      $fs.SetLength(0)
+    } finally {
+      $fs.Dispose()
+    }
+  } catch {}
+}
+
 function Write-Log([string]$Message) {
   if ($DryRun) { return }
   try {
     $dir = Split-Path -Parent $LogFile
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    if ((Test-Path $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -ge 2097152) {
+      Move-Item -LiteralPath $LogFile -Destination "$LogFile.1" -Force -ErrorAction SilentlyContinue
+    }
     $line = "[{0}] {1}{2}" -f ([DateTime]::UtcNow.ToString("o")), $Message, [Environment]::NewLine
     [IO.File]::AppendAllText($LogFile, $line, (New-Object Text.UTF8Encoding($false)))
   } catch {}
@@ -119,6 +138,7 @@ if (-not $TunnelId -and $AssumeProcess -eq "auto") {
 }
 
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+Invoke-TruncateLogIfOversize (Join-Path $Root "data\logs\cloudflared.log") 5242880
 $state = Read-State
 $previousRunAt = [int64]$state.lastRunAt
 $state.lastRunAt = $now

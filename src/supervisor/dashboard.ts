@@ -102,7 +102,12 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
-function isSameOriginAction(req: IncomingMessage, url: URL, requireActionHeader = true): boolean {
+export function isSameOriginAction(
+  req: IncomingMessage,
+  url: URL,
+  requireActionHeader = true,
+  configuredPublicBaseUrl?: string
+): boolean {
   if (requireActionHeader && String(req.headers["x-nomsod-action"] || "") !== "1") return false;
   const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
   if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
@@ -116,19 +121,36 @@ function isSameOriginAction(req: IncomingMessage, url: URL, requireActionHeader 
   } catch {
     return false;
   }
+  if (originUrl.protocol !== "https:" && originUrl.protocol !== "http:") return false;
   const remote = req.socket?.remoteAddress || "";
   const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-  const rawHost = String((isLoopback ? req.headers["x-forwarded-host"] : undefined) || req.headers.host || url.host || "")
+  const directHost = String(req.headers.host || url.host || "")
     .split(",")[0]
     .trim()
     .toLowerCase();
-  if (!rawHost || originUrl.host.toLowerCase() !== rawHost) return false;
-  const rawProto = String((isLoopback ? req.headers["x-forwarded-proto"] : undefined) || "")
-    .split(",")[0]
-    .trim()
-    .toLowerCase();
-  if (rawProto === "https" && originUrl.protocol !== "https:") return false;
-  return originUrl.protocol === "https:" || originUrl.protocol === "http:";
+  const originHost = originUrl.host.toLowerCase();
+  if (directHost && originHost === directHost) {
+    const rawProto = String((isLoopback ? req.headers["x-forwarded-proto"] : undefined) || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    if (rawProto === "https" && originUrl.protocol !== "https:") return false;
+    return true;
+  }
+  if (isLoopback && configuredPublicBaseUrl) {
+    try {
+      const publicUrl = new URL(configuredPublicBaseUrl.trim());
+      if (
+        (publicUrl.protocol === "https:" || publicUrl.protocol === "http:") &&
+        originUrl.origin.toLowerCase() === publicUrl.origin.toLowerCase()
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed configuredPublicBaseUrl
+    }
+  }
+  return false;
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 8192): Promise<Record<string, unknown>> {
@@ -1630,7 +1652,7 @@ export class ClusterDashboard {
     }
 
     if (method === "POST" && url.pathname === "/dashboard/logout") {
-      if (!isSameOriginAction(req, url, false)) {
+      if (!isSameOriginAction(req, url, false, this.deps.publicBaseUrl)) {
         sendJson(res, 403, { error: "cross_origin_forbidden" });
         return true;
       }
@@ -1831,7 +1853,7 @@ export class ClusterDashboard {
         sendJson(res, 401, { error: "unauthorized" });
         return true;
       }
-      if (!isSameOriginAction(req, url)) {
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
         sendJson(res, 403, { error: "csrf_rejected" });
         return true;
       }
@@ -1975,7 +1997,7 @@ export class ClusterDashboard {
         sendJson(res, 401, { error: "unauthorized" });
         return true;
       }
-      if (!isSameOriginAction(req, url)) {
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
         sendJson(res, 403, { error: "csrf_rejected" });
         return true;
       }
@@ -2007,7 +2029,7 @@ export class ClusterDashboard {
         sendJson(res, 401, { error: "unauthorized" });
         return true;
       }
-      if (!isSameOriginAction(req, url)) {
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
         sendJson(res, 403, { error: "csrf_rejected" });
         return true;
       }
@@ -2043,7 +2065,7 @@ export class ClusterDashboard {
         sendJson(res, 401, { error: "unauthorized" });
         return true;
       }
-      if (!isSameOriginAction(req, url)) {
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
         sendJson(res, 403, { error: "csrf_rejected" });
         return true;
       }

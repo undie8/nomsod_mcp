@@ -45,10 +45,10 @@ describe("Round 4 Hardening Regressions", () => {
         3222
       );
       const created = svc.createInvite("windows", 300);
-      const first = await svc.bootstrap(created.token);
+      const first = await svc.bootstrap(created.token, "windows");
       expect(first?.clusterId).toBe("test-cluster");
 
-      const second = await svc.bootstrap(created.token);
+      const second = await svc.bootstrap(created.token, "windows");
       expect(second).toBeUndefined();
     } finally {
       if (origCluster === undefined) delete process.env.NOMSOD_CLUSTER_KEY;

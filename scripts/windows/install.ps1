@@ -472,7 +472,7 @@ if ($Mode -in @("Both", "Supervisor", "Agent")) {
     <Interval>PT1M</Interval>
     <StopAtDurationEnd>false</StopAtDurationEnd>
   </Repetition>
-  <StartBoundary>$([DateTime]::Now.AddMinutes(1).ToString("s"))</StartBoundary>
+  <StartBoundary>$([DateTime]::Now.AddMinutes(1).AddSeconds(30).ToString("s"))</StartBoundary>
   <Enabled>true</Enabled>
 </TimeTrigger>
 "@

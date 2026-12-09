@@ -1,10 +1,24 @@
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import os from "node:os";
 import path from "node:path";
+import type { URL } from "node:url";
 import type { GoogleAuthConfig } from "../gateway/oauth.js";
 import { resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
-import { AsyncMutex, atomicWriteUtf8 } from "./cluster-sync-utils.js";
+import {
+  AsyncMutex,
+  atomicWriteUtf8,
+  createPeerRequestAuth,
+  httpRequestBuffer,
+  signPeerResponse,
+  verifyPeerAuthRequest,
+  verifyPeerResponseSig
+} from "./cluster-sync-utils.js";
+
+const PEER_ENROLL_REDEEM_PATH = "/internal/enroll/redeem";
+const MAX_PEER_BUNDLE_BYTES = 64 * 1024;
 
 export type EnrollmentPlatform = "windows" | "macos" | "any";
 
@@ -13,6 +27,7 @@ interface EnrollmentInvitePayload {
   platform: EnrollmentPlatform;
   role: "both";
   inviteId?: string;
+  issuerNode?: string;
 }
 
 export interface EnrollmentBootstrap {
@@ -51,7 +66,9 @@ export class EnrollmentService {
     private readonly clusterId: string,
     private readonly gatewayPort: number,
     private readonly peerPort: number,
-    private readonly getGoogleAuth?: () => GoogleAuthConfig | undefined
+    private readonly getGoogleAuth?: () => GoogleAuthConfig | undefined,
+    private readonly nodeName = (process.env.NOMSOD_NODE_NAME || os.hostname()).trim(),
+    private readonly resolvePeers?: () => Promise<string[]>
   ) {}
 
   createInvite(platform: EnrollmentPlatform, ttlSeconds = 300): {
@@ -69,7 +86,13 @@ export class EnrollmentService {
     const inviteId = randomBytes(12).toString("hex");
     const token = signClusterToken<EnrollmentInvitePayload>(
       "nen1",
-      { purpose: "bootstrap", platform, role: "both", inviteId },
+      {
+        purpose: "bootstrap",
+        platform,
+        role: "both",
+        inviteId,
+        issuerNode: this.nodeName || undefined
+      },
       this.clusterKey,
       expiresIn
     );
@@ -143,11 +166,11 @@ export class EnrollmentService {
     const invite = verifyClusterToken<EnrollmentInvitePayload>(token, "nen1", this.clusterKey);
     if (!invite || invite.purpose !== "bootstrap" || invite.role !== "both") return undefined;
 
-    if (
-      requestedPlatform &&
-      invite.platform !== "any" &&
-      invite.platform !== requestedPlatform
-    ) {
+    if (invite.issuerNode && invite.issuerNode !== this.nodeName) {
+      return this.forwardBootstrapToIssuer(token, requestedPlatform);
+    }
+
+    if (invite.platform !== "any" && invite.platform !== requestedPlatform) {
       return undefined;
     }
 
@@ -214,5 +237,118 @@ export class EnrollmentService {
     }
 
     return bundle;
+  }
+
+  private async forwardBootstrapToIssuer(
+    token: string,
+    requestedPlatform?: string
+  ): Promise<EnrollmentBootstrap | undefined> {
+    if (!this.resolvePeers || !this.clusterKey) return undefined;
+    let peers: string[];
+    try {
+      peers = await this.resolvePeers();
+    } catch {
+      return undefined;
+    }
+    for (const baseUrl of peers) {
+      try {
+        const auth = createPeerRequestAuth(
+          this.clusterId,
+          this.clusterKey,
+          "POST",
+          baseUrl,
+          PEER_ENROLL_REDEEM_PATH
+        );
+        const res = await httpRequestBuffer(
+          baseUrl.replace(/\/+$/, "") + PEER_ENROLL_REDEEM_PATH,
+          "POST",
+          MAX_PEER_BUNDLE_BYTES,
+          5_000,
+          {
+            ...auth.headers,
+            "x-nomsod-enroll-token": token,
+            ...(requestedPlatform ? { "x-nomsod-enroll-platform": requestedPlatform } : {})
+          }
+        );
+        if (!res) continue;
+        const sig = typeof res.headers["x-nomsod-peer-sig"] === "string"
+          ? res.headers["x-nomsod-peer-sig"]
+          : undefined;
+        if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, auth.reqNonce, res.status, res.body, sig)) {
+          continue;
+        }
+        if (res.status === 200) {
+          const parsed = JSON.parse(res.body.toString("utf8")) as { ok?: boolean; bundle?: EnrollmentBootstrap };
+          if (parsed?.ok && parsed.bundle) {
+            return parsed.bundle;
+          }
+          return undefined;
+        }
+        if (res.status === 401) {
+          // Authoritative issuer node rejected the token (already redeemed, expired, or platform mismatch).
+          return undefined;
+        }
+        // 404 (wrong_issuer_node) or other status -> try next peer.
+      } catch {
+        // Peer unreachable -> try next peer.
+      }
+    }
+    return undefined;
+  }
+
+  async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    if (url.pathname !== PEER_ENROLL_REDEEM_PATH) {
+      return false;
+    }
+    if (!this.clusterKey) {
+      res.writeHead(503, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify({ error: "cluster_key_unavailable" }));
+      return true;
+    }
+    const requestTarget = url.pathname + url.search;
+    const auth = verifyPeerAuthRequest(req, requestTarget, this.clusterId, this.clusterKey);
+    if (!auth.ok) {
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return true;
+    }
+    const sendSigned = (status: number, value: unknown): boolean => {
+      const body = JSON.stringify(value);
+      const sig = signPeerResponse(this.clusterId, this.clusterKey!, auth.reqNonce, status, body);
+      res.writeHead(status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
+      res.end(body);
+      return true;
+    };
+    if (req.method !== "POST") {
+      return sendSigned(405, { error: "method_not_allowed" });
+    }
+
+    const rawToken = typeof req.headers["x-nomsod-enroll-token"] === "string"
+      ? req.headers["x-nomsod-enroll-token"].trim()
+      : "";
+    if (!rawToken || rawToken.length > 4096) {
+      return sendSigned(400, { error: "missing_token" });
+    }
+
+    const invite = verifyClusterToken<EnrollmentInvitePayload>(rawToken, "nen1", this.clusterKey);
+    if (!invite || invite.purpose !== "bootstrap" || invite.role !== "both") {
+      return sendSigned(401, { error: "invalid_or_expired_enrollment_token" });
+    }
+    if (invite.issuerNode && invite.issuerNode !== this.nodeName) {
+      return sendSigned(404, { error: "wrong_issuer_node" });
+    }
+
+    const platform = typeof req.headers["x-nomsod-enroll-platform"] === "string"
+      ? req.headers["x-nomsod-enroll-platform"].trim().toLowerCase() || undefined
+      : undefined;
+    const bundle = await this.bootstrap(rawToken, platform);
+    if (!bundle) {
+      return sendSigned(401, { error: "invalid_or_expired_enrollment_token" });
+    }
+    return sendSigned(200, { ok: true, bundle });
   }
 }

@@ -10,6 +10,7 @@ fi
 PUBLIC_BASE=${PUBLIC_BASE%/}
 
 DIST="$ROOT/data/distribution"
+mkdir -p "$ROOT/data"
 TMP=$(mktemp -d "$ROOT/data/distribution-sync.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
@@ -34,9 +35,10 @@ sync_platform() {
   ARTIFACT_URL=$(read_json "$MANIFEST_TMP" url)
   EXPECTED=$(read_json "$MANIFEST_TMP" sha256 | tr '[:upper:]' '[:lower:]')
 
-  case "$VERSION" in
-    ''|*[!0-9.]*|.*|*.) echo "Invalid $PLATFORM release version: $VERSION" >&2; return 2 ;;
-  esac
+  if ! printf '%s\n' "$VERSION" | /usr/bin/grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "Invalid $PLATFORM release version: $VERSION" >&2
+    return 2
+  fi
   case "$ARTIFACT_URL" in
     http://*/releases/"$VERSION"/*|https://*/releases/"$VERSION"/*) ;;
     *) echo "Invalid $PLATFORM artifact URL: $ARTIFACT_URL" >&2; return 2 ;;

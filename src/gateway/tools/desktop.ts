@@ -136,6 +136,7 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         engine !== "legacy" &&
         (Boolean(elementToken) ||
           pid !== undefined ||
+          windowId !== undefined ||
           targetKind !== undefined ||
           deliveryMode !== undefined ||
           action !== undefined ||
@@ -251,7 +252,7 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           text: z.string(),
-          delayMs: z.number().optional(),
+          delayMs: z.number().int().min(0).max(2000).optional(),
           elementToken: z.string().min(1).max(128).optional(),
           pid: z.number().int().positive().optional(),
           windowId: z.number().int().optional(),

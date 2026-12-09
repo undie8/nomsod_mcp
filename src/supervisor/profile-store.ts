@@ -1025,7 +1025,7 @@ export class ClusterProfileStore {
       MIN_POLICY_BYTES,
       MAX_POLICY_BYTES
     );
-    const maxSkills = clampInt(options?.maxSkills, DEFAULT_MAX_SKILLS, 1, MAX_SKILLS_CAP);
+    const maxSkills = clampInt(options?.maxSkills, DEFAULT_MAX_SKILLS, 0, MAX_SKILLS_CAP);
 
     const policyEntry = Object.hasOwn(this.manifest.entries, "AGENTS.md")
       ? this.manifest.entries["AGENTS.md"]

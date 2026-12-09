@@ -9,12 +9,14 @@ import {
   type SshMeshSyncStatus
 } from "../shared/ssh-mesh-types.js";
 import {
+  assertNoSymlinkInside,
   AsyncMutex,
   atomicWriteUtf8,
   createPeerRequestAuth,
   httpRequestBuffer,
   isValidRemoteTimestamp,
   nullProtoRecord,
+  readBoundedUtf8File,
   signPeerResponse,
   verifyPeerAuthRequest,
   verifyPeerResponseSig
@@ -84,7 +86,11 @@ export class ClusterSshMeshStore {
     if (!this.enabled) return;
     await this.mutex.runExclusive(async () => {
       try {
-        const raw = await fs.readFile(this.statePath, "utf8");
+        const raw = await readBoundedUtf8File(
+          this.statePath,
+          path.dirname(this.statePath),
+          MAX_STATE_BYTES
+        );
         const parsed = JSON.parse(raw) as Partial<SshMeshStateFile>;
         const next = nullProtoRecord<SshMeshNodeRecord>();
         if (parsed && parsed.nodes && typeof parsed.nodes === "object" && !Array.isArray(parsed.nodes)) {
@@ -165,6 +171,7 @@ export class ClusterSshMeshStore {
         Object.entries(this.nodes).sort(([a], [b]) => a.localeCompare(b))
       )
     };
+    await assertNoSymlinkInside(this.statePath, path.dirname(this.statePath));
     await atomicWriteUtf8(this.statePath, JSON.stringify(payload, null, 2) + "\n");
   }
 
@@ -271,15 +278,16 @@ export class ClusterSshMeshStore {
           // Never allow peer sync (or clock skew) to silently resurrect a locally revoked device.
           continue;
         }
-        if (remote.updatedAtMs > existing.updatedAtMs) {
-          this.nodes[remote.deviceId] = remote;
+        if (remote.revoked && !existing.revoked) {
+          // Revocation is irreversible and wins unconditionally even under minor peer clock skew.
+          this.nodes[remote.deviceId] = {
+            ...remote,
+            updatedAtMs: Math.max(remote.updatedAtMs, existing.updatedAtMs + 1)
+          };
           count += 1;
-        } else if (
-          remote.updatedAtMs === existing.updatedAtMs &&
-          remote.revoked &&
-          !existing.revoked
-        ) {
-          // Revocation wins ties on identical timestamps.
+          continue;
+        }
+        if (remote.updatedAtMs > existing.updatedAtMs) {
           this.nodes[remote.deviceId] = remote;
           count += 1;
         }

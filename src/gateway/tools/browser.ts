@@ -169,7 +169,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           url: z.string().min(1),
-          timeoutMs: z.number().int().min(100).optional()
+          timeoutMs: z.number().int().min(100).max(300_000).optional()
         })
       },
       writeAnnotations
@@ -199,7 +199,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           selector: z.string().min(1),
-          timeoutMs: z.number().int().min(100).optional()
+          timeoutMs: z.number().int().min(100).max(300_000).optional()
         })
       },
       writeAnnotations

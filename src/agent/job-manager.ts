@@ -38,6 +38,8 @@ interface InternalJob extends JobRecord {
   captureFullOutput: boolean;
   fullStdoutChunks: Buffer[];
   fullStderrChunks: Buffer[];
+  fullStdoutBytes: number;
+  fullStderrBytes: number;
   stdinQueue: Promise<unknown>;
   timeoutTimer?: NodeJS.Timeout;
 }
@@ -45,6 +47,8 @@ interface InternalJob extends JobRecord {
 const MAX_STDIN_INPUT_CHARS = 65_536;
 const STDIN_WRITE_TIMEOUT_MS = 10_000;
 const MAX_PARTIAL_LINE_CHARS = 256 * 1024;
+const MAX_FULL_OUTPUT_BYTES = 8 * 1024 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export class JobManager {
   private jobs = new Map<string, InternalJob>();
@@ -128,31 +132,40 @@ export class JobManager {
       captureFullOutput,
       fullStdoutChunks: [],
       fullStderrChunks: [],
+      fullStdoutBytes: 0,
+      fullStderrBytes: 0,
       stdinQueue: Promise.resolve()
     };
 
-    if (params.timeoutMs && params.timeoutMs > 0) {
+    if (typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0) {
+      const effectiveTimeoutMs = Math.min(Math.trunc(params.timeoutMs), MAX_TIMEOUT_MS);
       internalJob.timeoutTimer = setTimeout(async () => {
         try {
           await this.cancel(jobId, {
             finalStatus: "failed",
-            reason: `Command timed out after ${params.timeoutMs}ms`
+            reason: `Command timed out after ${effectiveTimeoutMs}ms`
           });
         } catch {}
-      }, params.timeoutMs);
+      }, effectiveTimeoutMs);
       internalJob.timeoutTimer.unref();
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (internalJob.captureFullOutput) {
-        internalJob.fullStdoutChunks.push(chunk);
+      if (internalJob.captureFullOutput && internalJob.fullStdoutBytes < MAX_FULL_OUTPUT_BYTES) {
+        const remaining = MAX_FULL_OUTPUT_BYTES - internalJob.fullStdoutBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        internalJob.fullStdoutChunks.push(slice);
+        internalJob.fullStdoutBytes += slice.length;
       }
       this.appendOutput(internalJob, chunk, false);
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (internalJob.captureFullOutput) {
-        internalJob.fullStderrChunks.push(chunk);
+      if (internalJob.captureFullOutput && internalJob.fullStderrBytes < MAX_FULL_OUTPUT_BYTES) {
+        const remaining = MAX_FULL_OUTPUT_BYTES - internalJob.fullStderrBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        internalJob.fullStderrChunks.push(slice);
+        internalJob.fullStderrBytes += slice.length;
       }
       this.appendOutput(internalJob, chunk, true);
     });
@@ -214,8 +227,29 @@ export class JobManager {
   }> {
     const started = await this.start(params, { captureFullOutput: true });
     const job = this.jobs.get(started.jobId);
-    if (!job || !job.process) {
+    if (!job) {
       throw new Error(`Failed to start command: ${params.command}`);
+    }
+
+    const drainFullOutput = () => {
+      const fullStdout = Buffer.concat(job.fullStdoutChunks).toString("utf8");
+      const fullStderr = Buffer.concat(job.fullStderrChunks).toString("utf8");
+      job.fullStdoutChunks = [];
+      job.fullStderrChunks = [];
+      job.fullStdoutBytes = 0;
+      job.fullStderrBytes = 0;
+      return { fullStdout, fullStderr };
+    };
+
+    if (job.status !== "running" || !job.process) {
+      const { fullStdout, fullStderr } = drainFullOutput();
+      return {
+        exitCode: typeof job.exitCode === "number" ? job.exitCode : job.status === "completed" ? 0 : 1,
+        stdout: fullStdout,
+        stderr: fullStderr || job.stderrTail,
+        shell: job.shell,
+        encoding: "utf-8"
+      };
     }
 
     const child = job.process;
@@ -224,32 +258,26 @@ export class JobManager {
       child.stdin?.end();
     } catch {}
     return new Promise((resolve) => {
-      child.on("close", (code) => {
-        const fullStdout = Buffer.concat(job.fullStdoutChunks).toString("utf8");
-        const fullStderr = Buffer.concat(job.fullStderrChunks).toString("utf8");
-        job.fullStdoutChunks = [];
-        job.fullStderrChunks = [];
+      let settled = false;
+      const finish = (exitCode: number, fallbackStderr?: string) => {
+        if (settled) return;
+        settled = true;
+        const { fullStdout, fullStderr } = drainFullOutput();
         resolve({
-          exitCode: typeof code === "number" ? code : job.status === "completed" ? 0 : 1,
+          exitCode,
           stdout: fullStdout,
-          stderr: fullStderr,
+          stderr: fullStderr || fallbackStderr || "",
           shell: job.shell,
           encoding: "utf-8"
         });
+      };
+
+      child.once("close", (code) => {
+        finish(typeof code === "number" ? code : job.status === "completed" ? 0 : 1);
       });
 
-      child.on("error", (err) => {
-        const fullStdout = Buffer.concat(job.fullStdoutChunks).toString("utf8");
-        const fullStderr = Buffer.concat(job.fullStderrChunks).toString("utf8");
-        job.fullStdoutChunks = [];
-        job.fullStderrChunks = [];
-        resolve({
-          exitCode: 1,
-          stdout: fullStdout,
-          stderr: fullStderr || err.message,
-          shell: job.shell,
-          encoding: "utf-8"
-        });
+      child.once("error", (err) => {
+        finish(1, err.message);
       });
     });
   }

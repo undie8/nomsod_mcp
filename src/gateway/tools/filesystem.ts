@@ -526,55 +526,66 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       let fileSha256 = "";
       let chunksTransferred = 0;
       let finalWrite: any = null;
+      let writeAttempted = false;
 
-      while (true) {
-        const readRes = (await hub.request(
-          sourceDeviceId,
-          "fs.read_chunk",
-          { path: sourcePath, offset, length: 512 * 1024 },
-          60_000
-        )) as {
-          bytesRead: number;
-          nextOffset: number;
-          totalBytes: number;
-          eof: boolean;
-          dataBase64: string;
-          fileSha256?: string;
-        };
+      try {
+        while (true) {
+          const readRes = (await hub.request(
+            sourceDeviceId,
+            "fs.read_chunk",
+            { path: sourcePath, offset, length: 512 * 1024 },
+            60_000
+          )) as {
+            bytesRead: number;
+            nextOffset: number;
+            totalBytes: number;
+            eof: boolean;
+            dataBase64: string;
+            fileSha256?: string;
+          };
 
-        if (offset === 0) {
-          totalBytes = readRes.totalBytes;
-          fileSha256 = readRes.fileSha256 || "";
-        }
+          if (offset === 0) {
+            totalBytes = readRes.totalBytes;
+            fileSha256 = readRes.fileSha256 || "";
+          }
 
-        const writeRes = await hub.request(
-          targetDeviceId,
-          "fs.write_chunk",
-          {
-            path: targetPath,
-            tempId,
-            offset,
-            totalBytes,
-            dataBase64: readRes.dataBase64,
-            overwrite: Boolean(overwrite),
-            expectedFileSha256: fileSha256 || undefined,
-            finalize: readRes.eof
-          },
-          60_000
-        );
+          writeAttempted = true;
+          const writeRes = await hub.request(
+            targetDeviceId,
+            "fs.write_chunk",
+            {
+              path: targetPath,
+              tempId,
+              offset,
+              totalBytes,
+              dataBase64: readRes.dataBase64,
+              overwrite: Boolean(overwrite),
+              expectedFileSha256: fileSha256 || undefined,
+              finalize: readRes.eof
+            },
+            60_000
+          );
 
-        chunksTransferred += 1;
-        if (readRes.eof) {
-          finalWrite = writeRes;
-          break;
+          chunksTransferred += 1;
+          if (readRes.eof) {
+            finalWrite = writeRes;
+            break;
+          }
+          if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
+            throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
+          }
+          if (chunksTransferred >= 1000) {
+            throw new Error(`Transfer exceeded maximum chunk count (1000) for "${sourcePath}"`);
+          }
+          offset = readRes.nextOffset;
         }
-        if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
-          throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
+      } catch (err) {
+        if (writeAttempted) {
+          await hub
+            .request(targetDeviceId, "fs.write_chunk", { path: targetPath, tempId, abort: true }, 10_000)
+            .catch(() => undefined);
         }
-        if (chunksTransferred >= 1000) {
-          throw new Error(`Transfer exceeded maximum chunk count (1000) for "${sourcePath}"`);
-        }
-        offset = readRes.nextOffset;
+        throw err;
       }
 
       return textResult({

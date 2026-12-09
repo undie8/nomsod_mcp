@@ -591,11 +591,17 @@ export class CuaDriverManager {
   private async readCliVersion(binary: string): Promise<string | null> {
     if (this.options.spawnArgs) return null;
     try {
-      const { stdout } = await execFileAsync(binary, ["--version"], {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: 3_000
-      });
+      const useCmdShim = this.getPlatform() === "win32" && /\.(cmd|bat)$/i.test(binary);
+      const { stdout } = await execFileAsync(
+        useCmdShim ? "cmd.exe" : binary,
+        useCmdShim ? ["/d", "/s", "/c", buildWinBatchCommandLine(binary, ["--version"])] : ["--version"],
+        {
+          encoding: "utf8",
+          windowsHide: true,
+          ...(useCmdShim ? { windowsVerbatimArguments: true } : {}),
+          timeout: 3_000
+        }
+      );
       return stdout.trim() || null;
     } catch {
       return null;

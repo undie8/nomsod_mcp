@@ -310,7 +310,7 @@ async function readBoundedPolicyFile(
   }
 
   try {
-    const decoded = await readUtf8TextFile(filePath);
+    const decoded = await readUtf8TextFile(filePath, { maxBytes: 2 * 1024 * 1024 });
     const bounded = truncateUtf8(decoded.content, maxPolicyBytes);
     return {
       path: filePath,
@@ -493,7 +493,7 @@ async function discoverSkills(
     let description = "";
 
     try {
-      const decoded = await readUtf8TextFile(skillFile);
+      const decoded = await readUtf8TextFile(skillFile, { maxBytes: 512 * 1024 });
       const { fields, body } = extractFrontmatterAndBody(decoded.content);
       if (fields.name) name = fields.name;
       description = fields.description || fallbackDescriptionFromBody(body);

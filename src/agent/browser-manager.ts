@@ -470,6 +470,16 @@ export class BrowserManager {
     });
   }
 
+  private closeCurrentWs(): void {
+    const previous = this.ws;
+    this.ws = null;
+    if (previous) {
+      try {
+        previous.close();
+      } catch {}
+    }
+  }
+
   private async connectTarget(target: BrowserTargetInfo, port: number): Promise<void> {
     if (target.viaBrowserSession && this.browserWsUrl) {
       const endpoint = new URL(this.browserWsUrl);
@@ -479,11 +489,7 @@ export class BrowserManager {
         throw new Error("Only loopback Chrome DevTools endpoints are allowed");
       }
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        if (this.ws) {
-          const previous = this.ws;
-          this.ws = null;
-          previous.close();
-        }
+        this.closeCurrentWs();
         await this.connectWs(endpoint.toString());
       } else if (this.activeSessionId) {
         try {
@@ -514,11 +520,7 @@ export class BrowserManager {
     }
     this.browserWsUrl = null;
     this.activeSessionId = null;
-    if (this.ws) {
-      const previous = this.ws;
-      this.ws = null;
-      previous.close();
-    }
+    this.closeCurrentWs();
     await this.connectWs(endpoint.toString());
     this.activeTargetId = target.id;
     this.registerDiagnostics();
@@ -640,6 +642,8 @@ export class BrowserManager {
         }
         this.pendingRequests.clear();
         this.ws = null;
+        this.activeSessionId = null;
+        this.activeTargetId = null;
       });
     });
   }
@@ -1405,12 +1409,7 @@ export class BrowserManager {
       pending.reject(new Error("Browser session closed"));
       this.pendingRequests.delete(id);
     }
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
-      this.ws = null;
-    }
+    this.closeCurrentWs();
 
     if (this.browser) {
       try {

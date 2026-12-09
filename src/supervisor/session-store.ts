@@ -556,7 +556,10 @@ export class ClusterSessionStore {
       try {
         const abs = path.join(this.sessionsDir, entry.name);
         const stat = await fs.lstat(abs);
-        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) continue;
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) {
+          this.recordCache.delete(sessionId);
+          continue;
+        }
         const cached = this.recordCache.get(sessionId);
         if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
           onDisk.set(sessionId, {
@@ -568,7 +571,10 @@ export class ClusterSessionStore {
           continue;
         }
         const buf = await fs.readFile(abs);
-        if (buf.length > this.maxFileBytes) continue;
+        if (buf.length > this.maxFileBytes) {
+          this.recordCache.delete(sessionId);
+          continue;
+        }
         const content = decodeStrictUtf8Buffer(buf);
         const sha = sha256Utf8(content);
         let parsedStatus: "active" | "done" | undefined;
@@ -576,14 +582,24 @@ export class ClusterSessionStore {
           const parsed = JSON.parse(content);
           if (isValidSessionRecord(parsed, sessionId)) {
             parsedStatus = parsed.status;
+            this.recordCache.delete(sessionId);
             this.recordCache.set(sessionId, {
               record: parsed,
               sha256: sha,
               mtimeMs: stat.mtimeMs,
               size: stat.size
             });
+            while (this.recordCache.size > 500) {
+              const oldestKey = this.recordCache.keys().next().value;
+              if (oldestKey === undefined) break;
+              this.recordCache.delete(oldestKey);
+            }
+          } else {
+            this.recordCache.delete(sessionId);
           }
-        } catch {}
+        } catch {
+          this.recordCache.delete(sessionId);
+        }
         onDisk.set(sessionId, {
           sha256: sha,
           bytes: Buffer.byteLength(content, "utf8"),

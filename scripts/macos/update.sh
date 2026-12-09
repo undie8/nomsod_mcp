@@ -87,6 +87,18 @@ rotate_log_if_needed() {
   fi
 }
 
+rotate_service_logs() {
+  for SVC_LOG in "$LOG_DIR"/launchd-*.log "$LOG_DIR/cloudflared.err.log" "$LOG_DIR/cloudflared.log"; do
+    [ -f "$SVC_LOG" ] && [ ! -L "$SVC_LOG" ] || continue
+    SVC_SIZE=$(stat -f %z "$SVC_LOG" 2>/dev/null || wc -c < "$SVC_LOG" 2>/dev/null || echo 0)
+    if [ "${SVC_SIZE:-0}" -ge 5242880 ]; then
+      cp -f "$SVC_LOG" "${SVC_LOG}.1" 2>/dev/null || true
+      : > "$SVC_LOG" 2>/dev/null || true
+    fi
+  done
+}
+rotate_service_logs
+
 log() {
   rotate_log_if_needed
   TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')

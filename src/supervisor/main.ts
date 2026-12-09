@@ -420,7 +420,9 @@ const enrollment = new EnrollmentService(
   clusterId,
   port,
   peerPort,
-  () => oauth.getGoogleAuthConfig()
+  () => oauth.getGoogleAuthConfig(),
+  nodeName,
+  resolveAuthenticatedPeers
 );
 const dashboard = new ClusterDashboard({
   oauth,
@@ -1345,6 +1347,8 @@ function createPeerServer(): http.Server {
       if (await upstreamMcpStore.servePeerHttp(req, res, url)) return;
 
       if (await clusterSecretsStore.servePeerHttp(req, res, url)) return;
+
+      if (await enrollment.servePeerHttp(req, res, url)) return;
 
       sendJson(res, 404, { error: "not_found" });
     } catch {

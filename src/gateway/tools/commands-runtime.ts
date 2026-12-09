@@ -69,7 +69,7 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
           command: z.string().min(1),
           cwd: z.string().optional(),
           shell: z.string().optional(),
-          timeoutMs: z.number().int().min(1000).optional()
+          timeoutMs: z.number().int().min(1000).max(86_400_000).optional()
         })
       },
       destructiveAnnotations

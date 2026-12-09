@@ -209,12 +209,18 @@ $watchdogTrigger = @"
 </TimeTrigger>
 "@
 
+$cloudflaredLogDir = Join-Path $Root "data\logs"
+New-Item -ItemType Directory -Force -Path $cloudflaredLogDir | Out-Null
+$cloudflaredLogFile = Join-Path $cloudflaredLogDir "cloudflared.log"
+
 $tunnelArguments = @(
   "--exec-wait",
   (Quote-Arg $Root),
   (Quote-Arg $CloudflaredExe),
   "tunnel",
   "--no-autoupdate",
+  "--logfile",
+  (Quote-Arg $cloudflaredLogFile),
   "--metrics",
   ("127.0.0.1:" + $MetricsPort),
   "run",

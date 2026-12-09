@@ -605,17 +605,30 @@ ${authControls}
         return true;
       }
 
-      const redirectUris = Array.isArray(body.redirect_uris)
-        ? body.redirect_uris.filter((value: unknown): value is string => typeof value === "string" && validRedirectUri(value))
-        : [];
-      if (redirectUris.length === 0 || redirectUris.length !== body.redirect_uris?.length) {
+      const rawRedirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (rawRedirectUris.length === 0 || rawRedirectUris.length > 16) {
+        json(res, 400, { error: "invalid_client_metadata" });
+        return true;
+      }
+      const redirectUris = rawRedirectUris.filter(
+        (value: unknown): value is string =>
+          typeof value === "string" && value.length <= 2048 && validRedirectUri(value)
+      );
+      if (redirectUris.length === 0 || redirectUris.length !== rawRedirectUris.length) {
         json(res, 400, { error: "invalid_redirect_uri" });
+        return true;
+      }
+      if (
+        body.client_name !== undefined &&
+        (typeof body.client_name !== "string" || body.client_name.length > 128)
+      ) {
+        json(res, 400, { error: "invalid_client_metadata" });
         return true;
       }
 
       const client = await this.store.registerClient({
         redirectUris,
-        clientName: typeof body.client_name === "string" ? body.client_name : undefined
+        clientName: typeof body.client_name === "string" ? body.client_name.trim() || undefined : undefined
       });
 
       json(res, 201, {

@@ -373,7 +373,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         throw new Error("replacements must be a non-empty array");
       }
 
-      const current = await readUtf8TextFile(target);
+      const current = await readUtf8TextFile(target, { maxBytes: 16 * 1024 * 1024 });
       if (current.sha256 !== expectedSha256) {
         throw new Error(
           `File changed since it was read: ${target}. Expected SHA-256 ${expectedSha256}, got ${current.sha256}.`
@@ -581,8 +581,15 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           : undefined;
 
       const targetDir = path.dirname(target);
-      await fs.mkdir(targetDir, { recursive: true });
       const tempPath = path.join(targetDir, `.nomsod-xfer-${tempId}.tmp`);
+      if (params.abort === true) {
+        await fs.unlink(tempPath).catch(() => undefined);
+        return {
+          ok: true,
+          aborted: true
+        };
+      }
+      await fs.mkdir(targetDir, { recursive: true });
 
       if (offset === 0) {
         let destExists = false;

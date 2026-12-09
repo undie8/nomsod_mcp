@@ -138,9 +138,14 @@ function peerBuffer(
 ): Promise<Buffer | undefined> {
   return new Promise(resolve => {
     let settled = false;
+    let wallTimer: NodeJS.Timeout | undefined;
     const done = (value?: Buffer) => {
       if (settled) return;
       settled = true;
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
       resolve(value);
     };
 
@@ -171,8 +176,17 @@ function peerBuffer(
         }
         done(Buffer.concat(chunks));
       });
+      res.on("close", () => {
+        if (!settled) done();
+      });
       res.on("error", () => done());
     });
+
+    wallTimer = setTimeout(() => {
+      req.destroy();
+      done();
+    }, 10_000);
+    wallTimer.unref();
 
     req.on("timeout", () => {
       req.destroy();

@@ -130,26 +130,6 @@ function Test-UpdaterInProgress {
     } catch {}
   }
 
-  $updaterMutex = $null
-  try {
-    if ([Threading.Mutex]::TryOpenExisting("Local\NomsodMcpUpdater", [ref]$updaterMutex)) {
-      try {
-        $acquired = $false
-        try {
-          $acquired = $updaterMutex.WaitOne(0)
-        } catch [Threading.AbandonedMutexException] {
-          $acquired = $true
-        }
-        if ($acquired) {
-          try { $updaterMutex.ReleaseMutex() } catch {}
-          return $false
-        }
-        return $true
-      } finally {
-        $updaterMutex.Dispose()
-      }
-    }
-  } catch {}
   return $false
 }
 
