@@ -391,6 +391,11 @@ export async function ensureLocalMeshKeypair(
       }
       hasPub = true;
     } else {
+      const errText = (derived.stderr || "").trim();
+      const isCorruptKey = /invalid format|load key|error in libcrypto|incorrect passphrase|not a public key/i.test(errText);
+      if (!isCorruptKey) {
+        throw new Error(`Failed to derive SSH public key without destroying existing private key: ${errText || "ssh-keygen unavailable or timed out"}`);
+      }
       await fs.unlink(keyPath).catch(() => undefined);
       hasKey = false;
     }

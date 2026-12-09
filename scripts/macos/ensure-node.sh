@@ -19,8 +19,11 @@ TARGET="$RUNTIME_DIR/node-v$VERSION-$OS-$ARCH"
 LINK="$RUNTIME_DIR/node"
 
 if [ -x "$LINK/bin/node" ]; then
-  "$LINK/bin/node" --version
-  exit 0
+  CURRENT_VER=$("$LINK/bin/node" --version 2>/dev/null || true)
+  if [ "$CURRENT_VER" = "v$VERSION" ]; then
+    echo "$CURRENT_VER"
+    exit 0
+  fi
 fi
 
 mkdir -p "$RUNTIME_DIR"

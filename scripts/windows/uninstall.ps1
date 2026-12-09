@@ -5,12 +5,30 @@ param(
 
 $ErrorActionPreference = "SilentlyContinue"
 
-$tasks = @("NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog")
+function Test-TaskExists {
+  param([string]$TaskName)
+  & schtasks.exe /Query /TN $TaskName 1>$null 2>$null
+  return ($LASTEXITCODE -eq 0)
+}
+
+$tasks = @()
 if ($Mode -in @("Both", "Supervisor")) {
   $tasks += @("NomsodMCP-Supervisor", "NomsodMCP-Cloudflared", "NomsodMCP-Cloudflared-Watchdog", "NomsodMCP-BootSupervisor", "NomsodMCP-BootCloudflared")
 }
 if ($Mode -in @("Both", "Agent")) {
   $tasks += @("NomsodMCP-Agent", "NomsodMCP-BootAgent")
+}
+
+$removeShared = $false
+if ($Mode -eq "Both") {
+  $removeShared = $true
+} elseif ($Mode -eq "Supervisor") {
+  $removeShared = -not ((Test-TaskExists "NomsodMCP-Agent") -or (Test-TaskExists "NomsodMCP-BootAgent"))
+} elseif ($Mode -eq "Agent") {
+  $removeShared = -not ((Test-TaskExists "NomsodMCP-Supervisor") -or (Test-TaskExists "NomsodMCP-BootSupervisor"))
+}
+if ($removeShared) {
+  $tasks += @("NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog")
 }
 
 foreach ($task in $tasks | Select-Object -Unique) {

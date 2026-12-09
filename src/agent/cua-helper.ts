@@ -343,9 +343,11 @@ export class CuaDriverManager {
     }
     if (this.child) {
       this.child.removeAllListeners();
+      this.child.on("error", () => {});
       this.child.stderr.removeAllListeners();
       this.child.stdout.removeAllListeners();
       this.child.stdin.removeAllListeners();
+      this.child.stdin.on("error", () => {});
       this.child = null;
     }
     this.serverInfo = undefined;

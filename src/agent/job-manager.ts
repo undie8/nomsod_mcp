@@ -85,6 +85,7 @@ export class JobManager {
       cwd,
       detached: !isWin,
       windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         NO_COLOR: "1",
@@ -369,15 +370,17 @@ export class JobManager {
           process.kill(pid, "SIGTERM");
         }
         const killTimer = setTimeout(() => {
+          if (proc && (proc.exitCode !== null || proc.signalCode !== null)) return;
           try {
             process.kill(-pid, "SIGKILL");
           } catch {
-            if (!proc || proc.exitCode === null) {
+            if (!proc || (proc.exitCode === null && proc.signalCode === null)) {
               try { process.kill(pid, "SIGKILL"); } catch {}
             }
           }
         }, 2_000);
         killTimer.unref();
+        proc?.once("exit", () => clearTimeout(killTimer));
       }
     } catch (err: any) {
       // Ignore if process already exited

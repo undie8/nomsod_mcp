@@ -1118,7 +1118,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             continue;
           }
 
-          const text = await readUtf8TextFile(targetPath);
+          const readLimit = Math.min(maxBytesPerFile, remainingBytes);
+          const text = await readUtf8TextFile(targetPath, { maxBytes: readLimit });
           if (text.bytes > maxBytesPerFile) {
             failed += 1;
             files.push({
@@ -1374,6 +1375,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           cwd,
           timeoutMs,
           maxBufferBytes: 8 * 1024 * 1024,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           env: {
             ...process.env,
             NO_COLOR: process.env.NO_COLOR || "1",

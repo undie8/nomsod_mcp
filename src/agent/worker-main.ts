@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import { URL } from "node:url";
 import { getNomsodVersion } from "../shared/version.js";
@@ -5,7 +6,28 @@ import { executeAction, shutdownActions } from "./actions.js";
 
 const host = "127.0.0.1";
 const port = Number(process.env.NOMSOD_AGENT_WORKER_PORT || 3230);
+const workerAuthToken = (process.env.NOMSOD_AGENT_WORKER_TOKEN || "").trim();
 const version = getNomsodVersion(process.cwd());
+
+function isAuthorizedExecuteRequest(req: http.IncomingMessage): { ok: true } | { ok: false; status: number; error: string } {
+  if (req.headers.origin) {
+    return { ok: false, status: 403, error: "forbidden_origin" };
+  }
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  if (!contentType.startsWith("application/json")) {
+    return { ok: false, status: 415, error: "unsupported_media_type" };
+  }
+  if (workerAuthToken) {
+    const header = String(req.headers.authorization || "");
+    const expected = `Bearer ${workerAuthToken}`;
+    const a = Buffer.from(header, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false, status: 401, error: "unauthorized" };
+    }
+  }
+  return { ok: true };
+}
 
 async function readJsonBody(req: http.IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<any> {
   const chunks: Buffer[] = [];
@@ -52,6 +74,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/execute") {
+    const auth = isAuthorizedExecuteRequest(req);
+    if (!auth.ok) {
+      sendJson(res, auth.status, { error: auth.error });
+      return;
+    }
     try {
       const body = await readJsonBody(req);
       const method = typeof body.method === "string" ? body.method : "";

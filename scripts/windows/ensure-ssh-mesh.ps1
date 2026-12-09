@@ -63,15 +63,28 @@ if ($isAdmin) {
 
 $keyPath = Join-Path $sshDir "nomsod_mesh_ed25519"
 $pubPath = "$keyPath.pub"
-if (-not (Test-Path $keyPath) -or -not (Test-Path $pubPath)) {
+$hasPriv = Test-Path $keyPath
+$hasPub = Test-Path $pubPath
+if (-not $hasPriv -or -not $hasPub) {
   $sshKeygen = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
   if ($sshKeygen) {
     $comment = "nomsod-mesh:$env:COMPUTERNAME"
-    & $sshKeygen.Source -t ed25519 -N "" -C $comment -f $keyPath -q
-    if ($LASTEXITCODE -eq 0) {
-      Write-Host "SSH Mesh: generated keypair $keyPath"
+    if ($hasPriv -and -not $hasPub) {
+      # Derive .pub from existing private key without risking an interactive overwrite prompt
+      $derived = (& $sshKeygen.Source -y -f $keyPath 2>$null | Out-String).Trim()
+      if ($LASTEXITCODE -eq 0 -and $derived) {
+        [IO.File]::WriteAllText($pubPath, "$derived $comment`n", (New-Object Text.UTF8Encoding($false)))
+        Write-Host "SSH Mesh: derived missing public key $pubPath"
+      } else {
+        Write-Warning "SSH Mesh: failed to derive public key from existing $keyPath (exit $LASTEXITCODE)"
+      }
     } else {
-      Write-Warning "SSH Mesh: ssh-keygen exited with code $LASTEXITCODE"
+      & $sshKeygen.Source -t ed25519 -N "" -C $comment -f $keyPath -q
+      if ($LASTEXITCODE -eq 0) {
+        Write-Host "SSH Mesh: generated keypair $keyPath"
+      } else {
+        Write-Warning "SSH Mesh: ssh-keygen exited with code $LASTEXITCODE"
+      }
     }
   } else {
     Write-Warning "SSH Mesh: ssh-keygen.exe not found; Agent will retry when OpenSSH Client is available."

@@ -84,8 +84,11 @@ export class RuntimeManager {
     });
 
     proc.on("exit", (code, signal) => {
+      if (runtime.plannedStop || this.shuttingDown) {
+        console.log(`[supervisor] runtime ${release.id} stopped (planned) code=${code} signal=${signal || "-"}`);
+        return;
+      }
       console.warn(`[supervisor] runtime ${release.id} exited code=${code} signal=${signal || "-"}`);
-      if (runtime.plannedStop || this.shuttingDown) return;
       if (this.active?.id !== runtime.id) return;
 
       this.active = undefined;

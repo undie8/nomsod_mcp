@@ -15,16 +15,36 @@ if (-not $Root) {
 $mutex = New-Object Threading.Mutex($false, "Local\NomsodMcpUpdater")
 $hasLock = $false
 $updaterLockFile = Join-Path $Root "data\updater.lock"
+$wroteLockFile = $false
+
+function Write-UpdaterLog {
+  param(
+    [string]$Message,
+    [switch]$Incident
+  )
+  try {
+    $logDir = Join-Path $Root "data\logs"
+    [IO.Directory]::CreateDirectory($logDir) | Out-Null
+    $logFile = Join-Path $logDir "updater.log"
+    if ((Test-Path $logFile) -and (Get-Item $logFile).Length -ge 2097152) {
+      $rotated = "$logFile.1"
+      Remove-Item $rotated -Force -ErrorAction SilentlyContinue
+      Move-Item -Path $logFile -Destination $rotated -Force -ErrorAction SilentlyContinue
+    }
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    $line = "[{0}] {1}{2}" -f ([DateTime]::UtcNow.ToString("o")), $Message, [Environment]::NewLine
+    [IO.File]::AppendAllText($logFile, $line, $utf8NoBom)
+    if ($Incident) {
+      $incFile = Join-Path $logDir "incidents.log"
+      $incLine = "[{0}] [updater] {1}{2}" -f ([DateTime]::UtcNow.ToString("o")), $Message, [Environment]::NewLine
+      [IO.File]::AppendAllText($incFile, $incLine, $utf8NoBom)
+    }
+  } catch {}
+}
+
 try {
   $hasLock = $mutex.WaitOne(0)
   if (-not $hasLock) { exit 0 }
-
-  try {
-    $lockDir = Split-Path -Parent $updaterLockFile
-    if (-not (Test-Path $lockDir)) { New-Item -ItemType Directory -Force -Path $lockDir | Out-Null }
-    $lockPayload = @{ pid = $PID; startedAtUtc = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText($updaterLockFile, $lockPayload, (New-Object Text.UTF8Encoding($false)))
-  } catch {}
 
   $versionFile = Join-Path $Root "VERSION"
   $hadVersionFile = Test-Path $versionFile
@@ -45,11 +65,7 @@ try {
         throw "distribution sync exited with code $LASTEXITCODE"
       }
     } catch {
-      try {
-        $syncLogDir = Join-Path $Root "data\logs"
-        New-Item -ItemType Directory -Force -Path $syncLogDir | Out-Null
-        Add-Content -Encoding UTF8 -Path (Join-Path $syncLogDir "updater.log") -Value ("[{0}] WARN distribution sync failed: {1}" -f [DateTime]::UtcNow.ToString("o"), $_.Exception.Message)
-      } catch {}
+      Write-UpdaterLog ("WARN distribution sync failed: {0}" -f $_.Exception.Message) -Incident
     }
   }
 
@@ -106,10 +122,6 @@ try {
     }
   }
 
-  $logDir = Join-Path $Root "data\logs"
-  New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-  $log = Join-Path $logDir "updater.log"
-
   # A non-elevated run cannot re-register admin-owned scheduled tasks, so the
   # installer would fail after stopping the tray. Skip before touching anything
   # and log once per (version, blocked task set) instead of every minute.
@@ -125,18 +137,27 @@ try {
     $previous = if (Test-Path $blockedMarker) { ([IO.File]::ReadAllText($blockedMarker)).Trim() } else { "" }
     if ($previous -ne $signature) {
       [IO.File]::WriteAllText($blockedMarker, $signature + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] BLOCKED update {1} -> {2}: cannot re-register scheduled tasks {3} without elevation. Run scripts\windows\update.ps1 once from an elevated PowerShell." -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version, ($blockers -join ", "))
+      Write-UpdaterLog ("BLOCKED update {0} -> {1}: cannot re-register scheduled tasks {2} without elevation. Run scripts\windows\update.ps1 once from an elevated PowerShell." -f $current, $manifest.version, ($blockers -join ", ")) -Incident
     }
     exit 0
   }
   Remove-Item $blockedMarker -Force -ErrorAction SilentlyContinue
 
+  # Create cross-session updater.lock only when an actual update or repair is starting
+  try {
+    $lockDir = Split-Path -Parent $updaterLockFile
+    if (-not (Test-Path $lockDir)) { New-Item -ItemType Directory -Force -Path $lockDir | Out-Null }
+    $lockPayload = @{ pid = $PID; startedAtUtc = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($updaterLockFile, $lockPayload, (New-Object Text.UTF8Encoding($false)))
+    $wroteLockFile = $true
+  } catch {}
+
   if (-not $Force -and $latestVersion -eq $currentVersion -and $driftReasons.Count -gt 0) {
     $repairEntry = "{0}|{1}:{2}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($driftReasons -join ",")
     [IO.File]::WriteAllText($repairMarker, $repairEntry + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-    Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] repairing drifted installation version={1} reasons={2}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($driftReasons -join ", "))
+    Write-UpdaterLog ("repairing drifted installation version={0} reasons={1}" -f $manifest.version, ($driftReasons -join ", "))
   } else {
-    Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] updating {1} -> {2}" -f [DateTime]::UtcNow.ToString("o"), $current, $manifest.version)
+    Write-UpdaterLog ("updating {0} -> {1}" -f $current, $manifest.version)
   }
 
   $updateRoot = Join-Path $Root "data\update-staging"
@@ -259,9 +280,9 @@ try {
     }
     if ($remainingDrift.Count -eq 0) {
       Remove-Item $repairMarker -Force -ErrorAction SilentlyContinue
-      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version)
+      Write-UpdaterLog ("update complete version={0}" -f $manifest.version)
     } else {
-      Add-Content -Encoding UTF8 -Path $log -Value ("[{0}] update complete version={1} (unresolved drift kept under cooldown: {2})" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($remainingDrift -join ", "))
+      Write-UpdaterLog ("update complete version={0} (unresolved drift kept under cooldown: {1})" -f $manifest.version, ($remainingDrift -join ", ")) -Incident
     }
   } finally {
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
@@ -281,15 +302,13 @@ try {
     try { & schtasks.exe /Run /TN "NomsodMCP-Control" 1>$null 2>$null } catch {}
   }
 
-  try {
-    $logDir = Join-Path $Root "data\logs"
-    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-    Add-Content -Encoding UTF8 -Path (Join-Path $logDir "updater.log") -Value ("[{0}] ERROR {1}" -f [DateTime]::UtcNow.ToString("o"), $_.Exception.Message)
-  } catch {}
+  Write-UpdaterLog ("ERROR {0}" -f $_.Exception.Message) -Incident
   throw
 } finally {
-  if ($hasLock) {
+  if ($wroteLockFile) {
     try { Remove-Item $updaterLockFile -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  if ($hasLock) {
     try { $mutex.ReleaseMutex() } catch {}
   }
   $mutex.Dispose()

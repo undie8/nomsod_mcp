@@ -222,7 +222,19 @@ public class Program {
 
     [StructLayout(LayoutKind.Explicit)]
     public struct MOUSEKEYBDHARDWAREINPUT {
+        [FieldOffset(0)] public MOUSEINPUT mi;
         [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -232,6 +244,13 @@ public class Program {
         public uint dwFlags;
         public uint time;
         public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HARDWAREINPUT {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
     }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -356,11 +375,26 @@ public class Program {
 
     public static string EscapeJson(string s) {
         if (s == null) return "";
-        return s.Replace("\\", "\\\\")
-                .Replace("\"", "\\\"")
-                .Replace("\r", "\\r")
-                .Replace("\n", "\\n")
-                .Replace("\t", "\\t");
+        StringBuilder sb = new StringBuilder(s.Length + 8);
+        foreach (char c in s) {
+            switch (c) {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.AppendFormat("\\u{0:x4}", (int)c);
+                    } else {
+                        sb.Append(c);
+                    }
+                    break;
+            }
+        }
+        return sb.ToString();
     }
 
     private static string QuoteWinArg(string arg) {
@@ -660,7 +694,11 @@ public class Program {
             inputs[idx].mi.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
             idx++;
         }
-        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        if (sent != (uint)inputs.Length) {
+            int err = Marshal.GetLastWin32Error();
+            throw new Exception("SendInput failed (sent=" + sent + "/" + inputs.Length + ", win32=" + err + ")");
+        }
     }
 
     public static ushort ResolveVk(string key) {
@@ -754,7 +792,11 @@ public class Program {
             idx++;
         }
 
-        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        if (sent != (uint)inputs.Length) {
+            int err = Marshal.GetLastWin32Error();
+            throw new Exception("SendInput failed (sent=" + sent + "/" + inputs.Length + ", win32=" + err + ")");
+        }
     }
 
     public static void FocusWindow(IntPtr hWnd) {
@@ -877,7 +919,7 @@ public class Program {
 
                 EmitJson(string.Format(
                     "{{\"ok\":true,\"x\":{0},\"y\":{1},\"button\":\"{2}\",\"double\":{3},\"desktopName\":\"{4}\",\"secureDesktop\":{5}}}",
-                    x, y, button, isDouble ? "true" : "false", EscapeJson(ActiveDesktopName), IsSecureDesktop ? "true" : "false"
+                    x, y, EscapeJson(button), isDouble ? "true" : "false", EscapeJson(ActiveDesktopName), IsSecureDesktop ? "true" : "false"
                 ));
                 return 0;
             }

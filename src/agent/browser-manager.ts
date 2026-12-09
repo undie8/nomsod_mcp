@@ -1353,6 +1353,13 @@ export class BrowserManager {
     if (files.length === 0 || files.length > 20) {
       throw new Error("files must contain between 1 and 20 file paths");
     }
+    const normalizeForSymlinkCheck = (p: string): string => {
+      const normalized = path.normalize(p);
+      if (process.platform === "darwin" && (normalized.startsWith("/private/var/") || normalized.startsWith("/private/tmp/"))) {
+        return normalized.slice("/private".length);
+      }
+      return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+    };
     for (const filePath of files) {
       if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
         throw new Error("Each upload path must be an absolute local file path");
@@ -1360,6 +1367,11 @@ export class BrowserManager {
       const stat = await fs.lstat(filePath);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         throw new Error("Upload paths must be regular files (symlinks and directories are rejected)");
+      }
+      const resolvedPath = path.resolve(filePath);
+      const realPath = await fs.realpath(resolvedPath);
+      if (normalizeForSymlinkCheck(realPath) !== normalizeForSymlinkCheck(resolvedPath)) {
+        throw new Error("Upload paths must not traverse symlinks");
       }
     }
 

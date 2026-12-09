@@ -260,12 +260,14 @@ export async function readTextRangeStreaming(
 export async function writeUtf8TextFile(
   filePath: string,
   content: string,
-  options?: { expectedSha256?: string; preserveBom?: boolean }
+  options?: { expectedSha256?: string; preserveBom?: boolean; maxExistingBytes?: number }
 ): Promise<{ path: string; bytesWritten: number; sha256: string; bom: boolean }> {
   let hadBom = false;
 
   try {
-    const current = await readUtf8TextFile(filePath);
+    const current = await readUtf8TextFile(filePath, {
+      maxBytes: options?.maxExistingBytes ?? 16 * 1024 * 1024
+    });
     hadBom = current.hadBom;
     if (options?.expectedSha256 && current.sha256 !== options.expectedSha256) {
       throw new Error(

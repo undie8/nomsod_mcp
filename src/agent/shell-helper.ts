@@ -99,6 +99,7 @@ export interface ShellInvocation {
   args: string[];
   cleanup: () => Promise<void>;
   usedTempScript: boolean;
+  windowsVerbatimArguments?: boolean;
 }
 
 export async function prepareShellInvocation(options: {
@@ -118,9 +119,10 @@ export async function prepareShellInvocation(options: {
     if (requestedShell === "cmd" || requestedShell === "cmd.exe") {
       return {
         executable: process.env.ComSpec || "cmd.exe",
-        args: ["/d", "/s", "/c", `chcp 65001>nul & ${options.command}`],
+        args: ["/d", "/s", "/c", `"chcp 65001>nul & ${options.command}"`],
         cleanup: noopCleanup,
-        usedTempScript: false
+        usedTempScript: false,
+        windowsVerbatimArguments: true
       };
     }
 
@@ -264,6 +266,7 @@ export function runShellCommand(options: {
   timeoutMs: number;
   maxBufferBytes?: number;
   env?: NodeJS.ProcessEnv;
+  windowsVerbatimArguments?: boolean;
 }): Promise<RunShellCommandResult> {
   const maxBufferBytes = options.maxBufferBytes ?? 8 * 1024 * 1024;
   const isWin = process.platform === "win32";
@@ -273,6 +276,7 @@ export function runShellCommand(options: {
       cwd: options.cwd,
       detached: !isWin,
       windowsHide: true,
+      windowsVerbatimArguments: options.windowsVerbatimArguments === true,
       stdio: ["ignore", "pipe", "pipe"],
       env: options.env
     });

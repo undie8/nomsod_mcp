@@ -72,6 +72,7 @@ const unreachablePeerUrls = new Set<string>();
 let reconnectScheduler: ReconnectScheduler | undefined;
 let fallbackProbeScheduler: ReconnectScheduler | undefined;
 const parkedSockets = new WeakSet<WebSocket>();
+const lastParkedHubByGatewayUrl = new Map<string, string>();
 const fallbackProbeWaitMs = Number(process.env.NOMSOD_FALLBACK_PROBE_WAIT_MS || 3_000);
 const livenessBySocket = new WeakMap<WebSocket, ConnectionLiveness>();
 const connectingGateways = new Set<string>();
@@ -403,6 +404,17 @@ async function startHealthServer(): Promise<void> {
     }
 
     if (req.method === "POST" && url.pathname === "/jobs/cancel") {
+      if (req.headers.origin) {
+        res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "forbidden_origin" }));
+        return;
+      }
+      const contentType = String(req.headers["content-type"] || "").toLowerCase();
+      if (!contentType.startsWith("application/json")) {
+        res.writeHead(415, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "unsupported_media_type" }));
+        return;
+      }
       try {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -508,6 +520,7 @@ async function run(): Promise<void> {
   }
 
   function resetFallbackProbes(): void {
+    lastParkedHubByGatewayUrl.clear();
     for (const gatewayUrl of gatewayUrls) {
       if (isFallbackGatewayUrl(gatewayUrl)) fallbackProbeScheduler?.reset(gatewayUrl);
     }
@@ -571,12 +584,17 @@ async function run(): Promise<void> {
       probeTimer = undefined;
       const decision = decideFallbackProbe(announcedHubId, connectedGateways, hubIdByGatewayUrl);
       if (decision === "hello") {
+        lastParkedHubByGatewayUrl.delete(gatewayUrl);
         if (announcedHubId) hubIdByGatewayUrl.set(gatewayUrl, announcedHubId);
         sendHello();
         return;
       }
       parkedSockets.add(ws);
-      console.log(`[agent-guardian] fallback probe reached ${announcedHubId ? `covered hub ${announcedHubId}` : "a hub without announce while a primary route is up"}; parking: ${gatewayUrl}`);
+      const parkKey = announcedHubId || "__unannounced__";
+      if (lastParkedHubByGatewayUrl.get(gatewayUrl) !== parkKey) {
+        lastParkedHubByGatewayUrl.set(gatewayUrl, parkKey);
+        console.log(`[agent-guardian] fallback probe reached ${announcedHubId ? `covered hub ${announcedHubId}` : "a hub without announce while a primary route is up"}; parking: ${gatewayUrl}`);
+      }
       try { ws.close(4007, "hub covered by primary route"); }
       catch { try { ws.terminate(); } catch {} }
     };
@@ -723,8 +741,7 @@ async function run(): Promise<void> {
 
       if (isFallback && parkedSockets.has(ws)) {
         reconnectScheduler?.reset(gatewayUrl);
-        const delay = fallbackProbeScheduler?.schedule(gatewayUrl);
-        console.log(`[agent-guardian] fallback gateway parked: ${gatewayUrl}${delay !== undefined ? `; next hub sample in ${delay}ms` : ""}`);
+        fallbackProbeScheduler?.schedule(gatewayUrl);
         return;
       }
 

@@ -57,6 +57,11 @@ function Write-WatchdogLog {
   $line = "[{0}] {1}{2}" -f ([DateTime]::UtcNow.ToString("o")), $Message, [Environment]::NewLine
 
   try {
+    if ((Test-Path $logFile) -and (Get-Item $logFile).Length -ge 2097152) {
+      $rotated = "$logFile.1"
+      Remove-Item $rotated -Force -ErrorAction SilentlyContinue
+      Move-Item -Path $logFile -Destination $rotated -Force -ErrorAction SilentlyContinue
+    }
     [IO.File]::AppendAllText($logFile, $line, (New-Object Text.UTF8Encoding($false)))
   } catch {}
 }
@@ -148,7 +153,18 @@ function Test-UpdaterInProgress {
   return $false
 }
 
-if (Test-UpdaterInProgress) {
+$updaterBusy = $false
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+  if (-not (Test-UpdaterInProgress)) {
+    $updaterBusy = $false
+    break
+  }
+  $updaterBusy = $true
+  if ($attempt -lt 2) {
+    Start-Sleep -Seconds 2
+  }
+}
+if ($updaterBusy) {
   Write-WatchdogLog "Skipping watchdog check while updater is running"
   exit 0
 }

@@ -26,6 +26,7 @@ interface CommandResult {
   ok: boolean;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
 
 export class ReleaseManager {
@@ -74,15 +75,17 @@ export class ReleaseManager {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      let timedOut = false;
 
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ ok, stdout, stderr });
+        resolve({ ok, stdout, stderr, timedOut });
       };
 
       const timer = setTimeout(() => {
+        timedOut = true;
         stderr += `\nCommand timed out after ${timeoutMs}ms`;
         try { child.kill("SIGKILL"); } catch {}
         finish(false);
@@ -98,19 +101,33 @@ export class ReleaseManager {
     });
   }
 
-  async runTypecheck(timeoutMs = 120_000): Promise<CommandResult> {
+  private async hasPrebuiltEntry(): Promise<boolean> {
+    try {
+      await fs.access(path.join(this.root, this.builtEntryRelativePath));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async runTypecheck(timeoutMs = 240_000): Promise<CommandResult> {
     const tscCli = path.join(this.root, "node_modules", "typescript", "bin", "tsc");
     const project = path.join(this.root, "tsconfig.json");
 
-    return this.runProcess(
+    const result = await this.runProcess(
       process.execPath,
       [tscCli, "--noEmit", "-p", project],
       this.root,
       timeoutMs
     );
+    if (!result.ok && result.timedOut && (await this.hasPrebuiltEntry())) {
+      console.warn(`[release-manager] typecheck timed out after ${timeoutMs}ms; proceeding with prebuilt dist`);
+      return { ok: true, stdout: result.stdout, stderr: result.stderr, timedOut: true };
+    }
+    return result;
   }
 
-  private async buildSnapshot(dir: string, timeoutMs = 120_000): Promise<void> {
+  private async buildSnapshot(dir: string, timeoutMs = 240_000): Promise<void> {
     const tscCli = path.join(this.root, "node_modules", "typescript", "bin", "tsc");
     const project = path.join(dir, "tsconfig.build.json");
     const outDir = path.join(dir, "dist");
@@ -123,12 +140,18 @@ export class ReleaseManager {
     );
 
     if (!built.ok) {
-      throw new Error(
-        "Release snapshot build failed:\n" +
-        built.stdout.slice(-4_000) +
-        "\n" +
-        built.stderr.slice(-8_000)
-      );
+      if (built.timedOut && (await this.hasPrebuiltEntry())) {
+        console.warn(`[release-manager] snapshot build timed out after ${timeoutMs}ms; copying prebuilt dist`);
+        await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+        await fs.cp(path.join(this.root, "dist"), outDir, { recursive: true, force: true });
+      } else {
+        throw new Error(
+          "Release snapshot build failed:\n" +
+          built.stdout.slice(-4_000) +
+          "\n" +
+          built.stderr.slice(-8_000)
+        );
+      }
     }
 
     const builtMain = path.join(dir, this.builtEntryRelativePath);

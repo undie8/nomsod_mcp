@@ -11,10 +11,22 @@ chmod 700 "$SSH_DIR"
 if [ ! -f "$KEY_PATH" ] || [ ! -f "${KEY_PATH}.pub" ]; then
   if command -v ssh-keygen >/dev/null 2>&1; then
     HOST_LABEL=$(hostname -s 2>/dev/null || echo "mac")
-    ssh-keygen -t ed25519 -N "" -C "nomsod-mesh:${HOST_LABEL}" -f "$KEY_PATH" -q
-    chmod 600 "$KEY_PATH"
-    chmod 644 "${KEY_PATH}.pub"
-    echo "SSH Mesh: generated keypair ${KEY_PATH}"
+    if [ -f "$KEY_PATH" ] && [ ! -f "${KEY_PATH}.pub" ]; then
+      # Derive .pub from existing private key without risking an interactive overwrite prompt
+      DERIVED_PUB=$(ssh-keygen -y -f "$KEY_PATH" 2>/dev/null || true)
+      if [ -n "$DERIVED_PUB" ]; then
+        printf '%s nomsod-mesh:%s\n' "$DERIVED_PUB" "$HOST_LABEL" > "${KEY_PATH}.pub"
+        chmod 644 "${KEY_PATH}.pub"
+        echo "SSH Mesh: derived missing public key ${KEY_PATH}.pub"
+      else
+        echo "SSH Mesh WARN: failed to derive public key from ${KEY_PATH}." >&2
+      fi
+    else
+      ssh-keygen -t ed25519 -N "" -C "nomsod-mesh:${HOST_LABEL}" -f "$KEY_PATH" -q
+      chmod 600 "$KEY_PATH"
+      chmod 644 "${KEY_PATH}.pub"
+      echo "SSH Mesh: generated keypair ${KEY_PATH}"
+    fi
   else
     echo "SSH Mesh WARN: ssh-keygen not found." >&2
   fi

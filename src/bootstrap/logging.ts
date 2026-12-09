@@ -2,7 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "nod
 import path from "node:path";
 import util from "node:util";
 
-const MAX_LOG_BYTES = 10 * 1024 * 1024;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const ROTATE_CHECK_INTERVAL_WRITES = 64;
+const INCIDENT_DEDUP_WINDOW_MS = 60_000;
 
 function rotate(logFile: string): void {
   try {
@@ -13,11 +15,26 @@ function rotate(logFile: string): void {
   } catch {}
 }
 
+/**
+ * Manually archives (rotates) incidents.log after issues have been inspected and resolved.
+ * incidents.log is intentionally never auto-rotated during normal operation.
+ */
+export function archiveIncidentsLog(logDirInput?: string): string | null {
+  const logDir = logDirInput?.trim() || process.env.NOMSOD_LOG_DIR?.trim() || path.resolve("data", "logs");
+  const incidentsFile = path.join(logDir, "incidents.log");
+  if (!existsSync(incidentsFile)) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const archivedPath = path.join(logDir, `incidents-resolved-${stamp}.log`);
+  renameSync(incidentsFile, archivedPath);
+  return archivedPath;
+}
+
 export function installFileLogging(role: string): string {
   const logDir = process.env.NOMSOD_LOG_DIR?.trim() || path.resolve("data", "logs");
   mkdirSync(logDir, { recursive: true });
 
   const logFile = path.join(logDir, `${role}.log`);
+  const incidentsFile = path.join(logDir, "incidents.log");
   rotate(logFile);
 
   const originals = {
@@ -26,10 +43,36 @@ export function installFileLogging(role: string): string {
     error: console.error.bind(console)
   };
 
+  let writesSinceRotateCheck = 0;
+  let lastIncidentKey = "";
+  let lastIncidentAt = 0;
+
   const write = (level: "INFO" | "WARN" | "ERROR", args: unknown[]) => {
-    const line = `[${new Date().toISOString()}] [${level}] ${util.format(...args)}\n`;
+    const now = Date.now();
+    const formatted = util.format(...args);
+    const line = `[${new Date(now).toISOString()}] [${level}] ${formatted}\n`;
+
+    writesSinceRotateCheck += 1;
+    if (writesSinceRotateCheck >= ROTATE_CHECK_INTERVAL_WRITES) {
+      writesSinceRotateCheck = 0;
+      rotate(logFile);
+    }
+
     try { appendFileSync(logFile, line, { encoding: "utf8" }); }
     catch {}
+
+    // Mirror WARN/ERROR entries to a dedicated non-rotating incidents.log
+    // so anomalies are preserved until explicitly inspected and archived.
+    if (level === "WARN" || level === "ERROR") {
+      const dedupKey = `${level}:${role}:${formatted}`;
+      if (dedupKey !== lastIncidentKey || now - lastIncidentAt >= INCIDENT_DEDUP_WINDOW_MS) {
+        lastIncidentKey = dedupKey;
+        lastIncidentAt = now;
+        const incidentLine = `[${new Date(now).toISOString()}] [${level}] [${role}] ${formatted}\n`;
+        try { appendFileSync(incidentsFile, incidentLine, { encoding: "utf8" }); }
+        catch {}
+      }
+    }
   };
 
   console.log = (...args: unknown[]) => {

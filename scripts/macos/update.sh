@@ -78,17 +78,36 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+rotate_log_if_needed() {
+  if [ -f "$LOG_FILE" ]; then
+    LOG_SIZE=$(stat -f %z "$LOG_FILE" 2>/dev/null || wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "${LOG_SIZE:-0}" -ge 2097152 ]; then
+      mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+    fi
+  fi
+}
+
 log() {
-  printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$LOG_FILE"
+  rotate_log_if_needed
+  TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  printf '[%s] %s\n' "$TS" "$1" >> "$LOG_FILE"
+  case "$1" in
+    WARN*|ERROR*)
+      printf '[%s] [updater] %s\n' "$TS" "$1" >> "$LOG_DIR/incidents.log"
+      ;;
+  esac
 }
 
 sync_distribution_best_effort() {
   SCRIPT="$ROOT/scripts/macos/sync-distribution.sh"
   [ -f "$SCRIPT" ] || return 0
 
-  if ! /bin/sh "$SCRIPT" "$ROOT" "$PUBLIC_BASE" >> "$LOG_FILE" 2>&1; then
-    log "WARN distribution sync failed"
-  fi
+  SYNC_ERR=$(/bin/sh "$SCRIPT" "$ROOT" "$PUBLIC_BASE" 2>&1 >/dev/null || printf '__SYNC_FAILED__')
+  case "$SYNC_ERR" in
+    *__SYNC_FAILED__)
+      log "WARN distribution sync failed"
+      ;;
+  esac
 }
 
 version_gt() {
@@ -127,10 +146,28 @@ read_json() {
 
 LATEST=$(read_json version)
 URL=$(read_json url)
-EXPECTED=$(read_json sha256)
+EXPECTED=$(read_json sha256 | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n\t')
 
 if [ -z "$LATEST" ] || [ -z "$URL" ] || [ -z "$EXPECTED" ]; then
   log "ERROR invalid update manifest"
+  exit 2
+fi
+
+if ! printf '%s\n' "$LATEST" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  log "ERROR invalid manifest version: $LATEST"
+  exit 2
+fi
+
+case "$URL" in
+  https://*/releases/"$LATEST"/*) ;;
+  *)
+    log "ERROR invalid manifest release url: $URL"
+    exit 2
+    ;;
+esac
+
+if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+  log "ERROR invalid manifest sha256"
   exit 2
 fi
 

@@ -33,10 +33,23 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
   remove_user com.nomsod.mcp.agent
 fi
 
+REMOVE_SHARED=0
 if [ "$MODE" = "both" ]; then
-  remove_user com.nomsod.mcp.control
+  REMOVE_SHARED=1
+elif [ "$MODE" = "supervisor" ]; then
+  if [ ! -f "$LAUNCH_DIR/com.nomsod.mcp.agent.plist" ]; then
+    REMOVE_SHARED=1
+  fi
+elif [ "$MODE" = "agent" ]; then
+  if [ ! -f "$LAUNCH_DIR/com.nomsod.mcp.supervisor.plist" ] && [ ! -f "$SYSTEM_PLIST" ]; then
+    REMOVE_SHARED=1
+  fi
 fi
-remove_user com.nomsod.mcp.updater
-remove_user com.nomsod.mcp.watchdog
+
+if [ "$REMOVE_SHARED" -eq 1 ]; then
+  remove_user com.nomsod.mcp.control
+  remove_user com.nomsod.mcp.updater
+  remove_user com.nomsod.mcp.watchdog
+fi
 
 echo "Nomsod data, releases, .env and device identity were preserved."

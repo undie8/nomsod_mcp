@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { ReleaseManager, type RuntimeRelease } from "../supervisor/release-manager.js";
 
 interface ManagedWorker extends RuntimeRelease {
   port: number;
+  authToken: string;
   process: ChildProcess;
   inFlight: number;
   draining: boolean;
@@ -53,6 +55,7 @@ export class AgentWorkerManager {
   private startWorker(release: RuntimeRelease, port: number): ManagedWorker {
     const workerExecutable =
       process.env.NOMSOD_WORKER_EXECUTABLE?.trim() || process.execPath;
+    const authToken = crypto.randomBytes(32).toString("hex");
 
     const processHandle = spawn(
       workerExecutable,
@@ -62,7 +65,8 @@ export class AgentWorkerManager {
         windowsHide: true,
         env: {
           ...process.env,
-          NOMSOD_AGENT_WORKER_PORT: String(port)
+          NOMSOD_AGENT_WORKER_PORT: String(port),
+          NOMSOD_AGENT_WORKER_TOKEN: authToken
         },
         stdio: ["ignore", "pipe", "pipe", "ipc"]
       }
@@ -71,6 +75,7 @@ export class AgentWorkerManager {
     const worker: ManagedWorker = {
       ...release,
       port,
+      authToken,
       process: processHandle,
       inFlight: 0,
       draining: false,
@@ -89,8 +94,11 @@ export class AgentWorkerManager {
     });
 
     processHandle.on("exit", (code, signal) => {
+      if (worker.plannedStop || this.shuttingDown) {
+        console.log(`[agent-guardian] worker ${release.id} stopped (planned) code=${code} signal=${signal || "-"}`);
+        return;
+      }
       console.warn(`[agent-guardian] worker ${release.id} exited code=${code} signal=${signal || "-"}`);
-      if (worker.plannedStop || this.shuttingDown) return;
       if (this.active?.id !== worker.id) return;
 
       this.active = undefined;
@@ -314,7 +322,10 @@ export class AgentWorkerManager {
     try {
       const response = await fetch(`http://127.0.0.1:${worker.port}/execute`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "authorization": `Bearer ${worker.authToken}`
+        },
         body: JSON.stringify({ method, params }),
         signal: AbortSignal.timeout(Math.min(Math.max(timeoutMs, 1_000), 330_000))
       });
