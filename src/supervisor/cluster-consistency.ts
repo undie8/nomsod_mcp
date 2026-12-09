@@ -23,6 +23,8 @@ export interface ClusterStatus {
   missingDevices: number;
   inconsistentRounds: number;
   drainRecommended: boolean;
+  expectedPeers: number;
+  onlinePeers: number;
   peers: Array<{ gatewayNode?: string; hubId?: string; reachable: boolean; devices: number; tunnelReady: boolean }>;
 }
 
@@ -113,6 +115,8 @@ export class ClusterMonitor {
     missingDevices: 0,
     inconsistentRounds: 0,
     drainRecommended: false,
+    expectedPeers: 0,
+    onlinePeers: 0,
     peers: []
   };
   private supersetRounds = 0;
@@ -188,6 +192,8 @@ export class ClusterMonitor {
       missingDevices: evaluation.missingDeviceIds.length,
       inconsistentRounds,
       drainRecommended,
+      expectedPeers: peers.length,
+      onlinePeers: peers.filter(peer => peer.reachable).length,
       peers: peers.map(peer => ({
         gatewayNode: peer.gatewayNode,
         hubId: peer.hubId,

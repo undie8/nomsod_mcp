@@ -487,4 +487,18 @@ describe("CuaDriverManager stdio lifecycle", () => {
     expect(second.ok).toBe(true);
     expect(secondPid).not.toBe(firstPid);
   });
+
+  it("returns compact action summaries by default and full schemas only when includeActionSchemas=true", async () => {
+    const mgr = createFakeManager();
+    const compact = await mgr.status({ includeTools: true });
+    expect(compact.ok).toBe(true);
+    expect(compact.tools && compact.tools.length).toBeGreaterThan(0);
+    expect(compact.tools![0]).toHaveProperty("name");
+    expect(compact.tools![0]).not.toHaveProperty("inputSchema");
+
+    const full = await mgr.status({ includeTools: true, includeActionSchemas: true });
+    expect(full.ok).toBe(true);
+    expect(full.tools && full.tools.length).toBeGreaterThan(0);
+    expect(full.tools![0]).toHaveProperty("name");
+  });
 });

@@ -1,0 +1,335 @@
+import { z } from "zod";
+import { textResult, type ToolRegistrationContext } from "../tool-security.js";
+
+export function registerClusterContextTools(ctx: ToolRegistrationContext): void {
+  const {
+    server,
+    hub,
+    securedToolConfig,
+    readOnlyAnnotations,
+    writeAnnotations,
+    destructiveAnnotations,
+    tryCreatePreviewLink
+  } = ctx;
+
+  server.registerTool(
+    "get_global_context",
+    securedToolConfig(
+      {
+        title: "Read Nomsod global AGENTS.md and skills index",
+        description:
+          "Read Nomsod MCP's own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.",
+        inputSchema: z.object({
+          maxPolicyBytes: z.number().int().min(1024).max(524288).optional(),
+          maxSkills: z.number().int().min(1).max(200).optional()
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ maxPolicyBytes, maxSkills }) => {
+      if (!hub.getGlobalContext) {
+        throw new Error("Global profile service is not available on this gateway.");
+      }
+      return textResult(await hub.getGlobalContext({ maxPolicyBytes, maxSkills }));
+    }
+  );
+
+  server.registerTool(
+    "read_global_skill",
+    securedToolConfig(
+      {
+        title: "Read a Nomsod global skill",
+        description:
+          "Read the full SKILL.md (or a supporting file) of a cluster-synced Nomsod global skill by name.",
+        inputSchema: z.object({
+          name: z.string().min(1),
+          file: z.string().min(1).optional()
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ name, file }) => {
+      if (!hub.readGlobalSkill) {
+        throw new Error("Global profile service is not available on this gateway.");
+      }
+      return textResult(await hub.readGlobalSkill({ name, file }));
+    }
+  );
+
+  server.registerTool(
+    "save_global_policy",
+    securedToolConfig(
+      {
+        title: "Save Nomsod global AGENTS.md",
+        description:
+          "Create or update Nomsod MCP's cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing policy.",
+        inputSchema: z.object({
+          content: z.string(),
+          expectedSha256: z.string().length(64).optional()
+        })
+      },
+      destructiveAnnotations
+    ),
+    async ({ content, expectedSha256 }) => {
+      if (!hub.saveGlobalPolicy) {
+        throw new Error("Global profile service is not available on this gateway.");
+      }
+      return textResult(await hub.saveGlobalPolicy({ content, expectedSha256 }));
+    }
+  );
+
+  server.registerTool(
+    "save_global_skill",
+    securedToolConfig(
+      {
+        title: "Save a Nomsod global skill",
+        description:
+          "Create or update a cluster-synced Nomsod global skill (defaults to SKILL.md, or a supporting file inside the skill) from any connected machine and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing file.",
+        inputSchema: z.object({
+          name: z.string().min(1),
+          content: z.string(),
+          file: z.string().min(1).optional(),
+          expectedSha256: z.string().length(64).optional()
+        })
+      },
+      destructiveAnnotations
+    ),
+    async ({ name, content, file, expectedSha256 }) => {
+      if (!hub.saveGlobalSkill) {
+        throw new Error("Global profile service is not available on this gateway.");
+      }
+      return textResult(await hub.saveGlobalSkill({ name, content, file, expectedSha256 }));
+    }
+  );
+
+  server.registerTool(
+    "delete_global_skill",
+    securedToolConfig(
+      {
+        title: "Delete a Nomsod global skill",
+        description:
+          "Delete a cluster-synced Nomsod global skill (or a specific supporting file inside it) and propagate the deletion to peer nodes.",
+        inputSchema: z.object({
+          name: z.string().min(1),
+          file: z.string().min(1).optional()
+        })
+      },
+      destructiveAnnotations
+    ),
+    async ({ name, file }) => {
+      if (!hub.deleteGlobalSkill) {
+        throw new Error("Global profile service is not available on this gateway.");
+      }
+      return textResult(await hub.deleteGlobalSkill({ name, file }));
+    }
+  );
+
+  server.registerTool(
+    "list_sessions",
+    securedToolConfig(
+      {
+        title: "List or search cluster-synced work sessions",
+        description:
+          "List or keyword-search compact summaries of active or completed cross-account work sessions synced across Nomsod nodes so you can pick up prior work without pasting chat links. Also flags stale active sessions (>7 days).",
+        inputSchema: z.object({
+          status: z.enum(["active", "done", "all"]).optional(),
+          tag: z.string().min(1).optional(),
+          query: z
+            .string()
+            .min(1)
+            .max(200)
+            .optional()
+            .describe(
+              "Optional keyword/phrase search across title, summary, currentState, decisions, nextSteps, tags, and checkpoints (defaults status to 'all' when provided)."
+            ),
+          limit: z.number().int().min(1).max(50).optional()
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ status, tag, query, limit }) => {
+      if (!hub.listSessions) {
+        throw new Error("Session tracker service is not available on this gateway.");
+      }
+      return textResult(await hub.listSessions({ status, tag, query, limit }));
+    }
+  );
+
+  server.registerTool(
+    "get_session",
+    securedToolConfig(
+      {
+        title: "Read a cluster-synced work session",
+        description:
+          "Read a saved session's rolling summary, current state, decisions, next steps, and recent checkpoints. Omit sessionId to load the most recent active session. Defaults to compact mode (5 recent checkpoints) to keep context lean; pass mode='full' or checkpointLimit/checkpointOffset for large tasks.",
+        inputSchema: z.object({
+          sessionId: z.string().min(1).optional(),
+          mode: z.enum(["compact", "full"]).optional(),
+          checkpointLimit: z.number().int().min(0).max(500).optional(),
+          checkpointOffset: z.number().int().min(0).max(500).optional()
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ sessionId, mode, checkpointLimit, checkpointOffset }) => {
+      if (!hub.getSession) {
+        throw new Error("Session tracker service is not available on this gateway.");
+      }
+      return textResult(
+        await hub.getSession({ sessionId, mode, checkpointLimit, checkpointOffset })
+      );
+    }
+  );
+
+  server.registerTool(
+    "save_session_checkpoint",
+    securedToolConfig(
+      {
+        title: "Save or update a work session checkpoint",
+        description:
+          "Create a new session or update an existing session's rolling summary/state/decisions/nextSteps and append a milestone checkpoint note, syncing immediately across Nomsod nodes. Never include passwords, tokens, or secrets.",
+        inputSchema: z.object({
+          sessionId: z.string().min(1).optional(),
+          title: z.string().min(1).optional(),
+          tags: z.array(z.string()).optional().describe("Replaces existing tags when provided."),
+          relatedRepos: z.array(z.string()).optional().describe("Replaces existing relatedRepos when provided."),
+          devices: z.array(z.string()).optional().describe("Replaces existing devices when provided."),
+          summary: z.string().optional(),
+          currentState: z.string().optional(),
+          decisions: z.array(z.string()).optional().describe("Replaces existing decisions list when provided."),
+          nextSteps: z.array(z.string()).optional().describe("Replaces existing nextSteps list when provided."),
+          checkpointNote: z.string().optional().describe("Appended as a new timestamped checkpoint."),
+          reopen: z.boolean().optional().describe("Must be true to update a session already marked done.")
+        })
+      },
+      writeAnnotations
+    ),
+    async params => {
+      if (!hub.saveSessionCheckpoint) {
+        throw new Error("Session tracker service is not available on this gateway.");
+      }
+      return textResult(await hub.saveSessionCheckpoint(params));
+    }
+  );
+
+  server.registerTool(
+    "close_session",
+    securedToolConfig(
+      {
+        title: "Close a completed work session",
+        description:
+          "Mark a cluster-synced work session as done with an optional final summary/note and sync across nodes.",
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          summary: z.string().optional(),
+          finalNote: z.string().optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ sessionId, summary, finalNote }) => {
+      if (!hub.closeSession) {
+        throw new Error("Session tracker service is not available on this gateway.");
+      }
+      return textResult(await hub.closeSession({ sessionId, summary, finalNote }));
+    }
+  );
+
+  server.registerTool(
+    "search_memories",
+    securedToolConfig(
+      {
+        title: "Search or list cluster-synced long-term memories",
+        description:
+          "Search or list enduring cross-project long-term memories (environment facts, lessons learned, preferences, architecture notes) synced across Nomsod nodes.",
+        inputSchema: z.object({
+          query: z.string().min(1).max(200).optional(),
+          category: z.string().min(1).max(48).optional(),
+          tag: z.string().min(1).max(48).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+          includeContent: z
+            .boolean()
+            .optional()
+            .describe(
+              "Include full memory content and sha256 inline (bounded to 32k total chars) to avoid a follow-up get_memory call."
+            )
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ query, category, tag, limit, includeContent }) => {
+      if (!hub.searchMemories) {
+        throw new Error("Long-term memory service is not available on this gateway.");
+      }
+      return textResult(await hub.searchMemories({ query, category, tag, limit, includeContent }));
+    }
+  );
+
+  server.registerTool(
+    "get_memory",
+    securedToolConfig(
+      {
+        title: "Read a cluster-synced long-term memory",
+        description:
+          "Read the full content and SHA-256 of a specific cluster-synced long-term memory by memoryId.",
+        inputSchema: z.object({
+          memoryId: z.string().min(1).max(96)
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({ memoryId }) => {
+      if (!hub.getMemory) {
+        throw new Error("Long-term memory service is not available on this gateway.");
+      }
+      return textResult(await hub.getMemory({ memoryId }));
+    }
+  );
+
+  server.registerTool(
+    "save_memory",
+    securedToolConfig(
+      {
+        title: "Save or update a cluster-synced long-term memory",
+        description:
+          "Create or update an enduring long-term memory (facts, environment notes, lessons learned, preferences) and sync immediately across Nomsod nodes. Never store passwords, tokens, API keys, or secrets.",
+        inputSchema: z.object({
+          memoryId: z.string().min(1).max(96).optional(),
+          title: z.string().min(1).max(160),
+          category: z.string().min(1).max(48).optional(),
+          tags: z.array(z.string()).optional(),
+          content: z.string().min(1).max(16000),
+          expectedSha256: z.string().length(64).optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async params => {
+      if (!hub.saveMemory) {
+        throw new Error("Long-term memory service is not available on this gateway.");
+      }
+      return textResult(await hub.saveMemory(params));
+    }
+  );
+
+  server.registerTool(
+    "delete_memory",
+    securedToolConfig(
+      {
+        title: "Delete a cluster-synced long-term memory",
+        description:
+          "Delete an obsolete long-term memory by memoryId and propagate the deletion across Nomsod nodes.",
+        inputSchema: z.object({
+          memoryId: z.string().min(1).max(96)
+        })
+      },
+      destructiveAnnotations
+    ),
+    async ({ memoryId }) => {
+      if (!hub.deleteMemory) {
+        throw new Error("Long-term memory service is not available on this gateway.");
+      }
+      return textResult(await hub.deleteMemory({ memoryId }));
+    }
+  );
+}

@@ -78,7 +78,13 @@ describe("ClusterMonitor", () => {
 
     remote = ["mac"];
     await monitor.check();
-    expect(monitor.current()).toMatchObject({ consistent: true, drainRecommended: false, inconsistentRounds: 0 });
+    expect(monitor.current()).toMatchObject({
+      consistent: true,
+      drainRecommended: false,
+      inconsistentRounds: 0,
+      expectedPeers: 1,
+      onlinePeers: 1
+    });
     expect(logs.some(line => line.includes("consistent again"))).toBe(true);
   });
 

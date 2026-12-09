@@ -41,4 +41,28 @@ describe("searchFiles", () => {
     expect(result.matches.length).toBe(3);
     expect(result.truncated).toBe(true);
   });
+
+  it("should search a single file path directly and support exact filename patterns", async () => {
+    const single = await searchFiles({
+      query: "createNomsodMcpHandler",
+      path: path.resolve(process.cwd(), "src/gateway/mcp.ts")
+    });
+    expect(single.totalFilesScanned).toBe(1);
+    expect(single.matches.length).toBeGreaterThan(0);
+
+    const exactFilter = await searchFiles({
+      query: "createNomsodMcpHandler",
+      path: path.resolve(process.cwd(), "src/gateway"),
+      pattern: "mcp.ts"
+    });
+    expect(exactFilter.matches.length).toBeGreaterThan(0);
+    expect(exactFilter.matches.every(m => path.basename(m.file) === "mcp.ts")).toBe(true);
+
+    await expect(
+      searchFiles({
+        query: "anything",
+        path: path.resolve(process.cwd(), "src/does-not-exist-file.ts")
+      })
+    ).rejects.toThrow();
+  });
 });

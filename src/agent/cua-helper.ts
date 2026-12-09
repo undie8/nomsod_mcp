@@ -166,6 +166,16 @@ function parseIdleTimeout(env: NodeJS.ProcessEnv): number {
   return Math.trunc(parsed);
 }
 
+function summarizeActionDescription(description?: string): string | undefined {
+  if (!description) return undefined;
+  const firstLine = description.trim().split(/\r?\n/)[0]?.trim() || "";
+  if (!firstLine) return undefined;
+  const sentenceMatch = firstLine.match(/^(.+?[.!?])(?:\s|$)/);
+  const candidate = sentenceMatch ? sentenceMatch[1].trim() : firstLine;
+  if (candidate.length <= 120) return candidate;
+  return `${candidate.slice(0, 117).trimEnd()}...`;
+}
+
 function tryParseJson(text: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
@@ -645,15 +655,26 @@ export class CuaDriverManager {
         }));
       }
 
-      let tools: Array<{ name: string; description?: string }> | undefined;
+      let tools: CuaStatusResult["tools"];
       let toolCount: number | undefined;
       if (params.includeTools) {
         const listed = await this.listTools(15_000);
         toolCount = listed.length;
-        tools = listed.map(t => ({
-          name: t.name,
-          ...(t.description ? { description: t.description } : {})
-        }));
+        if (params.includeActionSchemas) {
+          tools = listed.map(t => ({
+            name: t.name,
+            ...(t.description ? { description: t.description } : {}),
+            ...(t.inputSchema ? { inputSchema: t.inputSchema } : {})
+          }));
+        } else {
+          tools = listed.map(t => {
+            const summary = summarizeActionDescription(t.description);
+            return {
+              name: t.name,
+              ...(summary ? { summary } : {})
+            };
+          });
+        }
       }
 
       return {

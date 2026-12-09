@@ -643,6 +643,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       }
 
       let target: string;
+      let ttlMinutes = 60;
       if (typeof params.path === "string" && params.path.trim().length > 0) {
         target = path.resolve(params.path.trim());
       } else if (isTemp) {
@@ -651,19 +652,40 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         }
         const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
         await fs.mkdir(uploadDir, { recursive: true });
-        const ttlMinutes =
+        ttlMinutes =
           typeof params.ttlMinutes === "number" && Number.isFinite(params.ttlMinutes)
             ? Math.min(Math.max(Math.trunc(params.ttlMinutes), 1), 1440)
             : 60;
-        const cutoffMs = Date.now() - ttlMinutes * 60_000;
+        const nowMs = Date.now();
         try {
           const entries = await fs.readdir(uploadDir);
           for (const entry of entries) {
             const full = path.join(uploadDir, entry);
             try {
+              if (entry.endsWith(".meta.json")) {
+                const payloadPath = full.slice(0, -".meta.json".length);
+                const payloadExists = await fs.lstat(payloadPath).then(() => true, () => false);
+                if (!payloadExists) {
+                  await fs.unlink(full).catch(() => undefined);
+                }
+                continue;
+              }
               const st = await fs.lstat(full);
-              if (st.isFile() && st.mtimeMs < cutoffMs) {
+              if (!st.isFile()) continue;
+              const metaPath = `${full}.meta.json`;
+              let expiresAtMs = st.mtimeMs + Math.max(ttlMinutes, 60) * 60_000;
+              try {
+                const metaRaw = await fs.readFile(metaPath, "utf8");
+                const parsedMeta = JSON.parse(metaRaw) as { expiresAtMs?: unknown };
+                if (typeof parsedMeta.expiresAtMs === "number" && Number.isFinite(parsedMeta.expiresAtMs)) {
+                  expiresAtMs = parsedMeta.expiresAtMs;
+                }
+              } catch {
+                // No readable sidecar; use fallback mtime cutoff
+              }
+              if (nowMs >= expiresAtMs) {
                 await fs.unlink(full).catch(() => undefined);
+                await fs.unlink(metaPath).catch(() => undefined);
               }
             } catch {}
           }
@@ -777,11 +799,19 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
           const actualSha256 = hash.digest("hex");
           if (expectedSha256 && actualSha256 !== expectedSha256) {
-            throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+            throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}. Verify expectedSha256 matches the exact decoded binary bytes.`);
           }
 
           const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
           await fs.rename(tmpSibling, target);
+          if (isTemp) {
+            const metaPath = `${target}.meta.json`;
+            await fs.writeFile(
+              metaPath,
+              JSON.stringify({ expiresAtMs: Date.now() + ttlMinutes * 60_000 }),
+              "utf8"
+            ).catch(() => undefined);
+          }
           return {
             ok: true,
             path: target,
@@ -810,7 +840,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         cleanedBase64.length > 0 &&
         (cleanedBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64))
       ) {
-        throw new Error("contentBase64 is not valid base64");
+        throw new Error(
+          "contentBase64 is not valid base64. Pass raw base64 (or a data:...;base64, URI) without non-base64 characters or unpadded length."
+        );
       }
       const chunk = cleanedBase64.length > 0 ? Buffer.from(cleanedBase64, "base64") : Buffer.alloc(0);
 
@@ -833,7 +865,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           } else {
             await fs.unlink(target).catch(() => undefined);
           }
-          throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+          throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}. Verify expectedSha256 matches the exact decoded binary bytes.`);
         }
         return {
           ok: true,
@@ -855,7 +887,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
       const actualSha256 = createHash("sha256").update(chunk).digest("hex");
       if (expectedSha256 && actualSha256 !== expectedSha256) {
-        throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+        throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}. Verify expectedSha256 matches the exact decoded binary bytes.`);
       }
 
       const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
@@ -863,6 +895,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       try {
         await fs.writeFile(tmpSibling, chunk);
         await fs.rename(tmpSibling, target);
+        if (isTemp) {
+          const metaPath = `${target}.meta.json`;
+          await fs.writeFile(
+            metaPath,
+            JSON.stringify({ expiresAtMs: Date.now() + ttlMinutes * 60_000 }),
+            "utf8"
+          ).catch(() => undefined);
+        }
       } catch (err) {
         await fs.unlink(tmpSibling).catch(() => undefined);
         throw err;
@@ -1636,7 +1676,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "cua.status": {
       return cuaManager.status({
         includeHealthReport: params.includeHealthReport === true,
-        includeTools: params.includeActions === true || params.includeTools === true
+        includeTools: params.includeActions === true || params.includeTools === true,
+        includeActionSchemas: params.includeActionSchemas === true
       });
     }
 

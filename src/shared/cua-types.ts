@@ -29,6 +29,7 @@ export interface CuaToolCallResult {
 export interface CuaStatusParams {
   includeHealthReport?: boolean;
   includeTools?: boolean;
+  includeActionSchemas?: boolean;
 }
 
 export interface CuaStatusResult {
@@ -48,7 +49,12 @@ export interface CuaStatusResult {
   permissions?: CuaToolCallResult;
   healthReport?: CuaToolCallResult;
   toolCount?: number;
-  tools?: Array<{ name: string; description?: string }>;
+  tools?: Array<{
+    name: string;
+    summary?: string;
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+  }>;
   installHint?: string;
   error?: string;
 }

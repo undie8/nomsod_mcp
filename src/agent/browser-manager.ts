@@ -29,6 +29,40 @@ type BrowserNetworkRecord = {
   status?: number; error?: string; timestamp: number;
 };
 
+const NAMED_BROWSER_KEYS: Record<string, string> = {
+  enter: "Enter",
+  escape: "Escape",
+  esc: "Escape",
+  tab: "Tab",
+  backspace: "Backspace",
+  delete: "Delete",
+  del: "Delete",
+  arrowleft: "ArrowLeft",
+  arrowup: "ArrowUp",
+  arrowright: "ArrowRight",
+  arrowdown: "ArrowDown",
+  space: "Space",
+  spacebar: "Space"
+};
+
+export function normalizeBrowserKey(rawKey: string): string {
+  if (rawKey === " ") return "Space";
+  const lower = rawKey.trim().toLowerCase();
+  if (Object.hasOwn(NAMED_BROWSER_KEYS, lower)) {
+    return NAMED_BROWSER_KEYS[lower];
+  }
+  return rawKey;
+}
+
+export function resolveBrowserSelector(selector: string): string {
+  const trimmed = selector.trim();
+  const refMatch = /^@(e\d+)$/i.exec(trimmed);
+  if (refMatch) {
+    return `[data-nomsod-ref="${refMatch[1].toLowerCase()}"]`;
+  }
+  return selector;
+}
+
 type BrowserTargetInfo = {
   id: string;
   type: string;
@@ -645,11 +679,13 @@ export class BrowserManager {
 
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
     await this.ensureBrowser();
-    const selector = params.selector;
+    const rawSelector = params.selector;
+    const selector = resolveBrowserSelector(rawSelector);
+    const isRef = selector !== rawSelector;
     const expr = `
       (function() {
         const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(selector)} };
+        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(rawSelector)} + (${JSON.stringify(isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '') };
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.click();
         return { success: true };
@@ -667,11 +703,13 @@ export class BrowserManager {
 
   public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
     await this.ensureBrowser();
-    const { selector, text, clearFirst = true } = params;
+    const { selector: rawSelector, text, clearFirst = true } = params;
+    const selector = resolveBrowserSelector(rawSelector);
+    const isRef = selector !== rawSelector;
     const expr = `
       (function() {
         const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(selector)} };
+        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(rawSelector)} + (${JSON.stringify(isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '') };
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.focus();
 
@@ -767,7 +805,7 @@ export class BrowserManager {
     const maxDepth = params.maxDepth || 4;
     const textOnly = params.textOnly === true;
     const selector = typeof params.selector === "string" && params.selector.trim()
-      ? params.selector.trim()
+      ? resolveBrowserSelector(params.selector.trim())
       : null;
     const defaultMaxChars = textOnly ? 32_000 : 4_000;
     const maxChars = typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
@@ -803,6 +841,13 @@ export class BrowserManager {
             totalChars: raw.length
           };
         }
+        function clearOldRefs() {
+          document.querySelectorAll('[data-nomsod-ref]').forEach(el => el.removeAttribute('data-nomsod-ref'));
+        }
+        clearOldRefs();
+        let refCounter = 0;
+        const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
+        const interactiveRoles = new Set(['button', 'textbox', 'combobox', 'menuitem', 'checkbox', 'radio', 'switch', 'tab', 'link']);
         function getTree(node, depth) {
           if (depth > ${maxDepth}) return '';
           if (!node) return '';
@@ -814,9 +859,20 @@ export class BrowserManager {
             const tag = node.tagName.toLowerCase();
             if (['script', 'style', 'noscript', 'svg', 'path'].includes(tag)) return '';
             let attrs = '';
+            const role = node.getAttribute('role') || '';
+            const tabindex = node.getAttribute('tabindex');
+            const isInteractive = interactiveTags.has(tag) ||
+              interactiveRoles.has(role) ||
+              node.isContentEditable ||
+              (tabindex !== null && tabindex !== '-1');
+            if (isInteractive) {
+              const refId = 'e' + (++refCounter);
+              node.setAttribute('data-nomsod-ref', refId);
+              attrs += ' ref="@' + refId + '"';
+            }
             if (node.id) attrs += ' id="' + node.id + '"';
             if (node.className && typeof node.className === 'string') attrs += ' class="' + node.className.trim() + '"';
-            if (node.getAttribute('role')) attrs += ' role="' + node.getAttribute('role') + '"';
+            if (role) attrs += ' role="' + role + '"';
             if (node.getAttribute('aria-label')) attrs += ' aria-label="' + node.getAttribute('aria-label') + '"';
             if (tag === 'a' && node.href) attrs += ' href="' + node.href + '"';
             if (tag === 'button') attrs += ' button';
@@ -916,7 +972,13 @@ export class BrowserManager {
     const target = params.urlContains
       ? available.find(t => t.url.includes(params.urlContains!))
       : available[0];
-    if (!target) throw new Error("No matching Chrome tab found. Open the page in Chrome first.");
+    if (!target) {
+      throw new Error(
+        available.length === 0
+          ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
+          : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
+      );
+    }
     if (this.browser) await this.close();
     this.attachedPort = port;
     try {
@@ -955,17 +1017,18 @@ export class BrowserManager {
     return { ok: true, targetId, url: this.safeUrl(target.url) };
   }
 
-  public async hover(selector: string): Promise<{ ok: boolean; selector: string }> {
+  public async hover(rawSelector: string): Promise<{ ok: boolean; selector: string }> {
     await this.ensureBrowser();
+    const selector = resolveBrowserSelector(rawSelector);
     const expression = "(() => { const e=document.querySelector(" + JSON.stringify(selector) +
       "); if(!e) return null; e.scrollIntoView({block:'center'});" +
       "const r=e.getBoundingClientRect(); if(!r.width||!r.height) return null;" +
       "return {x:r.left+r.width/2,y:r.top+r.height/2}; })()";
     const result = await this.send("Runtime.evaluate", { expression, returnByValue: true });
     const point = result?.result?.value;
-    if (!point) throw new Error("Hover target missing or hidden: " + selector);
+    if (!point) throw new Error("Hover target missing or hidden: " + rawSelector);
     await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
-    return { ok: true, selector };
+    return { ok: true, selector: rawSelector };
   }
 
   public async keypress(params: { key: string; modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift"> }): Promise<{
@@ -976,9 +1039,9 @@ export class BrowserManager {
       Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46,
       ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Space: 32
     };
-    const key = params.key;
+    const key = normalizeBrowserKey(params.key);
     if (!Object.hasOwn(keyCodes, key) && !/^[a-zA-Z0-9]$/.test(key)) {
-      throw new Error("Unsupported key: " + key);
+      throw new Error("Unsupported key: " + params.key);
     }
     const mask: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
     const modifiers = (params.modifiers || []).reduce((sum, item) => sum | (mask[item] || 0), 0);
@@ -1009,7 +1072,8 @@ export class BrowserManager {
     await this.ensureBrowser();
     const timeout = Math.min(Math.max(params.timeoutMs || 10000, 200), 30000);
     const started = Date.now();
-    const expression = "(() => {const el=document.querySelector(" + JSON.stringify(params.selector) +
+    const resolvedSelector = resolveBrowserSelector(params.selector);
+    const expression = "(() => {const el=document.querySelector(" + JSON.stringify(resolvedSelector) +
       "); if(!el) return false; if(!" + Boolean(params.visible) + ")return true;" +
       "const r=el.getBoundingClientRect(); const s=getComputedStyle(el);" +
       "return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; })()";
@@ -1119,10 +1183,12 @@ export class BrowserManager {
   }
 
   public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {
-    const selector = params.selector?.trim();
-    if (!selector) {
+    const rawSelector = params.selector?.trim();
+    if (!rawSelector) {
       throw new Error("selector is required");
     }
+    const selector = resolveBrowserSelector(rawSelector);
+    const isRef = selector !== rawSelector;
     const files = Array.isArray(params.files) ? params.files : [];
     if (files.length === 0 || files.length > 20) {
       throw new Error("files must contain between 1 and 20 file paths");
@@ -1146,7 +1212,9 @@ export class BrowserManager {
     const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector });
     const nodeId = queried?.nodeId;
     if (typeof nodeId !== "number" || nodeId === 0) {
-      throw new Error(`File input not found for selector: ${selector}`);
+      throw new Error(
+        `File input not found for selector: ${rawSelector}${isRef ? " (ref may be stale after page update; call browser_snapshot again)" : ""}`
+      );
     }
     await this.send("DOM.setFileInputFiles", { nodeId, files });
     return {

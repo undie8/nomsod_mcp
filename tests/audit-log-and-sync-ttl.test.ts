@@ -28,6 +28,7 @@ describe("tool audit logger", () => {
     const out = redactAuditValue({
       command: "curl -H 'Authorization: Bearer super_secret_token_123' https://admin:s3cr3t@example.com?api_key=xyz999",
       token: "super-secret",
+      sessionId: "sess-secret-123",
       nested: { owner_key: "abc", password: "xyz" },
       longText: "a".repeat(600)
     }) as Record<string, any>;
@@ -38,6 +39,7 @@ describe("tool audit logger", () => {
     expect(out.command).toContain("https://admin:[REDACTED]@example.com");
     expect(out.command).toContain("api_key=[REDACTED]");
     expect(out.token).toBe("[REDACTED]");
+    expect(out.sessionId).toBe("[REDACTED]");
     expect(out.nested.owner_key).toBe("[REDACTED]");
     expect(out.nested.password).toBe("[REDACTED]");
     expect(out.longText).toContain("...(600 chars)");
@@ -65,6 +67,7 @@ describe("tool audit logger", () => {
       const lastLine = JSON.parse(active.trim().split("\n").pop()!);
       expect(lastLine.tool).toBe("list_directory");
       expect(lastLine.ok).toBe(true);
+      expect(lastLine.payloadBytes).toBeGreaterThan(0);
       expect(lastLine.args.api_key).toBe("[REDACTED]");
 
       // Reading more entries than remain in active file falls back seamlessly to .1
@@ -156,6 +159,7 @@ describe("tool audit logger", () => {
       } finally {
         await handler.close();
       }
+      await logger.flush();
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

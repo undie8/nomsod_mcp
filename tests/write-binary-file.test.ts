@@ -292,4 +292,44 @@ describe("fs.write_binary (write_binary_file)", () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
+
+  it("writes .meta.json TTL sidecar for temp uploads and cleans up expired files + orphan sidecars", async () => {
+    const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
+    await fs.mkdir(uploadDir, { recursive: true });
+    const expiredPayload = path.join(uploadDir, `test-expired-${Date.now()}.bin`);
+    const expiredMeta = `${expiredPayload}.meta.json`;
+    const orphanMeta = path.join(uploadDir, `test-orphan-${Date.now()}.bin.meta.json`);
+    let freshCreated: string | undefined;
+
+    try {
+      await fs.writeFile(expiredPayload, Buffer.from("old"));
+      await fs.writeFile(expiredMeta, JSON.stringify({ expiresAtMs: Date.now() - 10_000 }), "utf8");
+      await fs.writeFile(orphanMeta, JSON.stringify({ expiresAtMs: Date.now() + 60_000 }), "utf8");
+
+      const res = (await executeAction("fs.write_binary", {
+        temp: true,
+        filename: "fresh.bin",
+        contentBase64: Buffer.from("hello").toString("base64"),
+        ttlMinutes: 15
+      })) as { ok: boolean; path: string };
+      expect(res.ok).toBe(true);
+      freshCreated = res.path;
+
+      const freshMetaRaw = await fs.readFile(`${freshCreated}.meta.json`, "utf8");
+      const freshMeta = JSON.parse(freshMetaRaw) as { expiresAtMs: number };
+      expect(freshMeta.expiresAtMs).toBeGreaterThan(Date.now());
+
+      await expect(fs.stat(expiredPayload)).rejects.toThrow();
+      await expect(fs.stat(expiredMeta)).rejects.toThrow();
+      await expect(fs.stat(orphanMeta)).rejects.toThrow();
+    } finally {
+      if (freshCreated) {
+        await fs.unlink(freshCreated).catch(() => undefined);
+        await fs.unlink(`${freshCreated}.meta.json`).catch(() => undefined);
+      }
+      await fs.unlink(expiredPayload).catch(() => undefined);
+      await fs.unlink(expiredMeta).catch(() => undefined);
+      await fs.unlink(orphanMeta).catch(() => undefined);
+    }
+  });
 });

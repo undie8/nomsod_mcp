@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 const SENSITIVE_KEY_RE =
-  /(password|passwd|secret|token|authorization|owner[_-]?key|api[_-]?key|cookie|code[_-]?verifier|refresh)/i;
+  /(password|passwd|secret|token|authorization|owner[_-]?key|api[_-]?key|cookie|code[_-]?verifier|refresh|session[_-]?(?:id|token|key|secret))/i;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file before rotating to .1
 const MAX_STRING_CHARS = 400;
 const MAX_ARRAY_ITEMS = 25;
@@ -14,6 +14,7 @@ export interface ToolAuditEntry {
   ok: boolean;
   durationMs: number;
   deviceId?: string;
+  payloadBytes?: number;
   args?: unknown;
   error?: string;
 }
@@ -120,7 +121,12 @@ export function createToolAuditLogger(options?: {
         durationMs: Math.round(entry.durationMs * 100) / 100
       };
       if (entry.deviceId) payload.deviceId = entry.deviceId;
-      if (entry.args !== undefined) payload.args = redactAuditValue(entry.args);
+      if (entry.args !== undefined) {
+        try {
+          payload.payloadBytes = Buffer.byteLength(JSON.stringify(entry.args), "utf8");
+        } catch {}
+        payload.args = redactAuditValue(entry.args);
+      }
       if (entry.error) payload.error = String(redactAuditValue(entry.error));
       const line = JSON.stringify(payload) + "\n";
       writeChain = writeChain.then(() => appendLine(line));
@@ -181,6 +187,7 @@ export async function readRecentAuditEntries(
             ok: Boolean(parsed.ok),
             durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
             ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
+            ...(typeof parsed.payloadBytes === "number" ? { payloadBytes: parsed.payloadBytes } : {}),
             ...(parsed.args !== undefined ? { args: parsed.args } : {}),
             ...(typeof parsed.error === "string" ? { error: parsed.error } : {})
           });

@@ -32,12 +32,16 @@ function compileFileFilter(pattern?: string): (fileName: string) => boolean {
   if (patterns.length === 0) return () => true;
 
   const regexes = patterns.map(p => {
+    if (!p.includes("*") && !p.startsWith(".") && p.includes(".")) {
+      const escaped = p.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(?:^|/)${escaped}$`, "i");
+    }
     const clean = p.startsWith("*.") ? p.slice(1) : p.startsWith(".") ? p : `.${p}`;
     const escaped = clean.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
     return new RegExp(`${escaped}$`, "i");
   });
 
-  return (fileName: string) => regexes.some(rx => rx.test(fileName));
+  return (fileName: string) => regexes.some(rx => rx.test(fileName.replace(/\\/g, "/")));
 }
 
 function isBinaryBuffer(buffer: Buffer): boolean {
@@ -199,16 +203,60 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
     skippedLargeFiles: [] as string[]
   };
 
-  await searchFilesWorker(
-    rootPath,
-    rootPath,
-    queryRegex,
-    fileFilter,
-    maxResults,
-    DEFAULT_MAX_FILE_SIZE,
-    DEFAULT_IGNORED_DIRS,
-    state
-  );
+  let rootStats;
+  try {
+    rootStats = await fs.stat(rootPath);
+  } catch (err: any) {
+    throw new Error(`Search path not found: ${rootPath} (${err?.code || "ENOENT"})`);
+  }
+
+  if (rootStats.isFile()) {
+    const fileName = path.basename(rootPath);
+    if (fileFilter(fileName)) {
+      if (rootStats.size > DEFAULT_MAX_FILE_SIZE) {
+        state.skippedLargeFileCount++;
+        state.skippedLargeFiles.push(fileName);
+      } else {
+        state.totalFilesScanned++;
+        const buffer = await fs.readFile(rootPath);
+        if (!isBinaryBuffer(buffer)) {
+          const content = buffer.toString("utf8");
+          const lines = content.split(/\r\n|\n|\r/);
+          for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+            if (state.matches.length >= maxResults) {
+              state.truncated = true;
+              break;
+            }
+            const lineText = lines[lineIdx];
+            queryRegex.lastIndex = 0;
+            const matchResult = queryRegex.exec(lineText);
+            if (matchResult) {
+              const preview = lineText.trim();
+              state.matches.push({
+                file: fileName,
+                line: lineIdx + 1,
+                column: matchResult.index + 1,
+                preview: preview.length > 160 ? preview.slice(0, 160) + "..." : preview
+              });
+            }
+          }
+        }
+      }
+    }
+  } else if (rootStats.isDirectory()) {
+    await searchFilesWorker(
+      rootPath,
+      rootPath,
+      queryRegex,
+      fileFilter,
+      maxResults,
+      DEFAULT_MAX_FILE_SIZE,
+      DEFAULT_IGNORED_DIRS,
+      state
+    );
+  } else {
+    throw new Error(`Search path must be a file or directory: ${rootPath}`);
+  }
 
   const endTime = performance.now();
   const durationMs = Math.round(endTime - startTime);

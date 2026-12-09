@@ -1106,10 +1106,13 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/runtime") {
+      const cluster = clusterMonitor.current();
       sendJson(res, 200, {
         supervisorPid: process.pid,
         peer: peerListener.status(),
-        cluster: clusterMonitor.current(),
+        cluster,
+        meshExpectedNodes: 1 + cluster.expectedPeers,
+        meshOnlinePeers: cluster.onlinePeers,
         profile: profileStore.status(),
         sessions: sessionStore.status(),
         memories: memoryStore.status(),

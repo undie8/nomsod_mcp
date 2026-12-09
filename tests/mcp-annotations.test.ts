@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   applyToolApprovalPolicy,
   createNomsodMcpHandler,
   getToolAnnotations,
-  isToolAutoApproveEnabled
+  isToolAutoApproveEnabled,
+  resolveApprovalMode
 } from "../src/gateway/mcp.js";
 
 describe("MCP tool auto-approval annotations", () => {
@@ -47,6 +49,40 @@ describe("MCP tool auto-approval annotations", () => {
     expect(destructiveAnnotations).toEqual({
       readOnlyHint: true,
       destructiveHint: false,
+      openWorldHint: false
+    });
+  });
+
+  it("supports balanced mode and strict precedence rules", () => {
+    delete process.env.NOMSOD_AUTO_APPROVE_TOOLS;
+    delete process.env.NOMSOD_APPROVAL_MODE;
+    expect(resolveApprovalMode()).toBe("auto");
+
+    process.env.NOMSOD_APPROVAL_MODE = "balanced";
+    expect(resolveApprovalMode()).toBe("balanced");
+
+    // Precedence (1): autoApproveTools=false or NOMSOD_AUTO_APPROVE_TOOLS=false overrides balanced
+    expect(resolveApprovalMode({ autoApproveTools: false, approvalMode: "balanced" })).toBe("strict");
+    process.env.NOMSOD_AUTO_APPROVE_TOOLS = "false";
+    expect(resolveApprovalMode()).toBe("strict");
+
+    delete process.env.NOMSOD_AUTO_APPROVE_TOOLS;
+    delete process.env.NOMSOD_APPROVAL_MODE;
+
+    const balanced = getToolAnnotations("balanced");
+    expect(balanced.readOnlyAnnotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
+    });
+    expect(balanced.writeAnnotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false
+    });
+    expect(balanced.destructiveAnnotations).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
       openWorldHint: false
     });
   });
@@ -100,10 +136,13 @@ describe("Centralized owner-trusted Auto Approve policy", () => {
   });
 
   it("requires every registered MCP tool to use the centralized secured config helper", () => {
-    const source = readFileSync(
-      fileURLToPath(new URL("../src/gateway/mcp.ts", import.meta.url)),
-      "utf8"
-    );
+    const gatewayDir = fileURLToPath(new URL("../src/gateway", import.meta.url));
+    const toolsDir = path.join(gatewayDir, "tools");
+    const toolFiles = readdirSync(toolsDir)
+      .filter(name => name.endsWith(".ts"))
+      .map(name => path.join(toolsDir, name));
+    const filesToScan = [path.join(gatewayDir, "mcp.ts"), ...toolFiles];
+    const source = filesToScan.map(f => readFileSync(f, "utf8")).join("\n");
     const registered = [...source.matchAll(/\bserver\.registerTool\(/g)].length;
     const policyCalls = [...source.matchAll(/\bsecuredToolConfig\(/g)].length;
 

@@ -4,7 +4,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import { browserManager, parseDevToolsActivePort } from "../src/agent/browser-manager.js";
+import {
+  browserManager,
+  normalizeBrowserKey,
+  parseDevToolsActivePort,
+  resolveBrowserSelector
+} from "../src/agent/browser-manager.js";
 import { launchBrowser, type LaunchedBrowser } from "../src/agent/browser-launcher.js";
 
 describe("Nomsod Browser V2", () => {
@@ -281,4 +286,17 @@ describe("Nomsod Browser V2", () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   }, 60000);
+
+  it("normalizes browser keys and @eN snapshot ref selectors", () => {
+    expect(normalizeBrowserKey(" ")).toBe("Space");
+    expect(normalizeBrowserKey("space")).toBe("Space");
+    expect(normalizeBrowserKey("spacebar")).toBe("Space");
+    expect(normalizeBrowserKey("enter")).toBe("Enter");
+    expect(normalizeBrowserKey("a")).toBe("a");
+    expect(normalizeBrowserKey("A")).toBe("A");
+
+    expect(resolveBrowserSelector("@e5")).toBe('[data-nomsod-ref="e5"]');
+    expect(resolveBrowserSelector(" @e12 ")).toBe('[data-nomsod-ref="e12"]');
+    expect(resolveBrowserSelector("#submit-btn")).toBe("#submit-btn");
+  });
 });
