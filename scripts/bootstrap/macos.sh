@@ -20,6 +20,9 @@ GATEWAY_WS_LIST=$GATEWAY_WS
 CLOUDFLARE_TUNNEL_ID=
 CLOUDFLARE_CREDENTIALS_B64=
 CLOUDFLARE_HEALTH_URL=
+GOOGLE_AUTH_CLIENT_ID=
+GOOGLE_AUTH_CLIENT_SECRET=
+GOOGLE_AUTH_OWNER_EMAILS=
 
 case "$ROLE" in
   agent|supervisor|both) ;;
@@ -310,13 +313,17 @@ set_env_value() {
   KEY=$1
   VALUE=$2
   FILE="$INSTALL_ROOT/.env"
-  TMP_ENV="$FILE.tmp"
+  OLD_UMASK=$(umask)
+  umask 077
+  TMP_ENV=$(mktemp "$FILE.tmp.XXXXXX")
+  umask "$OLD_UMASK"
   awk -F= -v key="$KEY" -v value="$VALUE" '
     BEGIN { found=0 }
     $1==key { print key "=" value; found=1; next }
     { print }
     END { if (!found) print key "=" value }
   ' "$FILE" > "$TMP_ENV"
+  chmod 600 "$TMP_ENV"
   mv "$TMP_ENV" "$FILE"
   chmod 600 "$FILE"
 }

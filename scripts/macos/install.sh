@@ -206,13 +206,17 @@ set_env_value() {
   KEY=$1
   VALUE=$2
   FILE="$ROOT/.env"
-  TMP="$FILE.tmp"
+  OLD_UMASK=$(umask)
+  umask 077
+  TMP=$(mktemp "$FILE.tmp.XXXXXX")
+  umask "$OLD_UMASK"
   awk -F= -v key="$KEY" -v value="$VALUE" '
     BEGIN { found=0 }
     $1==key { print key "=" value; found=1; next }
     { print }
     END { if (!found) print key "=" value }
   ' "$FILE" > "$TMP"
+  chmod 600 "$TMP"
   mv "$TMP" "$FILE"
   chmod 600 "$FILE"
 }

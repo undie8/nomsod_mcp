@@ -338,13 +338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         process.arguments = args
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             return try JSONSerialization.jsonObject(with: data) as? [String: Any]
         } catch {
             return nil
@@ -700,7 +700,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "34102") ?? 34102
+        let gatewayPort = Int(env["NOMSOD_GATEWAY_PORT"] ?? "3219") ?? 3219
+        let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? String(gatewayPort + 2)) ?? (gatewayPort + 2)
         guard let url = URL(string: "http://127.0.0.1:\(controlPort)/enrollment/invite") else {
             showEnrollmentError("Invalid local control URL.")
             return
@@ -958,8 +959,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         do {
             try p.run()
             p.waitUntilExit()

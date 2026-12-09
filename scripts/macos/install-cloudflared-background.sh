@@ -117,6 +117,25 @@ if [ "$NO_START" = "1" ]; then
 fi
 
 /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-sleep 0.5
-/bin/launchctl bootstrap "$DOMAIN" "$PLIST"
+WAIT=0
+while [ "$WAIT" -lt 20 ]; do
+  if ! /bin/launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    break
+  fi
+  WAIT=$((WAIT + 1))
+  sleep 0.25
+done
+
+ATTEMPT=1
+while :; do
+  if /bin/launchctl bootstrap "$DOMAIN" "$PLIST"; then
+    break
+  fi
+  if [ "$ATTEMPT" -ge 3 ]; then
+    echo "Failed to bootstrap $LABEL after 3 attempts." >&2
+    exit 1
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+  sleep 1
+done
 echo "Nomsod MCP Cloudflare connector installed."

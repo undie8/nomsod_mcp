@@ -90,9 +90,11 @@ async function runWindowsDesktopCommand(args: string[]): Promise<any> {
       throw new Error("Desktop automation binary and source not found.");
     }
 
-    // Compile on the fly to a source-hashed temporary exe atomically
+    // Compile on the fly to a source-hashed private cache exe atomically (never shared tmpdir)
     const srcHash = createHash("sha256").update(fs.readFileSync(csSourcePath)).digest("hex").slice(0, 12);
-    const tempExe = path.join(os.tmpdir(), `nomsod-desktop-fallback-${srcHash}.exe`);
+    const cacheDir = path.join(process.cwd(), "data", "cache");
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const tempExe = path.join(cacheDir, `nomsod-desktop-fallback-${srcHash}.exe`);
     if (!fs.existsSync(tempExe)) {
       const csc = path.join(
         process.env.WINDIR || "C:\\Windows",

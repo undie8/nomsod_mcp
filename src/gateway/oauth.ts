@@ -187,8 +187,80 @@ function extractClientIp(req: IncomingMessage): string {
   return remote;
 }
 
+const REGISTER_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
+const REGISTER_RATE_LIMIT_MAX_REQUESTS = 20;
+
+function buildCsrfBindCookie(value: string, secure: boolean, maxAgeSeconds: number): string {
+  return `nomsod_csrf=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=${maxAgeSeconds}${
+    secure ? "; Secure" : ""
+  }`;
+}
+
+function isSameOriginPost(req: IncomingMessage, publicBase: string): boolean {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(publicBase).origin;
+  } catch {
+    return true;
+  }
+  const originHeader = String(req.headers["origin"] || "").trim();
+  if (originHeader) {
+    return originHeader === expectedOrigin;
+  }
+  const refererHeader = String(req.headers["referer"] || "").trim();
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class OAuthService {
   private readonly failedAuthByIp = new Map<string, number[]>();
+  private readonly registerByIp = new Map<string, number[]>();
+
+  private checkAndRecordRegisterRateLimit(ip: string, now = Date.now()): boolean {
+    const cutoff = now - REGISTER_RATE_LIMIT_WINDOW_MS;
+    const recent = (this.registerByIp.get(ip) || []).filter(ts => ts > cutoff);
+    if (recent.length >= REGISTER_RATE_LIMIT_MAX_REQUESTS) {
+      this.registerByIp.set(ip, recent);
+      return true;
+    }
+    recent.push(now);
+    if (this.registerByIp.size >= 4096 && !this.registerByIp.has(ip)) {
+      const oldest = this.registerByIp.keys().next().value;
+      if (oldest) this.registerByIp.delete(oldest);
+    }
+    this.registerByIp.set(ip, recent);
+    return false;
+  }
+
+  private issueBoundCsrf(opts: {
+    clientId: string;
+    redirectUri: string;
+    state: string;
+    codeChallenge: string;
+    scope: string;
+    resource: string;
+  }): { csrfToken: string; setCookie: string } {
+    const browserBind = randomBytes(16).toString("base64url");
+    const csrfToken = this.store.issueCsrfToken(opts.clientId, opts.redirectUri, 1800, {
+      browserBind,
+      codeChallenge: opts.codeChallenge,
+      scope: opts.scope,
+      resource: opts.resource,
+      state: opts.state
+    });
+    const setCookie = buildCsrfBindCookie(browserBind, this.publicBase.startsWith("https://"), 1800);
+    return { csrfToken, setCookie };
+  }
 
   private isIpRateLimited(ip: string, now = Date.now()): boolean {
     const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
@@ -231,7 +303,7 @@ export class OAuthService {
       resource: string;
       errorMessage?: string;
       expandOwnerKey?: boolean;
-      extraHeaders?: Record<string, string>;
+      extraHeaders?: Record<string, string | string[]>;
     }
   ): void {
     const hiddenInputs = `<input type="hidden" name="csrf_token" value="${htmlEscape(opts.csrfToken)}">
@@ -310,7 +382,7 @@ ${authControls}
       codeChallenge: string;
       scope: string;
       resource: string;
-      extraHeaders?: Record<string, string>;
+      extraHeaders?: Record<string, string | string[]>;
     }
   ): Promise<void> {
     let client = await this.store.getClient(opts.clientId);
@@ -511,6 +583,16 @@ ${authControls}
     }
 
     if (req.method === "POST" && url.pathname === "/oauth/register") {
+      const clientIp = extractClientIp(req);
+      if (this.checkAndRecordRegisterRateLimit(clientIp)) {
+        res.writeHead(429, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(Math.ceil(REGISTER_RATE_LIMIT_WINDOW_MS / 1000))
+        });
+        res.end(JSON.stringify({ error: "too_many_requests" }));
+        return true;
+      }
       let body: any;
       try { body = JSON.parse(await readBody(req)); }
       catch (err) {
@@ -581,7 +663,14 @@ ${authControls}
       }
 
       const clientDisplayName = client?.clientName || "MCP";
-      const csrfToken = this.store.issueCsrfToken(clientId, redirectUri);
+      const { csrfToken, setCookie: csrfCookie } = this.issueBoundCsrf({
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge,
+        scope,
+        resource
+      });
       this.renderConsentPage(res, 200, {
         clientDisplayName,
         csrfToken,
@@ -590,12 +679,24 @@ ${authControls}
         state,
         codeChallenge,
         scope,
-        resource
+        resource,
+        extraHeaders: { "set-cookie": csrfCookie }
       });
       return true;
     }
 
     if (req.method === "POST" && url.pathname === "/oauth/authorize") {
+      if (!isSameOriginPost(req, this.publicBase)) {
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        });
+        res.end("<h3>Cross-origin authorization request rejected.</h3>");
+        return true;
+      }
       let rawAuthorizeBody: string;
       try {
         rawAuthorizeBody = await readBody(req);
@@ -618,7 +719,14 @@ ${authControls}
       const preClient = await this.store.getClient(clientId);
       const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
 
-      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri);
+      const csrfCookieVal = parseCookies(req)["nomsod_csrf"] || "";
+      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
+        browserBind: csrfCookieVal,
+        codeChallenge,
+        scope,
+        resource,
+        state
+      });
       if (!csrfResult.ok) {
         console.warn("[oauth] authorize rejected: invalid_or_expired_csrf", {
           clientId,
@@ -626,7 +734,14 @@ ${authControls}
           hasToken: Boolean(csrfToken)
         });
         if (canRetryForm) {
-          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          const { csrfToken: freshCsrf, setCookie: freshCsrfCookie } = this.issueBoundCsrf({
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource
+          });
           this.renderConsentPage(res, 403, {
             clientDisplayName: preClient?.clientName || "MCP",
             csrfToken: freshCsrf,
@@ -636,7 +751,8 @@ ${authControls}
             codeChallenge,
             scope,
             resource,
-            errorMessage: "Session expired or form already submitted. Please enter your Owner key to try again."
+            errorMessage: "Session expired or form already submitted. Please enter your Owner key to try again.",
+            extraHeaders: { "set-cookie": freshCsrfCookie }
           });
           return true;
         }
@@ -685,7 +801,14 @@ ${authControls}
           ownerKeyConfigured: Boolean(this.ownerKey)
         });
         if (canRetryForm && !this.isIpRateLimited(clientIp)) {
-          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          const { csrfToken: freshCsrf, setCookie: freshCsrfCookie } = this.issueBoundCsrf({
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource
+          });
           this.renderConsentPage(res, 401, {
             clientDisplayName: preClient?.clientName || "MCP",
             csrfToken: freshCsrf,
@@ -696,7 +819,8 @@ ${authControls}
             scope,
             resource,
             errorMessage: "Authorization denied. Owner key is incorrect — please try again.",
-            expandOwnerKey: true
+            expandOwnerKey: true,
+            extraHeaders: { "set-cookie": freshCsrfCookie }
           });
           return true;
         }
@@ -728,6 +852,17 @@ ${authControls}
         json(res, 404, { error: "google_auth_disabled" });
         return true;
       }
+      if (!isSameOriginPost(req, this.publicBase)) {
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": CONSENT_CSP,
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff"
+        });
+        res.end("<h3>Cross-origin sign-in request rejected.</h3>");
+        return true;
+      }
 
       let rawGoogleStartBody: string;
       try {
@@ -749,7 +884,14 @@ ${authControls}
       const preClient = await this.store.getClient(clientId);
       const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
 
-      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri);
+      const csrfCookieVal = parseCookies(req)["nomsod_csrf"] || "";
+      const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
+        browserBind: csrfCookieVal,
+        codeChallenge,
+        scope,
+        resource,
+        state
+      });
       if (!csrfResult.ok) {
         console.warn("[oauth] google_start rejected: invalid_or_expired_csrf", {
           clientId,
@@ -757,7 +899,14 @@ ${authControls}
           hasToken: Boolean(csrfToken)
         });
         if (canRetryForm) {
-          const freshCsrf = this.store.issueCsrfToken(clientId, redirectUri);
+          const { csrfToken: freshCsrf, setCookie: freshCsrfCookie } = this.issueBoundCsrf({
+            clientId,
+            redirectUri,
+            state,
+            codeChallenge,
+            scope,
+            resource
+          });
           this.renderConsentPage(res, 403, {
             clientDisplayName: preClient?.clientName || "MCP",
             csrfToken: freshCsrf,
@@ -767,7 +916,8 @@ ${authControls}
             codeChallenge,
             scope,
             resource,
-            errorMessage: "Session expired or form already submitted. Please try signing in again."
+            errorMessage: "Session expired or form already submitted. Please try signing in again.",
+            extraHeaders: { "set-cookie": freshCsrfCookie }
           });
           return true;
         }
@@ -881,7 +1031,14 @@ ${authControls}
       const canRetryForm = isClientRedirectAllowed(preClient, stateRecord.clientId, stateRecord.redirectUri);
       const renderRetryOrHtml = (statusCode: number, message: string) => {
         if (canRetryForm) {
-          const freshCsrf = this.store.issueCsrfToken(stateRecord.clientId, stateRecord.redirectUri);
+          const { csrfToken: freshCsrf, setCookie: freshCsrfCookie } = this.issueBoundCsrf({
+            clientId: stateRecord.clientId,
+            redirectUri: stateRecord.redirectUri,
+            state: stateRecord.state,
+            codeChallenge: stateRecord.codeChallenge,
+            scope: stateRecord.scope,
+            resource: stateRecord.resource
+          });
           this.renderConsentPage(res, statusCode, {
             clientDisplayName: preClient?.clientName || "MCP",
             csrfToken: freshCsrf,
@@ -892,7 +1049,7 @@ ${authControls}
             scope: stateRecord.scope,
             resource: stateRecord.resource,
             errorMessage: message,
-            extraHeaders: { "set-cookie": clearCookie }
+            extraHeaders: { "set-cookie": [clearCookie, freshCsrfCookie] }
           });
           return;
         }

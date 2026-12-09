@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
@@ -49,6 +49,21 @@ interface OAuthStoreFile {
 
 const MAX_DYNAMIC_CLIENTS = 256;
 const MAX_REVOKED_CLUSTER_TOKENS = 4096;
+const MAX_NON_CLUSTER_EPHEMERAL = 4096;
+
+export interface CsrfTokenBinding {
+  browserBind?: string;
+  codeChallenge?: string;
+  scope?: string;
+  resource?: string;
+  state?: string;
+}
+
+interface CsrfTokenRecord extends CsrfTokenBinding {
+  clientId: string;
+  redirectUri: string;
+  expiresAt: number;
+}
 
 interface ClusterClientPayload {
   redirectUris: string[];
@@ -75,6 +90,8 @@ export type CsrfConsumeResult =
         | "client_mismatch"
         | "redirect_mismatch"
         | "already_used"
+        | "cookie_mismatch"
+        | "binding_mismatch"
         | "not_in_memory";
     };
 
@@ -131,7 +148,7 @@ export class OAuthStore {
   private writeChain: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly usedClusterCodes = new Map<string, number>();
-  private readonly csrfTokens = new Map<string, { clientId: string; redirectUri: string; expiresAt: number }>();
+  private readonly csrfTokens = new Map<string, CsrfTokenRecord>();
   private readonly usedCsrfTokens = new Map<string, number>();
   private readonly googleAuthStates = new Map<string, GoogleAuthStateRecord>();
   private readonly usedGoogleAuthStates = new Map<string, number>();
@@ -387,6 +404,10 @@ export class OAuthStore {
     }
 
     const code = "nmc_code_" + randomBytes(24).toString("base64url");
+    if (this.authCodes.size >= MAX_NON_CLUSTER_EPHEMERAL) {
+      const oldest = this.authCodes.keys().next().value;
+      if (oldest) this.authCodes.delete(oldest);
+    }
     this.authCodes.set(code, record);
     return code;
   }
@@ -423,26 +444,77 @@ export class OAuthStore {
     return record;
   }
 
-  issueCsrfToken(clientId: string, redirectUri: string, ttlSeconds = 1800): string {
+  issueCsrfToken(
+    clientId: string,
+    redirectUri: string,
+    ttlSeconds = 1800,
+    binding?: CsrfTokenBinding
+  ): string {
     const now = Date.now();
     const expiresAt = now + ttlSeconds * 1000;
+    const record: CsrfTokenRecord = {
+      clientId,
+      redirectUri,
+      expiresAt,
+      ...(binding?.browserBind !== undefined ? { browserBind: binding.browserBind } : {}),
+      ...(binding?.codeChallenge !== undefined ? { codeChallenge: binding.codeChallenge } : {}),
+      ...(binding?.scope !== undefined ? { scope: binding.scope } : {}),
+      ...(binding?.resource !== undefined ? { resource: binding.resource } : {}),
+      ...(binding?.state !== undefined ? { state: binding.state } : {})
+    };
     if (this.clusterKey) {
-      return signClusterToken("ncs1", { clientId, redirectUri, expiresAt }, this.clusterKey, ttlSeconds);
+      return signClusterToken("ncs1", record, this.clusterKey, ttlSeconds);
     }
     for (const [k, v] of this.csrfTokens) {
       if (v.expiresAt <= now) this.csrfTokens.delete(k);
     }
+    if (this.csrfTokens.size >= MAX_NON_CLUSTER_EPHEMERAL) {
+      const oldest = this.csrfTokens.keys().next().value;
+      if (oldest) this.csrfTokens.delete(oldest);
+    }
     const token = "ncs_" + randomBytes(24).toString("base64url");
-    this.csrfTokens.set(token, { clientId, redirectUri, expiresAt });
+    this.csrfTokens.set(token, record);
     return token;
   }
 
-  consumeCsrfTokenDetailed(token: string, clientId: string, redirectUri: string): CsrfConsumeResult {
+  private verifyCsrfBinding(
+    record: CsrfTokenRecord,
+    expected?: CsrfTokenBinding
+  ): CsrfConsumeResult | null {
+    if (record.browserBind !== undefined) {
+      const actual = expected?.browserBind || "";
+      const a = createHash("sha256").update(record.browserBind).digest();
+      const b = createHash("sha256").update(actual).digest();
+      if (!actual || !timingSafeEqual(a, b)) {
+        return { ok: false, reason: "cookie_mismatch" };
+      }
+    }
+    if (record.codeChallenge !== undefined && (expected?.codeChallenge ?? "") !== record.codeChallenge) {
+      return { ok: false, reason: "binding_mismatch" };
+    }
+    if (record.scope !== undefined && (expected?.scope ?? "") !== record.scope) {
+      return { ok: false, reason: "binding_mismatch" };
+    }
+    if (record.resource !== undefined && (expected?.resource ?? "") !== record.resource) {
+      return { ok: false, reason: "binding_mismatch" };
+    }
+    if (record.state !== undefined && (expected?.state ?? "") !== record.state) {
+      return { ok: false, reason: "binding_mismatch" };
+    }
+    return null;
+  }
+
+  consumeCsrfTokenDetailed(
+    token: string,
+    clientId: string,
+    redirectUri: string,
+    expectedBinding?: CsrfTokenBinding
+  ): CsrfConsumeResult {
     if (!token) return { ok: false, reason: "empty" };
     const now = Date.now();
     if (this.clusterKey) {
       if (!token.startsWith("ncs1.")) return { ok: false, reason: "bad_prefix" };
-      const payload = verifyClusterToken<{ clientId: string; redirectUri: string; expiresAt: number }>(
+      const payload = verifyClusterToken<CsrfTokenRecord>(
         token,
         "ncs1",
         this.clusterKey
@@ -451,6 +523,8 @@ export class OAuthStore {
       if (payload.expiresAt <= now) return { ok: false, reason: "expired" };
       if (payload.clientId !== clientId) return { ok: false, reason: "client_mismatch" };
       if (payload.redirectUri !== redirectUri) return { ok: false, reason: "redirect_mismatch" };
+      const bindingErr = this.verifyCsrfBinding(payload, expectedBinding);
+      if (bindingErr) return bindingErr;
       for (const [k, exp] of this.usedCsrfTokens) {
         if (exp <= now) this.usedCsrfTokens.delete(k);
       }
@@ -469,11 +543,18 @@ export class OAuthStore {
     if (record.expiresAt <= now) return { ok: false, reason: "expired" };
     if (record.clientId !== clientId) return { ok: false, reason: "client_mismatch" };
     if (record.redirectUri !== redirectUri) return { ok: false, reason: "redirect_mismatch" };
+    const bindingErr = this.verifyCsrfBinding(record, expectedBinding);
+    if (bindingErr) return bindingErr;
     return { ok: true };
   }
 
-  consumeCsrfToken(token: string, clientId: string, redirectUri: string): boolean {
-    return this.consumeCsrfTokenDetailed(token, clientId, redirectUri).ok;
+  consumeCsrfToken(
+    token: string,
+    clientId: string,
+    redirectUri: string,
+    expectedBinding?: CsrfTokenBinding
+  ): boolean {
+    return this.consumeCsrfTokenDetailed(token, clientId, redirectUri, expectedBinding).ok;
   }
 
   issueGoogleAuthState(record: Omit<GoogleAuthStateRecord, "expiresAt">, ttlSeconds = 600): string {
@@ -485,6 +566,10 @@ export class OAuthStore {
     }
     for (const [k, v] of this.googleAuthStates) {
       if (v.expiresAt <= now) this.googleAuthStates.delete(k);
+    }
+    if (this.googleAuthStates.size >= MAX_NON_CLUSTER_EPHEMERAL) {
+      const oldest = this.googleAuthStates.keys().next().value;
+      if (oldest) this.googleAuthStates.delete(oldest);
     }
     const token = "ngo_" + randomBytes(24).toString("base64url");
     this.googleAuthStates.set(token, fullRecord);

@@ -168,7 +168,12 @@ try {
       if ($_.PSIsContainer) {
         if ($_.Name -in @("data", ".runtime", "build", "node_modules")) { return }
         Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item $_.FullName -Destination $target -Recurse -Force
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        & robocopy.exe $_.FullName $target /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+          throw "Failed to copy directory $($_.Name) into $target (robocopy exit $LASTEXITCODE)."
+        }
+        $global:LASTEXITCODE = 0
       } else {
         if ($_.Name -eq ".env") { return }
         Copy-Item $_.FullName -Destination $target -Force

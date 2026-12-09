@@ -7,7 +7,7 @@ $ErrorActionPreference = "SilentlyContinue"
 
 $tasks = @("NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog")
 if ($Mode -in @("Both", "Supervisor")) {
-  $tasks += @("NomsodMCP-Supervisor", "NomsodMCP-Cloudflared", "NomsodMCP-Cloudflared-Watchdog", "NomsodMCP-BootSupervisor")
+  $tasks += @("NomsodMCP-Supervisor", "NomsodMCP-Cloudflared", "NomsodMCP-Cloudflared-Watchdog", "NomsodMCP-BootSupervisor", "NomsodMCP-BootCloudflared")
 }
 if ($Mode -in @("Both", "Agent")) {
   $tasks += @("NomsodMCP-Agent", "NomsodMCP-BootAgent")

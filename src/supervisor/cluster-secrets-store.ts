@@ -364,6 +364,9 @@ export class ClusterSecretsStore {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => undefined);
+    }
   }
 
   status(): ClusterSecretsSyncStatus {

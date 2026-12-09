@@ -356,7 +356,16 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
 
 async function startHealthServer(): Promise<void> {
   healthServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify({ error: "bad_request" }));
+      }
+      return;
+    }
     
     if (req.method === "GET" && url.pathname === "/health") {
       res.writeHead(200, {

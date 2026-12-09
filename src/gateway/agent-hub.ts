@@ -31,9 +31,18 @@ function safeTokenEqual(a: string, b: string): boolean {
   return timingSafeEqual(ah, bh);
 }
 
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_PRE_AUTH_HELLO_BYTES = 64 * 1024;
+const MAX_UNAUTHENTICATED_WS = 32;
+
 export class AgentHub {
   private readonly hubId = "hub_" + randomUUID();
-  private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  private readonly wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: MAX_WS_PAYLOAD_BYTES
+  });
+  private readonly unauthenticatedSockets = new Set<WebSocket>();
   private readonly devices = new Map<string, ConnectedDevice>();
   private readonly pending = new Map<string, PendingRequest>();
   private heartbeatTimer?: NodeJS.Timeout;
@@ -70,6 +79,13 @@ export class AgentHub {
   }
 
   handleUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void {
+    if (this.unauthenticatedSockets.size >= MAX_UNAUTHENTICATED_WS) {
+      try {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      } catch {}
+      try { socket.destroy(); } catch {}
+      return;
+    }
     this.wss.handleUpgrade(req, socket, head, ws => this.wss.emit("connection", ws, req));
   }
 
@@ -111,11 +127,13 @@ export class AgentHub {
   private onConnection(ws: WebSocket): void {
     let authenticatedDeviceId: string | undefined;
     let helloInFlight = false;
+    this.unauthenticatedSockets.add(ws);
     let helloDeadline: NodeJS.Timeout | undefined = setTimeout(() => ws.close(4001, "hello timeout"), 10_000);
     // Ephemeral per-process id; lets an agent decline a route that reaches a hub it already holds.
     try { ws.send(JSON.stringify({ type: "hub", hubId: this.hubId } satisfies GatewayToAgent)); } catch {}
 
     ws.on("error", err => {
+      this.unauthenticatedSockets.delete(ws);
       console.warn(
         `[agent-hub] WebSocket error (${authenticatedDeviceId || "unauthenticated"}): ${
           err instanceof Error ? err.message : String(err)
@@ -126,6 +144,19 @@ export class AgentHub {
 
     ws.on("message", async raw => {
       try {
+      if (!authenticatedDeviceId) {
+        const rawBytes = Array.isArray(raw)
+          ? raw.reduce((acc, buf) => acc + buf.byteLength, 0)
+          : raw instanceof ArrayBuffer
+            ? raw.byteLength
+            : ArrayBuffer.isView(raw)
+              ? raw.byteLength
+              : Buffer.byteLength(String(raw), "utf8");
+        if (rawBytes > MAX_PRE_AUTH_HELLO_BYTES) {
+          ws.close(1009, "hello too large");
+          return;
+        }
+      }
       let message: any;
       try { message = JSON.parse(raw.toString()); }
       catch { ws.close(4002, "invalid json"); return; }
@@ -178,6 +209,7 @@ export class AgentHub {
         if (ws.readyState !== WebSocket.OPEN) return;
 
         authenticatedDeviceId = device.deviceId;
+        this.unauthenticatedSockets.delete(ws);
         if (helloDeadline) clearTimeout(helloDeadline);
         helloDeadline = undefined;
 
@@ -250,6 +282,7 @@ export class AgentHub {
     });
 
     ws.on("close", () => {
+      this.unauthenticatedSockets.delete(ws);
       if (helloDeadline) clearTimeout(helloDeadline);
       if (!authenticatedDeviceId) return;
 

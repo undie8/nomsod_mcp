@@ -31,7 +31,15 @@ function sendJson(res: http.ServerResponse, status: number, value: unknown): voi
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  let url: URL;
+  try {
+    url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  } catch {
+    if (!res.headersSent) {
+      sendJson(res, 400, { error: "bad_request" });
+    }
+    return;
+  }
 
   if (req.method === "GET" && url.pathname === "/health") {
     sendJson(res, 200, {

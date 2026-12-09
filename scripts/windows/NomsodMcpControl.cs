@@ -819,7 +819,8 @@ namespace NomsodMcpControl
             try
             {
                 env = ReadEnv(Path.Combine(root, ".env"));
-                int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", "34102"), 34102);
+                int gatewayPort = ParseInt(GetEnv("NOMSOD_GATEWAY_PORT", "3219"), 3219);
+                int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", (gatewayPort + 2).ToString()), gatewayPort + 2);
                 string controlKeyPath = Path.Combine(root, "data", "control.key");
                 string controlKey = SafeReadAllText(controlKeyPath).Trim();
 

@@ -1,5 +1,7 @@
+import dns from "node:dns/promises";
 import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { URL } from "node:url";
 import { readDotEnvFile } from "../bootstrap/env.js";
@@ -101,9 +103,48 @@ function sanitizeStringMap(raw: Record<string, string> | undefined, maxEntries =
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const MAX_UPSTREAM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  const contentLength = Number(res.headers.get("content-length") || "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    throw new Error(`Upstream MCP HTTP response exceeded ${maxBytes} byte limit.`);
+  }
+  if (!res.body) {
+    const raw = await res.text();
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new Error(`Upstream MCP HTTP response exceeded ${maxBytes} byte limit.`);
+    }
+    return raw;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Upstream MCP HTTP response exceeded ${maxBytes} byte limit.`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 async function parseStreamableHttpRpcResponse(res: Response): Promise<any> {
   const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const raw = await res.text();
+  const raw = await readBoundedResponseText(res, MAX_UPSTREAM_HTTP_RESPONSE_BYTES);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}: ${raw.slice(0, 300)}`);
   }
@@ -132,14 +173,62 @@ function isTailscaleCgnatIp(host: string): boolean {
 }
 
 function getBlockedLoopbackPorts(): Set<number> {
-  const ports = new Set<number>([3219, 3221, 3222, 3232, 34100, 34102, 34103]);
-  for (const key of ["NOMSOD_GATEWAY_PORT", "NOMSOD_CONTROL_PORT", "NOMSOD_PEER_PORT", "NOMSOD_AGENT_PORT"]) {
+  const ports = new Set<number>([3219, 3220, 3221, 3222, 3232, 34100, 34102, 34103, 34106]);
+  for (const key of [
+    "NOMSOD_GATEWAY_PORT",
+    "NOMSOD_CONTROL_PORT",
+    "NOMSOD_PEER_PORT",
+    "NOMSOD_AGENT_PORT",
+    "NOMSOD_RUNTIME_PORT_A",
+    "NOMSOD_RUNTIME_PORT_B",
+    "NOMSOD_CLOUDFLARED_METRICS_PORT"
+  ]) {
     const val = Number(process.env[key]);
     if (Number.isInteger(val) && val > 0 && val <= 65535) {
       ports.add(val);
     }
   }
   return ports;
+}
+
+function extractMappedIpv4(host: string): string | null {
+  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (dotted) return dotted[1];
+  const hexPair = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexPair) {
+    const hi = parseInt(hexPair[1], 16);
+    const lo = parseInt(hexPair[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+function assertSafeHostOrIp(rawHost: string, port: number): void {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+  const mappedIpv4 = extractMappedIpv4(host);
+  if (mappedIpv4) {
+    assertSafeHostOrIp(mappedIpv4, port);
+    return;
+  }
+  if (
+    host === "0.0.0.0" ||
+    host.startsWith("0.") ||
+    host === "::" ||
+    host === "metadata.google.internal" ||
+    host === "metadata" ||
+    host === "169.254.169.254" ||
+    host.startsWith("169.254.") ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    isTailscaleCgnatIp(host)
+  ) {
+    throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
+  }
+  if (host === "localhost" || host === "::1" || host.startsWith("127.")) {
+    if (getBlockedLoopbackPorts().has(port)) {
+      throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
+    }
+  }
 }
 
 export function assertSafeHttpUpstreamUrl(rawUrl: string): void {
@@ -153,25 +242,27 @@ export function assertSafeHttpUpstreamUrl(rawUrl: string): void {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported HTTP upstream MCP URL protocol: ${parsed.protocol}`);
   }
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  assertSafeHostOrIp(parsed.hostname, port);
+}
+
+export async function assertSafeHttpUpstreamUrlResolved(rawUrl: string): Promise<void> {
+  assertSafeHttpUpstreamUrl(rawUrl);
+  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return;
+  const parsed = new URL(rawUrl);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    host === "0.0.0.0" ||
-    host === "::" ||
-    host === "metadata.google.internal" ||
-    host === "metadata" ||
-    host === "169.254.169.254" ||
-    host.startsWith("169.254.") ||
-    host.startsWith("fe80:") ||
-    host === "fd00:ec2::254" ||
-    isTailscaleCgnatIp(host)
-  ) {
-    throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
+  if (host === "localhost" || net.isIP(host) !== 0) {
+    return;
   }
-  if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
-    const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-    if (getBlockedLoopbackPorts().has(port)) {
-      throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
-    }
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch {
+    return;
+  }
+  for (const entry of records) {
+    assertSafeHostOrIp(entry.address, port);
   }
 }
 
@@ -188,7 +279,7 @@ export async function callHttpUpstreamMcp(
   if (record.transport !== "http" || !record.url) {
     throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
   }
-  assertSafeHttpUpstreamUrl(record.url);
+  await assertSafeHttpUpstreamUrlResolved(record.url);
   let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers);
   if (blockedVars.length > 0) {
     throw new Error(
@@ -409,6 +500,9 @@ export class ClusterUpstreamMcpStore {
     if (this.syncTimer) {
       clearInterval(this.syncTimer);
       this.syncTimer = undefined;
+    }
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => undefined);
     }
   }
 
@@ -1056,6 +1150,8 @@ const BLOCKED_LOCAL_UPSTREAM_BASENAMES = new Set([
   "devices.json",
   "device.json",
   "runtime-state.json",
+  "redeemed-invites.json",
+  "tool-audit.jsonl",
   "credentials",
   "credentials.json",
   "id_rsa",
@@ -1066,16 +1162,28 @@ const BLOCKED_LOCAL_UPSTREAM_BASENAMES = new Set([
 ]);
 
 function isBlockedLocalUpstreamPath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/");
+  const normalized = path.resolve(filePath).replace(/\\/g, "/");
   const lower = normalized.toLowerCase();
   const base = path.posix.basename(lower);
   if (BLOCKED_LOCAL_UPSTREAM_BASENAMES.has(base) || base.startsWith(".env.")) {
     return true;
   }
-  const tunnelCreds = (process.env.NOMSOD_TUNNEL_CREDENTIALS || "").trim();
-  if (tunnelCreds) {
-    const normCreds = path.resolve(tunnelCreds).replace(/\\/g, "/").toLowerCase();
-    if (lower === normCreds) return true;
+  const nomsodDataDir = path.resolve(process.cwd(), "data").replace(/\\/g, "/").toLowerCase();
+  if (lower === nomsodDataDir || lower.startsWith(`${nomsodDataDir}/`)) {
+    return true;
+  }
+  for (const envKey of [
+    "NOMSOD_TUNNEL_CREDENTIALS",
+    "NOMSOD_CONTROL_KEY_PATH",
+    "NOMSOD_OAUTH_STORE_PATH",
+    "NOMSOD_OAUTH_CLIENT_SECRET_PATH",
+    "NOMSOD_IDENTITY_PATH"
+  ]) {
+    const envPath = (process.env[envKey] || "").trim();
+    if (envPath) {
+      const normEnv = path.resolve(envPath).replace(/\\/g, "/").toLowerCase();
+      if (lower === normEnv) return true;
+    }
   }
   if (
     lower.includes("/data/cluster-secrets/") ||

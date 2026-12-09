@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { readDotEnvFile } from "../bootstrap/env.js";
 import {
+  isBlockedUpstreamEnvVar,
   resolveEnvPlaceholders,
   type UpstreamMcpToolDetail,
   type UpstreamMcpToolSummary
@@ -95,9 +96,10 @@ function quoteWinCmdToken(token: string): string {
   if (token.includes("\"")) {
     throw new Error("Upstream MCP .cmd/.bat argument cannot contain double quotes; use a direct executable instead");
   }
-  if (token === "" || /[\s&|<>()^%!]/.test(token)) {
-    // Inside double quotes, cmd.exe treats &|<>()^ literally; escape % as %% is only for batch files,
-    // so reject unescaped %VAR% expansion attempts if needed or quote safely.
+  if (/[%!]/.test(token) || token.endsWith("\\")) {
+    throw new Error("Upstream MCP .cmd/.bat argument cannot contain %, !, or a trailing backslash; use a direct executable instead");
+  }
+  if (token === "" || /[\s&|<>()^]/.test(token)) {
     return `"${token}"`;
   }
   return token;
@@ -314,7 +316,12 @@ export class UpstreamMcpManager {
       );
     }
 
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...resolved };
+    const sanitizedBaseEnv: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined || isBlockedUpstreamEnvVar(k)) continue;
+      sanitizedBaseEnv[k] = v;
+    }
+    const childEnv: NodeJS.ProcessEnv = { ...sanitizedBaseEnv, ...resolved };
     const isWin = process.platform === "win32";
     const winResolved = isWin ? resolveWindowsExecutable(spec.command, childEnv) : undefined;
     const child = isWin && winResolved?.isBatchShim

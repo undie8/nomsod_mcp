@@ -169,7 +169,10 @@ export class ClusterSshMeshStore {
    * Records or updates an authenticated device's own SSH mesh entry.
    * Returns true if the stored state changed and peers/agents should be notified.
    */
-  async upsertNode(raw: unknown): Promise<{ changed: boolean; node: SshMeshNodeRecord }> {
+  async upsertNode(
+    raw: unknown,
+    opts?: { allowUnrevoke?: boolean }
+  ): Promise<{ changed: boolean; node: SshMeshNodeRecord }> {
     const normalized = normalizeSshMeshRecord(raw);
     if (!normalized) {
       throw new Error("Invalid SSH mesh node record.");
@@ -181,6 +184,11 @@ export class ClusterSshMeshStore {
     const result = await this.mutex.runExclusive(async () => {
       const now = Date.now();
       const existing = this.nodes[normalized.deviceId];
+      if (existing?.revoked && !opts?.allowUnrevoke) {
+        throw new Error(
+          `SSH mesh device "${normalized.deviceId}" is revoked and cannot self-unrevoke.`
+        );
+      }
       if (!existing && Object.keys(this.nodes).length >= MAX_NODES) {
         throw new Error(`SSH mesh exceeds maximum active entries (${MAX_NODES}).`);
       }

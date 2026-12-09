@@ -504,6 +504,7 @@ export class RuntimeManager {
     };
 
     req.on("aborted", abortUpstream);
+    req.on("error", abortUpstream);
     res.on("finish", finish);
     res.on("close", () => {
       if (!res.writableEnded) abortUpstream();

@@ -39,13 +39,25 @@ function createMockReq(options: {
   return req;
 }
 
+function extractCsrfCookie(headers: Record<string, string | string[]>): string {
+  const raw = headers["set-cookie"];
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const item of list) {
+    const pair = String(item).split(";")[0]?.trim();
+    if (pair && pair.startsWith("nomsod_csrf=")) {
+      return pair;
+    }
+  }
+  return "";
+}
+
 async function fetchCsrfToken(
   service: OAuthService,
   publicBase: string,
   clientId: string,
   redirectUri: string,
   state = "state-123"
-): Promise<{ csrfToken: string; headers: Record<string, string> }> {
+): Promise<{ csrfToken: string; cookie: string; headers: Record<string, string> }> {
   const getReq = createMockReq({
     method: "GET",
     url: `/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(
@@ -57,7 +69,9 @@ async function fetchCsrfToken(
   expect(getRes.statusCode).toBe(200);
   const match = getRes.body.match(/name="csrf_token" value="([^"]+)"/);
   expect(match?.[1]).toBeTruthy();
-  return { csrfToken: match![1], headers: getRes.headers };
+  const cookie = extractCsrfCookie(getRes.headers);
+  expect(cookie).toContain("nomsod_csrf=");
+  return { csrfToken: match![1], cookie, headers: getRes.headers };
 }
 
 describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
@@ -124,7 +138,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
 
     // 1. GET consent form to obtain CSRF token, then POST /oauth/authorize (owner approves)
-    const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+    const { csrfToken, cookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
     const authBody = new URLSearchParams({
       csrf_token: csrfToken,
       owner_key: ownerKey,
@@ -137,7 +151,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const authReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie },
       body: authBody
     });
     const authRes = new MockResponse();
@@ -223,7 +237,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-app";
 
     // Issue auth code
-    const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
+    const { csrfToken, cookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
     const authBody = new URLSearchParams({
       csrf_token: csrfToken,
       owner_key: ownerKey,
@@ -234,7 +248,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const authReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie },
       body: authBody
     });
     const authRes = new MockResponse();
@@ -301,7 +315,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(noCsrfRes.statusCode).toBe(403);
 
     // GET consent carries CSP + X-Frame-Options
-    const { csrfToken: denyCsrf, headers } = await fetchCsrfToken(
+    const { csrfToken: denyCsrf, cookie: denyCookie, headers } = await fetchCsrfToken(
       service,
       publicBase,
       creds.clientId,
@@ -317,7 +331,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     const denyReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: denyCookie },
       body: new URLSearchParams({
         csrf_token: denyCsrf,
         decision: "deny",
@@ -334,13 +348,14 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
 
     // 6 failed owner keys -> 7th returns 429
     for (let i = 0; i < 6; i++) {
-      const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+      const { csrfToken, cookie: badCookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
       const badReq = createMockReq({
         method: "POST",
         url: "/oauth/authorize",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
-          "cf-connecting-ip": "203.0.113.9"
+          "cf-connecting-ip": "203.0.113.9",
+          cookie: badCookie
         },
         body: new URLSearchParams({
           csrf_token: csrfToken,
@@ -354,13 +369,14 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       await service.handle(badReq, badRes as any, new URL(badReq.url!, publicBase));
       expect(badRes.statusCode).toBe(401);
     }
-    const { csrfToken: blockedCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+    const { csrfToken: blockedCsrf, cookie: blockedCookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
     const blockedReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "cf-connecting-ip": "203.0.113.9"
+        "cf-connecting-ip": "203.0.113.9",
+        cookie: blockedCookie
       },
       body: new URLSearchParams({
         csrf_token: blockedCsrf,
@@ -375,13 +391,14 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(blockedRes.statusCode).toBe(429);
 
     // Different IP can approve and nac2 code is strictly single-use
-    const { csrfToken: okCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri);
+    const { csrfToken: okCsrf, cookie: okCookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "");
     const okReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "cf-connecting-ip": "198.51.100.2"
+        "cf-connecting-ip": "198.51.100.2",
+        cookie: okCookie
       },
       body: new URLSearchParams({
         csrf_token: okCsrf,
@@ -451,7 +468,9 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(approveIdx).toBeGreaterThan(-1);
     expect(denyIdx).toBeGreaterThan(approveIdx);
     const firstCsrf = getRes.body.match(/name="csrf_token" value="([^"]+)"/)?.[1];
+    const firstCookie = extractCsrfCookie(getRes.headers);
     expect(firstCsrf).toBeTruthy();
+    expect(firstCookie).toContain("nomsod_csrf=");
 
     // 2. Wrong owner_key returns 401 with a fresh retryable csrf_token; retrying with valid owner_key succeeds
     const wrongKeyReq = createMockReq({
@@ -459,7 +478,8 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       url: "/oauth/authorize",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "cf-connecting-ip": "198.51.100.44"
+        "cf-connecting-ip": "198.51.100.44",
+        cookie: firstCookie
       },
       body: new URLSearchParams({
         csrf_token: firstCsrf!,
@@ -484,7 +504,8 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       url: "/oauth/authorize",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "cf-connecting-ip": "198.51.100.44"
+        "cf-connecting-ip": "198.51.100.44",
+        cookie: firstCookie
       },
       body: new URLSearchParams({
         csrf_token: firstCsrf!,
@@ -500,6 +521,7 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(staleCsrfRes.statusCode).toBe(403);
     expect(staleCsrfRes.headers["location"]).toBeUndefined();
     const retryCsrfAfter403 = staleCsrfRes.body.match(/name="csrf_token" value="([^"]+)"/)?.[1];
+    const retryCookieAfter403 = extractCsrfCookie(staleCsrfRes.headers);
     expect(retryCsrfAfter403).toBeTruthy();
     expect(retryCsrfAfter403).not.toBe(firstCsrf);
 
@@ -509,7 +531,8 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
       url: "/oauth/authorize",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "cf-connecting-ip": "198.51.100.44"
+        "cf-connecting-ip": "198.51.100.44",
+        cookie: retryCookieAfter403
       },
       body: new URLSearchParams({
         csrf_token: retryCsrfAfter403!,
@@ -558,11 +581,11 @@ describe("OAuth 2.0 Confidential Client (Gemini Enterprise)", () => {
     expect(legacyClient?.clientSecret).toBe(creds.clientSecret);
 
     const redirectUri = "https://oauth-redirect.googleusercontent.com/r/legacy-app";
-    const { csrfToken } = await fetchCsrfToken(service, publicBase, "gemini-enterprise", redirectUri, "st-legacy");
+    const { csrfToken, cookie: legacyCookie } = await fetchCsrfToken(service, publicBase, "gemini-enterprise", redirectUri, "st-legacy");
     const authReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: legacyCookie },
       body: new URLSearchParams({
         csrf_token: csrfToken,
         owner_key: ownerKey,
@@ -773,12 +796,13 @@ describe("OAuth Google Email Sign-In", () => {
     expect(getRes.body).toContain("Continue with Google");
     expect(getRes.body).toContain("Or use Owner key / Deny");
     const csrfToken = getRes.body.match(/name="csrf_token" value="([^"]+)"/)![1];
+    const csrfCookie = extractCsrfCookie(getRes.headers);
 
     // 2. POST /oauth/google/start on Node A sets HttpOnly cookie and redirects to Google OIDC
     const startReq = createMockReq({
       method: "POST",
       url: "/oauth/google/start",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: csrfCookie },
       body: new URLSearchParams({
         csrf_token: csrfToken,
         client_id: creds.clientId,
@@ -870,11 +894,11 @@ describe("OAuth Google Email Sign-In", () => {
     const redirectUri = "https://claude.ai/api/mcp/auth_callback";
 
     async function startGoogleFlow() {
-      const { csrfToken } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-sec");
+      const { csrfToken, cookie: csrfCookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-sec");
       const startReq = createMockReq({
         method: "POST",
         url: "/oauth/google/start",
-        headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.88" },
+        headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.88", cookie: csrfCookie },
         body: new URLSearchParams({
           csrf_token: csrfToken,
           client_id: creds.clientId,
@@ -957,11 +981,11 @@ describe("OAuth Google Email Sign-In", () => {
     expect(nonceRes.statusCode).toBe(403);
 
     // 4. Owner key fallback still works when Google Auth is enabled
-    const { csrfToken: fallbackCsrf } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-fb");
+    const { csrfToken: fallbackCsrf, cookie: fallbackCookie } = await fetchCsrfToken(service, publicBase, creds.clientId, redirectUri, "s-fb");
     const fbReq = createMockReq({
       method: "POST",
       url: "/oauth/authorize",
-      headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.99" },
+      headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "198.51.100.99", cookie: fallbackCookie },
       body: new URLSearchParams({
         csrf_token: fallbackCsrf,
         owner_key: ownerKey,

@@ -13,6 +13,7 @@ interface ManagedWorker extends RuntimeRelease {
 export class AgentWorkerManager {
   private active?: ManagedWorker;
   private readonly draining = new Map<string, ManagedWorker>();
+  private readonly startingWorkers = new Set<ManagedWorker>();
   private operationPromise?: Promise<any>;
   private shuttingDown = false;
 
@@ -131,18 +132,31 @@ export class AgentWorkerManager {
   private async restartLastGood(release: RuntimeRelease, port: number, attempt = 0): Promise<void> {
     if (this.shuttingDown || this.active) return;
 
-    console.warn(`[agent-guardian] restarting last-good worker ${release.id} (attempt ${attempt + 1}/5)`);
-    await this.clearDrainingOnPort(port);
-    const worker = this.startWorker(release, port);
+    const recovered = await this.runExclusive(async () => {
+      if (this.shuttingDown || this.active) return true;
 
-    if (await this.waitHealthy(worker, 15_000)) {
-      this.active = worker;
-      console.log(`[agent-guardian] worker ${release.id} recovered`);
-      return;
-    }
+      console.warn(`[agent-guardian] restarting last-good worker ${release.id} (attempt ${attempt + 1}/5)`);
+      await this.clearDrainingOnPort(port);
+      const worker = this.startWorker(release, port);
+      this.startingWorkers.add(worker);
+      try {
+        const healthy = await this.waitHealthy(worker, 15_000);
+        if (healthy && !this.shuttingDown && !this.active) {
+          this.active = worker;
+          console.log(`[agent-guardian] worker ${release.id} recovered`);
+          return true;
+        }
+      } finally {
+        this.startingWorkers.delete(worker);
+      }
 
-    worker.plannedStop = true;
-    try { worker.process.kill("SIGKILL"); } catch {}
+      worker.plannedStop = true;
+      try { worker.process.kill("SIGKILL"); } catch {}
+      return false;
+    });
+
+    if (recovered) return;
+
     if (attempt + 1 < 5 && !this.shuttingDown && !this.active) {
       const delayMs = Math.min(30_000, 2_000 * (attempt + 1));
       console.warn(`[agent-guardian] worker recovery attempt ${attempt + 1} failed; retrying in ${delayMs}ms`);
@@ -152,7 +166,9 @@ export class AgentWorkerManager {
       timer.unref();
       return;
     }
-    console.error("[agent-guardian] worker recovery failed after 5 attempts; device connection remains online but actions are unavailable");
+    if (!this.shuttingDown && !this.active) {
+      console.error("[agent-guardian] worker recovery failed after 5 attempts; device connection remains online but actions are unavailable");
+    }
   }
 
   private requestGracefulStop(worker: ManagedWorker): void {
@@ -240,8 +256,21 @@ export class AgentWorkerManager {
     }
 
     let worker = this.startWorker(release, this.ports[0]);
+    this.startingWorkers.add(worker);
+    let healthy = false;
+    try {
+      healthy = await this.waitHealthy(worker, 20_000);
+    } finally {
+      this.startingWorkers.delete(worker);
+    }
 
-    if (!(await this.waitHealthy(worker, 20_000))) {
+    if (this.shuttingDown) {
+      worker.plannedStop = true;
+      try { worker.process.kill("SIGKILL"); } catch {}
+      throw new Error("Agent worker manager is shutting down.");
+    }
+
+    if (!healthy) {
       worker.plannedStop = true;
       try { worker.process.kill("SIGKILL"); } catch {}
 
@@ -250,8 +279,21 @@ export class AgentWorkerManager {
 
       release = await this.releaseManager.createSnapshot();
       worker = this.startWorker(release, this.ports[0]);
+      this.startingWorkers.add(worker);
+      let fallbackHealthy = false;
+      try {
+        fallbackHealthy = await this.waitHealthy(worker, 20_000);
+      } finally {
+        this.startingWorkers.delete(worker);
+      }
 
-      if (!(await this.waitHealthy(worker, 20_000))) {
+      if (this.shuttingDown) {
+        worker.plannedStop = true;
+        try { worker.process.kill("SIGKILL"); } catch {}
+        throw new Error("Agent worker manager is shutting down.");
+      }
+
+      if (!fallbackHealthy) {
         worker.plannedStop = true;
         try { worker.process.kill("SIGKILL"); } catch {}
         throw new Error("No healthy agent worker could be started.");
@@ -311,15 +353,22 @@ export class AgentWorkerManager {
       const candidatePort = this.active?.port === this.ports[0] ? this.ports[1] : this.ports[0];
       await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startWorker(candidateRelease, candidatePort);
+      this.startingWorkers.add(candidate);
+      let candidateHealthy = false;
+      try {
+        candidateHealthy = await this.waitHealthy(candidate, 20_000);
+      } finally {
+        this.startingWorkers.delete(candidate);
+      }
 
-      if (!(await this.waitHealthy(candidate, 20_000))) {
+      if (this.shuttingDown || !candidateHealthy) {
         candidate.plannedStop = true;
         try { candidate.process.kill("SIGKILL"); } catch {}
 
         return {
           ok: false,
           switched: false,
-          stage: "candidate-health",
+          stage: this.shuttingDown ? "shutting-down" : "candidate-health",
           candidate: candidateRelease.id,
           active: this.summary(this.active)
         };
@@ -366,15 +415,22 @@ export class AgentWorkerManager {
       const candidatePort = this.active?.port === this.ports[0] ? this.ports[1] : this.ports[0];
       await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startWorker(target, candidatePort);
+      this.startingWorkers.add(candidate);
+      let candidateHealthy = false;
+      try {
+        candidateHealthy = await this.waitHealthy(candidate, 20_000);
+      } finally {
+        this.startingWorkers.delete(candidate);
+      }
 
-      if (!(await this.waitHealthy(candidate, 20_000))) {
+      if (this.shuttingDown || !candidateHealthy) {
         candidate.plannedStop = true;
         try { candidate.process.kill("SIGKILL"); } catch {}
 
         return {
           ok: false,
           switched: false,
-          stage: "rollback-health",
+          stage: this.shuttingDown ? "shutting-down" : "rollback-health",
           target: target.id,
           active: this.summary(this.active)
         };
@@ -422,7 +478,13 @@ export class AgentWorkerManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
-    const workers = [this.active, ...this.draining.values()].filter((w): w is ManagedWorker => Boolean(w));
+    const workers = [
+      ...new Set(
+        [this.active, ...this.draining.values(), ...this.startingWorkers.values()].filter(
+          (w): w is ManagedWorker => Boolean(w)
+        )
+      )
+    ];
     await Promise.all(
       workers.map(worker => {
         worker.plannedStop = true;

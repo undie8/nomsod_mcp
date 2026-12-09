@@ -95,24 +95,27 @@ if ($RestartServices) {
   $restartTask = 'NomsodMCP-LocalRestartOnce'
   $restartScript = Join-Path $env:TEMP ("nomsod-local-restart-" + [guid]::NewGuid().ToString('N') + '.ps1')
   $gatewayPort = if ($targetGatewayPortRaw) { [int]$targetGatewayPortRaw } elseif ($env:NOMSOD_GATEWAY_PORT) { [int]$env:NOMSOD_GATEWAY_PORT } else { 3219 }
+  $supStatePath = (Join-Path $target 'data\runtime-state.json').Replace("'", "''")
+  $agentStatePath = (Join-Path $target 'data\agent-runtime-state.json').Replace("'", "''")
+  $restartScriptEsc = $restartScript.Replace("'", "''")
   $lines = @(
     'Start-Sleep -Seconds 3'
   )
   if ($role -in @('Supervisor', 'Both')) {
-    $lines += "Remove-Item -LiteralPath '$(Join-Path $target 'data\runtime-state.json')' -Force -ErrorAction SilentlyContinue"
+    $lines += "Remove-Item -LiteralPath '$supStatePath' -Force -ErrorAction SilentlyContinue"
     $lines += "& schtasks.exe /End /TN 'NomsodMCP-Supervisor' 1>`$null 2>`$null"
     $lines += 'Start-Sleep -Seconds 1'
     $lines += "& schtasks.exe /Run /TN 'NomsodMCP-Supervisor' 1>`$null 2>`$null"
     $lines += "for (`$i=0; `$i -lt 15; `$i++) { try { `$r = Invoke-WebRequest -Uri 'http://127.0.0.1:$gatewayPort/health' -UseBasicParsing -TimeoutSec 2; if (`$r.StatusCode -eq 200) { break } } catch {}; Start-Sleep -Seconds 1 }"
   }
   if ($role -in @('Agent', 'Both')) {
-    $lines += "Remove-Item -LiteralPath '$(Join-Path $target 'data\agent-runtime-state.json')' -Force -ErrorAction SilentlyContinue"
+    $lines += "Remove-Item -LiteralPath '$agentStatePath' -Force -ErrorAction SilentlyContinue"
     $lines += "& schtasks.exe /End /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
     $lines += 'Start-Sleep -Seconds 1'
     $lines += "& schtasks.exe /Run /TN 'NomsodMCP-Agent' 1>`$null 2>`$null"
   }
   $lines += "& schtasks.exe /Delete /TN '$restartTask' /F 1>`$null 2>`$null"
-  $lines += "Remove-Item -LiteralPath '$restartScript' -Force -ErrorAction SilentlyContinue"
+  $lines += "Remove-Item -LiteralPath '$restartScriptEsc' -Force -ErrorAction SilentlyContinue"
   [IO.File]::WriteAllText($restartScript, ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
   $argString = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$restartScript`""
   try {

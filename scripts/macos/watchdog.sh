@@ -68,6 +68,8 @@ if [ "$CHECK_SUPERVISOR" = "1" ]; then
   fi
 fi
 
-if ! healthy "http://127.0.0.1:$AGENT_PORT/health"; then
-  /bin/launchctl kickstart -k "$DOMAIN/com.nomsod.mcp.agent" >/dev/null 2>&1 || true
+if /bin/launchctl print "$DOMAIN/com.nomsod.mcp.agent" >/dev/null 2>&1; then
+  if ! healthy "http://127.0.0.1:$AGENT_PORT/health"; then
+    /bin/launchctl kickstart -k "$DOMAIN/com.nomsod.mcp.agent" >/dev/null 2>&1 || true
+  fi
 fi

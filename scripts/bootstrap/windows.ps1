@@ -11,12 +11,25 @@ param(
   [string]$DeviceName = "",
   [string]$EnrollmentToken = "",
   [string]$RecoveryBundleRoot = "",
+  [string]$BootstrapPayloadFile = "",
   [switch]$PrepareOnly,
   [switch]$RecoveryMode,
   [switch]$NoElevate
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($BootstrapPayloadFile -and (Test-Path -LiteralPath $BootstrapPayloadFile)) {
+  try {
+    $payloadObj = [IO.File]::ReadAllText($BootstrapPayloadFile) | ConvertFrom-Json
+    if (-not $PairingKey -and $payloadObj.PairingKey) { $PairingKey = [string]$payloadObj.PairingKey }
+    if (-not $OwnerKey -and $payloadObj.OwnerKey) { $OwnerKey = [string]$payloadObj.OwnerKey }
+    if (-not $ClusterKey -and $payloadObj.ClusterKey) { $ClusterKey = [string]$payloadObj.ClusterKey }
+    if (-not $EnrollmentToken -and $payloadObj.EnrollmentToken) { $EnrollmentToken = [string]$payloadObj.EnrollmentToken }
+  } finally {
+    Remove-Item -LiteralPath $BootstrapPayloadFile -Force -ErrorAction SilentlyContinue
+  }
+}
 
 if ($env:NOMSOD_PUBLIC_BASE_URL -and -not $PSBoundParameters.ContainsKey("PublicBaseUrl")) {
   $PublicBaseUrl = $env:NOMSOD_PUBLIC_BASE_URL
@@ -55,18 +68,29 @@ if (-not $PrepareOnly -and -not $NoElevate) {
     $resolvedOwner = if ($OwnerKey) { $OwnerKey } elseif ($env:NOMSOD_OWNER_KEY) { $env:NOMSOD_OWNER_KEY } else { "" }
     $resolvedClusterKey = if ($ClusterKey) { $ClusterKey } elseif ($env:NOMSOD_CLUSTER_KEY) { $env:NOMSOD_CLUSTER_KEY } else { "" }
 
+    $tempPayloadFile = ""
+    if ($resolvedPairing -or $resolvedOwner -or $resolvedClusterKey -or $resolvedEnroll) {
+      $tempPayloadFile = Join-Path $env:TEMP ("nomsod-mcp-secrets-" + [guid]::NewGuid().ToString("N") + ".json")
+      $secretPayload = [ordered]@{
+        PairingKey = $resolvedPairing
+        OwnerKey = $resolvedOwner
+        ClusterKey = $resolvedClusterKey
+        EnrollmentToken = $resolvedEnroll
+      } | ConvertTo-Json -Compress
+      [IO.File]::WriteAllText($tempPayloadFile, $secretPayload, (New-Object Text.UTF8Encoding($false)))
+      $userSid = $currentIdentity.User.Value
+      & icacls.exe $tempPayloadFile /inheritance:r /grant:r "*${userSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+    }
+
     $kvPairs = [ordered]@{
       Role = $Role
-      InstallRoot = $InstallRoot
+      InstallRoot = $InstallRoot.TrimEnd('\')
       GatewayWs = $GatewayWs
       PublicBaseUrl = $PublicBaseUrl
-      PairingKey = $resolvedPairing
-      OwnerKey = $resolvedOwner
-      ClusterKey = $resolvedClusterKey
       ClusterId = $ClusterId
       DeviceName = $DeviceName
-      EnrollmentToken = $resolvedEnroll
-      RecoveryBundleRoot = $resolvedRecovery
+      RecoveryBundleRoot = $resolvedRecovery.TrimEnd('\')
+      BootstrapPayloadFile = $tempPayloadFile
     }
     foreach ($k in $kvPairs.Keys) {
       $v = [string]$kvPairs[$k]
@@ -88,6 +112,9 @@ if (-not $PrepareOnly -and -not $NoElevate) {
     } catch {
       throw ("Administrator elevation was canceled or failed. Re-run as Administrator for full setup (or pass -NoElevate for limited user install). Details: " + $_.Exception.Message)
     } finally {
+      if ($tempPayloadFile -and (Test-Path -LiteralPath $tempPayloadFile)) {
+        Remove-Item -LiteralPath $tempPayloadFile -Force -ErrorAction SilentlyContinue
+      }
       if ($tempElevatedScript -and (Test-Path $tempElevatedScript)) {
         Remove-Item -LiteralPath $tempElevatedScript -Force -ErrorAction SilentlyContinue
       }
@@ -373,7 +400,12 @@ try {
     if ($_.PSIsContainer) {
       if ($_.Name -in @("data", ".runtime", "build", "node_modules")) { return }
       Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
-      Copy-Item $_.FullName -Destination $target -Recurse -Force
+      New-Item -ItemType Directory -Force -Path $target | Out-Null
+      & robocopy.exe $_.FullName $target /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+      if ($LASTEXITCODE -ge 8) {
+        throw "Failed to copy directory $($_.Name) into $target (robocopy exit $LASTEXITCODE)."
+      }
+      $global:LASTEXITCODE = 0
     } else {
       if ($_.Name -eq ".env") { return }
       Copy-Item $_.FullName -Destination $target -Force

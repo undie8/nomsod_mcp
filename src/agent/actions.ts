@@ -852,11 +852,16 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         const hash = createHash("sha256");
         let bytesWritten = 0;
         const ws = createWriteStream(tmpSibling);
+        let streamError: Error | null = null;
+        ws.on("error", err => {
+          if (!streamError) streamError = err;
+        });
         try {
           if (response.body) {
             const reader = response.body.getReader();
             try {
               while (true) {
+                if (streamError) throw streamError;
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (!value || value.byteLength === 0) continue;
@@ -866,8 +871,13 @@ export async function executeAction(method: string, rawParams: unknown): Promise
                   throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
                 }
                 hash.update(value);
+                if (streamError) throw streamError;
                 if (!ws.write(value)) {
                   await new Promise<void>((resolve, reject) => {
+                    if (streamError) {
+                      reject(streamError);
+                      return;
+                    }
                     const onDrain = () => {
                       ws.off("error", onErr);
                       resolve();
@@ -885,9 +895,19 @@ export async function executeAction(method: string, rawParams: unknown): Promise
               reader.releaseLock();
             }
           }
+          if (streamError) throw streamError;
           await new Promise<void>((resolve, reject) => {
-            ws.once("error", reject);
-            ws.end(() => resolve());
+            if (streamError) {
+              reject(streamError);
+              return;
+            }
+            const onErr = (e: Error) => reject(e);
+            ws.once("error", onErr);
+            ws.end(() => {
+              ws.off("error", onErr);
+              if (streamError) reject(streamError);
+              else resolve();
+            });
           });
 
           const actualSha256 = hash.digest("hex");

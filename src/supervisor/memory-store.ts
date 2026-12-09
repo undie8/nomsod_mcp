@@ -1010,7 +1010,7 @@ export class ClusterMemoryStore {
           try {
             const targetPath = "/peer/memories/notify";
             const url = new URL(targetPath, peerBase);
-            const { headers } = createPeerRequestAuth(
+            const { headers, reqNonce } = createPeerRequestAuth(
               this.clusterId,
               this.clusterKey,
               "POST",
@@ -1019,7 +1019,18 @@ export class ClusterMemoryStore {
             );
             const res = await httpRequestBuffer(url.toString(), "POST", 64 * 1024, 2_500, headers);
             if (res && res.status >= 200 && res.status < 300) {
-              reached += 1;
+              const providedSig = String(res.headers["x-nomsod-res-sig"] || "");
+              const sigOk = verifyPeerResponseSig(
+                this.clusterId,
+                this.clusterKey,
+                reqNonce,
+                res.status,
+                res.body,
+                providedSig
+              );
+              if (sigOk) {
+                reached += 1;
+              }
             }
           } catch {
             // Best-effort push; periodic sync will reconcile

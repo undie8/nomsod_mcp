@@ -4,6 +4,7 @@ import path from "node:path";
 import type { GoogleAuthConfig } from "../gateway/oauth.js";
 import { resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
+import { AsyncMutex, atomicWriteUtf8 } from "./cluster-sync-utils.js";
 
 export type EnrollmentPlatform = "windows" | "macos" | "any";
 
@@ -39,7 +40,8 @@ export interface EnrollmentBootstrap {
 export class EnrollmentService {
   private readonly clusterKey = resolveClusterKey();
   private readonly redeemedInvites = new Map<string, number>();
-  private redeemedLoaded = false;
+  private readonly redeemedMutex = new AsyncMutex();
+  private redeemedLoadPromise: Promise<void> | undefined;
 
   constructor(
     private readonly root: string,
@@ -100,22 +102,25 @@ export class EnrollmentService {
     return path.join(this.root, "data", "redeemed-invites.json");
   }
 
-  private async loadRedeemedInvites(now: number): Promise<void> {
-    if (this.redeemedLoaded) return;
-    this.redeemedLoaded = true;
-    try {
-      const raw = await fs.readFile(this.redeemedFilePath(), "utf8");
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [id, exp] of Object.entries(parsed)) {
-          if (typeof exp === "number" && Number.isFinite(exp) && exp > now) {
-            this.redeemedInvites.set(id, exp);
+  private loadRedeemedInvites(now: number): Promise<void> {
+    if (!this.redeemedLoadPromise) {
+      this.redeemedLoadPromise = (async () => {
+        try {
+          const raw = await fs.readFile(this.redeemedFilePath(), "utf8");
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [id, exp] of Object.entries(parsed)) {
+              if (typeof exp === "number" && Number.isFinite(exp) && exp > now) {
+                this.redeemedInvites.set(id, exp);
+              }
+            }
           }
+        } catch {
+          // Missing or unreadable file on first run is expected
         }
-      }
-    } catch {
-      // Missing or unreadable file on first run is expected
+      })();
     }
+    return this.redeemedLoadPromise;
   }
 
   private async persistRedeemedInvites(): Promise<void> {
@@ -126,9 +131,7 @@ export class EnrollmentService {
       for (const [id, exp] of this.redeemedInvites) {
         obj[id] = exp;
       }
-      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(obj, null, 2), { encoding: "utf8", mode: 0o600 });
-      await fs.rename(tmp, file);
+      await atomicWriteUtf8(file, JSON.stringify(obj, null, 2));
     } catch {
       // Best-effort persistence (in-memory guard remains active)
     }
@@ -149,16 +152,23 @@ export class EnrollmentService {
     }
 
     if (invite.inviteId) {
-      const now = Date.now();
-      await this.loadRedeemedInvites(now);
-      for (const [id, expiresAt] of this.redeemedInvites) {
-        if (expiresAt <= now) this.redeemedInvites.delete(id);
-      }
-      if (this.redeemedInvites.has(invite.inviteId)) {
+      const inviteId = invite.inviteId;
+      const accepted = await this.redeemedMutex.runExclusive(async () => {
+        const now = Date.now();
+        await this.loadRedeemedInvites(now);
+        for (const [id, expiresAt] of this.redeemedInvites) {
+          if (expiresAt <= now) this.redeemedInvites.delete(id);
+        }
+        if (this.redeemedInvites.has(inviteId)) {
+          return false;
+        }
+        this.redeemedInvites.set(inviteId, now + 1_800_000);
+        await this.persistRedeemedInvites();
+        return true;
+      });
+      if (!accepted) {
         return undefined;
       }
-      this.redeemedInvites.set(invite.inviteId, now + 1_800_000);
-      await this.persistRedeemedInvites();
     }
 
     const bundle: EnrollmentBootstrap = {

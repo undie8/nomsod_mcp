@@ -529,13 +529,13 @@ export class BrowserManager {
   }
 
   private async ensureBrowser(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.hasReadyPageSession()) {
       this.touchHeadlessActivity();
       return;
     }
     if (this.launchPromise) {
       await this.launchPromise;
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.hasReadyPageSession()) {
         this.touchHeadlessActivity();
         return;
       }
@@ -551,8 +551,15 @@ export class BrowserManager {
     }
   }
 
+  private hasReadyPageSession(): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this.activeTargetId === null) return false;
+    if (this.browserWsUrl !== null && this.activeSessionId === null) return false;
+    return true;
+  }
+
   private async ensureBrowserInternal(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.hasReadyPageSession()) {
       this.touchHeadlessActivity();
       return;
     }
@@ -1090,26 +1097,33 @@ export class BrowserManager {
       throw new Error("CDP port must be an integer between 1024 and 65535");
     }
     if (this.browser) await this.close();
-    const available = await this.targets(port);
-    const target = params.urlContains
-      ? available.find(t => t.url.includes(params.urlContains!))
-      : available[0];
-    if (!target) {
-      throw new Error(
-        available.length === 0
-          ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
-          : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
-      );
-    }
-    this.clearIdleTimer();
-    this.attachedPort = port;
     try {
+      const available = await this.targets(port);
+      const target = params.urlContains
+        ? available.find(t => t.url.includes(params.urlContains!))
+        : available[0];
+      if (!target) {
+        throw new Error(
+          available.length === 0
+            ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
+            : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
+        );
+      }
+      this.clearIdleTimer();
+      this.attachedPort = port;
       await this.connectTarget(target, port);
       return {
         ok: true, mode: "attached", port, targetId: target.id,
         url: this.safeUrl(target.url), title: target.title
       };
     } catch (err) {
+      if (this.ws) {
+        try { this.ws.close(); } catch {}
+        this.ws = null;
+      }
+      this.browserWsUrl = null;
+      this.activeSessionId = null;
+      this.activeTargetId = null;
       this.attachedPort = null;
       throw err;
     }
