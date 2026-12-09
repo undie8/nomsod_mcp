@@ -722,6 +722,18 @@ export async function annotateImageWithBoxes(
         var boxes = JSON.parse(ObjC.unwrap(boxesData));
         var img = $.NSImage.alloc.initWithContentsOfFile(${JSON.stringify(inPath)});
         var size = img.size;
+        var scaleX = 1.0;
+        var scaleY = 1.0;
+        var reps = img.representations;
+        if (reps && reps.count > 0) {
+          var firstRep = reps.objectAtIndex(0);
+          var pxW = Number(firstRep.pixelsWide || 0);
+          var pxH = Number(firstRep.pixelsHigh || 0);
+          if (pxW > 0 && pxH > 0 && size.width > 0 && size.height > 0) {
+            scaleX = size.width / pxW;
+            scaleY = size.height / pxH;
+          }
+        }
         img.lockFocus;
         var strokeColor = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.94, 0.27, 0.27, 0.9);
         var fillColor = $.NSColor.colorWithCalibratedRedGreenBlueAlpha(0.86, 0.15, 0.15, 0.9);
@@ -729,17 +741,21 @@ export async function annotateImageWithBoxes(
         var attrs = $.NSDictionary.dictionaryWithObjectsForKeys([font, $.NSColor.whiteColor], [$.NSFontAttributeName, $.NSForegroundColorAttributeName]);
         for (var i = 0; i < boxes.length; i++) {
           var b = boxes[i];
-          var flipY = size.height - b.y - b.h;
+          var bx = b.x * scaleX;
+          var by = b.y * scaleY;
+          var bw = b.w * scaleX;
+          var bh = b.h * scaleY;
+          var flipY = size.height - by - bh;
           strokeColor.setStroke;
-          var path = $.NSBezierPath.bezierPathWithRect($.NSMakeRect(b.x, flipY, b.w, b.h));
+          var path = $.NSBezierPath.bezierPathWithRect($.NSMakeRect(bx, flipY, bw, bh));
           path.setLineWidth(2);
           path.stroke;
           var text = $(String(b.index));
           var ts = text.sizeWithAttributes(attrs);
-          var badgeY = Math.min(size.height - ts.height, flipY + b.h);
+          var badgeY = Math.min(size.height - ts.height, flipY + bh);
           fillColor.setFill;
-          $.NSBezierPath.fillRect($.NSMakeRect(b.x, badgeY, ts.width + 4, ts.height));
-          text.drawAtPointWithAttributes($.NSMakePoint(b.x + 2, badgeY), attrs);
+          $.NSBezierPath.fillRect($.NSMakeRect(bx, badgeY, ts.width + 4, ts.height));
+          text.drawAtPointWithAttributes($.NSMakePoint(bx + 2, badgeY), attrs);
         }
         img.unlockFocus;
         var tiff = img.TIFFRepresentation;

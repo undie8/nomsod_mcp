@@ -58,6 +58,16 @@ GATEWAY_HOST=$(health_host)
 GATEWAY_PORT=$(env_value NOMSOD_GATEWAY_PORT 3219)
 AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 3232)
 
+# Skip kickstarting services while an update is actively in progress (lock < 180s old).
+LOCK_FILE="$ROOT/data/update.lock"
+if [ -e "$LOCK_FILE" ]; then
+  LOCK_MTIME=$(/usr/bin/stat -f %m "$LOCK_FILE" 2>/dev/null || echo 0)
+  NOW_TS=$(/bin/date +%s)
+  if [ "$LOCK_MTIME" -gt 0 ] && [ $((NOW_TS - LOCK_MTIME)) -lt 180 ]; then
+    exit 0
+  fi
+fi
+
 if [ "$CHECK_SUPERVISOR" = "1" ]; then
   if ! healthy "http://$GATEWAY_HOST:$GATEWAY_PORT/health"; then
     if /bin/launchctl print "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then

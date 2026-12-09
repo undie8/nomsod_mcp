@@ -1063,10 +1063,15 @@ namespace NomsodMcpControl
             try
             {
                 using (var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + name + "\"") {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+                    UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
                 }))
                 {
-                    p.WaitForExit(3000);
+                    if (p == null) return false;
+                    if (!p.WaitForExit(3000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return false;
+                    }
                     return p.ExitCode == 0;
                 }
             }
@@ -1398,7 +1403,28 @@ namespace NomsodMcpControl
             if (idx < 0) return list;
             int startArr = json.IndexOf('[', idx);
             if (startArr < 0) return list;
-            int endArr = json.LastIndexOf(']');
+            int endArr = -1;
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = startArr; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inString)
+                {
+                    if (escaped) { escaped = false; continue; }
+                    if (c == '\\') { escaped = true; continue; }
+                    if (c == '"') { inString = false; }
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '[') { depth++; continue; }
+                if (c == ']')
+                {
+                    depth--;
+                    if (depth == 0) { endArr = i; break; }
+                }
+            }
             if (endArr <= startArr) return list;
 
             string arrayContent = json.Substring(startArr + 1, endArr - startArr - 1);

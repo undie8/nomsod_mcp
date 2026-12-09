@@ -130,7 +130,9 @@ try {
   $blockers = @()
   if (Test-Path $taskAccessScript) {
     . $taskAccessScript
-    $blockers = @(Get-NomsodTaskWriteBlockers)
+    # install.ps1 preserves pre-login SYSTEM tasks when running non-elevated, so
+    # they must not deadlock auto-updates for user-owned tasks and code files.
+    $blockers = @(Get-NomsodTaskWriteBlockers -PreservedSystemTasks @("NomsodMCP-Supervisor", "NomsodMCP-Watchdog"))
   }
   if ($blockers.Count -gt 0) {
     $signature = "{0}|{1}" -f $manifest.version, ($blockers -join ",")
@@ -220,7 +222,8 @@ try {
         "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
         "-ExecutionPolicy", "Bypass",
         "-File", (Join-Path $Root "scripts\windows\install.ps1"),
-        "-Mode", $role
+        "-Mode", $role,
+        "-NoStart"
       )
       if ($SkipCuaDriver) { $installArgs += "-SkipCuaDriver" }
       if ($SkipSshMesh) { $installArgs += "-SkipSshMesh" }
@@ -237,7 +240,10 @@ try {
     }
 
     function Restart-NomsodTask {
-      param([string]$TaskName)
+      param(
+        [string]$TaskName,
+        [switch]$AllowFailureWhenNonElevated
+      )
 
       & schtasks.exe /End /TN $TaskName 1>$null 2>$null
 
@@ -253,20 +259,77 @@ try {
         Start-Sleep -Milliseconds 250
       }
 
-      & schtasks.exe /Run /TN $TaskName 1>$null
+      & schtasks.exe /Run /TN $TaskName 1>$null 2>$null
       if ($LASTEXITCODE -ne 0) {
+        $isElevated = if (Get-Command Test-CurrentTokenElevated -ErrorAction SilentlyContinue) { Test-CurrentTokenElevated } else { $false }
+        if ($AllowFailureWhenNonElevated -and -not $isElevated) {
+          Write-UpdaterLog ("WARN could not restart elevated task {0} from non-elevated updater (exit={1}); leaving existing service running." -f $TaskName, $LASTEXITCODE)
+          return $false
+        }
         throw "Failed to restart scheduled task $TaskName after update."
       }
+      return $true
     }
 
+    function Wait-NomsodSupervisorHealth {
+      param([int]$TimeoutSeconds = 10)
+
+      $gwHost = "127.0.0.1"
+      $gwPort = "3219"
+      $envPath = Join-Path $Root ".env"
+      if (Test-Path $envPath) {
+        try {
+          foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+            if ($line -match '^\s*NOMSOD_GATEWAY_HOST\s*=\s*"?([^"\s#]+)"?\s*$') {
+              $h = $Matches[1].Trim()
+              if ($h -and $h -notin @("0.0.0.0", "::", "[::]")) { $gwHost = $h }
+            } elseif ($line -match '^\s*NOMSOD_GATEWAY_PORT\s*=\s*"?(\d+)"?\s*$') {
+              $gwPort = $Matches[1]
+            }
+          }
+        } catch {}
+      }
+
+      $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+      $healthUrl = "http://${gwHost}:${gwPort}/health"
+      while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+          $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+          if ($resp.StatusCode -eq 200) { return $true }
+        } catch {}
+        Start-Sleep -Milliseconds 350
+      }
+      return $false
+    }
+
+    # Start Supervisor first and wait briefly for /health before restarting Agent
+    # so Agent connects cleanly without an ECONNREFUSED storm.
+    if ($role -in @("Supervisor", "Both")) {
+      $canRestartSupervisor = $true
+      if (Get-Command Get-NomsodTaskWriteBlockers -ErrorAction SilentlyContinue) {
+        $supBlockers = @(Get-NomsodTaskWriteBlockers -TaskNames @("NomsodMCP-Supervisor"))
+        if ($supBlockers.Count -gt 0) { $canRestartSupervisor = $false }
+      }
+      if ($canRestartSupervisor) {
+        Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
+        $restarted = Restart-NomsodTask "NomsodMCP-Supervisor" -AllowFailureWhenNonElevated
+        if ($restarted) {
+          [void](Wait-NomsodSupervisorHealth -TimeoutSeconds 10)
+        }
+      } else {
+        Write-UpdaterLog "INFO skipping restart of elevated NomsodMCP-Supervisor from non-elevated updater; existing service and runtime-state.json preserved."
+      }
+      # install.ps1 ran with -NoStart; ensure Cloudflared tunnel task is running if configured.
+      $cfTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
+      if ($null -ne $cfTask -and [string]$cfTask.State -ne "Running") {
+        try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+      }
+    }
     if ($role -in @("Agent", "Both")) {
       Remove-Item (Join-Path $Root "data\agent-runtime-state.json") -Force -ErrorAction SilentlyContinue
-      Restart-NomsodTask "NomsodMCP-Agent"
+      [void](Restart-NomsodTask "NomsodMCP-Agent")
     }
-    if ($role -in @("Supervisor", "Both")) {
-      Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
-      Restart-NomsodTask "NomsodMCP-Supervisor"
-    }
+    try { & schtasks.exe /Run /TN "NomsodMCP-Control" 1>$null 2>$null } catch {}
 
     $installedVersion = if (Test-Path $versionFile) { ([IO.File]::ReadAllText($versionFile)).Trim() } else { "" }
     if ($installedVersion -ne [string]$manifest.version) {

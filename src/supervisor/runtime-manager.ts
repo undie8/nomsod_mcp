@@ -27,6 +27,8 @@ export class RuntimeManager {
     private readonly drainTimeoutMs = 300_000
   ) {}
 
+  private restartTimer?: NodeJS.Timeout;
+
   private summary(runtime: ManagedRuntime | undefined) {
     if (!runtime) return null;
     return {
@@ -92,9 +94,12 @@ export class RuntimeManager {
       if (this.active?.id !== runtime.id) return;
 
       this.active = undefined;
-      setTimeout(() => {
+      if (this.restartTimer) clearTimeout(this.restartTimer);
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = undefined;
         void this.restartLastGood(release, runtimePort);
       }, 1_000);
+      this.restartTimer.unref();
     });
 
     return runtime;
@@ -495,9 +500,10 @@ export class RuntimeManager {
 
     upstream.on("error", error => {
       finish();
+      console.warn(`[supervisor] runtime proxy error: ${error.message}`);
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "runtime_proxy_error", message: error.message }));
+        res.end(JSON.stringify({ error: "runtime_proxy_error" }));
       } else if (!res.writableEnded && !res.destroyed) {
         res.destroy(error);
       }
@@ -520,6 +526,10 @@ export class RuntimeManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
 
     const targets = [this.active, ...this.draining.values()].filter(
       (r): r is ManagedRuntime => Boolean(r)

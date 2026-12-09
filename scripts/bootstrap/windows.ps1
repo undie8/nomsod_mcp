@@ -292,8 +292,12 @@ if ($EnrollmentToken) {
   $PairingKey = [string]$EnrollmentBundle.pairingToken
   $OwnerKey = [string]$EnrollmentBundle.ownerKey
   $ClusterKey = [string]$EnrollmentBundle.clusterKey
-  $GatewayPort = [int]$EnrollmentBundle.gatewayPort
-  $PeerPort = [int]$EnrollmentBundle.peerPort
+  if ($null -ne $EnrollmentBundle.gatewayPort -and ([int]$EnrollmentBundle.gatewayPort) -gt 0) {
+    $GatewayPort = [int]$EnrollmentBundle.gatewayPort
+  }
+  if ($null -ne $EnrollmentBundle.peerPort -and ([int]$EnrollmentBundle.peerPort) -gt 0) {
+    $PeerPort = [int]$EnrollmentBundle.peerPort
+  }
   $GatewayWs = "ws://127.0.0.1:$GatewayPort/agent"
   $publicGatewayWs = (($PublicBaseUrl.TrimEnd("/") -replace "^https://", "wss://") -replace "^http://", "ws://") + "/agent"
   $GatewayWsList = "$GatewayWs,$publicGatewayWs"

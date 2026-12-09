@@ -223,7 +223,7 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
     const flags = params.caseSensitive ? "g" : "gi";
     queryRegex = new RegExp(params.query, flags);
   } else {
-    const escaped = params.query.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    const escaped = params.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const flags = params.caseSensitive ? "g" : "gi";
     queryRegex = new RegExp(escaped, flags);
   }

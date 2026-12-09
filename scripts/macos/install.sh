@@ -405,10 +405,6 @@ if [ "$DRY_RUN" -ne 1 ]; then
   rm -f "$ROOT/data/runtime-state.json" "$ROOT/data/agent-runtime-state.json"
 fi
 
-if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
-  install_user_agent com.nomsod.mcp.agent "$ROOT/dist/bootstrap/agent.js" agent "$AGENT_NODE" "net.nomsod.mcp.agent"
-fi
-
 if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
   if [ -f "$ROOT/scripts/macos/install-cloudflared-background.sh" ]; then
     if [ "$DRY_RUN" -ne 1 ]; then
@@ -545,6 +541,13 @@ fi
 if [ "$DRY_RUN" -ne 1 ]; then
   printf '%s\n' "$MODE" > "$ROOT/data/install-role.txt"
   chmod 600 "$ROOT/data/install-role.txt"
+fi
+
+# Start Agent just before Supervisor so it does not spend CUA/SSH setup time
+# retrying against a stopped Supervisor, while still keeping Supervisor last
+# so self-triggered updates finish configuring all other services first.
+if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
+  install_user_agent com.nomsod.mcp.agent "$ROOT/dist/bootstrap/agent.js" agent "$AGENT_NODE" "net.nomsod.mcp.agent"
 fi
 
 # Install and restart Supervisor last so self-triggered updates finish configuring

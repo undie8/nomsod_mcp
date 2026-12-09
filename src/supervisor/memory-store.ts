@@ -269,6 +269,7 @@ export class ClusterMemoryStore {
   }
 
   start(): void {
+    if (this.timer) return;
     this.stopped = false;
     this.initialSyncTimer = setTimeout(() => {
       if (!this.stopped) {

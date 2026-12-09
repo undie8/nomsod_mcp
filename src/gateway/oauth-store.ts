@@ -142,7 +142,7 @@ function loadOrCreateGeminiClientSecret(
 }
 
 export class OAuthStore {
-  private data: OAuthStoreFile = { clients: {}, accessTokens: {}, refreshTokens: {} };
+  private data: OAuthStoreFile = { clients: Object.create(null), accessTokens: {}, refreshTokens: {} };
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
@@ -181,14 +181,21 @@ export class OAuthStore {
     this.loadPromise = (async () => {
       try {
         const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as OAuthStoreFile;
+        const cleanClients: Record<string, OAuthClientRecord> = Object.create(null);
+        if (parsed?.clients && typeof parsed.clients === "object") {
+          for (const [key, val] of Object.entries(parsed.clients)) {
+            if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+            cleanClients[key] = val;
+          }
+        }
         this.data = {
-          clients: parsed.clients || {},
+          clients: cleanClients,
           accessTokens: parsed.accessTokens || {},
           refreshTokens: parsed.refreshTokens || {},
           revokedClusterTokens: parsed.revokedClusterTokens || {}
         };
       } catch {
-        this.data = { clients: {}, accessTokens: {}, refreshTokens: {}, revokedClusterTokens: {} };
+        this.data = { clients: Object.create(null), accessTokens: {}, refreshTokens: {}, revokedClusterTokens: {} };
       }
       this.prune();
       this.loaded = true;
@@ -335,11 +342,19 @@ export class OAuthStore {
     redirectUri: string,
     clientName = "ChatGPT legacy client"
   ): Promise<OAuthClientRecord> {
+    if (!clientId || clientId === "__proto__" || clientId === "constructor" || clientId === "prototype") {
+      throw new Error("Invalid OAuth clientId.");
+    }
     await this.load();
 
-    const existing = this.data.clients[clientId];
+    const existing = Object.hasOwn(this.data.clients, clientId)
+      ? this.data.clients[clientId]
+      : undefined;
     if (existing) {
       if (!existing.redirectUris.includes(redirectUri)) {
+        if (existing.redirectUris.length >= 16) {
+          existing.redirectUris.shift();
+        }
         existing.redirectUris.push(redirectUri);
         await this.persist();
       }
@@ -353,6 +368,14 @@ export class OAuthStore {
       createdAt: new Date().toISOString()
     };
     this.data.clients[clientId] = record;
+    const clientEntries = Object.entries(this.data.clients);
+    if (clientEntries.length > MAX_DYNAMIC_CLIENTS) {
+      clientEntries.sort((a, b) => (a[1].createdAt || "").localeCompare(b[1].createdAt || ""));
+      const toRemove = clientEntries.length - MAX_DYNAMIC_CLIENTS;
+      for (let i = 0; i < toRemove; i += 1) {
+        delete this.data.clients[clientEntries[i]![0]];
+      }
+    }
     await this.persist();
     return record;
   }
@@ -381,7 +404,9 @@ export class OAuthStore {
       };
     }
 
-    return this.data.clients[clientId];
+    return Object.hasOwn(this.data.clients, clientId)
+      ? this.data.clients[clientId]
+      : undefined;
   }
 
   getOAuthClientCredentials(): { clientId: string; clientSecret: string } {

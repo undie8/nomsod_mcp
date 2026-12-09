@@ -238,6 +238,8 @@ export async function restoreFileBackup(
   }
 
   const destPath = path.resolve(options?.targetPath || entry.path);
+  const prevStat = await fs.stat(destPath).catch(() => null);
+  const prevMode = prevStat ? (prevStat.mode & 0o777) : undefined;
   const preRestore = await captureFileBackup(destPath, "fs.restore", { backupDir: dir });
 
   await fs.mkdir(path.dirname(destPath), { recursive: true });
@@ -246,7 +248,10 @@ export async function restoreFileBackup(
     `.nomsod-restore-${process.pid}-${randomBytes(4).toString("hex")}.tmp`
   );
   try {
-    await fs.writeFile(tmpDest, buf);
+    await fs.writeFile(tmpDest, buf, prevMode !== undefined ? { mode: prevMode } : undefined);
+    if (prevMode !== undefined && process.platform !== "win32") {
+      await fs.chmod(tmpDest, prevMode).catch(() => undefined);
+    }
     await renameWithRetry(tmpDest, destPath);
   } catch (err) {
     await fs.unlink(tmpDest).catch(() => undefined);

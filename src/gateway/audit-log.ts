@@ -2,10 +2,21 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 const SENSITIVE_KEY_RE =
-  /(password|passwd|secret|token|authorization|bearer|jwt|private[_-]?key|credentials?|owner[_-]?key|api[_-]?key|cookie|code[_-]?verifier|refresh|session[_-]?(?:id|token|key|secret))/i;
+  /(password|passwd|passphrase|secret|token|authorization|bearer|jwt|private[_-]?key|credentials?|owner[_-]?key|api[_-]?key|access[_-]?key|x-auth|cookie|code[_-]?verifier|refresh|(?:^|[_-])(?:otp|pin|totp)(?:$|[_-])|session[_-]?(?:id|token|key|secret))/i;
+const OPAQUE_BINARY_KEY_RE = /^(contentBase64|dataBase64|base64)$/i;
+const INTERACTIVE_INPUT_TOOLS = new Set([
+  "browser_type",
+  "desktop_type",
+  "desktop_set_value",
+  "send_command_input",
+  "browser_dialog"
+]);
+const INTERACTIVE_INPUT_KEYS = new Set(["text", "value", "input", "promptText"]);
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file before rotating to .1
 const MAX_STRING_CHARS = 400;
+const MAX_SCRUB_INPUT_CHARS = 2048;
 const MAX_ARRAY_ITEMS = 25;
+const MAX_OBJECT_KEYS = 50;
 const MAX_DEPTH = 5;
 
 export interface ToolAuditEntry {
@@ -27,36 +38,54 @@ export interface ToolAuditLogger {
 }
 
 function scrubSensitiveString(text: string): string {
-  return text
+  const sample = text.length > MAX_SCRUB_INPUT_CHARS ? text.slice(0, MAX_SCRUB_INPUT_CHARS) : text;
+  return sample
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[REDACTED_PRIVATE_KEY]")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
     .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
     .replace(
-      /\b(password|passwd|secret|token|api[_-]?key|owner[_-]?key|private[_-]?key|jwt)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      /\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|owner[_-]?key|private[_-]?key|jwt|otp|pin)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       "$1$2[REDACTED]"
     )
     .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, "[REDACTED]");
 }
 
-export function redactAuditValue(value: unknown, depth = 0): unknown {
+export function redactAuditValue(value: unknown, depth = 0, toolName?: string): unknown {
   if (value === null || value === undefined) return value;
   if (depth >= MAX_DEPTH) return "[TRUNCATED]";
   if (typeof value === "string") {
+    const origLen = value.length;
     const scrubbed = scrubSensitiveString(value);
-    if (scrubbed.length <= MAX_STRING_CHARS) return scrubbed;
-    return `${scrubbed.slice(0, MAX_STRING_CHARS)}...(${scrubbed.length} chars)`;
+    if (origLen <= MAX_STRING_CHARS && scrubbed.length <= MAX_STRING_CHARS) return scrubbed;
+    return `${scrubbed.slice(0, MAX_STRING_CHARS)}...(${origLen} chars)`;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) {
-    const clipped = value.slice(0, MAX_ARRAY_ITEMS).map(item => redactAuditValue(item, depth + 1));
+    const clipped = value.slice(0, MAX_ARRAY_ITEMS).map(item => redactAuditValue(item, depth + 1, toolName));
     if (value.length > MAX_ARRAY_ITEMS) {
       clipped.push(`...(${value.length - MAX_ARRAY_ITEMS} more)`);
     }
     return clipped;
   }
   if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
     const out: Record<string, unknown> = {};
-    for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = SENSITIVE_KEY_RE.test(key) ? "[REDACTED]" : redactAuditValue(raw, depth + 1);
+    const limit = Math.min(entries.length, MAX_OBJECT_KEYS);
+    const maskInteractive = Boolean(toolName && INTERACTIVE_INPUT_TOOLS.has(toolName));
+    for (let i = 0; i < limit; i += 1) {
+      const [key, raw] = entries[i]!;
+      if (SENSITIVE_KEY_RE.test(key)) {
+        out[key] = "[REDACTED]";
+      } else if (maskInteractive && depth === 0 && INTERACTIVE_INPUT_KEYS.has(key)) {
+        out[key] = "[REDACTED_INPUT]";
+      } else if (OPAQUE_BINARY_KEY_RE.test(key) && typeof raw === "string") {
+        out[key] = `[BASE64 ${raw.length} chars]`;
+      } else {
+        out[key] = redactAuditValue(raw, depth + 1, toolName);
+      }
+    }
+    if (entries.length > MAX_OBJECT_KEYS) {
+      out.__truncatedKeys = entries.length - MAX_OBJECT_KEYS;
     }
     return out;
   }
@@ -132,7 +161,7 @@ export function createToolAuditLogger(options?: {
         } catch {}
       }
       if (entry.args !== undefined) {
-        payload.args = redactAuditValue(entry.args);
+        payload.args = redactAuditValue(entry.args, 0, entry.tool);
       }
       if (entry.error) payload.error = String(redactAuditValue(entry.error));
       const line = JSON.stringify(payload) + "\n";

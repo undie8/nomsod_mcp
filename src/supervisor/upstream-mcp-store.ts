@@ -1229,10 +1229,18 @@ export async function resolveUpstreamFileBase64Fields(
     return resolvedArgs;
   }
 
+  const MAX_UPSTREAM_FILE_BASE64_FIELDS = 10;
+  if (fields.length > MAX_UPSTREAM_FILE_BASE64_FIELDS) {
+    throw new Error(
+      `fileBase64Fields exceeds maximum entry count of ${MAX_UPSTREAM_FILE_BASE64_FIELDS} (${fields.length} provided).`
+    );
+  }
+
   const maxBytes =
     typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
       ? Math.min(Math.trunc(options.maxBytes), MAX_UPSTREAM_FILE_BASE64_BYTES)
       : MAX_UPSTREAM_FILE_BASE64_BYTES;
+  let cumulativeBytes = 0;
 
   for (const entry of fields) {
     if (!entry || typeof entry !== "object") {
@@ -1271,16 +1279,16 @@ export async function resolveUpstreamFileBase64Fields(
       const CHUNK_SIZE = 512 * 1024;
       while (true) {
         const res = await options.readRemoteChunk(sourceDeviceId, rawPath, offset, CHUNK_SIZE);
-        if (offset === 0 && typeof res.totalBytes === "number" && res.totalBytes > maxBytes) {
+        if (offset === 0 && typeof res.totalBytes === "number" && (res.totalBytes > maxBytes || cumulativeBytes + res.totalBytes > maxBytes)) {
           throw new Error(
-            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (${res.totalBytes} bytes).`
+            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (cumulative limit).`
           );
         }
         const part = res.dataBase64 ? Buffer.from(res.dataBase64, "base64") : Buffer.alloc(0);
         totalDecoded += part.length;
-        if (totalDecoded > maxBytes) {
+        if (totalDecoded > maxBytes || cumulativeBytes + totalDecoded > maxBytes) {
           throw new Error(
-            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes.`
+            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (cumulative limit).`
           );
         }
         if (part.length > 0) {
@@ -1308,12 +1316,19 @@ export async function resolveUpstreamFileBase64Fields(
       if (isBlockedLocalUpstreamPath(realPath)) {
         throw new Error(`Reading sensitive Nomsod runtime file via local fileBase64Fields is not allowed: ${resolvedPath}`);
       }
-      if (st.size > maxBytes) {
+      if (st.size > maxBytes || cumulativeBytes + st.size > maxBytes) {
         throw new Error(
-          `File "${resolvedPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (${st.size} bytes).`
+          `File "${resolvedPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (cumulative ${cumulativeBytes + st.size} bytes).`
         );
       }
       fileBuffer = await fs.readFile(resolvedPath);
+    }
+
+    cumulativeBytes += fileBuffer.length;
+    if (cumulativeBytes > maxBytes) {
+      throw new Error(
+        `Cumulative fileBase64Fields size exceeds maximum of ${maxBytes} bytes.`
+      );
     }
 
     const filename = extractBaseFilename(rawPath) || "file.bin";

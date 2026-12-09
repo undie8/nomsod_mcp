@@ -79,7 +79,8 @@ function Get-NomsodTaskWriteBlockers {
       "NomsodMCP-Watchdog",
       "NomsodMCP-Cloudflared",
       "NomsodMCP-Cloudflared-Watchdog"
-    )
+    ),
+    [string[]]$PreservedSystemTasks = @()
   )
 
   $blocked = New-Object Collections.Generic.List[string]
@@ -102,12 +103,17 @@ function Get-NomsodTaskWriteBlockers {
       continue
     }
 
+    $isPreservedSystemTask = ($PreservedSystemTasks -contains $name)
+
     if (-not $isElevated) {
       try {
         $principal = $task.Definition.Principal
         $taskUserId = if ($principal) { [string]$principal.UserId } else { "" }
         $taskRunLevel = if ($principal) { [int]$principal.RunLevel } else { 0 }
         if (Test-TaskPrincipalRequiresElevation -UserId $taskUserId -RunLevel $taskRunLevel) {
+          if ($isPreservedSystemTask) {
+            continue
+          }
           $blocked.Add($name)
           continue
         }
@@ -118,14 +124,16 @@ function Get-NomsodTaskWriteBlockers {
       # Request OWNER|GROUP|DACL (0x7), never SACL (0x8) which requires SeSecurityPrivilege.
       $sddl = $task.GetSecurityDescriptor(0x7)
     } catch {
-      if (-not $isElevated) {
+      if (-not $isElevated -and -not $isPreservedSystemTask) {
         $blocked.Add($name)
       }
       continue
     }
 
     if (-not (Test-TaskSddlWritable -Sddl $sddl -Sids $sids)) {
-      $blocked.Add($name)
+      if (-not $isPreservedSystemTask) {
+        $blocked.Add($name)
+      }
     }
   }
 

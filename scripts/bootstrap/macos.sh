@@ -114,9 +114,21 @@ if [ "$RECOVERY_MODE" = "1" ]; then
   GATEWAY_WS_LIST="$GATEWAY_WS,$PUBLIC_GATEWAY_WS/agent"
 fi
 
+ENROLL_JSON=""
+TMP=""
+cleanup_temp() {
+  if [ -n "${ENROLL_JSON:-}" ]; then rm -f "$ENROLL_JSON"; fi
+  if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; fi
+}
+trap cleanup_temp EXIT HUP INT TERM
+
 if [ -n "$ENROLLMENT_TOKEN" ]; then
   echo "Joining Nomsod MCP cluster..."
+  OLD_UMASK=$(umask)
+  umask 077
   ENROLL_JSON=$(mktemp "${TMPDIR:-/tmp}/nomsod-enroll.XXXXXX")
+  umask "$OLD_UMASK"
+  chmod 600 "$ENROLL_JSON"
   /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 \
     -H "Authorization: Bearer $ENROLLMENT_TOKEN" \
     -H 'Cache-Control: no-store' \
@@ -132,8 +144,24 @@ if [ -n "$ENROLLMENT_TOKEN" ]; then
   CLUSTER_KEY=$(enroll_value clusterKey)
   ENROLLMENT_CLUSTER_ID=$(enroll_value clusterId)
   PUBLIC_BASE=$(enroll_value publicBaseUrl)
-  GATEWAY_PORT=$(enroll_value gatewayPort)
-  PEER_PORT=$(enroll_value peerPort)
+  ENROLL_GATEWAY_PORT=$(enroll_value gatewayPort)
+  ENROLL_PEER_PORT=$(enroll_value peerPort)
+  case "$ENROLL_GATEWAY_PORT" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$ENROLL_GATEWAY_PORT" -gt 0 ]; then
+        GATEWAY_PORT="$ENROLL_GATEWAY_PORT"
+      fi
+      ;;
+  esac
+  case "$ENROLL_PEER_PORT" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$ENROLL_PEER_PORT" -gt 0 ]; then
+        PEER_PORT="$ENROLL_PEER_PORT"
+      fi
+      ;;
+  esac
   CLOUDFLARE_TUNNEL_ID=$(enroll_value cloudflare.tunnelId)
   CLOUDFLARE_CREDENTIALS_B64=$(enroll_value cloudflare.credentialsBase64)
   CLOUDFLARE_HEALTH_URL=$(enroll_value cloudflare.healthUrl)
@@ -169,7 +197,6 @@ fi
 
 MANIFEST_URL="$PUBLIC_BASE/releases/latest/macos.json"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nomsod-mcp-install.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 MANIFEST="$TMP/manifest.json"
 if [ -n "$RECOVERY_DISTRIBUTION" ]; then
@@ -420,7 +447,10 @@ if [ -n "$CLOUDFLARE_TUNNEL_ID" ] && [ -n "$CLOUDFLARE_CREDENTIALS_B64" ]; then
   CLOUDFLARE_DIR="$INSTALL_ROOT/data/cloudflared"
   mkdir -p "$CLOUDFLARE_DIR"
   CLOUDFLARE_CREDENTIALS="$CLOUDFLARE_DIR/$CLOUDFLARE_TUNNEL_ID.json"
+  OLD_UMASK=$(umask)
+  umask 077
   printf '%s' "$CLOUDFLARE_CREDENTIALS_B64" | /usr/bin/base64 -D > "$CLOUDFLARE_CREDENTIALS"
+  umask "$OLD_UMASK"
   chmod 600 "$CLOUDFLARE_CREDENTIALS"
 
   set_env_value NOMSOD_CLOUDFLARED_EXE "$CLOUDFLARED_EXE"

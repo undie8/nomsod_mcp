@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
@@ -21,7 +21,7 @@ interface ClusterDevicePayload {
 }
 
 export class DeviceRegistry {
-  private data: RegistryFile = { devices: {} };
+  private data: RegistryFile = { devices: Object.create(null) };
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
@@ -40,10 +40,17 @@ export class DeviceRegistry {
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
       try {
-        this.data = JSON.parse(await fs.readFile(this.file, "utf8")) as RegistryFile;
-        this.data.devices ||= {};
+        const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as RegistryFile;
+        const cleanDevices: Record<string, DeviceRecord> = Object.create(null);
+        if (parsed?.devices && typeof parsed.devices === "object") {
+          for (const [key, value] of Object.entries(parsed.devices)) {
+            if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+            cleanDevices[key] = value;
+          }
+        }
+        this.data = { devices: cleanDevices };
       } catch {
-        this.data = { devices: {} };
+        this.data = { devices: Object.create(null) };
       }
       this.loaded = true;
     })().finally(() => {
@@ -93,10 +100,13 @@ export class DeviceRegistry {
       ? signClusterToken("ndt2", { deviceId: device.deviceId }, this.clusterKey)
       : "ndt_" + randomBytes(32).toString("base64url");
     const now = new Date().toISOString();
+    const existing = Object.hasOwn(this.data.devices, device.deviceId)
+      ? this.data.devices[device.deviceId]
+      : undefined;
     this.data.devices[device.deviceId] = {
       deviceId: device.deviceId,
       tokenHash: this.hash(token),
-      firstPairedAt: this.data.devices[device.deviceId]?.firstPairedAt ?? now,
+      firstPairedAt: existing?.firstPairedAt ?? now,
       lastSeenAt: now,
       lastDescriptor: device
     };
@@ -110,14 +120,21 @@ export class DeviceRegistry {
       const payload = verifyClusterToken<{ deviceId: string }>(token, "ndt2", this.clusterKey);
       return payload?.deviceId === deviceId;
     }
-    const record = this.data.devices[deviceId];
-    return !!record && record.tokenHash === this.hash(token);
+    const record = Object.hasOwn(this.data.devices, deviceId)
+      ? this.data.devices[deviceId]
+      : undefined;
+    if (!record || typeof record.tokenHash !== "string") return false;
+    const expected = Buffer.from(record.tokenHash, "utf8");
+    const actual = Buffer.from(this.hash(token), "utf8");
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
   }
 
   async seen(device: DeviceDescriptor): Promise<void> {
     await this.load();
     const now = new Date().toISOString();
-    const record = this.data.devices[device.deviceId];
+    const record = Object.hasOwn(this.data.devices, device.deviceId)
+      ? this.data.devices[device.deviceId]
+      : undefined;
     if (record) {
       record.lastSeenAt = now;
       record.lastDescriptor = device;

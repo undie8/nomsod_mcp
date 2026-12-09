@@ -1264,8 +1264,9 @@ const publicServer = http.createServer(async (req, res) => {
 
   sendJson(res, 404, { error: "not_found" });
   } catch (error) {
+    console.error(`[supervisor] publicServer error: ${error instanceof Error ? error.message : String(error)}`);
     if (!res.headersSent) {
-      sendJson(res, 500, { error: error instanceof Error ? error.message : "internal_server_error" });
+      sendJson(res, 500, { error: "internal_server_error" });
     } else {
       res.destroy();
     }
