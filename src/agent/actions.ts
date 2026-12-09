@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, promises as fs } from "node:fs";
+import { createReadStream, createWriteStream, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -600,15 +600,19 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.write_binary": {
       const MAX_BINARY_WRITE_BYTES = 100 * 1024 * 1024;
-      const rawBase64 = requiredString(params, "contentBase64").trim();
-      const cleanedBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
-      if (
-        cleanedBase64.length > 0 &&
-        (cleanedBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64))
-      ) {
-        throw new Error("contentBase64 is not valid base64");
+      const maxBytes =
+        typeof params.maxBytes === "number" && Number.isFinite(params.maxBytes)
+          ? Math.min(Math.max(Math.trunc(params.maxBytes), 1), MAX_BINARY_WRITE_BYTES)
+          : MAX_BINARY_WRITE_BYTES;
+      const hasBase64 = params.contentBase64 !== undefined;
+      const hasSourceUrl = params.sourceUrl !== undefined;
+      if (hasBase64 && hasSourceUrl) {
+        throw new Error("Provide either contentBase64 or sourceUrl, not both");
       }
-      const chunk = cleanedBase64.length > 0 ? Buffer.from(cleanedBase64, "base64") : Buffer.alloc(0);
+      if (!hasBase64 && !hasSourceUrl) {
+        throw new Error("Either contentBase64 or sourceUrl is required");
+      }
+
       const isTemp = params.temp === true;
       const append = params.append === true;
       const overwrite = params.overwrite !== false;
@@ -618,6 +622,24 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           : undefined;
       if (expectedSha256 && !/^[a-f0-9]{64}$/.test(expectedSha256)) {
         throw new Error("expectedSha256 must be a 64-character lowercase hex SHA-256 digest");
+      }
+
+      let parsedSourceUrl: URL | undefined;
+      if (hasSourceUrl) {
+        if (append) {
+          throw new Error("append=true is not supported with sourceUrl");
+        }
+        if (typeof params.sourceUrl !== "string" || params.sourceUrl.trim().length === 0) {
+          throw new Error("sourceUrl must be a non-empty http:// or https:// URL");
+        }
+        try {
+          parsedSourceUrl = new URL(params.sourceUrl.trim());
+        } catch {
+          throw new Error(`Invalid sourceUrl: ${params.sourceUrl}`);
+        }
+        if (parsedSourceUrl.protocol !== "http:" && parsedSourceUrl.protocol !== "https:") {
+          throw new Error(`sourceUrl must use http:// or https:// protocol (got ${parsedSourceUrl.protocol})`);
+        }
       }
 
       let target: string;
@@ -646,9 +668,23 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             } catch {}
           }
         } catch {}
-        const rawFilename =
+
+        let urlDerivedName = "";
+        if (parsedSourceUrl) {
+          try {
+            const base = path.posix.basename(decodeURIComponent(parsedSourceUrl.pathname));
+            if (base && base !== "/" && base !== "." && base !== "..") {
+              urlDerivedName = base;
+            }
+          } catch {}
+        }
+        const preferredName =
           typeof params.filename === "string" && params.filename.trim().length > 0
-            ? path.basename(params.filename.trim()).replace(/[^A-Za-z0-9._-]/g, "_")
+            ? params.filename.trim()
+            : urlDerivedName;
+        const rawFilename =
+          preferredName.length > 0
+            ? path.basename(preferredName).replace(/[^A-Za-z0-9._-]/g, "_")
             : "upload.bin";
         const safeFilename = rawFilename.length > 0 ? rawFilename.slice(-80) : "upload.bin";
         const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -672,9 +708,115 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
 
+      if (parsedSourceUrl) {
+        if (destExists && !overwrite) {
+          throw new Error(`Target file already exists: ${target}. Pass overwrite=true to replace it.`);
+        }
+        const timeoutMs =
+          typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+            ? Math.min(Math.max(Math.trunc(params.timeoutMs), 1000), 300_000)
+            : 120_000;
+        const response = await fetch(parsedSourceUrl.toString(), {
+          redirect: "follow",
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error(`Failed to download sourceUrl: HTTP ${response.status} ${response.statusText}`);
+        }
+        const contentLengthHeader = response.headers.get("content-length");
+        if (contentLengthHeader) {
+          const declaredSize = Number(contentLengthHeader);
+          if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+          }
+        }
+        const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || undefined;
+        const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}.tmp`;
+        const hash = createHash("sha256");
+        let bytesWritten = 0;
+        const ws = createWriteStream(tmpSibling);
+        try {
+          if (response.body) {
+            const reader = response.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.byteLength === 0) continue;
+                bytesWritten += value.byteLength;
+                if (bytesWritten > maxBytes) {
+                  await reader.cancel().catch(() => undefined);
+                  throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+                }
+                hash.update(value);
+                if (!ws.write(value)) {
+                  await new Promise<void>((resolve, reject) => {
+                    const onDrain = () => {
+                      ws.off("error", onErr);
+                      resolve();
+                    };
+                    const onErr = (e: Error) => {
+                      ws.off("drain", onDrain);
+                      reject(e);
+                    };
+                    ws.once("drain", onDrain);
+                    ws.once("error", onErr);
+                  });
+                }
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          }
+          await new Promise<void>((resolve, reject) => {
+            ws.once("error", reject);
+            ws.end(() => resolve());
+          });
+
+          const actualSha256 = hash.digest("hex");
+          if (expectedSha256 && actualSha256 !== expectedSha256) {
+            throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+          }
+
+          const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
+          await fs.rename(tmpSibling, target);
+          return {
+            ok: true,
+            path: target,
+            bytesWritten,
+            totalBytes: bytesWritten,
+            sha256: actualSha256,
+            temp: isTemp,
+            appended: false,
+            sourceUrl: parsedSourceUrl.toString(),
+            ...(contentType ? { contentType } : {}),
+            ...(backup ? { backupId: backup.backupId } : {})
+          };
+        } catch (err) {
+          ws.destroy();
+          await fs.unlink(tmpSibling).catch(() => undefined);
+          throw err;
+        }
+      }
+
+      if (typeof params.contentBase64 !== "string") {
+        throw new Error("contentBase64 must be a string");
+      }
+      const rawBase64 = params.contentBase64.trim();
+      const cleanedBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+      if (
+        cleanedBase64.length > 0 &&
+        (cleanedBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64))
+      ) {
+        throw new Error("contentBase64 is not valid base64");
+      }
+      const chunk = cleanedBase64.length > 0 ? Buffer.from(cleanedBase64, "base64") : Buffer.alloc(0);
+
       if (append) {
-        if (existingSize + chunk.length > MAX_BINARY_WRITE_BYTES) {
-          throw new Error(`File exceeds maximum size of ${MAX_BINARY_WRITE_BYTES} bytes.`);
+        if (existingSize + chunk.length > maxBytes) {
+          throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
         }
         await fs.appendFile(target, chunk);
         const totalBytes = existingSize + chunk.length;
@@ -707,8 +849,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       if (destExists && !overwrite) {
         throw new Error(`Target file already exists: ${target}. Pass overwrite=true to replace it.`);
       }
-      if (chunk.length > MAX_BINARY_WRITE_BYTES) {
-        throw new Error(`File exceeds maximum size of ${MAX_BINARY_WRITE_BYTES} bytes.`);
+      if (chunk.length > maxBytes) {
+        throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
       }
 
       const actualSha256 = createHash("sha256").update(chunk).digest("hex");

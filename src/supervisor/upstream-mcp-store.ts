@@ -7,6 +7,7 @@ import {
   assertNoLiteralSecretsInMap,
   resolveEnvPlaceholders,
   validateUpstreamMcpId,
+  type UpstreamFileBase64Field,
   type UpstreamMcpManifest,
   type UpstreamMcpManifestEntry,
   type UpstreamMcpRecord,
@@ -713,4 +714,195 @@ export class ClusterUpstreamMcpStore {
 
     return false;
   }
+}
+
+export const MAX_UPSTREAM_FILE_BASE64_BYTES = 50 * 1024 * 1024;
+const UNSAFE_ARG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".xml": "application/xml",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".md": "text/markdown",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".7z": "application/x-7z-compressed",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm"
+};
+
+export function inferMimeTypeFromFilename(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  return EXTENSION_MIME_MAP[ext] || "application/octet-stream";
+}
+
+function extractBaseFilename(filePath: string): string {
+  return filePath.includes("\\") ? path.win32.basename(filePath) : path.posix.basename(filePath);
+}
+
+function assertSafeArgKey(key: string, label: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (UNSAFE_ARG_KEYS.has(trimmed)) {
+    throw new Error(`Invalid ${label}: "${trimmed}" is not allowed`);
+  }
+  return trimmed;
+}
+
+export interface RemoteFileChunkResponse {
+  bytesRead: number;
+  nextOffset: number;
+  totalBytes: number;
+  eof: boolean;
+  dataBase64: string;
+}
+
+export interface ResolveUpstreamFileBase64Options {
+  baseArgs?: Record<string, unknown>;
+  fields?: UpstreamFileBase64Field[];
+  defaultDeviceId?: string;
+  readRemoteChunk?: (
+    deviceId: string,
+    filePath: string,
+    offset: number,
+    length: number
+  ) => Promise<RemoteFileChunkResponse>;
+  maxBytes?: number;
+}
+
+export async function resolveUpstreamFileBase64Fields(
+  options: ResolveUpstreamFileBase64Options
+): Promise<Record<string, unknown>> {
+  const resolvedArgs: Record<string, unknown> = { ...(options.baseArgs || {}) };
+  const fields = options.fields;
+  if (!Array.isArray(fields) || fields.length === 0) {
+    return resolvedArgs;
+  }
+
+  const maxBytes =
+    typeof options.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.min(Math.trunc(options.maxBytes), MAX_UPSTREAM_FILE_BASE64_BYTES)
+      : MAX_UPSTREAM_FILE_BASE64_BYTES;
+
+  for (const entry of fields) {
+    if (!entry || typeof entry !== "object") {
+      throw new Error("Each fileBase64Fields entry must be an object");
+    }
+    const fieldName = assertSafeArgKey(String(entry.field || ""), "fileBase64Fields.field");
+    const rawPath = typeof entry.path === "string" ? entry.path.trim() : "";
+    if (!rawPath) {
+      throw new Error(`fileBase64Fields.path is required for field "${fieldName}"`);
+    }
+    const filenameField =
+      typeof entry.filenameField === "string" && entry.filenameField.trim().length > 0
+        ? assertSafeArgKey(entry.filenameField, "fileBase64Fields.filenameField")
+        : undefined;
+    const mimeTypeField =
+      typeof entry.mimeTypeField === "string" && entry.mimeTypeField.trim().length > 0
+        ? assertSafeArgKey(entry.mimeTypeField, "fileBase64Fields.mimeTypeField")
+        : undefined;
+
+    const sourceDeviceId =
+      (typeof entry.deviceId === "string" && entry.deviceId.trim()) ||
+      (typeof options.defaultDeviceId === "string" && options.defaultDeviceId.trim()) ||
+      undefined;
+
+    let fileBuffer: Buffer;
+    if (sourceDeviceId) {
+      if (!options.readRemoteChunk) {
+        throw new Error(
+          `Cannot read "${rawPath}" from device "${sourceDeviceId}": remote chunk reader is unavailable`
+        );
+      }
+      const chunks: Buffer[] = [];
+      let offset = 0;
+      let totalDecoded = 0;
+      const CHUNK_SIZE = 512 * 1024;
+      while (true) {
+        const res = await options.readRemoteChunk(sourceDeviceId, rawPath, offset, CHUNK_SIZE);
+        if (offset === 0 && typeof res.totalBytes === "number" && res.totalBytes > maxBytes) {
+          throw new Error(
+            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (${res.totalBytes} bytes).`
+          );
+        }
+        const part = res.dataBase64 ? Buffer.from(res.dataBase64, "base64") : Buffer.alloc(0);
+        totalDecoded += part.length;
+        if (totalDecoded > maxBytes) {
+          throw new Error(
+            `File "${rawPath}" exceeds maximum base64 injection size of ${maxBytes} bytes.`
+          );
+        }
+        if (part.length > 0) {
+          chunks.push(part);
+        }
+        if (res.eof) {
+          break;
+        }
+        if (typeof res.nextOffset !== "number" || res.nextOffset <= offset) {
+          throw new Error(`Invalid chunk progress while reading "${rawPath}" from device "${sourceDeviceId}"`);
+        }
+        offset = res.nextOffset;
+      }
+      fileBuffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+    } else {
+      const resolvedPath = path.resolve(rawPath);
+      const st = await fs.lstat(resolvedPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Source must be a regular file (not a symlink or directory): ${resolvedPath}`);
+      }
+      if (st.size > maxBytes) {
+        throw new Error(
+          `File "${resolvedPath}" exceeds maximum base64 injection size of ${maxBytes} bytes (${st.size} bytes).`
+        );
+      }
+      fileBuffer = await fs.readFile(resolvedPath);
+    }
+
+    const filename = extractBaseFilename(rawPath) || "file.bin";
+    const mimeType = inferMimeTypeFromFilename(filename);
+    const base64 = fileBuffer.toString("base64");
+    resolvedArgs[fieldName] = entry.dataUri ? `data:${mimeType};base64,${base64}` : base64;
+
+    if (filenameField) {
+      const existingFilename = resolvedArgs[filenameField];
+      if (existingFilename === undefined || existingFilename === null || existingFilename === "") {
+        resolvedArgs[filenameField] = filename;
+      }
+    }
+    if (mimeTypeField) {
+      const existingMime = resolvedArgs[mimeTypeField];
+      if (existingMime === undefined || existingMime === null || existingMime === "") {
+        resolvedArgs[mimeTypeField] = mimeType;
+      }
+    }
+  }
+
+  return resolvedArgs;
 }

@@ -2237,19 +2237,22 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       "write_binary_file",
       securedToolConfig(
         {
-          title: "Write binary file from base64",
+          title: "Write binary file from base64 or URL",
           description:
-            "Write a binary file (images, PDFs, archives, etc.) directly from base64 content onto a connected computer with atomic write, SHA-256 verification, optional chunked append, and optional managed temp storage (temp=true) with TTL cleanup.",
+            "Write a binary file (images, PDFs, archives, etc.) onto a connected computer from either base64 content (contentBase64) or a direct streaming HTTP/HTTPS download (sourceUrl, mutually exclusive with contentBase64) with atomic write, size limits, SHA-256 verification, optional chunked append (base64 mode), and optional managed temp storage (temp=true) with TTL cleanup.",
           inputSchema: z.object({
             deviceId: z.string().min(1),
             path: z.string().min(1).optional(),
             filename: z.string().min(1).max(120).optional(),
-            contentBase64: z.string(),
+            contentBase64: z.string().optional(),
+            sourceUrl: z.string().min(1).max(4096).optional(),
             temp: z.boolean().optional(),
             ttlMinutes: z.number().int().min(1).max(1440).optional(),
             append: z.boolean().optional(),
             overwrite: z.boolean().optional(),
-            expectedSha256: z.string().length(64).optional()
+            expectedSha256: z.string().length(64).optional(),
+            maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional(),
+            timeoutMs: z.number().int().min(1000).max(300000).optional()
           })
         },
         destructiveAnnotations
@@ -2259,24 +2262,45 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         path,
         filename,
         contentBase64,
+        sourceUrl,
         temp,
         ttlMinutes,
         append,
         overwrite,
-        expectedSha256
-      }) =>
-        textResult(
-          await hub.request(deviceId, "fs.write_binary", {
-            path,
-            filename,
-            contentBase64,
-            temp,
-            ttlMinutes,
-            append,
-            overwrite,
-            expectedSha256
-          })
-        )
+        expectedSha256,
+        maxBytes,
+        timeoutMs
+      }) => {
+        if (contentBase64 !== undefined && sourceUrl !== undefined) {
+          throw new Error("Provide either contentBase64 or sourceUrl, not both");
+        }
+        if (contentBase64 === undefined && sourceUrl === undefined) {
+          throw new Error("Either contentBase64 or sourceUrl is required");
+        }
+        const requestTimeoutMs = sourceUrl !== undefined
+          ? Math.min(310_000, Math.max(30_000, (timeoutMs ?? 120_000) + 10_000))
+          : undefined;
+        return textResult(
+          await hub.request(
+            deviceId,
+            "fs.write_binary",
+            {
+              path,
+              filename,
+              contentBase64,
+              sourceUrl,
+              temp,
+              ttlMinutes,
+              append,
+              overwrite,
+              expectedSha256,
+              maxBytes,
+              timeoutMs
+            },
+            requestTimeoutMs
+          )
+        );
+      }
     );
 
     server.registerTool(
@@ -2817,19 +2841,41 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           {
             title: "Call a tool on an upstream MCP server",
             description:
-              "Invoke a tool on any enabled upstream MCP server registered in Nomsod Hub (stdio runs lazily on the specified deviceId; http runs via supervisor). Use list_upstream_mcps and describe_upstream_tool first.",
+              "Invoke a tool on any enabled upstream MCP server registered in Nomsod Hub (stdio runs lazily on the specified deviceId; http runs via supervisor). Supports optional fileBase64Fields to read binary files directly from a connected device (or the supervisor machine) and inject base64 (+ optional filename/MIME type) server-side without passing base64 through LLM tokens. Use list_upstream_mcps and describe_upstream_tool first.",
             inputSchema: z.object({
               mcpId: z.string().min(1).max(64),
               toolName: z.string().min(1).max(128),
               arguments: z.record(z.string(), z.unknown()).optional(),
+              fileBase64Fields: z
+                .array(
+                  z.object({
+                    field: z.string().min(1).max(128),
+                    path: z.string().min(1).max(1024),
+                    deviceId: z.string().min(1).max(128).optional(),
+                    filenameField: z.string().min(1).max(128).optional(),
+                    mimeTypeField: z.string().min(1).max(128).optional(),
+                    dataUri: z.boolean().optional()
+                  })
+                )
+                .max(10)
+                .optional(),
               deviceId: z.string().min(1).max(128).optional(),
               timeoutMs: z.number().int().min(1000).max(180000).optional()
             })
           },
           writeAnnotations
         ),
-        async ({ mcpId, toolName, arguments: toolArgs, deviceId, timeoutMs }) =>
-          textResult(await hub.upstreamMcpCallTool!({ mcpId, toolName, arguments: toolArgs, deviceId, timeoutMs }))
+        async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) =>
+          textResult(
+            await hub.upstreamMcpCallTool!({
+              mcpId,
+              toolName,
+              arguments: toolArgs,
+              fileBase64Fields,
+              deviceId,
+              timeoutMs
+            })
+          )
       );
     }
 

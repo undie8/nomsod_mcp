@@ -29,6 +29,7 @@ import type {
   MemorySearchResult
 } from "../shared/memory-types.js";
 import type {
+  UpstreamFileBase64Field,
   UpstreamMcpRecord,
   UpstreamMcpSaveParams
 } from "../shared/upstream-mcp-types.js";
@@ -74,7 +75,14 @@ export interface ComputerHub {
   deleteUpstreamMcp?(params: { id: string }): Promise<unknown>;
   upstreamMcpListTools?(params: { mcpId: string; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
   upstreamMcpDescribeTool?(params: { mcpId: string; toolName: string; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
-  upstreamMcpCallTool?(params: { mcpId: string; toolName: string; arguments?: Record<string, unknown>; deviceId?: string; timeoutMs?: number }): Promise<unknown>;
+  upstreamMcpCallTool?(params: {
+    mcpId: string;
+    toolName: string;
+    arguments?: Record<string, unknown>;
+    fileBase64Fields?: UpstreamFileBase64Field[];
+    deviceId?: string;
+    timeoutMs?: number;
+  }): Promise<unknown>;
   upstreamMcpStop?(params: { mcpId: string; deviceId?: string }): Promise<unknown>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
@@ -280,7 +288,14 @@ export class RemoteComputerHub implements ComputerHub {
     });
   }
 
-  async upstreamMcpCallTool(params: { mcpId: string; toolName: string; arguments?: Record<string, unknown>; deviceId?: string; timeoutMs?: number }): Promise<unknown> {
+  async upstreamMcpCallTool(params: {
+    mcpId: string;
+    toolName: string;
+    arguments?: Record<string, unknown>;
+    fileBase64Fields?: UpstreamFileBase64Field[];
+    deviceId?: string;
+    timeoutMs?: number;
+  }): Promise<unknown> {
     return this.call("/upstream-mcps/call", {
       method: "POST",
       body: JSON.stringify(params)

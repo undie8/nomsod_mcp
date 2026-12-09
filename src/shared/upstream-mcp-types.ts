@@ -45,6 +45,15 @@ export interface UpstreamMcpToolDetail {
   inputSchema?: Record<string, unknown>;
 }
 
+export interface UpstreamFileBase64Field {
+  field: string;
+  path: string;
+  deviceId?: string;
+  filenameField?: string;
+  mimeTypeField?: string;
+  dataUri?: boolean;
+}
+
 export interface UpstreamMcpManifestEntry {
   id: string;
   sha256: string;

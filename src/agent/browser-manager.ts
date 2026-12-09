@@ -674,13 +674,82 @@ export class BrowserManager {
         if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(selector)} };
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.focus();
-        if (${clearFirst}) {
-          el.value = '';
+
+        const text = ${JSON.stringify(text)};
+        const clearFirst = ${clearFirst ? "true" : "false"};
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const InputCtor = win.HTMLInputElement || HTMLInputElement;
+        const TextAreaCtor = win.HTMLTextAreaElement || HTMLTextAreaElement;
+        const InputEventCtor = win.InputEvent || (typeof InputEvent === 'function' ? InputEvent : null);
+        const EventCtor = win.Event || Event;
+
+        const dispatchInputEvents = (inputType, data) => {
+          const inputEvt = InputEventCtor
+            ? new InputEventCtor('input', {
+                bubbles: true,
+                cancelable: false,
+                composed: true,
+                inputType,
+                data
+              })
+            : new EventCtor('input', { bubbles: true, composed: true });
+          el.dispatchEvent(inputEvt);
+          el.dispatchEvent(new EventCtor('change', { bubbles: true, composed: true }));
+        };
+
+        if (el instanceof InputCtor || el instanceof TextAreaCtor) {
+          const prevValue = el.value;
+          const nextValue = clearFirst ? text : prevValue + text;
+
+          // Use native prototype setter so React 16/17/18 controlled inputs do not swallow the change
+          const proto = el instanceof TextAreaCtor ? TextAreaCtor.prototype : InputCtor.prototype;
+          const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (descriptor && typeof descriptor.set === 'function') {
+            descriptor.set.call(el, nextValue);
+          } else {
+            el.value = nextValue;
+          }
+
+          // Reset React internal _valueTracker so React sees prevValue !== nextValue on input event
+          const tracker = el._valueTracker;
+          if (tracker && typeof tracker.setValue === 'function') {
+            tracker.setValue(prevValue);
+          }
+
+          const inputType = nextValue.length === 0 ? 'deleteContentBackward' : 'insertText';
+          dispatchInputEvents(inputType, nextValue.length === 0 ? null : text);
+          return { success: true, length: el.value.length };
         }
-        el.value += ${JSON.stringify(text)};
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return { success: true, length: el.value.length };
+
+        if (el.isContentEditable) {
+          if (clearFirst) {
+            el.textContent = '';
+          }
+          el.textContent = (el.textContent || '') + text;
+          const inputType = text.length === 0 ? 'deleteContentBackward' : 'insertText';
+          const inputEvt = InputEventCtor
+            ? new InputEventCtor('input', {
+                bubbles: true,
+                cancelable: false,
+                composed: true,
+                inputType,
+                data: text.length === 0 ? null : text
+              })
+            : new EventCtor('input', { bubbles: true, composed: true });
+          el.dispatchEvent(inputEvt);
+          return { success: true, length: (el.textContent || '').length };
+        }
+
+        const prevValue = typeof el.value === 'string' ? el.value : '';
+        const nextValue = clearFirst ? text : prevValue + text;
+        el.value = nextValue;
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+          tracker.setValue(prevValue);
+        }
+        const inputType = nextValue.length === 0 ? 'deleteContentBackward' : 'insertText';
+        dispatchInputEvents(inputType, nextValue.length === 0 ? null : text);
+        return { success: true, length: String(el.value ?? '').length };
       })()
     `;
 
@@ -690,7 +759,7 @@ export class BrowserManager {
       throw new Error(val?.error || `Failed to type into selector: ${selector}`);
     }
 
-    return { ok: true, selector, textLength: val.length || text.length };
+    return { ok: true, selector, textLength: typeof val.length === "number" ? val.length : text.length };
   }
 
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {

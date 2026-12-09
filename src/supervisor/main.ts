@@ -25,7 +25,13 @@ import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
-import { ClusterUpstreamMcpStore, callHttpUpstreamMcp } from "./upstream-mcp-store.js";
+import {
+  ClusterUpstreamMcpStore,
+  callHttpUpstreamMcp,
+  resolveUpstreamFileBase64Fields,
+  type RemoteFileChunkResponse
+} from "./upstream-mcp-store.js";
+import type { UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
@@ -931,12 +937,29 @@ const controlServer = http.createServer(async (req, res) => {
           sendJson(res, 200, { mcpId: record.id, found: Boolean(tool), tool });
           return;
         }
+        const baseArgs =
+          body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+            ? (body.arguments as Record<string, unknown>)
+            : {};
+        const fileBase64Fields = Array.isArray(body.fileBase64Fields)
+          ? (body.fileBase64Fields as UpstreamFileBase64Field[])
+          : undefined;
+        const resolvedArgs = await resolveUpstreamFileBase64Fields({
+          baseArgs,
+          fields: fileBase64Fields,
+          defaultDeviceId:
+            typeof body.deviceId === "string" && body.deviceId.trim() ? body.deviceId.trim() : undefined,
+          readRemoteChunk: async (devId, filePath, offset, length) =>
+            (await hub.request(
+              devId,
+              "fs.read_chunk",
+              { path: filePath, offset, length },
+              60_000
+            )) as RemoteFileChunkResponse
+        });
         const result = await callHttpUpstreamMcp(record, "call_tool", {
           toolName: String(body.toolName || ""),
-          arguments:
-            body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
-              ? (body.arguments as Record<string, unknown>)
-              : {},
+          arguments: resolvedArgs,
           timeoutMs,
           fallbackEnv
         });
@@ -977,16 +1000,35 @@ const controlServer = http.createServer(async (req, res) => {
         sendJson(res, 200, { mcpId: record.id, deviceId: targetDeviceId, ...(resDesc as object) });
         return;
       }
+      const stdioBaseArgs =
+        body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+          ? (body.arguments as Record<string, unknown>)
+          : {};
+      const stdioFileBase64Fields = Array.isArray(body.fileBase64Fields)
+        ? (body.fileBase64Fields as UpstreamFileBase64Field[])
+        : undefined;
+      const stdioResolvedArgs = await resolveUpstreamFileBase64Fields({
+        baseArgs: stdioBaseArgs,
+        fields: stdioFileBase64Fields,
+        defaultDeviceId:
+          typeof body.deviceId === "string" && body.deviceId.trim()
+            ? body.deviceId.trim()
+            : targetDeviceId,
+        readRemoteChunk: async (devId, filePath, offset, length) =>
+          (await hub.request(
+            devId,
+            "fs.read_chunk",
+            { path: filePath, offset, length },
+            60_000
+          )) as RemoteFileChunkResponse
+      });
       const resCall = await hub.request(
         targetDeviceId,
         "upstream_mcp.call_tool",
         {
           ...specPayload,
           toolName: String(body.toolName || ""),
-          arguments:
-            body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
-              ? (body.arguments as Record<string, unknown>)
-              : {}
+          arguments: stdioResolvedArgs
         },
         agentTimeout
       );

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -144,6 +145,151 @@ describe("fs.write_binary (write_binary_file)", () => {
       expect(diskAfterRollback.equals(part1)).toBe(true);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("downloads binary files via streaming sourceUrl with SHA-256 verification and temp+TTL support", async () => {
+    const payload = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(128 * 1024, 0xab)
+    ]);
+    const expectedSha256 = createHash("sha256").update(payload).digest("hex");
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/files/certificate-2569.png") {
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(payload.length)
+        });
+        res.end(payload);
+        return;
+      }
+      if (req.url === "/files/chunked-large.bin") {
+        // Chunked response without Content-Length header to test streaming size guard
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write(Buffer.alloc(2048, 0x11));
+        res.end(Buffer.alloc(2048, 0x22));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not Found");
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-bin-url-"));
+    const target = path.join(tmpDir, "downloaded.png");
+    let tempCreated = "";
+    try {
+      // 1) Download to explicit path with SHA-256 verification
+      const res = (await executeAction("fs.write_binary", {
+        path: target,
+        sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+        expectedSha256
+      })) as Record<string, unknown>;
+
+      expect(res.ok).toBe(true);
+      expect(res.path).toBe(target);
+      expect(res.bytesWritten).toBe(payload.length);
+      expect(res.totalBytes).toBe(payload.length);
+      expect(res.sha256).toBe(expectedSha256);
+      expect(res.contentType).toBe("image/png");
+      expect(res.sourceUrl).toBe(`${baseUrl}/files/certificate-2569.png`);
+      expect((await fs.readFile(target)).equals(payload)).toBe(true);
+
+      // 2) Download with temp=true auto-derives filename from URL
+      const tempRes = (await executeAction("fs.write_binary", {
+        temp: true,
+        sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+        ttlMinutes: 30
+      })) as Record<string, unknown>;
+      expect(tempRes.ok).toBe(true);
+      expect(tempRes.temp).toBe(true);
+      tempCreated = String(tempRes.path);
+      expect(tempCreated).toContain("nomsod-uploads");
+      expect(tempCreated).toMatch(/certificate-2569\.png$/);
+      expect((await fs.readFile(tempCreated)).equals(payload)).toBe(true);
+
+      // 3) Error cases: mutually exclusive, missing both, non-http protocol, append+sourceUrl, 404, maxBytes, SHA mismatch
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          contentBase64: "AA==",
+          sourceUrl: `${baseUrl}/files/certificate-2569.png`
+        })
+      ).rejects.toThrow(/not both/i);
+
+      await expect(
+        executeAction("fs.write_binary", { path: target })
+      ).rejects.toThrow(/Either contentBase64 or sourceUrl/i);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          sourceUrl: "file:///etc/passwd"
+        })
+      ).rejects.toThrow(/http:\/\/ or https:\/\//i);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+          append: true
+        })
+      ).rejects.toThrow(/append=true is not supported/i);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+          overwrite: false
+        })
+      ).rejects.toThrow(/already exists/i);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: path.join(tmpDir, "missing.png"),
+          sourceUrl: `${baseUrl}/files/does-not-exist.png`
+        })
+      ).rejects.toThrow(/HTTP 404/);
+
+      // Exceeds maxBytes via Content-Length header
+      await expect(
+        executeAction("fs.write_binary", {
+          path: path.join(tmpDir, "too-big-header.png"),
+          sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+          maxBytes: 1024
+        })
+      ).rejects.toThrow(/exceeds maximum size/i);
+
+      // Exceeds maxBytes mid-stream (chunked without Content-Length)
+      const chunkedTarget = path.join(tmpDir, "too-big-stream.bin");
+      await expect(
+        executeAction("fs.write_binary", {
+          path: chunkedTarget,
+          sourceUrl: `${baseUrl}/files/chunked-large.bin`,
+          maxBytes: 1024
+        })
+      ).rejects.toThrow(/exceeds maximum size/i);
+      await expect(fs.stat(chunkedTarget)).rejects.toThrow();
+
+      // SHA-256 mismatch does not leave target file behind
+      const badShaTarget = path.join(tmpDir, "bad-sha.png");
+      await expect(
+        executeAction("fs.write_binary", {
+          path: badShaTarget,
+          sourceUrl: `${baseUrl}/files/certificate-2569.png`,
+          expectedSha256: "f".repeat(64)
+        })
+      ).rejects.toThrow(/SHA-256 mismatch/i);
+      await expect(fs.stat(badShaTarget)).rejects.toThrow();
+    } finally {
+      if (tempCreated) await fs.unlink(tempCreated).catch(() => undefined);
+      await fs.rm(tmpDir, { recursive: true, force: true });
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 });

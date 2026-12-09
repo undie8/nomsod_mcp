@@ -3,11 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { URL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { UpstreamMcpManager } from "../src/agent/upstream-mcp-client.js";
+import { createNomsodMcpHandler } from "../src/gateway/mcp.js";
 import {
   ClusterUpstreamMcpStore,
-  callHttpUpstreamMcp
+  callHttpUpstreamMcp,
+  inferMimeTypeFromFilename,
+  resolveUpstreamFileBase64Fields
 } from "../src/supervisor/upstream-mcp-store.js";
 
 const tempDirs: string[] = [];
@@ -361,6 +365,235 @@ rl.on("line", line => {
     } finally {
       if (prevEnvFile === undefined) delete process.env.NOMSOD_ENV_FILE;
       else process.env.NOMSOD_ENV_FILE = prevEnvFile;
+    }
+  });
+
+  it("injects base64, filename, and MIME type via fileBase64Fields (local supervisor + remote chunked device) and handles errors", async () => {
+    const dir = await makeTempDir("nomsod-umcp-fileb64-");
+    const jpgPath = path.join(dir, "cert-2569.jpg");
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    await fs.writeFile(jpgPath, jpgBytes);
+
+    const pdfPath = path.join(dir, "report.pdf");
+    const pdfBytes = Buffer.from("%PDF-1.7\nhello-pdf");
+    await fs.writeFile(pdfPath, pdfBytes);
+
+    expect(inferMimeTypeFromFilename("photo.JPG")).toBe("image/jpeg");
+    expect(inferMimeTypeFromFilename("doc.pdf")).toBe("application/pdf");
+    expect(inferMimeTypeFromFilename("mystery.xyz")).toBe("application/octet-stream");
+
+    // 1) Local supervisor file injection + auto filename/mime + preserve existing filename
+    const localResolved = await resolveUpstreamFileBase64Fields({
+      baseArgs: { title: "เกียรติบัตร", existingName: "custom-override.pdf" },
+      fields: [
+        {
+          field: "fileBase64",
+          path: jpgPath,
+          filenameField: "filename",
+          mimeTypeField: "mimeType"
+        },
+        {
+          field: "pdfDataUri",
+          path: pdfPath,
+          filenameField: "existingName",
+          mimeTypeField: "pdfMime",
+          dataUri: true
+        }
+      ]
+    });
+
+    expect(localResolved.title).toBe("เกียรติบัตร");
+    expect(localResolved.fileBase64).toBe(jpgBytes.toString("base64"));
+    expect(localResolved.filename).toBe("cert-2569.jpg");
+    expect(localResolved.mimeType).toBe("image/jpeg");
+    expect(localResolved.pdfDataUri).toBe(`data:application/pdf;base64,${pdfBytes.toString("base64")}`);
+    // Existing non-empty filenameField must not be overwritten
+    expect(localResolved.existingName).toBe("custom-override.pdf");
+    expect(localResolved.pdfMime).toBe("application/pdf");
+
+    // 2) Remote device chunked read (Windows path basename + multi-chunk assembly)
+    const remotePayload = Buffer.from("CHUNK-ONE-|-CHUNK-TWO-|-CHUNK-THREE");
+    const chunkCalls: Array<{ deviceId: string; filePath: string; offset: number }> = [];
+    const remoteResolved = await resolveUpstreamFileBase64Fields({
+      baseArgs: { studentId: 42 },
+      defaultDeviceId: "device_undie",
+      fields: [
+        {
+          field: "imageBase64",
+          path: "D:\\Uploads\\cert 2569.png",
+          filenameField: "fileName",
+          mimeTypeField: "contentType"
+        }
+      ],
+      readRemoteChunk: async (deviceId, filePath, offset) => {
+        chunkCalls.push({ deviceId, filePath, offset });
+        const slice = remotePayload.subarray(offset, offset + 12);
+        const nextOffset = offset + slice.length;
+        return {
+          bytesRead: slice.length,
+          nextOffset,
+          totalBytes: remotePayload.length,
+          eof: nextOffset >= remotePayload.length,
+          dataBase64: slice.toString("base64")
+        };
+      }
+    });
+
+    expect(chunkCalls.length).toBe(3);
+    expect(chunkCalls[0]).toEqual({
+      deviceId: "device_undie",
+      filePath: "D:\\Uploads\\cert 2569.png",
+      offset: 0
+    });
+    expect(remoteResolved.imageBase64).toBe(remotePayload.toString("base64"));
+    expect(remoteResolved.fileName).toBe("cert 2569.png");
+    expect(remoteResolved.contentType).toBe("image/png");
+
+    // 3) End-to-end with HTTP upstream MCP (simulating kksm-lab certificate_create_preview)
+    let receivedUpstreamArgs: Record<string, unknown> | undefined;
+    const upstreamServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      let result: unknown = {};
+      if (msg.method === "initialize") {
+        result = { protocolVersion: "2025-06-18", capabilities: {} };
+      } else if (msg.method === "tools/call") {
+        receivedUpstreamArgs = msg.params.arguments;
+        result = { content: [{ type: "text", text: "preview-ok" }] };
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    });
+    servers.push(upstreamServer);
+    await new Promise<void>(resolve => upstreamServer.listen(0, "127.0.0.1", resolve));
+    const addr = upstreamServer.address();
+    if (!addr || typeof addr === "string") throw new Error("bind failed");
+
+    await callHttpUpstreamMcp(
+      {
+        version: 1,
+        id: "kksm-lab",
+        name: "KKSM Lab",
+        description: "Mock KKSM Lab",
+        transport: "http",
+        enabled: true,
+        url: `http://127.0.0.1:${addr.port}/mcp`,
+        tags: [],
+        originNode: "Undie",
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now()
+      },
+      "call_tool",
+      {
+        toolName: "certificate_create_preview",
+        arguments: localResolved
+      }
+    );
+    expect(receivedUpstreamArgs?.fileBase64).toBe(jpgBytes.toString("base64"));
+    expect(receivedUpstreamArgs?.filename).toBe("cert-2569.jpg");
+    expect(receivedUpstreamArgs?.mimeType).toBe("image/jpeg");
+
+    // 4) Error cases
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "fileBase64", path: path.join(dir, "nonexistent.jpg") }]
+      })
+    ).rejects.toThrow();
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "fileBase64", path: dir }]
+      })
+    ).rejects.toThrow(/regular file/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "fileBase64", path: jpgPath }],
+        maxBytes: 4
+      })
+    ).rejects.toThrow(/exceeds maximum base64 injection size/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "__proto__", path: jpgPath }]
+      })
+    ).rejects.toThrow(/not allowed/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "fileBase64", path: jpgPath, deviceId: "device_x" }]
+      })
+    ).rejects.toThrow(/remote chunk reader is unavailable/i);
+  });
+
+  it("forwards fileBase64Fields through MCP call_upstream_mcp tool handler", async () => {
+    const upstreamMcpCallTool = vi.fn(async (params: unknown) => ({ ok: true, forwarded: params }));
+    const mcpHandler = createNomsodMcpHandler({
+      listDevices: async () => [],
+      request: async () => ({}),
+      listUpstreamMcps: async () => ({ mcps: [] }),
+      upstreamMcpListTools: async () => ({ tools: [] }),
+      upstreamMcpDescribeTool: async () => ({ found: false }),
+      upstreamMcpCallTool
+    });
+    const nodeHandler = toNodeHandler(mcpHandler);
+    const server = http.createServer((req, res) => void nodeHandler(req, res));
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("bind failed");
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${addr.port}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-06-18"
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "call_upstream_mcp",
+            arguments: {
+              mcpId: "kksm-lab",
+              toolName: "certificate_create_preview",
+              arguments: { title: "ทดสอบ" },
+              fileBase64Fields: [
+                {
+                  field: "imageBase64",
+                  path: "D:\\Temp\\cert.jpg",
+                  deviceId: "device_undie",
+                  filenameField: "filename",
+                  mimeTypeField: "mimeType"
+                }
+              ]
+            }
+          }
+        })
+      });
+      expect(response.status).toBe(200);
+      expect(upstreamMcpCallTool).toHaveBeenCalledWith({
+        mcpId: "kksm-lab",
+        toolName: "certificate_create_preview",
+        arguments: { title: "ทดสอบ" },
+        fileBase64Fields: [
+          {
+            field: "imageBase64",
+            path: "D:\\Temp\\cert.jpg",
+            deviceId: "device_undie",
+            filenameField: "filename",
+            mimeTypeField: "mimeType"
+          }
+        ],
+        deviceId: undefined,
+        timeoutMs: undefined
+      });
+    } finally {
+      await mcpHandler.close();
     }
   });
 });

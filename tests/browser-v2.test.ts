@@ -174,4 +174,111 @@ describe("Nomsod Browser V2", () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
+
+  it("types into React 18 controlled inputs and textareas using native prototype setter + _valueTracker", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<body>
+  <input id="kselect-search" aria-label="ค้นหาในรายการ" />
+  <ul id="dropdown">
+    <li data-name="เกียรติบัตรนักเรียน">เกียรติบัตรนักเรียน</li>
+    <li data-name="ใบรับรองการทำงาน">ใบรับรองการทำงาน</li>
+  </ul>
+  <textarea id="notes"></textarea>
+  <div id="event-log"></div>
+  <script>
+    // Simulate React 18 inputValueTracking.trackValueOnNode (instance property override + _valueTracker)
+    function attachReact18Tracker(el, proto, onChange) {
+      let currentValue = el.value;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+      Object.defineProperty(el, 'value', {
+        configurable: true,
+        get() { return descriptor.get.call(this); },
+        set(v) {
+          currentValue = String(v);
+          descriptor.set.call(this, v);
+        }
+      });
+      el._valueTracker = {
+        getValue() { return currentValue; },
+        setValue(v) { currentValue = String(v); },
+        stopTracking() {}
+      };
+      el.addEventListener('input', (e) => {
+        const next = el.value;
+        if (currentValue !== next) {
+          currentValue = next;
+          onChange(next, e);
+        }
+      });
+    }
+
+    const search = document.getElementById('kselect-search');
+    const log = document.getElementById('event-log');
+    const items = Array.from(document.querySelectorAll('#dropdown li'));
+    attachReact18Tracker(search, HTMLInputElement.prototype, (val, evt) => {
+      for (const li of items) {
+        li.style.display = li.dataset.name.includes(val) ? '' : 'none';
+      }
+      log.textContent = JSON.stringify({
+        value: val,
+        isInputEvent: evt instanceof InputEvent,
+        inputType: evt.inputType,
+        data: evt.data,
+        visibleCount: items.filter(li => li.style.display !== 'none').length
+      });
+    });
+
+    const notes = document.getElementById('notes');
+    attachReact18Tracker(notes, HTMLTextAreaElement.prototype, (val) => {
+      notes.dataset.reactValue = val;
+    });
+  </script>
+</body>
+</html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test port");
+
+    try {
+      launched = await launchBrowser({ headless: true });
+      await browserManager.connect({ port: launched.port });
+      await browserManager.navigate({ url: `http://127.0.0.1:${address.port}/`, timeoutMs: 18000 });
+      await browserManager.waitFor({ selector: 'input[aria-label="ค้นหาในรายการ"]', visible: true, timeoutMs: 12000 });
+
+      // Type Thai search text into React 18 controlled KSelect input
+      const typeRes = await browserManager.type({
+        selector: 'input[aria-label="ค้นหาในรายการ"]',
+        text: "เกียรติบัตร",
+        clearFirst: true
+      });
+      expect(typeRes.ok).toBe(true);
+      expect(typeRes.textLength).toBe("เกียรติบัตร".length);
+
+      const snap = await browserManager.snapshot({ selector: "#event-log", textOnly: true });
+      const parsed = JSON.parse(snap.textContent || "{}");
+      expect(parsed.value).toBe("เกียรติบัตร");
+      expect(parsed.isInputEvent).toBe(true);
+      expect(parsed.inputType).toBe("insertText");
+      expect(parsed.data).toBe("เกียรติบัตร");
+      expect(parsed.visibleCount).toBe(1);
+
+      // Append mode (clearFirst: false) on controlled textarea
+      await browserManager.type({ selector: "#notes", text: "Line 1", clearFirst: true });
+      const appendRes = await browserManager.type({ selector: "#notes", text: " + Line 2", clearFirst: false });
+      expect(appendRes.ok).toBe(true);
+      expect(appendRes.textLength).toBe("Line 1 + Line 2".length);
+    } finally {
+      await browserManager.close();
+      if (launched) {
+        await launched.close();
+        launched = undefined;
+      }
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 60000);
 });
