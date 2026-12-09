@@ -45,6 +45,9 @@ export class AgentHub {
     private readonly clusterId: string,
     private readonly requestTimeoutMs = 120_000
   ) {
+    this.wss.on("error", err => {
+      console.error("[agent-hub] WebSocketServer error:", err instanceof Error ? err.message : String(err));
+    });
     this.wss.on("connection", ws => this.onConnection(ws));
     this.heartbeatTimer = setInterval(() => this.sweep(), 15_000);
     this.heartbeatTimer.unref();
@@ -112,7 +115,17 @@ export class AgentHub {
     // Ephemeral per-process id; lets an agent decline a route that reaches a hub it already holds.
     try { ws.send(JSON.stringify({ type: "hub", hubId: this.hubId } satisfies GatewayToAgent)); } catch {}
 
+    ws.on("error", err => {
+      console.warn(
+        `[agent-hub] WebSocket error (${authenticatedDeviceId || "unauthenticated"}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      try { ws.terminate(); } catch {}
+    });
+
     ws.on("message", async raw => {
+      try {
       let message: any;
       try { message = JSON.parse(raw.toString()); }
       catch { ws.close(4002, "invalid json"); return; }
@@ -220,6 +233,13 @@ export class AgentHub {
         this.pending.delete(response.requestId);
         if (response.error) pending.reject(new Error(response.error.message));
         else pending.resolve(response.result);
+      }
+      } catch (err) {
+        console.error(
+          `[agent-hub] unhandled error processing message (${authenticatedDeviceId || "unauthenticated"}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+        try { ws.close(1011, "internal error"); } catch {}
       }
     });
 

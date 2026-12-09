@@ -14,8 +14,14 @@ ENVFILE="$ROOT/.env"
 env_value() {
   KEY=$1
   awk -F= -v key="$KEY" '
+    { sub(/\r$/, "") }
     $1==key {
       sub(/^[^=]*=/, "")
+      sub(/^[[:space:]]+/, "")
+      sub(/[[:space:]]+$/, "")
+      if ((substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") || (substr($0, 1, 1) == "'"'"'" && substr($0, length($0), 1) == "'"'"'")) {
+        $0 = substr($0, 2, length($0) - 2)
+      }
       print
       exit
     }

@@ -175,16 +175,21 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
     ),
     async ({ deviceId, query, path, pattern, isRegex, caseSensitive, maxResults, includeHidden, timeoutMs }) =>
       textResult(
-        await hub.request(deviceId, "fs.search", {
-          query,
-          path,
-          pattern,
-          isRegex,
-          caseSensitive,
-          maxResults,
-          includeHidden,
-          timeoutMs
-        })
+        await hub.request(
+          deviceId,
+          "fs.search",
+          {
+            query,
+            path,
+            pattern,
+            isRegex,
+            caseSensitive,
+            maxResults,
+            includeHidden,
+            timeoutMs
+          },
+          Math.min(120_000, Math.max(30_000, (timeoutMs ?? 15_000) + 15_000))
+        )
       )
   );
 
@@ -562,6 +567,12 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         if (readRes.eof) {
           finalWrite = writeRes;
           break;
+        }
+        if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
+          throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
+        }
+        if (chunksTransferred >= 1000) {
+          throw new Error(`Transfer exceeded maximum chunk count (1000) for "${sourcePath}"`);
         }
         offset = readRes.nextOffset;
       }

@@ -413,13 +413,14 @@ export class ClusterSecretsStore {
       throw new Error(`Secret value for "${key}" exceeds ${MAX_SECRET_VALUE_BYTES} bytes.`);
     }
 
-    const updatedAtMs = this.now();
-    await this.mutex.runExclusive(async () => {
+    const updatedAtMs = await this.mutex.runExclusive(async () => {
       if (!this.envelopes.has(key) && this.envelopes.size >= MAX_SECRETS) {
         throw new Error(`Cluster secrets limit reached (max ${MAX_SECRETS}).`);
       }
+      const existing = Object.hasOwn(this.manifest.entries, key) ? this.manifest.entries[key] : undefined;
+      const nextUpdatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
       const envelope = encryptClusterSecret(key, value, this.clusterKey!, {
-        updatedAtMs,
+        updatedAtMs: nextUpdatedAtMs,
         originNode: this.nodeName
       });
       const content = JSON.stringify(envelope, null, 2) + "\n";
@@ -429,11 +430,12 @@ export class ClusterSecretsStore {
         key,
         sha256: sha256Utf8(content),
         bytes: Buffer.byteLength(content, "utf8"),
-        updatedAtMs,
+        updatedAtMs: nextUpdatedAtMs,
         originNode: this.nodeName
       };
-      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, nextUpdatedAtMs);
       await this.saveManifestLocked();
+      return nextUpdatedAtMs;
     });
 
     await this.emitChange();
@@ -446,11 +448,12 @@ export class ClusterSecretsStore {
   ): Promise<{ ok: true; deleted: boolean; key: string; syncedPeers: number }> {
     if (!this.initialized) await this.initialize();
     const key = validateClusterSecretKey(rawKey);
-    const updatedAtMs = this.now();
     const deleted = await this.mutex.runExclusive(async () => {
       const existed = this.envelopes.delete(key);
       await safeUnlink(this.recordPath(key));
-      if (!existed && this.manifest.entries[key]?.deleted) return false;
+      const existing = Object.hasOwn(this.manifest.entries, key) ? this.manifest.entries[key] : undefined;
+      if (!existed && existing?.deleted) return false;
+      const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
       this.manifest.entries[key] = {
         key,
         sha256: "",
@@ -488,7 +491,6 @@ export class ClusterSecretsStore {
     const skippedKeys: string[] = [];
 
     const candidates = Object.entries(dotEnv?.values || {}).filter(([k]) => !filter || filter.has(k));
-    const updatedAtMs = this.now();
     await this.mutex.runExclusive(async () => {
       for (const [rawKey, rawVal] of candidates) {
         if (!rawVal) {
@@ -506,6 +508,8 @@ export class ClusterSecretsStore {
           skippedKeys.push(validKey);
           continue;
         }
+        const existing = Object.hasOwn(this.manifest.entries, validKey) ? this.manifest.entries[validKey] : undefined;
+        const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
         const envelope = encryptClusterSecret(validKey, rawVal, this.clusterKey!, {
           updatedAtMs,
           originNode: this.nodeName

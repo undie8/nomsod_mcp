@@ -107,7 +107,14 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       readOnlyAnnotations
     ),
     async ({ deviceId, ...params }) =>
-      textResult(await hub.request(deviceId, "browser.wait", params))
+      textResult(
+        await hub.request(
+          deviceId,
+          "browser.wait",
+          params,
+          Math.min(300_000, Math.max(30_000, (params.timeoutMs ?? 10_000) + 15_000))
+        )
+      )
   );
 
   server.registerTool(
@@ -167,13 +174,20 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       },
       writeAnnotations
     ),
-    async ({ deviceId, url, timeoutMs }) =>
-      textResult(
-        await hub.request(deviceId, "browser.navigate", {
-          url,
-          timeoutMs: timeoutMs ?? 30000
-        })
-      )
+    async ({ deviceId, url, timeoutMs }) => {
+      const effectiveTimeout = timeoutMs ?? 30_000;
+      return textResult(
+        await hub.request(
+          deviceId,
+          "browser.navigate",
+          {
+            url,
+            timeoutMs: effectiveTimeout
+          },
+          Math.min(300_000, Math.max(45_000, effectiveTimeout + 15_000))
+        )
+      );
+    }
   );
 
   server.registerTool(
@@ -192,10 +206,15 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
     ),
     async ({ deviceId, selector, timeoutMs }) =>
       textResult(
-        await hub.request(deviceId, "browser.click", {
-          selector,
-          timeoutMs
-        })
+        await hub.request(
+          deviceId,
+          "browser.click",
+          {
+            selector,
+            timeoutMs
+          },
+          Math.min(300_000, Math.max(30_000, (timeoutMs ?? 10_000) + 15_000))
+        )
       )
   );
 

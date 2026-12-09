@@ -410,11 +410,11 @@ describe("ClusterDashboard Google Sign-In & Read-Only API", () => {
     });
     expect((await sessionStore.getSession({ sessionId: savedSess.sessionId })).session?.status).toBe("active");
 
-    // 8. Logout clears cookie
+    // 8. Logout clears cookie (same-origin POST)
     const logoutRes = await fetch(`${baseUrl}/dashboard/logout`, {
       method: "POST",
       redirect: "manual",
-      headers: { cookie: dashCookie }
+      headers: { cookie: dashCookie, origin: baseUrl }
     });
     expect(logoutRes.status).toBe(302);
     expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");

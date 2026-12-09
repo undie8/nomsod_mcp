@@ -973,6 +973,30 @@ export interface ResolveUpstreamFileBase64Options {
   maxBytes?: number;
 }
 
+const BLOCKED_LOCAL_UPSTREAM_BASENAMES = new Set([
+  ".env",
+  "control.key",
+  "oauth.json",
+  "ssh-mesh.json",
+  "gemini-client.secret"
+]);
+
+function isBlockedLocalUpstreamPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const lower = normalized.toLowerCase();
+  const base = path.posix.basename(lower);
+  if (BLOCKED_LOCAL_UPSTREAM_BASENAMES.has(base) || base.startsWith(".env.")) {
+    return true;
+  }
+  if (lower.includes("/data/cluster-secrets/") || lower.endsWith("/data/cluster-secrets")) {
+    return true;
+  }
+  if (lower.includes("/.ssh/")) {
+    return true;
+  }
+  return false;
+}
+
 export async function resolveUpstreamFileBase64Fields(
   options: ResolveUpstreamFileBase64Options
 ): Promise<Record<string, unknown>> {
@@ -1050,9 +1074,16 @@ export async function resolveUpstreamFileBase64Fields(
       fileBuffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
     } else {
       const resolvedPath = path.resolve(rawPath);
+      if (isBlockedLocalUpstreamPath(resolvedPath)) {
+        throw new Error(`Reading sensitive Nomsod runtime file via local fileBase64Fields is not allowed: ${resolvedPath}`);
+      }
       const st = await fs.lstat(resolvedPath);
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new Error(`Source must be a regular file (not a symlink or directory): ${resolvedPath}`);
+      }
+      const realPath = await fs.realpath(resolvedPath).catch(() => resolvedPath);
+      if (isBlockedLocalUpstreamPath(realPath)) {
+        throw new Error(`Reading sensitive Nomsod runtime file via local fileBase64Fields is not allowed: ${resolvedPath}`);
       }
       if (st.size > maxBytes) {
         throw new Error(

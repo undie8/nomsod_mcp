@@ -187,6 +187,7 @@ export class ClusterMemoryStore {
   private initPromise: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private initialSyncTimer: NodeJS.Timeout | null = null;
+  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
   private stopped = false;
 
   private lastSyncAt: string | null = null;
@@ -297,6 +298,9 @@ export class ClusterMemoryStore {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => undefined);
     }
     await this.mutex.runExclusive(async () => {});
   }
@@ -516,7 +520,7 @@ export class ClusterMemoryStore {
           memoryId: id,
           sha256: "",
           bytes: 0,
-          updatedAtMs: this.now(),
+          updatedAtMs: Math.max(this.now(), (entry.updatedAtMs ?? 0) + 1),
           originNode: this.nodeName,
           deleted: true
         };
@@ -828,7 +832,7 @@ export class ClusterMemoryStore {
         }
       }
 
-      const nowMs = this.now();
+      const nowMs = Math.max(this.now(), (existingEntry?.updatedAtMs ?? 0) + 1);
       const record: MemoryRecord = {
         version: 1,
         memoryId,
@@ -904,7 +908,7 @@ export class ClusterMemoryStore {
         memoryId: validId,
         sha256: "",
         bytes: 0,
-        updatedAtMs: this.now(),
+        updatedAtMs: Math.max(this.now(), (existing.updatedAtMs ?? 0) + 1),
         originNode: this.nodeName,
         deleted: true
       };
@@ -922,6 +926,21 @@ export class ClusterMemoryStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
+    if (this.syncInFlight) {
+      return this.syncInFlight;
+    }
+    const run = this.syncWithPeersInternal();
+    this.syncInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.syncInFlight === run) {
+        this.syncInFlight = null;
+      }
+    }
+  }
+
+  private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {
     const peers = await this.resolvePeers();
     if (!this.clusterKey || peers.length === 0) {
       this.lastSyncAt = new Date(this.now()).toISOString();
@@ -1201,11 +1220,17 @@ export class ClusterMemoryStore {
     if (fetchedPayloads.length > 0 || toDelete.length > 0) {
       await this.mutex.runExclusive(async () => {
         let dirty = false;
+        let activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
         for (const p of fetchedPayloads) {
           const local = Object.hasOwn(this.manifest.entries, p.id)
             ? this.manifest.entries[p.id]
             : undefined;
           if (!isRemoteNewer(p.entry, local)) continue;
+          const isNewActive = !local || Boolean(local.deleted);
+          if (isNewActive && activeCount >= this.maxMemories) {
+            this.log("warn", `Skipping synced memory "${p.id}": active limit (${this.maxMemories}) reached.`);
+            continue;
+          }
           const targetPath = this.memoryFilePath(p.id);
           await atomicWriteUtf8(targetPath, p.raw);
           const parsedRec = this.parseMemoryJson(p.raw, p.id);
@@ -1227,6 +1252,9 @@ export class ClusterMemoryStore {
             updatedAtMs: p.entry.updatedAtMs,
             originNode: p.entry.originNode
           };
+          if (isNewActive) {
+            activeCount += 1;
+          }
           applied += 1;
           dirty = true;
         }

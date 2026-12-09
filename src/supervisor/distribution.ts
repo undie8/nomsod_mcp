@@ -93,7 +93,14 @@ async function serveLocalFile(
       return true;
     }
 
-    createReadStream(file).pipe(res);
+    const stream = createReadStream(file);
+    stream.on("error", err => {
+      if (!res.destroyed) res.destroy(err);
+    });
+    res.on("close", () => {
+      if (!res.writableEnded && !stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
     return true;
   } catch {
     return false;
@@ -144,7 +151,13 @@ function peerBuffer(
       res.on("data", chunk => {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         size += buffer.length;
-        if (size <= maxBytes) chunks.push(buffer);
+        if (size > maxBytes) {
+          req.destroy();
+          res.destroy();
+          done();
+          return;
+        }
+        chunks.push(buffer);
       });
       res.on("end", () => {
         if (size > maxBytes) {
@@ -206,6 +219,10 @@ async function proxyPeerFile(
       }
 
       // A peer that stalls or drops mid-body must not leave the client waiting forever.
+      // Keep the 2.5s socket idle timeout (resets on each chunk) and destroy upstream if client disconnects.
+      res.on("close", () => {
+        if (!res.writableEnded && !upstream.destroyed) upstream.destroy();
+      });
       upstreamRes.on("aborted", () => res.destroy());
       upstreamRes.on("error", () => res.destroy());
       upstreamRes.pipe(res);

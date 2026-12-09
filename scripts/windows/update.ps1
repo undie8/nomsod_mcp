@@ -209,8 +209,13 @@ try {
 
       $deadline = [DateTime]::UtcNow.AddSeconds(20)
       while ([DateTime]::UtcNow -lt $deadline) {
-        $query = (& schtasks.exe /Query /TN $TaskName /V /FO LIST 2>$null | Out-String)
-        if ($query -notmatch '(?m)^Status:\s+Running\s*$') { break }
+        $taskObj = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($null -ne $taskObj) {
+          if ([string]$taskObj.State -ne "Running") { break }
+        } else {
+          $query = (& schtasks.exe /Query /TN $TaskName /V /FO LIST 2>$null | Out-String)
+          if ($query -notmatch '(?m)^Status:\s+Running\s*$') { break }
+        }
         Start-Sleep -Milliseconds 250
       }
 

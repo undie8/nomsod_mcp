@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { GoogleAuthConfig } from "../gateway/oauth.js";
@@ -10,6 +11,7 @@ interface EnrollmentInvitePayload {
   purpose: "bootstrap";
   platform: EnrollmentPlatform;
   role: "both";
+  inviteId?: string;
 }
 
 export interface EnrollmentBootstrap {
@@ -36,6 +38,7 @@ export interface EnrollmentBootstrap {
 
 export class EnrollmentService {
   private readonly clusterKey = resolveClusterKey();
+  private readonly redeemedInvites = new Map<string, number>();
 
   constructor(
     private readonly root: string,
@@ -60,9 +63,10 @@ export class EnrollmentService {
     }
 
     const expiresIn = Math.max(60, Math.min(3600, Math.floor(ttlSeconds)));
+    const inviteId = randomBytes(12).toString("hex");
     const token = signClusterToken<EnrollmentInvitePayload>(
       "nen1",
-      { purpose: "bootstrap", platform, role: "both" },
+      { purpose: "bootstrap", platform, role: "both", inviteId },
       this.clusterKey,
       expiresIn
     );
@@ -103,6 +107,17 @@ export class EnrollmentService {
       invite.platform !== requestedPlatform
     ) {
       return undefined;
+    }
+
+    if (invite.inviteId) {
+      const now = Date.now();
+      for (const [id, expiresAt] of this.redeemedInvites) {
+        if (expiresAt <= now) this.redeemedInvites.delete(id);
+      }
+      if (this.redeemedInvites.has(invite.inviteId)) {
+        return undefined;
+      }
+      this.redeemedInvites.set(invite.inviteId, now + 3_600_000);
     }
 
     const bundle: EnrollmentBootstrap = {

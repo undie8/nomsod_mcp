@@ -351,13 +351,17 @@ export class JobManager {
     job.status = targetStatus;
     if (options?.reason) {
       this.pushLines(job, [options.reason], true);
+      if (job.captureFullOutput) {
+        const prefix = job.fullStderrChunks.length > 0 ? "\n" : "";
+        job.fullStderrChunks.push(Buffer.from(`${prefix}${options.reason}\n`, "utf8"));
+      }
     }
 
     const pid = job.pid;
     const proc = job.process;
     try {
       if (process.platform === "win32") {
-        await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true });
+        await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, timeout: 5_000 });
       } else {
         try {
           process.kill(-pid, "SIGTERM");
@@ -384,8 +388,10 @@ export class JobManager {
     job.finishedAt = Date.now();
     job.durationMs = job.finishedAt - job.startedAt;
     job.process = undefined;
-    job.fullStdoutChunks = [];
-    job.fullStderrChunks = [];
+    if (!job.captureFullOutput) {
+      job.fullStdoutChunks = [];
+      job.fullStderrChunks = [];
+    }
     this.notifyWaiters(job);
     this.enforceCompletedLimit();
 

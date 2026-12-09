@@ -131,9 +131,12 @@ function trustedLegacyChatGptClient(clientId: string, redirectUri: string): bool
   }
 }
 
+const TRUSTED_AI_EXACT_HOSTS = [
+  "oauth-redirect.googleusercontent.com"
+];
+
 const TRUSTED_AI_CLIENT_HOSTS = [
   "google.com",
-  "googleusercontent.com",
   "google.dev",
   "chatgpt.com",
   "openai.com",
@@ -149,6 +152,7 @@ function isTrustedAiClientRedirect(redirectUri: string): boolean {
       return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
     }
     if (url.protocol !== "https:") return false;
+    if (TRUSTED_AI_EXACT_HOSTS.includes(host)) return true;
     return TRUSTED_AI_CLIENT_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`));
   } catch {
     return false;
@@ -156,14 +160,14 @@ function isTrustedAiClientRedirect(redirectUri: string): boolean {
 }
 
 function isClientRedirectAllowed(
-  client: { redirectUris: string[] } | undefined,
+  client: { redirectUris: string[]; clientSecret?: string } | undefined,
   clientId: string,
   redirectUri: string
 ): boolean {
   if (!client && trustedLegacyChatGptClient(clientId, redirectUri)) return true;
   if (!client) return false;
   if (client.redirectUris.includes(redirectUri)) return true;
-  if (isTrustedAiClientRedirect(redirectUri)) return true;
+  if (Boolean(client.clientSecret) && isTrustedAiClientRedirect(redirectUri)) return true;
   return false;
 }
 const CONSENT_CSP =
@@ -509,7 +513,15 @@ ${authControls}
     if (req.method === "POST" && url.pathname === "/oauth/register") {
       let body: any;
       try { body = JSON.parse(await readBody(req)); }
-      catch { json(res, 400, { error: "invalid_client_metadata" }); return true; }
+      catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        json(res, msg.includes("too large") ? 413 : 400, { error: "invalid_client_metadata" });
+        return true;
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        json(res, 400, { error: "invalid_client_metadata" });
+        return true;
+      }
 
       const redirectUris = Array.isArray(body.redirect_uris)
         ? body.redirect_uris.filter((value: unknown): value is string => typeof value === "string" && validRedirectUri(value))
@@ -584,7 +596,15 @@ ${authControls}
     }
 
     if (req.method === "POST" && url.pathname === "/oauth/authorize") {
-      const params = new URLSearchParams(await readBody(req));
+      let rawAuthorizeBody: string;
+      try {
+        rawAuthorizeBody = await readBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        json(res, msg.includes("too large") ? 413 : 400, { error: "invalid_request" });
+        return true;
+      }
+      const params = new URLSearchParams(rawAuthorizeBody);
       const csrfToken = params.get("csrf_token") || "";
       const decision = (params.get("decision") || "approve").toLowerCase();
       const ownerKey = (params.get("owner_key") || "").trim();
@@ -709,7 +729,15 @@ ${authControls}
         return true;
       }
 
-      const params = new URLSearchParams(await readBody(req));
+      let rawGoogleStartBody: string;
+      try {
+        rawGoogleStartBody = await readBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        json(res, msg.includes("too large") ? 413 : 400, { error: "invalid_request" });
+        return true;
+      }
+      const params = new URLSearchParams(rawGoogleStartBody);
       const csrfToken = params.get("csrf_token") || "";
       const clientId = params.get("client_id") || "";
       const redirectUri = params.get("redirect_uri") || "";
@@ -997,6 +1025,10 @@ ${authControls}
       this.clearAuthFailures(clientIp);
       if (stateRecord.flow === "dashboard") {
         const key = this.dashboardSigningKey();
+        if (!key) {
+          json(res, 503, { error: "dashboard_signing_key_unavailable" });
+          return true;
+        }
         const normalizedEmail = String(email).trim().toLowerCase();
         const dashToken = signClusterToken(
           "ndsh1",
@@ -1027,7 +1059,14 @@ ${authControls}
     }
 
     if (req.method === "POST" && url.pathname === "/oauth/token") {
-      const raw = await readBody(req);
+      let raw: string;
+      try {
+        raw = await readBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        json(res, msg.includes("too large") ? 413 : 400, { error: "invalid_request" });
+        return true;
+      }
       let params: URLSearchParams;
       try {
         if ((req.headers["content-type"] || "").includes("application/json")) {

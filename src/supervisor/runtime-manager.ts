@@ -15,6 +15,7 @@ export class RuntimeManager {
   private active?: ManagedRuntime;
   private readonly draining = new Map<string, ManagedRuntime>();
   private reloadPromise?: Promise<any>;
+  private restarting = false;
   private shuttingDown = false;
 
   constructor(
@@ -78,6 +79,9 @@ export class RuntimeManager {
 
     proc.stdout?.on("data", chunk => process.stdout.write(`[runtime:${release.id}] ${chunk.toString("utf8")}`));
     proc.stderr?.on("data", chunk => process.stderr.write(`[runtime:${release.id}] ${chunk.toString("utf8")}`));
+    proc.on("error", err => {
+      console.error(`[supervisor] runtime ${release.id} process error: ${err.message}`);
+    });
 
     proc.on("exit", (code, signal) => {
       console.warn(`[supervisor] runtime ${release.id} exited code=${code} signal=${signal || "-"}`);
@@ -94,20 +98,37 @@ export class RuntimeManager {
   }
 
   private async restartLastGood(release: RuntimeRelease, port: number): Promise<void> {
-    if (this.shuttingDown || this.active) return;
+    if (this.shuttingDown || this.active || this.restarting) return;
+    this.restarting = true;
+    const backoffMs = [0, 2_000, 5_000, 10_000, 20_000];
+    try {
+      for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
+        if (this.shuttingDown || this.active) return;
+        const delay = backoffMs[attempt];
+        if (delay > 0) {
+          await new Promise(resolve => {
+            const t = setTimeout(resolve, delay);
+            t.unref();
+          });
+          if (this.shuttingDown || this.active) return;
+        }
 
-    console.warn(`[supervisor] restarting last-good runtime ${release.id}`);
-    const restarted = this.startRuntime(release, port);
+        console.warn(`[supervisor] restarting last-good runtime ${release.id} (attempt ${attempt + 1}/${backoffMs.length})`);
+        const restarted = this.startRuntime(release, port);
 
-    if (await this.waitHealthy(restarted, 15_000)) {
-      this.active = restarted;
-      console.log(`[supervisor] runtime ${release.id} recovered`);
-      return;
+        if (await this.waitHealthy(restarted, 15_000)) {
+          this.active = restarted;
+          console.log(`[supervisor] runtime ${release.id} recovered`);
+          return;
+        }
+
+        restarted.plannedStop = true;
+        try { restarted.process.kill("SIGKILL"); } catch {}
+      }
+      console.error("[supervisor] runtime recovery failed after bounded retries; public gateway remains online");
+    } finally {
+      this.restarting = false;
     }
-
-    restarted.plannedStop = true;
-    try { restarted.process.kill("SIGKILL"); } catch {}
-    console.error("[supervisor] runtime recovery failed; public gateway remains online");
   }
 
   private async waitHealthy(runtime: ManagedRuntime, timeoutMs: number): Promise<boolean> {
@@ -399,6 +420,8 @@ export class RuntimeManager {
       res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
 
       let sseTimer: NodeJS.Timeout | undefined = undefined;
+      let sseAtBoundary = true;
+      let sseTail = "";
 
       if (isSse) {
         const resetSseTimer = () => {
@@ -409,7 +432,9 @@ export class RuntimeManager {
           if (!finished) {
             sseTimer = setTimeout(() => {
               if (!finished && !res.writableEnded) {
-                res.write(": ping\n\n");
+                if (sseAtBoundary) {
+                  res.write(": ping\n\n");
+                }
                 resetSseTimer();
               }
             }, 15_000);
@@ -420,7 +445,10 @@ export class RuntimeManager {
         };
         resetSseTimer();
 
-        upstreamRes.on("data", () => {
+        upstreamRes.on("data", chunk => {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
+          sseTail = (sseTail + text).slice(-4);
+          sseAtBoundary = sseTail.endsWith("\n\n") || sseTail.endsWith("\r\n\r\n");
           resetSseTimer();
         });
 
@@ -433,10 +461,15 @@ export class RuntimeManager {
 
         upstreamRes.on("end", clearSseTimer);
         upstreamRes.on("close", clearSseTimer);
+        upstreamRes.on("error", clearSseTimer);
         res.on("finish", clearSseTimer);
         res.on("close", clearSseTimer);
       }
 
+      upstreamRes.on("error", err => {
+        finish();
+        if (!res.destroyed) res.destroy(err);
+      });
       upstreamRes.pipe(res);
       upstreamRes.on("end", finish);
       upstreamRes.on("close", finish);

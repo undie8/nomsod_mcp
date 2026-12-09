@@ -131,6 +131,10 @@ function proxyPeerMedia(
           return;
         }
 
+        upstream.setTimeout(30_000);
+        res.on("close", () => {
+          if (!res.writableEnded && !upstream.destroyed) upstream.destroy();
+        });
         upstreamRes.on("aborted", () => res.destroy());
         upstreamRes.on("error", () => res.destroy());
         upstreamRes.pipe(res);
@@ -181,6 +185,11 @@ export class TempMediaStore {
   create(input: TempMediaCreateInput): TempMediaCreated {
     if (!input.base64 || typeof input.base64 !== "string") {
       throw new Error("base64 image data is required");
+    }
+
+    const maxBase64Chars = Math.ceil((this.maxItemBytes * 4) / 3) + 64;
+    if (input.base64.length > maxBase64Chars) {
+      throw new Error(`media exceeds maximum size of ${this.maxItemBytes} bytes`);
     }
 
     const data = Buffer.from(input.base64, "base64");

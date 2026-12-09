@@ -132,7 +132,7 @@ export async function locateBrowser(options: BrowserLauncherOptions = {}): Promi
   for (const bin of binaryNames) {
     try {
       const cmd = os.platform() === "win32" ? "where" : "which";
-      const { stdout } = await execFileAsync(cmd, [bin], { windowsHide: true });
+      const { stdout } = await execFileAsync(cmd, [bin], { windowsHide: true, timeout: 5_000 });
       const resolved = stdout.trim().split(/\r?\n/)[0];
       if (resolved) {
         await fsp.access(resolved, fs.constants.F_OK);
@@ -167,7 +167,7 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
 
   const child = spawn(executablePath, args, {
     detached: false,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "ignore"],
     windowsHide: true
   });
 
@@ -241,7 +241,7 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
 
   if (os.platform() === "win32") {
     try {
-      await execFileAsync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true });
+      await execFileAsync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, timeout: 5_000 });
     } catch {
       try {
         child.kill("SIGKILL");
@@ -250,10 +250,18 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
   } else {
     try {
       child.kill("SIGTERM");
-      const exited = await Promise.race([
-        new Promise((resolve) => child.on("exit", () => resolve(true))),
-        new Promise((resolve) => setTimeout(() => resolve(false), 2000))
-      ]);
+      const exited = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const done = (value: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        child.once("exit", () => done(true));
+        const timer = setTimeout(() => done(false), 2_000);
+        timer.unref();
+      });
       if (!exited && child.exitCode === null) {
         child.kill("SIGKILL");
       }

@@ -151,6 +151,15 @@ export class AgentWorkerManager {
     console.error("[agent-guardian] worker recovery failed after 5 attempts; device connection remains online but actions are unavailable");
   }
 
+  private requestGracefulStop(worker: ManagedWorker): void {
+    if (worker.process.connected) {
+      try { worker.process.disconnect(); } catch {}
+    }
+    if (process.platform !== "win32") {
+      try { worker.process.kill("SIGTERM"); } catch {}
+    }
+  }
+
   private async clearDrainingOnPort(port: number): Promise<void> {
     const victims = [...this.draining.values()].filter(w => w.port === port);
     if (victims.length === 0) return;
@@ -160,7 +169,7 @@ export class AgentWorkerManager {
         w.plannedStop = true;
         this.draining.delete(w.id);
         if (w.process.exitCode !== null) return;
-        try { w.process.kill("SIGTERM"); } catch {}
+        this.requestGracefulStop(w);
         const exited = await new Promise<boolean>(resolve => {
           let done = false;
           const finish = (ok: boolean) => {
@@ -170,7 +179,7 @@ export class AgentWorkerManager {
             resolve(ok);
           };
           w.process.once("exit", () => finish(true));
-          const timer = setTimeout(() => finish(false), 2_000);
+          const timer = setTimeout(() => finish(false), 3_000);
           timer.unref();
         });
         if (!exited && w.process.exitCode === null) {
@@ -188,7 +197,7 @@ export class AgentWorkerManager {
     const check = () => {
       if (worker.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
         worker.plannedStop = true;
-        try { worker.process.kill("SIGTERM"); } catch {}
+        this.requestGracefulStop(worker);
 
         setTimeout(() => {
           if (worker.process.exitCode === null) {
@@ -375,24 +384,41 @@ export class AgentWorkerManager {
     });
   }
 
-  private async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.operationPromise) return this.operationPromise as Promise<T>;
+  private operationTail: Promise<unknown> = Promise.resolve();
 
-    this.operationPromise = operation();
+  private async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const prev = this.operationTail;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    this.operationTail = prev.then(() => gate, () => gate);
+    await prev.catch(() => {});
+
+    const current = operation();
+    this.operationPromise = current;
     try {
-      return await this.operationPromise;
+      return await current;
     } finally {
-      this.operationPromise = undefined;
+      if (this.operationPromise === current) {
+        this.operationPromise = undefined;
+      }
+      release();
     }
   }
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
-    for (const worker of [this.active, ...this.draining.values()]) {
-      if (!worker) continue;
+    const workers = [this.active, ...this.draining.values()].filter((w): w is ManagedWorker => Boolean(w));
+    for (const worker of workers) {
       worker.plannedStop = true;
-      try { worker.process.kill("SIGTERM"); } catch {}
+      this.requestGracefulStop(worker);
+      setTimeout(() => {
+        if (worker.process.exitCode === null) {
+          try { worker.process.kill("SIGKILL"); } catch {}
+        }
+      }, 3_000).unref();
     }
   }
 }

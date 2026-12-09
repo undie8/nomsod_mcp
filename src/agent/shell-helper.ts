@@ -209,11 +209,17 @@ export async function prepareShellInvocation(options: {
       shellFlag = "-c";
     }
   } else {
-    executable = requestedShell === "bash" ? "/bin/bash" : "/bin/zsh";
-    try {
-      await fs.access(executable);
-    } catch {
+    if (requestedShell === "sh") {
       executable = "/bin/sh";
+      shellFlag = "-c";
+    } else {
+      executable = requestedShell === "bash" ? "/bin/bash" : "/bin/zsh";
+      try {
+        await fs.access(executable);
+      } catch {
+        executable = "/bin/sh";
+        shellFlag = "-c";
+      }
     }
   }
 

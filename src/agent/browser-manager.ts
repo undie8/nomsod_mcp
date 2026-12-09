@@ -137,6 +137,7 @@ export class BrowserManager {
   private attachedPort: number | null = null;
   private activeTargetId: string | null = null;
   private browserWsUrl: string | null = null;
+  private launchPromise: Promise<void> | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
@@ -532,6 +533,29 @@ export class BrowserManager {
       this.touchHeadlessActivity();
       return;
     }
+    if (this.launchPromise) {
+      await this.launchPromise;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.touchHeadlessActivity();
+        return;
+      }
+    }
+    const task = this.ensureBrowserInternal();
+    this.launchPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.launchPromise === task) {
+        this.launchPromise = null;
+      }
+    }
+  }
+
+  private async ensureBrowserInternal(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.touchHeadlessActivity();
+      return;
+    }
     if (this.attachedPort !== null) {
       this.clearIdleTimer();
       const available = await this.targets(this.attachedPort);
@@ -740,7 +764,7 @@ export class BrowserManager {
       activeWs?.once("close", onWsClose);
 
       try {
-        const navRes = await this.send("Page.navigate", { url: params.url });
+        const navRes = await this.send("Page.navigate", { url: params.url }, timeoutMs);
         if (navRes?.errorText) {
           if (!settled) {
             settled = true;
@@ -780,7 +804,7 @@ export class BrowserManager {
       })()
     `;
 
-    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, params.timeoutMs || 30000);
     const val = res?.result?.value;
     if (!val || !val.success) {
       throw new Error(val?.error || `Failed to click selector: ${selector}`);
@@ -1065,6 +1089,7 @@ export class BrowserManager {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       throw new Error("CDP port must be an integer between 1024 and 65535");
     }
+    if (this.browser) await this.close();
     const available = await this.targets(port);
     const target = params.urlContains
       ? available.find(t => t.url.includes(params.urlContains!))
@@ -1076,7 +1101,6 @@ export class BrowserManager {
           : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
       );
     }
-    if (this.browser) await this.close();
     this.clearIdleTimer();
     this.attachedPort = port;
     try {

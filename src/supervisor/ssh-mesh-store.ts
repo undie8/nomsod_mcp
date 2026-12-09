@@ -64,6 +64,7 @@ export class ClusterSshMeshStore {
   private readonly enabled: boolean;
   private readonly syncIntervalMs: number;
   private nodes: Record<string, SshMeshNodeRecord> = nullProtoRecord();
+  private initialTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
   private syncInFlight?: Promise<{ peersReached: number; applied: number; error: string | null }>;
   private lastSyncAt: string | null = null;
@@ -108,13 +109,20 @@ export class ClusterSshMeshStore {
 
   start(): void {
     if (!this.enabled || this.timer) return;
-    const initial = setTimeout(() => void this.syncWithPeers(), 2_500);
-    initial.unref();
+    this.initialTimer = setTimeout(() => {
+      this.initialTimer = undefined;
+      void this.syncWithPeers();
+    }, 2_500);
+    this.initialTimer.unref();
     this.timer = setInterval(() => void this.syncWithPeers(), this.syncIntervalMs);
     this.timer.unref();
   }
 
   async stop(): Promise<void> {
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer);
+      this.initialTimer = undefined;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;

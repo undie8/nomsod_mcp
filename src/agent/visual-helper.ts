@@ -436,12 +436,12 @@ public static class NomsodDpi {
       let captured = false;
       if (process.env.WAYLAND_DISPLAY) {
         try {
-          execSync(`grim "${tempPath}"`, { stdio: "ignore", timeout: 10_000 });
+          await execFileAsync("grim", [tempPath], { timeout: 10_000 });
           captured = true;
         } catch {}
       }
       if (!captured) {
-        execSync(`import -window root "${tempPath}"`, { stdio: "ignore", timeout: 10_000 });
+        await execFileAsync("import", ["-window", "root", tempPath], { timeout: 10_000 });
       }
     } else {
       throw new Error(`Screenshot capture is not supported on platform: ${process.platform}`);

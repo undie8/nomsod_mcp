@@ -1,5 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   resolveEnvPlaceholders,
@@ -57,10 +59,48 @@ function clampCallTimeoutMs(raw?: number): number {
   return Math.max(1_000, Math.min(MAX_CALL_TIMEOUT_MS, Math.trunc(raw)));
 }
 
+function resolveWindowsExecutable(
+  command: string,
+  env: NodeJS.ProcessEnv
+): { executable: string; isBatchShim: boolean } {
+  const isBatch = (p: string) => /\.(cmd|bat)$/i.test(p);
+  if (/[\\/]/.test(command)) {
+    return { executable: command, isBatchShim: isBatch(command) };
+  }
+  const pathEnv = env.PATH || env.Path || "";
+  const dirs = pathEnv.split(";").map(d => d.trim()).filter(Boolean);
+  const hasExt = /\.[a-z0-9]+$/i.test(command);
+  const rawExts = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map(e => e.trim())
+    .filter(Boolean);
+  const candidates = hasExt ? [command] : rawExts.map(ext => `${command}${ext.startsWith(".") ? ext : `.${ext}`}`);
+  for (const dir of dirs) {
+    for (const candidate of candidates) {
+      const full = path.win32.join(dir, candidate);
+      try {
+        if (existsSync(full)) {
+          return { executable: full, isBatchShim: isBatch(full) };
+        }
+      } catch {}
+    }
+  }
+  return { executable: command, isBatchShim: isBatch(command) };
+}
+
+function escapeWinCmdArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new Error("Upstream MCP argument contains forbidden control characters (CR/LF/NUL)");
+  }
+  const escaped = arg.replace(/([()%!^"<>&|])/g, "^$1");
+  return /\s/.test(arg) ? `"${escaped}"` : escaped;
+}
+
 export class UpstreamMcpManager {
   private readonly sessions = new Map<string, ActiveStdioSession>();
   private readonly pendingSessions = new Map<string, Promise<ActiveStdioSession>>();
   private reaperTimer: NodeJS.Timeout | undefined;
+  private disposed = false;
 
   constructor() {
     this.reaperTimer = setInterval(() => this.reapIdle(), 30_000);
@@ -104,6 +144,16 @@ export class UpstreamMcpManager {
         } catch {
           try { session.child.kill(); } catch {}
         }
+        const killTimer = setTimeout(() => {
+          if (session.child.exitCode !== null) return;
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            try { session.child.kill("SIGKILL"); } catch {}
+          }
+        }, 2_500);
+        killTimer.unref();
+        session.child.once("exit", () => clearTimeout(killTimer));
       }
     } else {
       try {
@@ -114,6 +164,7 @@ export class UpstreamMcpManager {
   }
 
   closeAll(): void {
+    this.disposed = true;
     if (this.reaperTimer) {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
@@ -162,27 +213,43 @@ export class UpstreamMcpManager {
   }
 
   private async ensureSession(spec: StdioMcpSpec): Promise<ActiveStdioSession> {
-    const specHash = hashSpec(spec);
-    const existing = this.sessions.get(spec.id);
-    if (existing && !existing.closed && existing.specHash === specHash) {
-      existing.lastUsedAtMs = Date.now();
-      await existing.readyPromise;
-      return existing;
+    if (this.disposed) {
+      throw new Error(`Upstream MCP manager is shut down (cannot start "${spec.id}")`);
     }
+    const specHash = hashSpec(spec);
+    while (true) {
+      if (this.disposed) {
+        throw new Error(`Upstream MCP manager is shut down (cannot start "${spec.id}")`);
+      }
+      const existing = this.sessions.get(spec.id);
+      if (existing && !existing.closed && existing.specHash === specHash) {
+        existing.lastUsedAtMs = Date.now();
+        await existing.readyPromise;
+        return existing;
+      }
 
-    const inFlight = this.pendingSessions.get(spec.id);
-    if (inFlight) {
-      const session = await inFlight;
-      if (!session.closed && session.specHash === specHash) {
-        session.lastUsedAtMs = Date.now();
-        return session;
+      const inFlight = this.pendingSessions.get(spec.id);
+      if (!inFlight) break;
+      try {
+        const session = await inFlight;
+        if (!session.closed && session.specHash === specHash) {
+          session.lastUsedAtMs = Date.now();
+          return session;
+        }
+      } catch {
+        // Previous launch failed; loop will check state and retry cleanly
       }
     }
 
     const launchPromise = this.spawnSession(spec, specHash);
     this.pendingSessions.set(spec.id, launchPromise);
     try {
-      return await launchPromise;
+      const session = await launchPromise;
+      if (this.disposed) {
+        this.closeSession(spec.id, "shutdown");
+        throw new Error(`Upstream MCP manager shut down during startup of "${spec.id}"`);
+      }
+      return session;
     } finally {
       if (this.pendingSessions.get(spec.id) === launchPromise) {
         this.pendingSessions.delete(spec.id);
@@ -226,14 +293,14 @@ export class UpstreamMcpManager {
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...resolved };
     const isWin = process.platform === "win32";
-    const useWinCmd = isWin && !/[\\/]/.test(spec.command);
-    const child = useWinCmd
-      ? spawn("cmd.exe", ["/d", "/s", "/c", spec.command, ...(spec.args || [])], {
+    const winResolved = isWin ? resolveWindowsExecutable(spec.command, childEnv) : undefined;
+    const child = isWin && winResolved?.isBatchShim
+      ? spawn("cmd.exe", ["/d", "/s", "/c", winResolved.executable, ...(spec.args || []).map(escapeWinCmdArg)], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childEnv,
           windowsHide: true
         })
-      : spawn(spec.command, spec.args || [], {
+      : spawn(winResolved ? winResolved.executable : spec.command, spec.args || [], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childEnv,
           detached: !isWin,

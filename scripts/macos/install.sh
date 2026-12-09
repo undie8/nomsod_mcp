@@ -206,8 +206,10 @@ set_env_value() {
   chmod 600 "$FILE"
 }
 
-set_env_value NOMSOD_GATEWAY_EXECUTABLE "$GATEWAY_NODE"
-set_env_value NOMSOD_WORKER_EXECUTABLE "$WORKER_NODE"
+if [ "$DRY_RUN" -ne 1 ]; then
+  set_env_value NOMSOD_GATEWAY_EXECUTABLE "$GATEWAY_NODE"
+  set_env_value NOMSOD_WORKER_EXECUTABLE "$WORKER_NODE"
+fi
 
 echo "Supervisor process: $SUPERVISOR_NODE"
 echo "Gateway process: $GATEWAY_NODE"
@@ -405,7 +407,11 @@ fi
 
 if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
   if [ -f "$ROOT/scripts/macos/install-cloudflared-background.sh" ]; then
-    /bin/sh "$ROOT/scripts/macos/install-cloudflared-background.sh" "$ROOT" "$NO_START"
+    if [ "$DRY_RUN" -ne 1 ]; then
+      /bin/sh "$ROOT/scripts/macos/install-cloudflared-background.sh" "$ROOT" "$NO_START"
+    else
+      echo "[dry-run] would run $ROOT/scripts/macos/install-cloudflared-background.sh"
+    fi
   fi
 fi
 

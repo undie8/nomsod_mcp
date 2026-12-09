@@ -190,6 +190,9 @@ public class Program {
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
     [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
@@ -478,6 +481,7 @@ public class Program {
 
             uint waitRes = WaitForSingleObject(pi.hProcess, 12000);
             if (waitRes == WAIT_TIMEOUT) {
+                TerminateProcess(pi.hProcess, 1);
                 EmitJson("{\"ok\":false,\"error\":\"Timed out waiting for active-session desktop helper.\"}");
                 return 1;
             }

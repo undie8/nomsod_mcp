@@ -181,7 +181,7 @@ function Process-AutoLogonBridgeRequest {
       throw "Stale auto-logon request expired (ageMs=$ageMs)."
     }
     $act = [string]$req.action
-    if ($act -notin @("status", "arm", "arm_and_reboot", "disarm")) {
+    if ($act -notin @("status", "arm", "arm_and_reboot", "disarm", "reconnect_console")) {
       throw "Unsupported bridged auto-logon action: $act"
     }
     $delay = if ($null -ne $req.rebootDelaySeconds) { [int]$req.rebootDelaySeconds } else { 3 }
@@ -279,6 +279,12 @@ function Process-SecureDesktopBridgeRequest {
 
     $shotsDir = Join-Path $dataDir "secure-shots"
     New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
+    try {
+      $pruneCutoff = [DateTime]::UtcNow.AddMinutes(-5)
+      Get-ChildItem -LiteralPath $shotsDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -lt $pruneCutoff } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {}
     $safeNonce = ($nonce -replace '[^a-zA-Z0-9_-]', '')
     if (-not $safeNonce) { $safeNonce = [guid]::NewGuid().ToString("N") }
     $resultJsonPath = Join-Path $shotsDir ("res-" + $safeNonce + ".json")
@@ -359,6 +365,7 @@ try {
   $lastLoggedStandby = $false
   $lastFullCheckMs = [int64]0
   $userLoggedIn = $false
+  $userLoggedInSinceMs = [int64]0
 
   while ($true) {
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -381,12 +388,17 @@ try {
 
     $shouldYield = $false
     if ($userLoggedIn) {
-      # Yield once the user's interactive session is active (give LogonTrigger 8s only if we don't already see interactive proc).
+      if ($userLoggedInSinceMs -eq 0) { $userLoggedInSinceMs = $nowMs }
+      $interactiveRoleRunning = $false
       switch ($Role) {
-        "Agent"       { $shouldYield = (Test-InteractiveRoleRunning "Nomsod MCP Agent") -or $userLoggedIn }
-        "Supervisor"  { $shouldYield = (Test-InteractiveRoleRunning "Nomsod MCP Supervisor") -or $userLoggedIn }
-        "Cloudflared" { $shouldYield = (Test-InteractiveRoleRunning "cloudflared") -or $userLoggedIn }
+        "Agent"       { $interactiveRoleRunning = Test-InteractiveRoleRunning "Nomsod MCP Agent" }
+        "Supervisor"  { $interactiveRoleRunning = Test-InteractiveRoleRunning "Nomsod MCP Supervisor" }
+        "Cloudflared" { $interactiveRoleRunning = Test-InteractiveRoleRunning "cloudflared" }
       }
+      # Yield immediately once the interactive role process is running, or after an 8s LogonTrigger grace period.
+      $shouldYield = $interactiveRoleRunning -or (($nowMs - $userLoggedInSinceMs) -ge 8000)
+    } else {
+      $userLoggedInSinceMs = [int64]0
     }
 
     if ($shouldYield) {
@@ -481,16 +493,17 @@ try {
       "Cloudflared" {
         $envMap = Get-DotEnvMap
         $tunnelId = $envMap["NOMSOD_TUNNEL_ID"]
-        $cfExe = Join-Path $Root ".runtime\cloudflared\cloudflared.exe"
-        $credFile = Join-Path $Root "data\cloudflared\$tunnelId.json"
+        $cfExe = if ($envMap["NOMSOD_CLOUDFLARED_EXE"]) { $envMap["NOMSOD_CLOUDFLARED_EXE"] } else { Join-Path $Root ".runtime\cloudflared\cloudflared.exe" }
+        $credFile = if ($envMap["NOMSOD_TUNNEL_CREDENTIALS"]) { $envMap["NOMSOD_TUNNEL_CREDENTIALS"] } else { Join-Path $Root "data\cloudflared\$tunnelId.json" }
         if (-not $tunnelId -or -not (Test-Path $cfExe) -or -not (Test-Path $credFile)) {
           Start-Sleep -Seconds 30
           continue
         }
-        $gwPort = if ($envMap["NOMSOD_GATEWAY_PORT"]) { $envMap["NOMSOD_GATEWAY_PORT"] } else { "34100" }
+        $gwPort = if ($envMap["NOMSOD_GATEWAY_PORT"]) { $envMap["NOMSOD_GATEWAY_PORT"] } else { "3219" }
+        $originUrl = if ($envMap["NOMSOD_TUNNEL_ORIGIN"]) { $envMap["NOMSOD_TUNNEL_ORIGIN"] } else { "http://127.0.0.1:$gwPort" }
         $metricsPort = if ($envMap["NOMSOD_CLOUDFLARED_METRICS_PORT"]) { $envMap["NOMSOD_CLOUDFLARED_METRICS_PORT"] } else { "34106" }
         $psi.FileName = $cfExe
-        $psi.Arguments = "tunnel --no-autoupdate --metrics 127.0.0.1:$metricsPort run --credentials-file `"$credFile`" --url `"http://127.0.0.1:$gwPort`" $tunnelId"
+        $psi.Arguments = "tunnel --no-autoupdate --metrics 127.0.0.1:$metricsPort run --credentials-file `"$credFile`" --url `"$originUrl`" $tunnelId"
         $started = $true
       }
     }

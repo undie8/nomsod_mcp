@@ -54,6 +54,22 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+async function renameWithRetry(src: string, dest: string, maxAttempts = 6): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await fs.rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const retryable = code === "EBUSY" || code === "EPERM" || code === "EACCES";
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise(resolve => setTimeout(resolve, 25 * attempt));
+    }
+  }
+}
+
 function asObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return value as Record<string, unknown>;
@@ -660,7 +676,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         }
 
         const backup = targetExistsNow && overwrite ? await captureFileBackup(target, "fs.transfer") : null;
-        await fs.rename(tempPath, target);
+        await renameWithRetry(tempPath, target);
         return {
           ok: true,
           finalized: true,
@@ -880,7 +896,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           }
 
           const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
-          await fs.rename(tmpSibling, target);
+          await renameWithRetry(tmpSibling, target);
           if (isTemp) {
             const metaPath = `${target}.meta.json`;
             await fs.writeFile(
@@ -978,7 +994,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
       try {
         await fs.writeFile(tmpSibling, chunk);
-        await fs.rename(tmpSibling, target);
+        await renameWithRetry(tmpSibling, target);
         if (isTemp) {
           const metaPath = `${target}.meta.json`;
           await fs.writeFile(
@@ -1244,7 +1260,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
       let crossDevice = false;
       try {
-        await fs.rename(src, dst);
+        await renameWithRetry(src, dst);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "EXDEV") {
           crossDevice = true;
@@ -1331,8 +1347,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           env: {
             ...process.env,
             NO_COLOR: process.env.NO_COLOR || "1",
-            LANG: process.env.LANG || "C.UTF-8",
-            LC_ALL: process.env.LC_ALL || "C.UTF-8"
+            LANG: process.env.LANG || (process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"),
+            LC_ALL: process.env.LC_ALL || (process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8")
           }
         });
         return buildShellResult(res.exitCode, res.stdout, res.stderr, {
@@ -1885,7 +1901,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const pid = typeof params.pid === "number" ? Math.trunc(params.pid) : NaN;
       const windowId = typeof params.windowId === "number" ? Math.trunc(params.windowId) : NaN;
       if (!Number.isInteger(pid) || pid < 1) throw new Error("pid must be a positive integer");
-      if (!Number.isInteger(windowId) || windowId < 1) throw new Error("windowId must be a positive integer");
+      if (!Number.isInteger(windowId)) throw new Error("windowId must be an integer");
       const menuPath = Array.isArray(params.path)
         ? params.path.filter((item): item is string => typeof item === "string" && item.length > 0)
         : [];

@@ -24,6 +24,28 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export function compareSemverDesc(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, "")
+      .split(/[.-]/)
+      .map(part => (/^\d+$/.test(part) ? Number.parseInt(part, 10) : part));
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (typeof va === "number" && typeof vb === "number") {
+      if (va !== vb) return vb - va;
+    } else {
+      const cmp = String(vb).localeCompare(String(va));
+      if (cmp !== 0) return cmp;
+    }
+  }
+  return b.localeCompare(a);
+}
+
 export function findWindowsDesktopBinary(): string | undefined {
   const envPath = process.env.NOMSOD_DESKTOP_BIN;
   if (envPath && fs.existsSync(envPath)) return envPath;
@@ -40,8 +62,8 @@ export function findWindowsDesktopBinary(): string | undefined {
   const bgDir = path.join(appData, "Nomsod MCP", "background");
   if (fs.existsSync(bgDir)) {
     try {
-      const versions = fs.readdirSync(bgDir);
-      for (const ver of versions.reverse()) {
+      const versions = fs.readdirSync(bgDir).sort(compareSemverDesc);
+      for (const ver of versions) {
         const candidate = path.join(bgDir, ver, "NomsodDesktopWin.exe");
         if (fs.existsSync(candidate)) return candidate;
       }
@@ -144,8 +166,12 @@ async function runMacAppleScript(script: string): Promise<string> {
   return stdout.trim();
 }
 
-function escapeAppleScriptString(str: string): string {
-  return str.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+export function escapeAppleScriptString(str: string): string {
+  return str
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
 }
 
 export async function desktopGetCursorPosition(): Promise<DesktopCursorPositionResult> {
@@ -269,10 +295,22 @@ export async function desktopType(params: DesktopTypeParams): Promise<DesktopTyp
   }
 
   if (process.platform === "darwin") {
-    // AppleScript keystroke natively supports Unicode characters and does not alter based on active keyboard layout
-    const escaped = escapeAppleScriptString(text);
-    const script = `tell application "System Events" to keystroke "${escaped}"`;
-    await runMacAppleScript(script);
+    // AppleScript keystroke natively supports Unicode characters and does not alter based on active keyboard layout.
+    // Split on newlines so CR/LF never break AppleScript string literals or get dropped.
+    const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const commands: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].length > 0) {
+        commands.push(`keystroke "${escapeAppleScriptString(lines[i])}"`);
+      }
+      if (i < lines.length - 1) {
+        commands.push("key code 36");
+      }
+    }
+    if (commands.length > 0) {
+      const script = `tell application "System Events"\n${commands.join("\n")}\nend tell`;
+      await runMacAppleScript(script);
+    }
     return { ok: true, text, length: text.length };
   }
 

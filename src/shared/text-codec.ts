@@ -275,6 +275,11 @@ export async function writeUtf8TextFile(
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
     if (err.code !== "ENOENT") throw error;
+    if (options?.expectedSha256) {
+      throw new Error(
+        `File does not exist for expected SHA-256 ${options.expectedSha256}: ${filePath}.`
+      );
+    }
   }
 
   const includeBom = options?.preserveBom !== false && hadBom;

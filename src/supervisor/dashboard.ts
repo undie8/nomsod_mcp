@@ -102,8 +102,8 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
-function isSameOriginAction(req: IncomingMessage, url: URL): boolean {
-  if (String(req.headers["x-nomsod-action"] || "") !== "1") return false;
+function isSameOriginAction(req: IncomingMessage, url: URL, requireActionHeader = true): boolean {
+  if (requireActionHeader && String(req.headers["x-nomsod-action"] || "") !== "1") return false;
   const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
   if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
     return false;
@@ -116,12 +116,14 @@ function isSameOriginAction(req: IncomingMessage, url: URL): boolean {
   } catch {
     return false;
   }
-  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || url.host || "")
+  const remote = req.socket?.remoteAddress || "";
+  const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  const rawHost = String((isLoopback ? req.headers["x-forwarded-host"] : undefined) || req.headers.host || url.host || "")
     .split(",")[0]
     .trim()
     .toLowerCase();
   if (!rawHost || originUrl.host.toLowerCase() !== rawHost) return false;
-  const rawProto = String(req.headers["x-forwarded-proto"] || "")
+  const rawProto = String((isLoopback ? req.headers["x-forwarded-proto"] : undefined) || "")
     .split(",")[0]
     .trim()
     .toLowerCase();
@@ -1622,6 +1624,10 @@ export class ClusterDashboard {
     }
 
     if (method === "POST" && url.pathname === "/dashboard/logout") {
+      if (!isSameOriginAction(req, url, false)) {
+        sendJson(res, 403, { error: "cross_origin_forbidden" });
+        return true;
+      }
       res.writeHead(302, {
         location: "/",
         "cache-control": "no-store",

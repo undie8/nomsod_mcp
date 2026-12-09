@@ -26,26 +26,43 @@ const mcpNodeHandler = toNodeHandler(mcp, {
 });
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  try {
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "invalid_request_url" }));
+      return;
+    }
 
-  if (url.pathname === "/health") {
-    res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-    res.end(JSON.stringify({
-      ok: true,
-      service: "nomsod-runtime",
-      version,
-      pid: process.pid
-    }));
-    return;
+    if (url.pathname === "/health") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify({
+        ok: true,
+        service: "nomsod-runtime",
+        version,
+        pid: process.pid
+      }));
+      return;
+    }
+
+    if (url.pathname === "/mcp") {
+      await mcpNodeHandler(req, res);
+      return;
+    }
+
+    res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "not_found" }));
+  } catch (error) {
+    console.error("[runtime] unhandled request error:", error);
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+    }
+    if (!res.writableEnded) {
+      res.end(JSON.stringify({ error: "internal_error" }));
+    }
   }
-
-  if (url.pathname === "/mcp") {
-    await mcpNodeHandler(req, res);
-    return;
-  }
-
-  res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify({ error: "not_found" }));
 });
 
 server.keepAliveTimeout = 65_000;

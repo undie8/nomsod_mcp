@@ -300,10 +300,15 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
       : request.method === "desktop.run_steps" || request.method === "cua.run_steps"
         ? 150_000
         : 120_000;
-  // Route actions through the replaceable action worker with HTTP headroom (+15s)
+  // Route actions through the replaceable action worker with HTTP headroom (+15s,
+  // or +35s for desktop.run_script which carries +30s QuickJS RPC overhead)
   // so worker actions can return structured timeout results cleanly, while keeping
   // long-running async jobs (job.start/status/cancel/send_input/list) in the Guardian.
-  const workerTimeoutMs = Math.min(330_000, Math.max(15_000, baseTimeoutMs + 15_000));
+  const headroomMs =
+    request.method === "desktop.run_script" || request.method === "cua.run_script"
+      ? 35_000
+      : 15_000;
+  const workerTimeoutMs = Math.min(330_000, Math.max(15_000, baseTimeoutMs + headroomMs));
 
   try {
     const result = await workerManager.execute(request.method, request.params, workerTimeoutMs);
