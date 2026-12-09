@@ -8,7 +8,9 @@ import { URL } from "node:url";
 import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   assertNoLiteralSecretsInMap,
+  isUpstreamToolAllowed,
   resolveEnvPlaceholders,
+  sanitizeToolFilterList,
   validateUpstreamMcpId,
   type UpstreamFileBase64Field,
   type UpstreamMcpManifest,
@@ -461,7 +463,7 @@ export async function callHttpUpstreamMcp(
   if (action === "list_tools") {
     const { result } = await rpc("tools/list", {}, sessionId);
     const tools: UpstreamMcpToolSummary[] = (result?.tools || [])
-      .filter((t: any) => typeof t?.name === "string")
+      .filter((t: any) => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name))
       .map((t: any) => ({
         name: t.name,
         ...(typeof t.description === "string" ? { description: t.description.slice(0, 200) } : {})
@@ -470,8 +472,10 @@ export async function callHttpUpstreamMcp(
   }
 
   if (action === "describe_tool") {
+    const requestedTool = String(params?.toolName || "");
+    if (!isUpstreamToolAllowed(record, requestedTool)) return null;
     const { result } = await rpc("tools/list", {}, sessionId);
-    const match = (result?.tools || []).find((t: any) => t?.name === params?.toolName);
+    const match = (result?.tools || []).find((t: any) => t?.name === requestedTool);
     if (!match) return null;
     const detail: UpstreamMcpToolDetail = {
       name: match.name,
@@ -481,9 +485,15 @@ export async function callHttpUpstreamMcp(
     return detail;
   }
 
+  const requestedCallTool = String(params?.toolName || "");
+  if (!isUpstreamToolAllowed(record, requestedCallTool)) {
+    throw new Error(
+      `Tool "${requestedCallTool}" is blocked by upstream MCP "${record.id}" tool filter policy.`
+    );
+  }
   const { result } = await rpc(
     "tools/call",
-    { name: params?.toolName, arguments: params?.arguments || {} },
+    { name: requestedCallTool, arguments: params?.arguments || {} },
     sessionId
   );
   return result;
@@ -726,6 +736,14 @@ export class ClusterUpstreamMcpStore {
       const nowMs = this.now();
       const prevEntry = this.manifest.entries[id];
       const updatedAtMs = Math.max(nowMs, (prevEntry?.updatedAtMs ?? 0) + 1);
+      const allowedTools =
+        params.allowedTools !== undefined
+          ? sanitizeToolFilterList(params.allowedTools)
+          : existing?.allowedTools;
+      const disabledTools =
+        params.disabledTools !== undefined
+          ? sanitizeToolFilterList(params.disabledTools)
+          : existing?.disabledTools;
       const next: UpstreamMcpRecord = {
         version: 1,
         id,
@@ -747,6 +765,8 @@ export class ClusterUpstreamMcpStore {
               url: clipTextSafe(params.url!.trim(), 512),
               ...(sanitizeStringMap(params.headers) ? { headers: sanitizeStringMap(params.headers) } : {})
             }),
+        ...(allowedTools ? { allowedTools } : {}),
+        ...(disabledTools ? { disabledTools } : {}),
         tags: (params.tags ?? existing?.tags ?? []).slice(0, 12).map(t => clipTextSafe(String(t).trim(), 40)).filter(Boolean),
         originNode: this.nodeName,
         createdAtMs: existing?.createdAtMs ?? updatedAtMs,
@@ -788,6 +808,8 @@ export class ClusterUpstreamMcpStore {
       headers: existing.headers,
       env: existing.env,
       idleTimeoutMs: existing.idleTimeoutMs,
+      allowedTools: existing.allowedTools,
+      disabledTools: existing.disabledTools,
       tags: existing.tags
     });
   }

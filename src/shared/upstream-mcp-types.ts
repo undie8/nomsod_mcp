@@ -13,6 +13,8 @@ export interface UpstreamMcpRecord {
   headers?: Record<string, string>;
   env?: Record<string, string>;
   idleTimeoutMs?: number;
+  allowedTools?: string[];
+  disabledTools?: string[];
   tags: string[];
   originNode: string;
   createdAtMs: number;
@@ -31,6 +33,8 @@ export interface UpstreamMcpSaveParams {
   headers?: Record<string, string>;
   env?: Record<string, string>;
   idleTimeoutMs?: number;
+  allowedTools?: string[];
+  disabledTools?: string[];
   tags?: string[];
 }
 
@@ -138,6 +142,35 @@ const BLOCKED_UPSTREAM_ENV_VAR_RE =
 
 export function isBlockedUpstreamEnvVar(varName: string): boolean {
   return BLOCKED_UPSTREAM_ENV_VAR_RE.test(varName.trim());
+}
+
+export function sanitizeToolFilterList(raw: unknown, maxItems = 100): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const name = String(item ?? "").trim().slice(0, 128);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+    if (out.length >= maxItems) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function isUpstreamToolAllowed(
+  record: Pick<UpstreamMcpRecord, "allowedTools" | "disabledTools">,
+  toolName: string
+): boolean {
+  const name = (toolName || "").trim();
+  if (!name) return false;
+  if (Array.isArray(record.disabledTools) && record.disabledTools.length > 0) {
+    if (record.disabledTools.includes(name)) return false;
+  }
+  if (Array.isArray(record.allowedTools) && record.allowedTools.length > 0) {
+    if (!record.allowedTools.includes(name)) return false;
+  }
+  return true;
 }
 
 export function resolveEnvPlaceholders(

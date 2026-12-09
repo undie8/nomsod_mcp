@@ -190,6 +190,53 @@ try {
 
     $updateStarted = $true
 
+    function Wait-NomsodActiveJobsDrain {
+      param([int]$MaxWaitSeconds = 60)
+
+      if ($Force) { return }
+      $healthPort = "3232"
+      $envPath = Join-Path $Root ".env"
+      if (Test-Path $envPath) {
+        try {
+          foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+            if ($line -match '^\s*NOMSOD_AGENT_GUARDIAN_HEALTH_PORT\s*=\s*"?(\d+)"?\s*$') {
+              $healthPort = $Matches[1]
+            }
+          }
+        } catch {}
+      }
+      $healthUrl = "http://127.0.0.1:${healthPort}/health"
+      $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSeconds)
+      $loggedWait = $false
+      while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+          $info = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+          $active = 0
+          if ($null -ne $info -and $info.PSObject.Properties['activeJobs']) {
+            $active = [int]$info.activeJobs
+          }
+          if ($active -le 0) {
+            if ($loggedWait) {
+              Write-UpdaterLog "active async jobs drained; proceeding with update"
+            }
+            return
+          }
+          if (-not $loggedWait) {
+            Write-UpdaterLog ("waiting up to {0}s for {1} active async job(s) to drain before restarting services" -f $MaxWaitSeconds, $active)
+            $loggedWait = $true
+          }
+        } catch {
+          return
+        }
+        Start-Sleep -Seconds 2
+      }
+      if ($loggedWait) {
+        Write-UpdaterLog ("active async job drain timed out after {0}s; proceeding with update" -f $MaxWaitSeconds)
+      }
+    }
+
+    Wait-NomsodActiveJobsDrain -MaxWaitSeconds 60
+
     $controlTask = "NomsodMCP-Control"
     & schtasks.exe /End /TN $controlTask 1>$null 2>$null
     Get-Process -Name "Nomsod MCP Control" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

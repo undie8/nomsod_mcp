@@ -338,11 +338,13 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       {
         title: "Patch UTF-8 text file safely",
         description:
-          "Apply exact text replacements to a UTF-8 file using an expected SHA-256. Each replacement must match the expected occurrence count, preventing stale or partial-read overwrites.",
+          "Apply text replacements to a UTF-8 file using expectedSha256. Supports optional fuzzyMatch (line-trimmed / Unicode-quote fallback) and post-edit syntax lint.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           path: z.string().min(1),
           expectedSha256: z.string().length(64),
+          fuzzyMatch: z.boolean().optional(),
+          lint: z.boolean().optional(),
           replacements: z
             .array(
               z.object({
@@ -357,11 +359,13 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       },
       writeAnnotations
     ),
-    async ({ deviceId, path, expectedSha256, replacements }) =>
+    async ({ deviceId, path, expectedSha256, fuzzyMatch, lint, replacements }) =>
       textResult(
         await hub.request(deviceId, "fs.patch", {
           path,
           expectedSha256,
+          fuzzyMatch,
+          lint,
           replacements
         })
       )
@@ -373,22 +377,24 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       {
         title: "Safely write UTF-8 text file",
         description:
-          "Create a UTF-8 text file or safely overwrite an existing one. Existing files require expectedSha256 from read_text_file to prevent stale writes and encoding corruption.",
+          "Create or overwrite a UTF-8 text file (existing files require expectedSha256). Supports optional post-write syntax lint.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           path: z.string().min(1),
           content: z.string().max(16 * 1024 * 1024),
-          expectedSha256: z.string().length(64).optional()
+          expectedSha256: z.string().length(64).optional(),
+          lint: z.boolean().optional()
         })
       },
       destructiveAnnotations
     ),
-    async ({ deviceId, path, content, expectedSha256 }) =>
+    async ({ deviceId, path, content, expectedSha256, lint }) =>
       textResult(
         await hub.request(deviceId, "fs.write", {
           path,
           content,
-          expectedSha256
+          expectedSha256,
+          lint
         })
       )
   );
@@ -399,7 +405,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       {
         title: "Write binary file from base64 or URL",
         description:
-          "Write a binary file (images, PDFs, archives, etc.) onto a connected computer from either base64 content (contentBase64) or a direct streaming HTTP/HTTPS download (sourceUrl, mutually exclusive with contentBase64) with atomic write, size limits, SHA-256 verification, optional chunked append (base64 mode), and optional managed temp storage (temp=true) with TTL cleanup.",
+          "Write a binary file on a connected computer from contentBase64 or streaming sourceUrl (mutually exclusive), with atomic write, SHA-256 verification, and optional temp TTL.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           path: z.string().min(1).optional(),

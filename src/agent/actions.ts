@@ -14,10 +14,17 @@ import {
 import { searchFiles } from "./search-helper.js";
 import {
   DEFAULT_MAX_SHELL_OUTPUT_CHARS,
+  buildScrubbedShellEnv,
   prepareShellInvocation,
   runShellCommand,
   truncateShellOutput
 } from "./shell-helper.js";
+import {
+  applyFuzzyReplacement,
+  assertSafeTextWriteTarget,
+  runFastSyntaxLint,
+  type PatchMatchStrategy
+} from "./file-safety-and-lint.js";
 import { getProjectContext } from "./project-context.js";
 import {
   annotateImageWithBoxes,
@@ -368,7 +375,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.patch": {
       const target = requiredString(params, "path");
+      assertSafeTextWriteTarget(target);
       const expectedSha256 = requiredString(params, "expectedSha256");
+      const fuzzyMatch = params.fuzzyMatch === true;
+      const lint = params.lint === true;
       if (!Array.isArray(params.replacements) || params.replacements.length === 0) {
         throw new Error("replacements must be a non-empty array");
       }
@@ -383,6 +393,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       let content = current.content;
       const fileHasCrlf = content.includes("\r\n");
       let lineEndingNormalized = false;
+      const matchStrategies = new Set<PatchMatchStrategy>();
       const applied: Array<{ oldText: string; expectedOccurrences: number; actualOccurrences: number }> = [];
 
       for (const raw of params.replacements) {
@@ -426,6 +437,26 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           lineEndingNormalized = true;
         }
 
+        if (actualOccurrences !== expectedOccurrences && fuzzyMatch) {
+          const normalizedNewText =
+            fileHasCrlf && newText.includes("\n") && !newText.includes("\r\n")
+              ? newText.replace(/\r?\n/g, "\r\n")
+              : !fileHasCrlf && newText.includes("\r\n")
+                ? newText.replace(/\r\n/g, "\n")
+                : newText;
+          const fuzzy = applyFuzzyReplacement(content, oldText, normalizedNewText, expectedOccurrences);
+          if (fuzzy) {
+            content = fuzzy.content;
+            matchStrategies.add(fuzzy.strategy);
+            applied.push({
+              oldText,
+              expectedOccurrences,
+              actualOccurrences: fuzzy.actualOccurrences
+            });
+            continue;
+          }
+        }
+
         if (actualOccurrences !== expectedOccurrences) {
           throw new Error(
             `Patch occurrence mismatch for ${target}: expected ${expectedOccurrences}, found ${actualOccurrences}.`
@@ -433,6 +464,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         }
 
         content = content.split(effectiveOldText).join(effectiveNewText);
+        matchStrategies.add("exact");
         applied.push({ oldText: effectiveOldText, expectedOccurrences, actualOccurrences });
       }
 
@@ -441,21 +473,27 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         expectedSha256,
         preserveBom: true
       });
+      const lintResult = lint ? await runFastSyntaxLint(target, content) : null;
+      const nonExactStrategies = [...matchStrategies].filter(s => s !== "exact");
 
       return {
         ...result,
         replacementsApplied: applied.length,
         ...(backup ? { backupId: backup.backupId } : {}),
-        ...(lineEndingNormalized ? { lineEndingNormalized: true } : {})
+        ...(lineEndingNormalized ? { lineEndingNormalized: true } : {}),
+        ...(nonExactStrategies.length > 0 ? { matchStrategies: nonExactStrategies } : {}),
+        ...(lintResult ? { lint: lintResult } : {})
       };
     }
 
     case "fs.write": {
       const target = requiredString(params, "path");
+      assertSafeTextWriteTarget(target);
       const content = typeof params.content === "string" ? params.content : (() => { throw new Error("content is required"); })();
       const expectedSha256 = typeof params.expectedSha256 === "string" && params.expectedSha256
         ? params.expectedSha256
         : undefined;
+      const lint = params.lint === true;
 
       let exists = false;
       try {
@@ -472,9 +510,11 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
       const backup = exists ? await captureFileBackup(target, "fs.write") : null;
       const written = await writeUtf8TextFile(target, content, { expectedSha256, preserveBom: true });
+      const lintResult = lint ? await runFastSyntaxLint(target, content) : null;
       return {
         ...written,
-        ...(backup ? { backupId: backup.backupId } : {})
+        ...(backup ? { backupId: backup.backupId } : {}),
+        ...(lintResult ? { lint: lintResult } : {})
       };
     }
 
@@ -1383,12 +1423,11 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           timeoutMs,
           maxBufferBytes: 8 * 1024 * 1024,
           windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          env: {
-            ...process.env,
+          env: buildScrubbedShellEnv(process.env, {
             NO_COLOR: process.env.NO_COLOR || "1",
             LANG: process.env.LANG || (process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"),
             LC_ALL: process.env.LC_ALL || (process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8")
-          }
+          })
         });
         return buildShellResult(res.exitCode, res.stdout, res.stderr, {
           timedOut: res.timedOut,

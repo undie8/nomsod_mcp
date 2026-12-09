@@ -3,11 +3,15 @@ set -eu
 
 ROOT=
 MANIFEST_URL=
+FORCE=0
 SKIP_CUA_DRIVER=0
 SKIP_SSH_MESH=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --force)
+      FORCE=1
+      ;;
     --skip-cua-driver)
       SKIP_CUA_DRIVER=1
       ;;
@@ -185,9 +189,49 @@ fi
 
 sync_distribution_best_effort
 
-if ! version_gt "$LATEST" "$CURRENT"; then
+if [ "$FORCE" -ne 1 ] && ! version_gt "$LATEST" "$CURRENT"; then
   exit 0
 fi
+
+wait_for_active_jobs_drain() {
+  [ "$FORCE" -eq 1 ] && return 0
+  HEALTH_PORT=3232
+  if [ -f "$ROOT/.env" ]; then
+    ENV_PORT=$(sed -n 's/^[[:space:]]*NOMSOD_AGENT_GUARDIAN_HEALTH_PORT[[:space:]]*=[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' "$ROOT/.env" | tail -n 1 || true)
+    if [ -n "$ENV_PORT" ]; then
+      HEALTH_PORT=$ENV_PORT
+    fi
+  fi
+  DRAIN_START=$(date +%s)
+  DRAIN_MAX=60
+  LOGGED_WAIT=0
+  while :; do
+    HEALTH_JSON=$(/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${HEALTH_PORT}/health" 2>/dev/null || true)
+    [ -n "$HEALTH_JSON" ] || return 0
+    ACTIVE_JOBS=$(printf '%s' "$HEALTH_JSON" | /usr/bin/plutil -extract activeJobs raw -o - - 2>/dev/null || echo 0)
+    case "$ACTIVE_JOBS" in
+      ''|*[!0-9]*) ACTIVE_JOBS=0 ;;
+    esac
+    if [ "$ACTIVE_JOBS" -le 0 ]; then
+      if [ "$LOGGED_WAIT" -eq 1 ]; then
+        log "active async jobs drained; proceeding with update"
+      fi
+      return 0
+    fi
+    if [ "$LOGGED_WAIT" -eq 0 ]; then
+      log "waiting up to ${DRAIN_MAX}s for ${ACTIVE_JOBS} active async job(s) to drain before update"
+      LOGGED_WAIT=1
+    fi
+    NOW_TS=$(date +%s)
+    if [ $((NOW_TS - DRAIN_START)) -ge "$DRAIN_MAX" ]; then
+      log "active async job drain timed out after ${DRAIN_MAX}s; proceeding with update"
+      return 0
+    fi
+    sleep 2
+  done
+}
+
+wait_for_active_jobs_drain
 
 log "updating $CURRENT -> $LATEST"
 

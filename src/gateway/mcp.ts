@@ -153,12 +153,37 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
   const version = getNomsodVersion(process.cwd());
   const approvalMode = resolveApprovalMode(options);
   const { readOnlyAnnotations, writeAnnotations, destructiveAnnotations } = getToolAnnotations(approvalMode);
+  const toolRiskTierByConfig = new WeakMap<object, "read_only" | "write" | "destructive">();
   // Single point of truth: every tool registered through this helper
   // inherits the resolved approval policy, including future tools.
   const securedToolConfig = <T extends Record<string, unknown>>(
     config: T,
     annotations: Record<string, boolean>
-  ) => makeSecuredToolConfig(config, applyToolApprovalPolicy(annotations, approvalMode));
+  ) => {
+    const secured = makeSecuredToolConfig(config, applyToolApprovalPolicy(annotations, approvalMode));
+    const tier: "read_only" | "write" | "destructive" =
+      annotations === readOnlyAnnotations
+        ? "read_only"
+        : annotations === writeAnnotations
+          ? "write"
+          : annotations === destructiveAnnotations
+            ? "destructive"
+            : annotations?.readOnlyHint === true
+              ? "read_only"
+              : annotations?.destructiveHint === true
+                ? "destructive"
+                : "write";
+    toolRiskTierByConfig.set(secured, tier);
+    return secured;
+  };
+  const resolveApprovalProvenance = (tier: "read_only" | "write" | "destructive"): string => {
+    if (tier === "read_only") return "read_only";
+    if (approvalMode === "auto") return "owner_trusted_auto";
+    if (approvalMode === "balanced") {
+      return tier === "write" ? "balanced_write_auto" : "balanced_destructive_prompt";
+    }
+    return "strict_prompt";
+  };
 
   const checkpointTrackers = new Map<string, CheckpointNudgeTracker>();
   const getCheckpointTracker = (sessionKey: string): CheckpointNudgeTracker => {
@@ -190,9 +215,12 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
 
     const auditLogger = options?.auditLogger;
     const rawRegisterTool = server.registerTool.bind(server) as (...args: any[]) => any;
-    (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) =>
-      rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
+    (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) => {
+      const riskTier = (config && typeof config === "object" ? toolRiskTierByConfig.get(config) : undefined) ?? "destructive";
+      const approvalProvenance = resolveApprovalProvenance(riskTier);
+      return rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
         const started = performance.now();
+        const reqCtx = getMcpRequestContext();
         const deviceId =
           toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
             ? toolArgs.deviceId
@@ -222,12 +250,14 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               durationMs: performance.now() - started,
               deviceId,
               sessionId: workSessionId,
+              accountEmail: reqCtx?.accountEmail,
+              approvalMode,
+              approvalProvenance,
               payloadBytes,
               args: toolArgs
             });
           }
           if (!isErr) {
-            const reqCtx = getMcpRequestContext();
             const sessionKey =
               typeof extra?.sessionId === "string" && extra.sessionId
                 ? extra.sessionId
@@ -250,6 +280,9 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               durationMs: performance.now() - started,
               deviceId,
               sessionId: workSessionId,
+              accountEmail: reqCtx?.accountEmail,
+              approvalMode,
+              approvalProvenance,
               payloadBytes,
               args: toolArgs,
               error: error instanceof Error ? error.message : String(error)
@@ -258,6 +291,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           throw error;
         }
       });
+    };
 
     const ctx: ToolRegistrationContext = {
       server,

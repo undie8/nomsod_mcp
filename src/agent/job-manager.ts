@@ -10,7 +10,7 @@ import {
   CancelJobResult,
   SendJobInputResult
 } from "../shared/job-types.js";
-import { prepareShellInvocation } from "./shell-helper.js";
+import { buildScrubbedShellEnv, headTailSplitLines, prepareShellInvocation } from "./shell-helper.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -91,12 +91,11 @@ export class JobManager {
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
       stdio: ["pipe", "pipe", "pipe"],
-      env: {
+      env: buildScrubbedShellEnv(process.env, {
         NO_COLOR: "1",
         LANG: "en_US.UTF-8",
-        LC_ALL: "en_US.UTF-8",
-        ...process.env
-      }
+        LC_ALL: "en_US.UTF-8"
+      })
     });
 
     // Guard against unhandled EPIPE / ERR_STREAM_DESTROYED if child exits while stdin is open
@@ -298,14 +297,24 @@ export class JobManager {
     return this.lastAction;
   }
 
-  public getStatus(jobId: string, maxLines?: number): JobRecord | undefined {
+  public getStatus(
+    jobId: string,
+    maxLines?: number,
+    outputMode: "tail" | "head_tail" = "tail"
+  ): JobRecord | undefined {
     const job = this.jobs.get(jobId);
     if (!job) return undefined;
 
     const limit = maxLines && maxLines > 0 ? maxLines : this.maxBufferLines;
 
-    const stdoutLines = job.stdoutLines.slice(-limit);
-    const stderrLines = job.stderrLines.slice(-limit);
+    const stdoutLines =
+      outputMode === "head_tail"
+        ? headTailSplitLines(job.stdoutLines, limit)
+        : job.stdoutLines.slice(-limit);
+    const stderrLines =
+      outputMode === "head_tail"
+        ? headTailSplitLines(job.stderrLines, limit)
+        : job.stderrLines.slice(-limit);
 
     const record: JobRecord = {
       jobId: job.jobId,
@@ -331,12 +340,13 @@ export class JobManager {
   public async waitForStatus(
     jobId: string,
     maxLines?: number,
-    waitMs = 0
+    waitMs = 0,
+    outputMode: "tail" | "head_tail" = "tail"
   ): Promise<JobRecord | undefined> {
     const job = this.jobs.get(jobId);
     if (!job) return undefined;
     if (job.status !== "running" || waitMs <= 0) {
-      return this.getStatus(jobId, maxLines);
+      return this.getStatus(jobId, maxLines, outputMode);
     }
 
     const boundedWait = Math.min(Math.max(Math.trunc(waitMs), 0), 25_000);
@@ -354,7 +364,7 @@ export class JobManager {
       job.waiters.add(done);
     });
 
-    return this.getStatus(jobId, maxLines);
+    return this.getStatus(jobId, maxLines, outputMode);
   }
 
   public async cancel(

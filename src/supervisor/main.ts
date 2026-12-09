@@ -31,7 +31,7 @@ import {
   resolveUpstreamFileBase64Fields,
   type RemoteFileChunkResponse
 } from "./upstream-mcp-store.js";
-import type { UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
+import { isUpstreamToolAllowed, type UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
@@ -907,6 +907,8 @@ const controlServer = http.createServer(async (req, res) => {
               ? (body.env as Record<string, string>)
               : undefined,
           idleTimeoutMs: typeof body.idleTimeoutMs === "number" ? body.idleTimeoutMs : undefined,
+          allowedTools: Array.isArray(body.allowedTools) ? body.allowedTools.map(String) : undefined,
+          disabledTools: Array.isArray(body.disabledTools) ? body.disabledTools.map(String) : undefined,
           tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined
         })
       );
@@ -980,6 +982,13 @@ const controlServer = http.createServer(async (req, res) => {
           sendJson(res, 200, { mcpId: record.id, found: Boolean(tool), tool });
           return;
         }
+        const httpToolName = String(body.toolName || "");
+        if (!isUpstreamToolAllowed(record, httpToolName)) {
+          sendJson(res, 403, {
+            error: `Tool "${httpToolName}" is blocked by upstream MCP "${record.id}" tool filter policy.`
+          });
+          return;
+        }
         const baseArgs =
           body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
             ? (body.arguments as Record<string, unknown>)
@@ -1030,17 +1039,33 @@ const controlServer = http.createServer(async (req, res) => {
       const agentTimeout = Math.min(200_000, Math.max(15_000, timeoutMs + 10_000));
       if (url.pathname === "/upstream-mcps/tools") {
         const resTools = (await hub.request(targetDeviceId, "upstream_mcp.list_tools", specPayload, agentTimeout)) as any;
-        sendJson(res, 200, { mcpId: record.id, transport: "stdio", deviceId: targetDeviceId, tools: resTools?.tools || [] });
+        const rawTools = Array.isArray(resTools?.tools) ? resTools.tools : [];
+        const filteredTools = rawTools.filter(
+          (t: any) => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name)
+        );
+        sendJson(res, 200, { mcpId: record.id, transport: "stdio", deviceId: targetDeviceId, tools: filteredTools });
         return;
       }
       if (url.pathname === "/upstream-mcps/describe") {
+        const requestedToolName = String(body.toolName || "");
+        if (!isUpstreamToolAllowed(record, requestedToolName)) {
+          sendJson(res, 200, { mcpId: record.id, deviceId: targetDeviceId, found: false, tool: null });
+          return;
+        }
         const resDesc = await hub.request(
           targetDeviceId,
           "upstream_mcp.describe_tool",
-          { ...specPayload, toolName: String(body.toolName || "") },
+          { ...specPayload, toolName: requestedToolName },
           agentTimeout
         );
         sendJson(res, 200, { mcpId: record.id, deviceId: targetDeviceId, ...(resDesc as object) });
+        return;
+      }
+      const stdioToolName = String(body.toolName || "");
+      if (!isUpstreamToolAllowed(record, stdioToolName)) {
+        sendJson(res, 403, {
+          error: `Tool "${stdioToolName}" is blocked by upstream MCP "${record.id}" tool filter policy.`
+        });
         return;
       }
       const stdioBaseArgs =

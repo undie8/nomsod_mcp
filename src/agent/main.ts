@@ -253,13 +253,15 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
       : {}) as Record<string, unknown>;
     const jobId = String(params.jobId || "");
     const maxLines = typeof params.maxLines === "number" ? params.maxLines : undefined;
+    const outputMode: "tail" | "head_tail" =
+      params.outputMode === "head_tail" ? "head_tail" : "tail";
     const waitMs =
       typeof params.waitMs === "number" && Number.isFinite(params.waitMs) && params.waitMs > 0
         ? Math.min(Math.trunc(params.waitMs), 25_000)
         : 0;
     const record = waitMs > 0
-      ? await jobManager.waitForStatus(jobId, maxLines, waitMs)
-      : jobManager.getStatus(jobId, maxLines);
+      ? await jobManager.waitForStatus(jobId, maxLines, waitMs, outputMode)
+      : jobManager.getStatus(jobId, maxLines, outputMode);
     if (!record) {
       throw new Error(`Job not found: ${jobId}`);
     }

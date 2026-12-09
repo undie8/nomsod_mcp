@@ -36,6 +36,7 @@ interface ActiveStdioSession {
   idleTimeoutMs: number;
   readyPromise: Promise<void>;
   closed: boolean;
+  crashRecorded: boolean;
 }
 
 const DEFAULT_IDLE_MS = 15 * 60 * 1000;
@@ -43,6 +44,20 @@ const MIN_IDLE_MS = 30 * 1000;
 const MAX_IDLE_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const MAX_CALL_TIMEOUT_MS = 180_000;
+const DEFAULT_BACKOFF_BASE_MS = 2_000;
+const DEFAULT_BACKOFF_MAX_MS = 30_000;
+
+interface CrashBackoffState {
+  failures: number;
+  nextRetryAtMs: number;
+  lastError: string;
+}
+
+export interface UpstreamMcpManagerOptions {
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  now?: () => number;
+}
 
 function hashSpec(spec: StdioMcpSpec): string {
   return createHash("sha256")
@@ -114,12 +129,45 @@ export function buildWinBatchCommandLine(executable: string, args: string[]): st
 export class UpstreamMcpManager {
   private readonly sessions = new Map<string, ActiveStdioSession>();
   private readonly pendingSessions = new Map<string, Promise<ActiveStdioSession>>();
+  private readonly crashBackoff = new Map<string, CrashBackoffState>();
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly now: () => number;
   private reaperTimer: NodeJS.Timeout | undefined;
   private disposed = false;
 
-  constructor() {
+  constructor(options?: UpstreamMcpManagerOptions) {
+    this.backoffBaseMs = Math.max(0, options?.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS);
+    this.backoffMaxMs = Math.max(this.backoffBaseMs, options?.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS);
+    this.now = options?.now ?? (() => Date.now());
     this.reaperTimer = setInterval(() => this.reapIdle(), 30_000);
     this.reaperTimer.unref();
+  }
+
+  private recordCrash(id: string, reason: string, immediateDelay: boolean): void {
+    const prev = this.crashBackoff.get(id);
+    const failures = (prev?.failures ?? 0) + 1;
+    // First unexpected crash after a healthy run recovers immediately on the next call;
+    // repeated crashes or startup/init failures apply exponential backoff.
+    const shouldDelay = immediateDelay ? failures >= 1 : failures >= 2;
+    const exponent = immediateDelay ? failures - 1 : failures - 2;
+    const delayMs = shouldDelay
+      ? Math.min(this.backoffMaxMs, this.backoffBaseMs * Math.pow(2, Math.max(0, exponent)))
+      : 0;
+    this.crashBackoff.set(id, {
+      failures,
+      nextRetryAtMs: delayMs > 0 ? this.now() + delayMs : 0,
+      lastError: reason.slice(0, 300)
+    });
+  }
+
+  private clearCrashBackoff(id: string): void {
+    this.crashBackoff.delete(id);
+  }
+
+  getBackoffState(id: string): CrashBackoffState | undefined {
+    const state = this.crashBackoff.get(id);
+    return state ? { ...state } : undefined;
   }
 
   private reapIdle(): void {
@@ -133,6 +181,9 @@ export class UpstreamMcpManager {
   }
 
   closeSession(id: string, reason = "closed"): boolean {
+    if (reason === "closed" || reason === "config changed" || reason === "shutdown") {
+      this.clearCrashBackoff(id);
+    }
     const session = this.sessions.get(id);
     if (!session) return false;
     this.sessions.delete(id);
@@ -256,6 +307,14 @@ export class UpstreamMcpManager {
       }
     }
 
+    const backoff = this.crashBackoff.get(spec.id);
+    if (backoff && backoff.nextRetryAtMs > this.now()) {
+      const remainingMs = backoff.nextRetryAtMs - this.now();
+      throw new Error(
+        `Upstream MCP "${spec.id}" is in crash backoff (${remainingMs}ms remaining after ${backoff.failures} consecutive failure(s): ${backoff.lastError}).`
+      );
+    }
+
     const launchPromise = this.spawnSession(spec, specHash);
     this.pendingSessions.set(spec.id, launchPromise);
     try {
@@ -354,7 +413,8 @@ export class UpstreamMcpManager {
       lastUsedAtMs: Date.now(),
       idleTimeoutMs: clampIdleMs(spec.idleTimeoutMs),
       readyPromise: Promise.resolve(),
-      closed: false
+      closed: false,
+      crashRecorded: false
     };
 
     const failSession = (reason: string) => {
@@ -412,10 +472,27 @@ export class UpstreamMcpManager {
       session.stderrTail = (session.stderrTail + chunk).slice(-2000);
     });
 
-    child.on("error", err => failSession(`Failed to spawn upstream MCP "${spec.id}": ${err.message}`));
-    child.on("exit", (code, signal) =>
-      failSession(`Upstream MCP "${spec.id}" exited (code=${code ?? "null"}, signal=${signal ?? "null"})`)
-    );
+    child.on("error", err => {
+      const msg = `Failed to spawn upstream MCP "${spec.id}": ${err.message}`;
+      if (!session.crashRecorded && (!this.sessions.has(spec.id) || this.sessions.get(spec.id) === session)) {
+        session.crashRecorded = true;
+        this.recordCrash(spec.id, msg, true);
+      }
+      failSession(msg);
+    });
+    child.on("exit", (code, signal) => {
+      const msg = `Upstream MCP "${spec.id}" exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+      if (
+        !session.closed &&
+        !session.crashRecorded &&
+        this.sessions.get(spec.id) === session &&
+        (code !== 0 || signal !== null)
+      ) {
+        session.crashRecorded = true;
+        this.recordCrash(spec.id, msg, false);
+      }
+      failSession(msg);
+    });
 
     this.sessions.set(spec.id, session);
     session.readyPromise = (async () => {
@@ -431,11 +508,17 @@ export class UpstreamMcpManager {
       );
       this.sendNotification(session, "notifications/initialized");
     })().catch(err => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!session.crashRecorded && (!this.sessions.has(spec.id) || this.sessions.get(spec.id) === session)) {
+        session.crashRecorded = true;
+        this.recordCrash(spec.id, msg, true);
+      }
       this.closeSession(spec.id, "initialize failed");
       throw err;
     });
 
     await session.readyPromise;
+    this.clearCrashBackoff(spec.id);
     return session;
   }
 

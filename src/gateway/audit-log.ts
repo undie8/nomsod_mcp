@@ -26,6 +26,9 @@ export interface ToolAuditEntry {
   durationMs: number;
   deviceId?: string;
   sessionId?: string;
+  accountEmail?: string;
+  approvalMode?: "auto" | "balanced" | "strict";
+  approvalProvenance?: string;
   payloadBytes?: number;
   args?: unknown;
   error?: string;
@@ -153,6 +156,9 @@ export function createToolAuditLogger(options?: {
       };
       if (entry.deviceId) payload.deviceId = entry.deviceId;
       if (entry.sessionId) payload.sessionId = entry.sessionId;
+      if (entry.accountEmail) payload.accountEmail = entry.accountEmail;
+      if (entry.approvalMode) payload.approvalMode = entry.approvalMode;
+      if (entry.approvalProvenance) payload.approvalProvenance = entry.approvalProvenance;
       if (typeof entry.payloadBytes === "number" && Number.isFinite(entry.payloadBytes)) {
         payload.payloadBytes = Math.max(0, Math.trunc(entry.payloadBytes));
       } else if (entry.args !== undefined) {
@@ -224,6 +230,11 @@ export async function readRecentAuditEntries(
             durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
             ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
             ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),
+            ...(typeof parsed.accountEmail === "string" ? { accountEmail: parsed.accountEmail } : {}),
+            ...(parsed.approvalMode === "auto" || parsed.approvalMode === "balanced" || parsed.approvalMode === "strict"
+              ? { approvalMode: parsed.approvalMode }
+              : {}),
+            ...(typeof parsed.approvalProvenance === "string" ? { approvalProvenance: parsed.approvalProvenance } : {}),
             ...(typeof parsed.payloadBytes === "number" ? { payloadBytes: parsed.payloadBytes } : {}),
             ...(parsed.args !== undefined ? { args: parsed.args } : {}),
             ...(typeof parsed.error === "string" ? { error: parsed.error } : {})

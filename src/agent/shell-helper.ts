@@ -19,6 +19,49 @@ export const DEFAULT_MAX_SHELL_OUTPUT_CHARS = 65_536;
 export const MIN_SHELL_OUTPUT_CHARS = 1_024;
 export const MAX_SHELL_OUTPUT_CHARS = 262_144;
 
+const SENSITIVE_NOMSOD_ENV_KEY_RE =
+  /^NOMSOD_.*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)S?(?:_(?:B64|BASE64|HEX|PEM|JSON|RAW|VALUE|HASH|V\d+|\d+))?$/i;
+
+/**
+ * Identifies Nomsod's own internal authentication/control secrets that should
+ * never leak into child shell commands spawned by shell.exec or job.start.
+ * Preserves user-owned dev credentials (e.g. AWS_*, GITHUB_TOKEN) and non-secret NOMSOD_* vars.
+ */
+export function isSensitiveNomsodEnvKey(key: string): boolean {
+  return SENSITIVE_NOMSOD_ENV_KEY_RE.test(key.trim());
+}
+
+export function buildScrubbedShellEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  defaults?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  if (defaults) {
+    for (const [k, v] of Object.entries(defaults)) {
+      out[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined || isSensitiveNomsodEnvKey(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export function headTailSplitLines(lines: string[], maxLines: number): string[] {
+  const limit = Math.max(1, Math.trunc(maxLines));
+  if (lines.length <= limit) return lines;
+  if (limit <= 2) return lines.slice(-limit);
+  const headCount = Math.max(1, Math.floor((limit - 1) * 0.75));
+  const tailCount = Math.max(1, limit - 1 - headCount);
+  const omitted = lines.length - headCount - tailCount;
+  return [
+    ...lines.slice(0, headCount),
+    `...[output truncated: omitted ${omitted} of ${lines.length} lines; showing first ${headCount} and last ${tailCount} lines]...`,
+    ...lines.slice(lines.length - tailCount)
+  ];
+}
+
 export interface TruncatedShellOutput {
   text: string;
   truncated: boolean;

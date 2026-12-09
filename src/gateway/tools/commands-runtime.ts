@@ -86,22 +86,23 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
       {
         title: "Get asynchronous command status",
         description:
-          "Retrieve the current status and output lines of a running or completed asynchronous job.",
+          "Retrieve status and output lines of an async job. Use outputMode='head_tail' to keep both initial errors and final summary lines when output is long.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           jobId: z.string().min(1),
           maxLines: z.number().int().min(1).max(500).optional(),
-          waitMs: z.number().int().min(0).max(25000).optional()
+          waitMs: z.number().int().min(0).max(25000).optional(),
+          outputMode: z.enum(["tail", "head_tail"]).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, jobId, maxLines, waitMs }) =>
+    async ({ deviceId, jobId, maxLines, waitMs, outputMode }) =>
       textResult(
         await hub.request(
           deviceId,
           "job.status",
-          { jobId, maxLines, waitMs },
+          { jobId, maxLines, waitMs, outputMode },
           waitMs && waitMs > 0 ? Math.max(30_000, waitMs + 10_000) : undefined
         )
       )
@@ -391,7 +392,7 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
         {
           title: "Call a tool on an upstream MCP server",
           description:
-            "Invoke a tool on any enabled upstream MCP server registered in Nomsod Hub (stdio runs lazily on the specified deviceId; http runs via supervisor). Supports optional fileBase64Fields to read binary files directly from a connected device (or the supervisor machine) and inject base64 (+ optional filename/MIME type) server-side without passing base64 through LLM tokens. Use list_upstream_mcps and describe_upstream_tool first.",
+            "Invoke a tool on an enabled upstream MCP server (stdio on deviceId; http via supervisor). Supports fileBase64Fields for server-side binary injection. Call list_upstream_mcps and describe_upstream_tool first.",
           inputSchema: z.object({
             mcpId: z.string().min(1).max(64),
             toolName: z.string().min(1).max(128),
@@ -465,6 +466,8 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
             headers: z.record(z.string(), z.string().max(512)).optional(),
             env: z.record(z.string(), z.string().max(512)).optional(),
             idleTimeoutMs: z.number().int().min(30000).max(7200000).optional(),
+            allowedTools: z.array(z.string().max(128)).max(100).optional(),
+            disabledTools: z.array(z.string().max(128)).max(100).optional(),
             tags: z.array(z.string().max(40)).max(12).optional(),
             deviceId: z.string().min(1).max(128).optional()
           })
@@ -500,6 +503,8 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
             headers: params.headers,
             env: params.env,
             idleTimeoutMs: params.idleTimeoutMs,
+            allowedTools: params.allowedTools,
+            disabledTools: params.disabledTools,
             tags: params.tags
           })
         );
