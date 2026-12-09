@@ -185,7 +185,7 @@ namespace NomsodMcpControl
 
                 int gatewayPort = ParseInt(GetEnv("NOMSOD_GATEWAY_PORT", "3219"), 3219);
                 int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", (gatewayPort + 2).ToString()), gatewayPort + 2);
-                string controlKey = SafeReadAllText(Path.Combine(repoRoot, "data", "control.key")).Trim();
+                string controlKey = SafeReadAllText(Path.Combine(root, "data", "control.key")).Trim();
                 if (String.IsNullOrWhiteSpace(controlKey)) controlKey = GetEnv("NOMSOD_CONTROL_KEY", "").Trim();
                 string clusterJson = !String.IsNullOrWhiteSpace(controlKey)
                     ? HttpGet("http://127.0.0.1:" + controlPort + "/cluster/health", 1500, controlKey)
