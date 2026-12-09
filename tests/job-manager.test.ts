@@ -150,4 +150,29 @@ describe("JobManager", () => {
     expect(status?.status).toBe("completed");
     expect(status?.stdoutTail).toContain("RAW:ABCD");
   });
+
+  it("retains up to 1000 lines, decodes split multi-byte UTF-8 chunks cleanly, and wakes waitForStatus early on completion", async () => {
+    const manager = new JobManager();
+    const linesCmd = `node -e "for (let i = 1; i <= 300; i++) console.log('LINE_' + i);"`;
+    const started = await manager.start({ command: linesCmd, timeoutMs: 15_000 });
+
+    const t0 = Date.now();
+    const status = await manager.waitForStatus(started.jobId, undefined, 10_000);
+    const elapsed = Date.now() - t0;
+
+    expect(status?.status).toBe("completed");
+    expect(elapsed).toBeLessThan(8_000);
+    expect(status?.totalStdoutLines).toBe(300);
+    expect(status?.stdoutTail).toContain("LINE_1");
+    expect(status?.stdoutTail).toContain("LINE_300");
+
+    // Split a 3-byte Thai UTF-8 character ("ก" = E0 B8 81) across separate stdout writes
+    const splitUtf8Cmd = `node -e "const b = Buffer.from('สวัสดีครับ', 'utf8'); process.stdout.write(b.subarray(0, 4)); setTimeout(() => { process.stdout.write(b.subarray(4)); }, 30);"`;
+    const thaiJob = await manager.start({ command: splitUtf8Cmd, timeoutMs: 15_000 });
+    const thaiStatus = await manager.waitForStatus(thaiJob.jobId, undefined, 10_000);
+
+    expect(thaiStatus?.status).toBe("completed");
+    expect(thaiStatus?.stdoutTail).toContain("สวัสดีครับ");
+    expect(thaiStatus?.stdoutTail).not.toContain("\uFFFD");
+  });
 });

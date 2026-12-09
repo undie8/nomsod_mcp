@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeAction } from "../src/agent/actions.js";
 import { DEFAULT_MAX_FILE_SIZE, searchFiles } from "../src/agent/search-helper.js";
-import { prepareShellInvocation, truncateShellOutput } from "../src/agent/shell-helper.js";
+import { prepareShellInvocation, runShellCommand, truncateShellOutput } from "../src/agent/shell-helper.js";
 import { readUtf8TextFile } from "../src/shared/text-codec.js";
 
 const tempDirs: string[] = [];
@@ -106,6 +106,44 @@ describe("shell-helper and Windows long PowerShell scripts", () => {
     expect(execRes.stdout).toContain("START_");
     expect(execRes.stdout).toContain("_END");
     expect(execRes.stdout).toContain("output truncated");
+  });
+
+  it("preserves partial stdout on timeout, reports maxBufferExceeded cleanly, and avoids CLIXML on Windows PowerShell errors", async () => {
+    const timeoutCmd = process.platform === "win32"
+      ? "Write-Output 'BEFORE_TIMEOUT_MARKER'; Start-Sleep -Seconds 5"
+      : "echo BEFORE_TIMEOUT_MARKER; sleep 5";
+    const timedOutRes = (await executeAction("shell.exec", {
+      command: timeoutCmd,
+      timeoutMs: 1200
+    })) as {
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+      timedOut?: boolean;
+    };
+    expect(timedOutRes.timedOut).toBe(true);
+    expect(timedOutRes.exitCode).not.toBe(0);
+    expect(timedOutRes.stdout).toContain("BEFORE_TIMEOUT_MARKER");
+    expect(timedOutRes.stderr.length).toBeGreaterThan(0);
+
+    const overflowRes = await runShellCommand({
+      executable: process.execPath,
+      args: ["-e", "process.stdout.write('A'.repeat(20000))"],
+      timeoutMs: 10_000,
+      maxBufferBytes: 4096
+    });
+    expect(overflowRes.maxBufferExceeded).toBe(true);
+    expect(overflowRes.exitCode).not.toBe(0);
+    expect(overflowRes.stderr).toMatch(/maxBuffer/i);
+
+    if (process.platform === "win32") {
+      const errRes = (await executeAction("shell.exec", {
+        command: "Write-Error 'TEST_CLEAN_STDERR'; exit 1"
+      })) as { exitCode: number; stderr: string };
+      expect(errRes.exitCode).not.toBe(0);
+      expect(errRes.stderr).toContain("TEST_CLEAN_STDERR");
+      expect(errRes.stderr).not.toContain("#< CLIXML");
+    }
   });
 });
 

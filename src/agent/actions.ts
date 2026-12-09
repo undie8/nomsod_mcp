@@ -1,14 +1,21 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { createReadStream, createWriteStream, promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { readUtf8TextFile, writeUtf8TextFile } from "../shared/text-codec.js";
+import {
+  DEFAULT_MAX_READ_TEXT_BYTES,
+  MAX_READ_TEXT_BYTES,
+  readTextRangeStreaming,
+  readUtf8TextFile,
+  writeUtf8TextFile
+} from "../shared/text-codec.js";
 import { searchFiles } from "./search-helper.js";
 import {
   DEFAULT_MAX_SHELL_OUTPUT_CHARS,
   prepareShellInvocation,
+  runShellCommand,
   truncateShellOutput
 } from "./shell-helper.js";
 import { getProjectContext } from "./project-context.js";
@@ -243,23 +250,61 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.list": {
       const target = requiredString(params, "path");
-      const entries = await fs.readdir(target, { withFileTypes: true });
-      return Promise.all(entries.map(async entry => {
-        const full = path.join(target, entry.name);
-        let stat: Awaited<ReturnType<typeof fs.stat>> | undefined;
-        try { stat = await fs.stat(full); } catch {}
-        return {
-          name: entry.name,
-          type: entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "other",
-          size: stat?.size ?? null,
-          modifiedAt: stat?.mtime?.toISOString() ?? null
-        };
-      }));
+      const pattern = typeof params.pattern === "string" && params.pattern.trim()
+        ? params.pattern.trim().toLowerCase()
+        : "";
+      const limit = typeof params.limit === "number" && Number.isFinite(params.limit)
+        ? Math.min(Math.max(Math.trunc(params.limit), 1), 2000)
+        : 500;
+      const offset = typeof params.offset === "number" && Number.isFinite(params.offset)
+        ? Math.max(Math.trunc(params.offset), 0)
+        : 0;
+
+      const rawEntries = await fs.readdir(target, { withFileTypes: true });
+      const filtered = pattern
+        ? rawEntries.filter(e => e.name.toLowerCase().includes(pattern))
+        : rawEntries;
+      filtered.sort((a, b) => a.name.localeCompare(b.name));
+      const page = filtered.slice(offset, offset + limit);
+
+      const STAT_CONCURRENCY = 16;
+      const results: Array<{ name: string; type: string; size: number | null; modifiedAt: string | null }> =
+        new Array(page.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < page.length) {
+          const idx = cursor++;
+          const entry = page[idx];
+          const full = path.join(target, entry.name);
+          let stat: Stats | undefined;
+          try {
+            stat = await fs.stat(full);
+          } catch {
+            try {
+              stat = await fs.lstat(full);
+            } catch {}
+          }
+          results[idx] = {
+            name: entry.name,
+            type: entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "other",
+            size: stat?.size ?? null,
+            modifiedAt: stat?.mtime?.toISOString() ?? null
+          };
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(STAT_CONCURRENCY, Math.max(page.length, 1)) }, () => worker())
+      );
+      return results;
     }
 
     case "fs.read": {
       const target = requiredString(params, "path");
-      const text = await readUtf8TextFile(target);
+      const maxBytes =
+        typeof params.maxBytes === "number" && Number.isFinite(params.maxBytes)
+          ? Math.min(Math.max(Math.trunc(params.maxBytes), 1024), MAX_READ_TEXT_BYTES)
+          : DEFAULT_MAX_READ_TEXT_BYTES;
+      const text = await readUtf8TextFile(target, { maxBytes });
       return {
         path: target,
         encoding: "utf-8",
@@ -272,26 +317,28 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.read_range": {
       const target = requiredString(params, "path");
-      const text = await readUtf8TextFile(target);
-      const lines = text.content.split(/\r\n|\n|\r/);
-      const requestedStart = typeof params.startLine === "number" ? Math.trunc(params.startLine) : 1;
-      const startLine = Math.min(Math.max(requestedStart, 1), Math.max(lines.length, 1));
-      const requestedMax = typeof params.maxLines === "number" ? Math.trunc(params.maxLines) : 200;
-      const maxLines = Math.min(Math.max(requestedMax, 1), 500);
-      const slice = lines.slice(startLine - 1, startLine - 1 + maxLines);
+      const startLine = typeof params.startLine === "number" ? Math.trunc(params.startLine) : 1;
+      const maxLines = typeof params.maxLines === "number" ? Math.trunc(params.maxLines) : 200;
+      const allowLossyUtf8 = params.allowLossyUtf8 === true;
+      const range = await readTextRangeStreaming(target, {
+        startLine,
+        maxLines,
+        allowLossyUtf8
+      });
 
       return {
         path: target,
         encoding: "utf-8",
-        bom: text.hadBom,
-        sha256: text.sha256,
-        bytes: text.bytes,
-        totalLines: lines.length,
-        startLine,
-        endLine: slice.length ? startLine + slice.length - 1 : startLine - 1,
-        linesReturned: slice.length,
-        complete: startLine === 1 && slice.length === lines.length,
-        lines: slice.map((value, index) => ({ line: startLine + index, text: value }))
+        bom: range.hadBom,
+        sha256: range.sha256,
+        bytes: range.bytes,
+        totalLines: range.totalLines,
+        startLine: range.startLine,
+        endLine: range.endLine,
+        linesReturned: range.linesReturned,
+        complete: range.complete,
+        ...(range.lossyUtf8 ? { lossyUtf8: true } : {}),
+        lines: range.lines
       };
     }
 
@@ -1216,7 +1263,12 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           : DEFAULT_MAX_SHELL_OUTPUT_CHARS;
       const invocation = await prepareShellInvocation({ command, requestedShell });
 
-      const buildShellResult = (exitCode: number, rawStdout: string, rawStderr: string) => {
+      const buildShellResult = (
+        exitCode: number,
+        rawStdout: string,
+        rawStderr: string,
+        extra?: { timedOut?: boolean; maxBufferExceeded?: boolean }
+      ) => {
         const out = truncateShellOutput(rawStdout, maxOutputChars);
         const errOut = truncateShellOutput(rawStderr, maxOutputChars);
         return {
@@ -1225,32 +1277,31 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           stderr: errOut.text,
           ...(out.truncated ? { stdoutTruncated: true, stdoutTotalChars: out.totalChars } : {}),
           ...(errOut.truncated ? { stderrTruncated: true, stderrTotalChars: errOut.totalChars } : {}),
+          ...(extra?.timedOut ? { timedOut: true } : {}),
+          ...(extra?.maxBufferExceeded ? { maxBufferExceeded: true } : {}),
           shell: invocation.executable,
           encoding: "utf-8"
         };
       };
 
       try {
-        const { stdout, stderr } = await execFileAsync(invocation.executable, invocation.args, {
+        const res = await runShellCommand({
+          executable: invocation.executable,
+          args: invocation.args,
           cwd,
-          timeout: timeoutMs,
-          windowsHide: true,
-          maxBuffer: 8 * 1024 * 1024,
-          encoding: "utf8",
+          timeoutMs,
+          maxBufferBytes: 8 * 1024 * 1024,
           env: {
             ...process.env,
+            NO_COLOR: process.env.NO_COLOR || "1",
             LANG: process.env.LANG || "C.UTF-8",
             LC_ALL: process.env.LC_ALL || "C.UTF-8"
           }
         });
-        return buildShellResult(0, stdout, stderr);
-      } catch (error) {
-        const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string };
-        return buildShellResult(
-          typeof err.code === "number" ? err.code : 1,
-          err.stdout ?? "",
-          err.stderr ?? err.message
-        );
+        return buildShellResult(res.exitCode, res.stdout, res.stderr, {
+          timedOut: res.timedOut,
+          maxBufferExceeded: res.maxBufferExceeded
+        });
       } finally {
         await invocation.cleanup();
       }
@@ -1263,6 +1314,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const maxResults = typeof params.maxResults === "number" ? params.maxResults : undefined;
       const isRegex = typeof params.isRegex === "boolean" ? params.isRegex : undefined;
       const caseSensitive = typeof params.caseSensitive === "boolean" ? params.caseSensitive : undefined;
+      const includeHidden = typeof params.includeHidden === "boolean" ? params.includeHidden : undefined;
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
 
       return searchFiles({
         query,
@@ -1270,7 +1323,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         pattern,
         maxResults,
         isRegex,
-        caseSensitive
+        caseSensitive,
+        includeHidden,
+        timeoutMs
       });
     }
 

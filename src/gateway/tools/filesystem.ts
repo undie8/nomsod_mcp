@@ -18,16 +18,19 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
     securedToolConfig(
       {
         title: "List directory",
-        description: "List files and directories on a connected computer.",
+        description: "List files and directories on a connected computer (deterministic sort, optional pattern/limit/offset).",
         inputSchema: z.object({
           deviceId: z.string().min(1),
-          path: z.string().min(1)
+          path: z.string().min(1),
+          pattern: z.string().optional(),
+          limit: z.number().int().min(1).max(2000).optional(),
+          offset: z.number().int().min(0).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, path }) =>
-      textResult(await hub.request(deviceId, "fs.list", { path }))
+    async ({ deviceId, path, pattern, limit, offset }) =>
+      textResult(await hub.request(deviceId, "fs.list", { path, pattern, limit, offset }))
   );
 
   server.registerTool(
@@ -36,16 +39,17 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       {
         title: "Read UTF-8 text file",
         description:
-          "Read a complete UTF-8 text file. The result includes SHA-256 for safe compare-and-write updates.",
+          "Read a complete UTF-8 text file (default max 2 MB, configurable up to 8 MB via maxBytes). The result includes SHA-256 for safe compare-and-write updates.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
-          path: z.string().min(1)
+          path: z.string().min(1),
+          maxBytes: z.number().int().min(1024).max(8 * 1024 * 1024).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, path }) =>
-      textResult(await hub.request(deviceId, "fs.read", { path }))
+    async ({ deviceId, path, maxBytes }) =>
+      textResult(await hub.request(deviceId, "fs.read", { path, maxBytes }))
   );
 
   server.registerTool(
@@ -54,22 +58,24 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       {
         title: "Read UTF-8 text range",
         description:
-          "Read a bounded line range from a UTF-8 file. Returns totalLines, linesReturned, complete and SHA-256 so large files are never mistaken for complete reads.",
+          "Read a bounded line range from a UTF-8 file (streamed up to 16 MB). Returns totalLines, linesReturned, complete and SHA-256. Pass allowLossyUtf8=true for read-only inspection of mixed-encoding logs.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           path: z.string().min(1),
           startLine: z.number().int().min(1).optional(),
-          maxLines: z.number().int().min(1).max(500).optional()
+          maxLines: z.number().int().min(1).max(500).optional(),
+          allowLossyUtf8: z.boolean().optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, path, startLine, maxLines }) =>
+    async ({ deviceId, path, startLine, maxLines, allowLossyUtf8 }) =>
       textResult(
         await hub.request(deviceId, "fs.read_range", {
           path,
           startLine,
-          maxLines
+          maxLines,
+          allowLossyUtf8
         })
       )
   );
@@ -160,12 +166,14 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           pattern: z.string().optional(),
           isRegex: z.boolean().optional(),
           caseSensitive: z.boolean().optional(),
-          maxResults: z.number().int().min(1).max(200).optional()
+          maxResults: z.number().int().min(1).max(200).optional(),
+          includeHidden: z.boolean().optional(),
+          timeoutMs: z.number().int().min(500).max(60000).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, query, path, pattern, isRegex, caseSensitive, maxResults }) =>
+    async ({ deviceId, query, path, pattern, isRegex, caseSensitive, maxResults, includeHidden, timeoutMs }) =>
       textResult(
         await hub.request(deviceId, "fs.search", {
           query,
@@ -173,7 +181,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           pattern,
           isRegex,
           caseSensitive,
-          maxResults
+          maxResults,
+          includeHidden,
+          timeoutMs
         })
       )
   );

@@ -1,4 +1,5 @@
 import { spawn, ChildProcess, execFile } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import crypto from "node:crypto";
 import {
@@ -25,6 +26,11 @@ interface InternalJob extends JobRecord {
   process?: ChildProcess;
   stdoutLines: string[];
   stderrLines: string[];
+  stdoutPartial: string;
+  stderrPartial: string;
+  stdoutDecoder: StringDecoder;
+  stderrDecoder: StringDecoder;
+  waiters: Set<() => void>;
   captureFullOutput: boolean;
   fullStdoutChunks: Buffer[];
   fullStderrChunks: Buffer[];
@@ -34,15 +40,19 @@ interface InternalJob extends JobRecord {
 
 const MAX_STDIN_INPUT_CHARS = 65_536;
 const STDIN_WRITE_TIMEOUT_MS = 10_000;
+const MAX_PARTIAL_LINE_CHARS = 256 * 1024;
 
 export class JobManager {
   private jobs = new Map<string, InternalJob>();
-  private maxBufferLines = 200;
-  private maxBufferBytes = 64 * 1024; // 64KB
+  private maxBufferLines: number;
+  private maxBufferBytes = 256 * 1024; // 256KB
   private ttlMs = 60 * 60 * 1000; // 1 hour
   private maxCompletedJobs = 200;
 
-  constructor() {
+  constructor(options?: { maxBufferLines?: number }) {
+    this.maxBufferLines = options?.maxBufferLines && options.maxBufferLines > 0
+      ? Math.trunc(options.maxBufferLines)
+      : 1000;
     // Periodically clean up old jobs
     setInterval(() => this.pruneJobs(), 5 * 60 * 1000).unref();
   }
@@ -95,6 +105,11 @@ export class JobManager {
       process: child,
       stdoutLines: [],
       stderrLines: [],
+      stdoutPartial: "",
+      stderrPartial: "",
+      stdoutDecoder: new StringDecoder("utf8"),
+      stderrDecoder: new StringDecoder("utf8"),
+      waiters: new Set(),
       captureFullOutput,
       fullStdoutChunks: [],
       fullStderrChunks: [],
@@ -133,6 +148,7 @@ export class JobManager {
     child.on("error", (err) => {
       void invocation.cleanup();
       if (internalJob.timeoutTimer) clearTimeout(internalJob.timeoutTimer);
+      this.flushPartialOutput(internalJob);
       internalJob.status = "failed";
       internalJob.finishedAt = Date.now();
       internalJob.durationMs = internalJob.finishedAt - internalJob.startedAt;
@@ -144,11 +160,13 @@ export class JobManager {
         internalJob.fullStdoutChunks = [];
         internalJob.fullStderrChunks = [];
       }
+      this.notifyWaiters(internalJob);
     });
 
     child.on("close", (code, signal) => {
       void invocation.cleanup();
       if (internalJob.timeoutTimer) clearTimeout(internalJob.timeoutTimer);
+      this.flushPartialOutput(internalJob);
       internalJob.finishedAt = Date.now();
       internalJob.durationMs = internalJob.finishedAt - internalJob.startedAt;
       internalJob.exitCode = code;
@@ -161,6 +179,7 @@ export class JobManager {
         internalJob.fullStdoutChunks = [];
         internalJob.fullStderrChunks = [];
       }
+      this.notifyWaiters(internalJob);
       this.enforceCompletedLimit();
     });
 
@@ -269,6 +288,35 @@ export class JobManager {
     return record;
   }
 
+  public async waitForStatus(
+    jobId: string,
+    maxLines?: number,
+    waitMs = 0
+  ): Promise<JobRecord | undefined> {
+    const job = this.jobs.get(jobId);
+    if (!job) return undefined;
+    if (job.status !== "running" || waitMs <= 0) {
+      return this.getStatus(jobId, maxLines);
+    }
+
+    const boundedWait = Math.min(Math.max(Math.trunc(waitMs), 0), 25_000);
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        job.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, boundedWait);
+      timer.unref();
+      job.waiters.add(done);
+    });
+
+    return this.getStatus(jobId, maxLines);
+  }
+
   public async cancel(jobId: string): Promise<CancelJobResult> {
     const job = this.jobs.get(jobId);
     if (!job) {
@@ -308,6 +356,7 @@ export class JobManager {
     job.process = undefined;
     job.fullStdoutChunks = [];
     job.fullStderrChunks = [];
+    this.notifyWaiters(job);
     this.enforceCompletedLimit();
 
     return {
@@ -421,10 +470,19 @@ export class JobManager {
     return records;
   }
 
-  private appendOutput(job: InternalJob, chunk: Buffer, isStderr: boolean) {
-    const text = chunk.toString("utf8");
-    const lines = text.split(/\r?\n/);
-    // Handle split lines across chunks if needed, but simple split is robust for ring buffer tail
+  private notifyWaiters(job: InternalJob) {
+    if (job.waiters.size === 0) return;
+    const list = [...job.waiters];
+    job.waiters.clear();
+    for (const fn of list) {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+
+  private pushLines(job: InternalJob, lines: string[], isStderr: boolean) {
+    if (lines.length === 0) return;
     const targetLines = isStderr ? job.stderrLines : job.stdoutLines;
 
     for (const line of lines) {
@@ -436,23 +494,70 @@ export class JobManager {
       }
     }
 
-    // Trim ring buffer to maxBufferLines and maxBufferBytes
     while (targetLines.length > this.maxBufferLines) {
       targetLines.shift();
     }
 
-    const tailStr = targetLines.join("\n");
+    let tailStr = targetLines.join("\n");
     if (Buffer.byteLength(tailStr, "utf8") > this.maxBufferBytes) {
-      // Trim from front until within byte limit
       while (targetLines.length > 0 && Buffer.byteLength(targetLines.join("\n"), "utf8") > this.maxBufferBytes) {
         targetLines.shift();
       }
+      tailStr = targetLines.join("\n");
     }
 
     if (isStderr) {
-      job.stderrTail = targetLines.join("\n");
+      job.stderrTail = tailStr;
     } else {
-      job.stdoutTail = targetLines.join("\n");
+      job.stdoutTail = tailStr;
+    }
+  }
+
+  private appendOutput(job: InternalJob, chunk: Buffer, isStderr: boolean) {
+    const decoder = isStderr ? job.stderrDecoder : job.stdoutDecoder;
+    const decoded = decoder.write(chunk);
+    if (!decoded) return;
+
+    const combined = (isStderr ? job.stderrPartial : job.stdoutPartial) + decoded;
+    const parts = combined.split("\n");
+    let remainder = parts.pop() ?? "";
+    const completedLines = parts.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+
+    if (remainder.length > MAX_PARTIAL_LINE_CHARS) {
+      completedLines.push(remainder.endsWith("\r") ? remainder.slice(0, -1) : remainder);
+      remainder = "";
+    }
+
+    if (isStderr) {
+      job.stderrPartial = remainder;
+    } else {
+      job.stdoutPartial = remainder;
+    }
+
+    if (completedLines.length > 0) {
+      this.pushLines(job, completedLines, isStderr);
+    }
+  }
+
+  private flushPartialOutput(job: InternalJob) {
+    for (const isStderr of [false, true]) {
+      const decoder = isStderr ? job.stderrDecoder : job.stdoutDecoder;
+      const tail = decoder.end();
+      const combined = (isStderr ? job.stderrPartial : job.stdoutPartial) + tail;
+      if (isStderr) {
+        job.stderrPartial = "";
+      } else {
+        job.stdoutPartial = "";
+      }
+      if (!combined) continue;
+      const parts = combined.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+      // Drop trailing empty segment only when stream ended with a newline
+      if (parts.length > 0 && parts[parts.length - 1] === "") {
+        parts.pop();
+      }
+      if (parts.length > 0) {
+        this.pushLines(job, parts, isStderr);
+      }
     }
   }
 

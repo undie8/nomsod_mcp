@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { searchFiles } from "../src/agent/search-helper.js";
 
@@ -64,5 +66,30 @@ describe("searchFiles", () => {
         path: path.resolve(process.cwd(), "src/does-not-exist-file.ts")
       })
     ).rejects.toThrow();
+  });
+
+  it("skips hidden dirs and target/.venv by default, and finds hidden dirs when includeHidden=true", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-search-hidden-"));
+    try {
+      await fs.mkdir(path.join(tmpDir, ".agents"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "target"), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, "visible"), { recursive: true });
+      await fs.writeFile(path.join(tmpDir, ".agents", "skill.md"), "UNIQUE_ROUND2_TOKEN\n", "utf8");
+      await fs.writeFile(path.join(tmpDir, "target", "build.txt"), "UNIQUE_ROUND2_TOKEN\n", "utf8");
+      await fs.writeFile(path.join(tmpDir, "visible", "ok.txt"), "UNIQUE_ROUND2_TOKEN\n", "utf8");
+
+      const defaultRes = await searchFiles({ query: "UNIQUE_ROUND2_TOKEN", path: tmpDir });
+      expect(defaultRes.matches.map(m => path.basename(m.file))).toEqual(["ok.txt"]);
+
+      const hiddenRes = await searchFiles({
+        query: "UNIQUE_ROUND2_TOKEN",
+        path: tmpDir,
+        includeHidden: true
+      });
+      const matchedNames = hiddenRes.matches.map(m => path.basename(m.file)).sort();
+      expect(matchedNames).toEqual(["ok.txt", "skill.md"]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

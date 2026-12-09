@@ -138,10 +138,22 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     annotations: Record<string, boolean>
   ) => makeSecuredToolConfig(config, applyToolApprovalPolicy(annotations, approvalMode));
 
-  const checkpointNudgeTracker = new CheckpointNudgeTracker({
-    threshold: options?.checkpointNudgeThreshold,
-    idleResetMs: options?.checkpointNudgeIdleResetMs
-  });
+  const checkpointTrackers = new Map<string, CheckpointNudgeTracker>();
+  const getCheckpointTracker = (sessionKey: string): CheckpointNudgeTracker => {
+    let tracker = checkpointTrackers.get(sessionKey);
+    if (!tracker) {
+      if (checkpointTrackers.size >= 100) {
+        const oldestKey = checkpointTrackers.keys().next().value;
+        if (oldestKey !== undefined) checkpointTrackers.delete(oldestKey);
+      }
+      tracker = new CheckpointNudgeTracker({
+        threshold: options?.checkpointNudgeThreshold,
+        idleResetMs: options?.checkpointNudgeIdleResetMs
+      });
+      checkpointTrackers.set(sessionKey, tracker);
+    }
+    return tracker;
+  };
 
   return createMcpHandler(() => {
     const server = new McpServer(
@@ -176,7 +188,11 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             });
           }
           if (!isErr) {
-            const reminder = checkpointNudgeTracker.recordToolSuccess(name);
+            const sessionKey =
+              typeof extra?.sessionId === "string" && extra.sessionId
+                ? extra.sessionId
+                : "default";
+            const reminder = getCheckpointTracker(sessionKey).recordToolSuccess(name);
             if (reminder) {
               result = attachCheckpointReminder(result, reminder);
             }

@@ -345,3 +345,58 @@ describe("fs.move", () => {
     ).rejects.toThrow(/existing directory/i);
   });
 });
+
+describe("fs.read maxBytes, fs.read_range allowLossyUtf8, and fs.list pagination", () => {
+  it("enforces maxBytes on fs.read and supports allowLossyUtf8 on fs.read_range", async () => {
+    const dir = await makeTempDir("nomsod-fs-r2-");
+    const bigFile = path.join(dir, "big.txt");
+    await fs.writeFile(bigFile, "x".repeat(4096), "utf8");
+
+    await expect(
+      executeAction("fs.read", { path: bigFile, maxBytes: 1024 })
+    ).rejects.toThrow(/read_text_range/i);
+
+    const lossyFile = path.join(dir, "mixed.log");
+    await fs.writeFile(
+      lossyFile,
+      Buffer.concat([
+        Buffer.from("line1 ok\n", "utf8"),
+        Buffer.from([0x6c, 0x69, 0x6e, 0x65, 0x32, 0x20, 0xff, 0x0a]),
+        Buffer.from("line3 end\n", "utf8")
+      ])
+    );
+
+    await expect(
+      executeAction("fs.read_range", { path: lossyFile, startLine: 1, maxLines: 10 })
+    ).rejects.toThrow(/UTF-8/i);
+
+    const lossyRes = (await executeAction("fs.read_range", {
+      path: lossyFile,
+      startLine: 1,
+      maxLines: 10,
+      allowLossyUtf8: true
+    })) as { totalLines: number; lossyUtf8?: boolean; lines: Array<{ line: number; text: string }> };
+
+    expect(lossyRes.lossyUtf8).toBe(true);
+    expect(lossyRes.totalLines).toBeGreaterThanOrEqual(3);
+    expect(lossyRes.lines[0].text).toBe("line1 ok");
+    expect(lossyRes.lines[1].text).toContain("line2 ");
+  });
+
+  it("returns deterministically sorted, pattern-filtered, paginated entries from fs.list", async () => {
+    const dir = await makeTempDir("nomsod-fs-list-");
+    for (const name of ["z-item.ts", "a-item.ts", "m-item.ts", "b-other.md"]) {
+      await fs.writeFile(path.join(dir, name), name, "utf8");
+    }
+
+    const page = (await executeAction("fs.list", {
+      path: dir,
+      pattern: "item",
+      limit: 2,
+      offset: 1
+    })) as Array<{ name: string; type: string }>;
+
+    expect(page.map(e => e.name)).toEqual(["m-item.ts", "z-item.ts"]);
+    expect(page.every(e => e.type === "file")).toBe(true);
+  });
+});

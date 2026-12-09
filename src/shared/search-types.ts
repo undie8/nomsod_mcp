@@ -5,6 +5,8 @@ export interface SearchParams {
   isRegex?: boolean;
   caseSensitive?: boolean;
   maxResults?: number;
+  includeHidden?: boolean;
+  timeoutMs?: number;
 }
 
 export interface SearchMatch {
@@ -20,6 +22,7 @@ export interface SearchResult {
   totalFilesScanned: number;
   durationMs: number;
   truncated: boolean;
+  timedOut?: boolean;
   skippedLargeFileCount: number;
   skippedLargeFiles?: string[];
   maxFileSizeBytes?: number;

@@ -12,11 +12,15 @@ const DEFAULT_IGNORED_DIRS = new Set([
   ".turbo",
   ".cache",
   "coverage",
-  "tmp"
+  "tmp",
+  "target",
+  ".venv",
+  "release-build"
 ]);
 
 const DEFAULT_MAX_RESULTS = 50;
 const ABSOLUTE_MAX_RESULTS = 200;
+const DEFAULT_SEARCH_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 const MAX_REPORTED_SKIPPED_LARGE_FILES = 20;
 const BINARY_CHECK_BYTES = 8192; // 8KB check for null bytes
@@ -65,15 +69,23 @@ async function searchFilesWorker(
   maxResults: number,
   maxFileSize: number,
   ignoredDirs: Set<string>,
+  includeHidden: boolean,
+  deadlineMs: number,
   state: {
     totalFilesScanned: number;
     matches: SearchMatch[];
     truncated: boolean;
+    timedOut: boolean;
     skippedLargeFileCount: number;
     skippedLargeFiles: string[];
   }
 ): Promise<void> {
   if (state.matches.length >= maxResults || state.truncated) return;
+  if (performance.now() >= deadlineMs) {
+    state.truncated = true;
+    state.timedOut = true;
+    return;
+  }
 
   let entries;
   try {
@@ -89,11 +101,17 @@ async function searchFilesWorker(
       state.truncated = true;
       return;
     }
+    if (performance.now() >= deadlineMs) {
+      state.truncated = true;
+      state.timedOut = true;
+      return;
+    }
 
     const fullPath = path.join(currentDir, entry.name);
 
     if (entry.isDirectory()) {
-      if (ignoredDirs.has(entry.name) || (entry.name.startsWith(".") && entry.name !== "." && entry.name !== "..")) {
+      const isHidden = entry.name.startsWith(".") && entry.name !== "." && entry.name !== "..";
+      if (ignoredDirs.has(entry.name) || (!includeHidden && isHidden)) {
         continue;
       }
       subDirs.push(fullPath);
@@ -171,6 +189,8 @@ async function searchFilesWorker(
       maxResults,
       maxFileSize,
       ignoredDirs,
+      includeHidden,
+      deadlineMs,
       state
     );
   }
@@ -195,10 +215,18 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
 
   const fileFilter = compileFileFilter(params.pattern);
 
+  const includeHidden = params.includeHidden === true;
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.min(Math.max(Math.trunc(params.timeoutMs), 500), 60_000)
+      : DEFAULT_SEARCH_TIMEOUT_MS;
+  const deadlineMs = startTime + timeoutMs;
+
   const state = {
     totalFilesScanned: 0,
     matches: [] as SearchMatch[],
     truncated: false,
+    timedOut: false,
     skippedLargeFileCount: 0,
     skippedLargeFiles: [] as string[]
   };
@@ -252,6 +280,8 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
       maxResults,
       DEFAULT_MAX_FILE_SIZE,
       DEFAULT_IGNORED_DIRS,
+      includeHidden,
+      deadlineMs,
       state
     );
   } else {
@@ -267,6 +297,7 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
     totalFilesScanned: state.totalFilesScanned,
     durationMs,
     truncated: state.truncated,
+    ...(state.timedOut ? { timedOut: true } : {}),
     skippedLargeFileCount: state.skippedLargeFileCount,
     ...(state.skippedLargeFileCount > 0
       ? {

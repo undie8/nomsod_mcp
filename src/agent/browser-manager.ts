@@ -139,6 +139,43 @@ export class BrowserManager {
   private browserWsUrl: string | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
+  private idleTimer: NodeJS.Timeout | null = null;
+  private activeOperations = 0;
+
+  private getHeadlessIdleMs(): number {
+    const raw = process.env.NOMSOD_BROWSER_IDLE_MS;
+    if (raw === undefined || raw.trim() === "") return 10 * 60 * 1000;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return 10 * 60 * 1000;
+    return Math.trunc(parsed);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleHeadlessIdleClose(): void {
+    this.clearIdleTimer();
+    if (this.attachedPort !== null || !this.browser || this.activeOperations > 0) return;
+    const idleMs = this.getHeadlessIdleMs();
+    if (idleMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.attachedPort === null && this.browser && this.activeOperations === 0) {
+        void this.close().catch(() => {});
+      }
+    }, idleMs);
+    this.idleTimer.unref();
+  }
+
+  private touchHeadlessActivity(): void {
+    if (this.attachedPort === null && this.browser) {
+      this.scheduleHeadlessIdleClose();
+    }
+  }
 
   private async discoverBrowserWsUrl(port: number): Promise<string | null> {
     for (const candidate of devToolsActivePortCandidates()) {
@@ -491,8 +528,12 @@ export class BrowserManager {
   }
 
   private async ensureBrowser(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.touchHeadlessActivity();
+      return;
+    }
     if (this.attachedPort !== null) {
+      this.clearIdleTimer();
       const available = await this.targets(this.attachedPort);
       const target = available.find(t => t.id === this.activeTargetId) || available[0];
       if (!target) throw new Error("Attached Chrome has no accessible page; reconnect or select a tab");
@@ -505,6 +546,7 @@ export class BrowserManager {
     const target = available[0];
     if (!target) throw new Error("No Chrome page found in headless browser");
     await this.connectTarget(target, this.browser.port);
+    this.scheduleHeadlessIdleClose();
   }
 
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
@@ -579,7 +621,14 @@ export class BrowserManager {
   }
 
   private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<any> {
-    return this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined);
+    this.activeOperations++;
+    this.clearIdleTimer();
+    try {
+      return await this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined);
+    } finally {
+      this.activeOperations = Math.max(0, this.activeOperations - 1);
+      this.scheduleHeadlessIdleClose();
+    }
   }
 
   private async sendRaw(
@@ -980,6 +1029,7 @@ export class BrowserManager {
       );
     }
     if (this.browser) await this.close();
+    this.clearIdleTimer();
     this.attachedPort = port;
     try {
       await this.connectTarget(target, port);
@@ -1225,6 +1275,7 @@ export class BrowserManager {
   }
 
   public async close(): Promise<BrowserCloseResult> {
+    this.clearIdleTimer();
     const wasAttached = this.attachedPort !== null;
     if (this.ws) {
       try {

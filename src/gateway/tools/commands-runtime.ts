@@ -32,13 +32,17 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
       destructiveAnnotations
     ),
     async ({ deviceId, command, cwd, shell, timeoutMs, maxOutputChars }) => {
+      const effectiveTimeoutMs =
+        typeof timeoutMs === "number"
+          ? Math.min(Math.max(timeoutMs, 1_000), 300_000)
+          : 120_000;
       try {
         return textResult(
           await hub.request(
             deviceId,
             "shell.exec",
-            { command, cwd, shell, timeoutMs, maxOutputChars },
-            timeoutMs
+            { command, cwd, shell, timeoutMs: effectiveTimeoutMs, maxOutputChars },
+            effectiveTimeoutMs + 10_000
           )
         );
       } catch (err) {
@@ -86,14 +90,20 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
         inputSchema: z.object({
           deviceId: z.string().min(1),
           jobId: z.string().min(1),
-          maxLines: z.number().int().min(1).max(500).optional()
+          maxLines: z.number().int().min(1).max(500).optional(),
+          waitMs: z.number().int().min(0).max(25000).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, jobId, maxLines }) =>
+    async ({ deviceId, jobId, maxLines, waitMs }) =>
       textResult(
-        await hub.request(deviceId, "job.status", { jobId, maxLines })
+        await hub.request(
+          deviceId,
+          "job.status",
+          { jobId, maxLines, waitMs },
+          waitMs && waitMs > 0 ? Math.max(30_000, waitMs + 10_000) : undefined
+        )
       )
   );
 
