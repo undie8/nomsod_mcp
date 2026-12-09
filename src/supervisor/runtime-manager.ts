@@ -197,15 +197,17 @@ export class RuntimeManager {
     const deadline = Date.now() + this.drainTimeoutMs;
 
     const check = () => {
-      if (runtime.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
+      if (runtime.inFlight <= 0 || runtime.process.exitCode !== null || Date.now() >= deadline || this.shuttingDown) {
         runtime.plannedStop = true;
-        try { runtime.process.kill("SIGTERM"); } catch {}
+        if (runtime.process.exitCode === null) {
+          try { runtime.process.kill("SIGTERM"); } catch {}
 
-        setTimeout(() => {
-          if (runtime.process.exitCode === null) {
-            try { runtime.process.kill("SIGKILL"); } catch {}
-          }
-        }, 5_000).unref();
+          setTimeout(() => {
+            if (runtime.process.exitCode === null) {
+              try { runtime.process.kill("SIGKILL"); } catch {}
+            }
+          }, 5_000).unref();
+        }
 
         this.draining.delete(runtime.id);
         return;

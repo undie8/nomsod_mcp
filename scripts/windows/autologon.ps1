@@ -363,6 +363,42 @@ function Emit-Result($obj) {
   }
 }
 
+function Invoke-DisarmAutoLogonState {
+  param(
+    [switch]$PreserveLockFlag
+  )
+  $armedInfo = Read-JsonOrNull $armedPath
+  $meta = Read-JsonOrNull $metaPath
+  Ensure-LsaType
+  [NomsodLsaSecret]::SetSecret($winlogonSecretName, $null)
+  Remove-ItemProperty -Path $winlogonReg -Name "DefaultPassword" -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $winlogonReg -Name "AutoAdminLogon" -Value "0" -Type String
+  Remove-ItemProperty -Path $winlogonReg -Name "AutoLogonCount" -ErrorAction SilentlyContinue
+
+  $restorePl = $null
+  if ($armedInfo -and $null -ne $armedInfo.previousPasswordLessValue) {
+    $restorePl = [int]$armedInfo.previousPasswordLessValue
+  } elseif ($meta -and $null -ne $meta.previousPasswordLessValue) {
+    $restorePl = [int]$meta.previousPasswordLessValue
+  }
+  if ($null -ne $restorePl -and (Test-Path $passwordLessReg)) {
+    Set-ItemProperty -Path $passwordLessReg -Name "DevicePasswordLessBuildVersion" -Value $restorePl -Type DWord
+  }
+  if ($armedInfo -and $armedInfo.syncPolicyModified -eq $true -and (Test-Path $winlogonPolicyReg)) {
+    if ($armedInfo.previousSyncForegroundPolicyExisted -eq $true -and $null -ne $armedInfo.previousSyncForegroundPolicy) {
+      Set-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -Value ([int]$armedInfo.previousSyncForegroundPolicy) -Type DWord
+    } else {
+      Remove-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -ErrorAction SilentlyContinue
+    }
+  }
+
+  Remove-Item -LiteralPath $armedPath -Force -ErrorAction SilentlyContinue
+  if (-not $PreserveLockFlag) {
+    Remove-Item -LiteralPath $lockFlagPath -Force -ErrorAction SilentlyContinue
+  }
+  return $restorePl
+}
+
 switch ($Action) {
   "status" {
     Emit-Result (Get-AutoLogonStatus)
@@ -525,7 +561,11 @@ switch ($Action) {
     if ($Action -eq "arm_and_reboot") {
       & shutdown.exe /r /t $delay /f /c "Nomsod MCP one-shot auto-logon restart" | Out-Null
       if ($LASTEXITCODE -ne 0) {
-        throw "Auto-logon was armed, but shutdown.exe /r exited with code $LASTEXITCODE."
+        $exitCode = $LASTEXITCODE
+        try {
+          $null = Invoke-DisarmAutoLogonState
+        } catch {}
+        throw "shutdown.exe /r exited with code $exitCode; rolled back armed auto-logon state."
       }
       $rebootScheduled = $true
     }
@@ -548,35 +588,7 @@ switch ($Action) {
     if (-not (Test-IsElevated)) {
       throw "Administrator or SYSTEM privileges are required to disarm auto-logon."
     }
-    $armedInfo = Read-JsonOrNull $armedPath
-    $meta = Read-JsonOrNull $metaPath
-    Ensure-LsaType
-    [NomsodLsaSecret]::SetSecret($winlogonSecretName, $null)
-    Remove-ItemProperty -Path $winlogonReg -Name "DefaultPassword" -ErrorAction SilentlyContinue
-    Set-ItemProperty -Path $winlogonReg -Name "AutoAdminLogon" -Value "0" -Type String
-    Remove-ItemProperty -Path $winlogonReg -Name "AutoLogonCount" -ErrorAction SilentlyContinue
-
-    $restorePl = $null
-    if ($armedInfo -and $null -ne $armedInfo.previousPasswordLessValue) {
-      $restorePl = [int]$armedInfo.previousPasswordLessValue
-    } elseif ($meta -and $null -ne $meta.previousPasswordLessValue) {
-      $restorePl = [int]$meta.previousPasswordLessValue
-    }
-    if ($null -ne $restorePl -and (Test-Path $passwordLessReg)) {
-      Set-ItemProperty -Path $passwordLessReg -Name "DevicePasswordLessBuildVersion" -Value $restorePl -Type DWord
-    }
-    if ($armedInfo -and $armedInfo.syncPolicyModified -eq $true -and (Test-Path $winlogonPolicyReg)) {
-      if ($armedInfo.previousSyncForegroundPolicyExisted -eq $true -and $null -ne $armedInfo.previousSyncForegroundPolicy) {
-        Set-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -Value ([int]$armedInfo.previousSyncForegroundPolicy) -Type DWord
-      } else {
-        Remove-ItemProperty -Path $winlogonPolicyReg -Name "SyncForegroundPolicy" -ErrorAction SilentlyContinue
-      }
-    }
-
-    Remove-Item -LiteralPath $armedPath -Force -ErrorAction SilentlyContinue
-    if (-not $KeepLockFlag) {
-      Remove-Item -LiteralPath $lockFlagPath -Force -ErrorAction SilentlyContinue
-    }
+    $restorePl = Invoke-DisarmAutoLogonState -PreserveLockFlag:$KeepLockFlag
 
     Emit-Result ([ordered]@{
       ok = $true

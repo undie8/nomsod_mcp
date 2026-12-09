@@ -80,6 +80,16 @@ function Test-InteractiveRoleRunning([string]$processName) {
   }
 }
 
+function Test-AnyOtherRoleRunning([string]$processName, $managedChild) {
+  try {
+    $managedPid = if ($null -ne $managedChild) { [int]$managedChild.Id } else { -1 }
+    $procs = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $managedPid })
+    return ($procs.Count -gt 0)
+  } catch {
+    return $false
+  }
+}
+
 function Invoke-AutoLogonScript([string]$action, [int]$rebootDelay = 3, [bool]$lockAfter = $false, [bool]$keepLockFlag = $false) {
   $script = Join-Path $Root "scripts\windows\autologon.ps1"
   if (-not (Test-Path $script)) {
@@ -351,7 +361,9 @@ function Stop-ManagedChild($proc) {
       & taskkill.exe /PID $proc.Id /T /F 1>$null 2>$null
       $proc.WaitForExit(3000) | Out-Null
     }
-  } catch {}
+  } catch {} finally {
+    try { $proc.Dispose() } catch {}
+  }
 }
 
 $mutexName = "Global\NomsodMcpBootRunner_$Role"
@@ -403,6 +415,13 @@ try {
       $userLoggedInSinceMs = [int64]0
     }
 
+    if (-not $shouldYield) {
+      switch ($Role) {
+        "Supervisor"  { if (Test-AnyOtherRoleRunning "Nomsod MCP Supervisor" $child) { $shouldYield = $true } }
+        "Cloudflared" { if (Test-AnyOtherRoleRunning "cloudflared" $child) { $shouldYield = $true } }
+      }
+    }
+
     if ($shouldYield) {
       if ($null -ne $child) {
         Stop-ManagedChild $child
@@ -425,6 +444,7 @@ try {
     if ($null -ne $child) {
       if ($child.HasExited) {
         Write-BootLog "pre-login child exited code=$($child.ExitCode); restarting after 3s"
+        try { $child.Dispose() } catch {}
         $child = $null
         Start-Sleep -Seconds 3
       } else {
@@ -522,6 +542,10 @@ try {
     }
   }
 } finally {
+  if ($null -ne $child) {
+    Stop-ManagedChild $child
+    $child = $null
+  }
   if ($hasLock) { try { $mutex.ReleaseMutex() } catch {} }
   $mutex.Dispose()
 }

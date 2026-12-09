@@ -116,9 +116,17 @@ function proxyPeerMedia(
         if (contentLength) {
           headers["content-length"] = String(contentLength);
         }
-        const contentDisposition = upstreamRes.headers["content-disposition"];
-        if (contentDisposition) {
-          headers["content-disposition"] = String(contentDisposition);
+        const rawDisposition = upstreamRes.headers["content-disposition"];
+        if (rawDisposition) {
+          const dispStr = String(rawDisposition).replace(/[\r\n]/g, "");
+          const filenameMatch = dispStr.match(/filename="([^"\\;\r\n]{1,120})"/i);
+          const safeFilename = filenameMatch
+            ? filenameMatch[1].replace(/[^A-Za-z0-9._ -]/g, "_").trim() || "download"
+            : "download";
+          const isInline = INLINE_IMAGE_MIME_TYPES.has(contentType) && /^\s*inline\b/i.test(dispStr);
+          headers["content-disposition"] = isInline
+            ? `inline; filename="${safeFilename}"`
+            : `attachment; filename="${safeFilename}"`;
         } else if (!INLINE_IMAGE_MIME_TYPES.has(contentType)) {
           headers["content-disposition"] = "attachment; filename=\"download\"";
         }

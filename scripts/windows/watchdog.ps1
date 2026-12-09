@@ -93,9 +93,69 @@ function Restart-NomsodTask {
   & schtasks.exe /Run /TN $TaskName 1>$null 2>$null
 }
 
+function Parse-PortOrDefault {
+  param([string]$Raw, [int]$DefaultPort)
+  $parsed = 0
+  if ([int]::TryParse($Raw, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le 65535) {
+    return $parsed
+  }
+  return $DefaultPort
+}
+
+function Test-UpdaterInProgress {
+  # Cross-session lockfile check (works between SYSTEM Session 0 watchdog and user-session updater)
+  $lockFile = Join-Path $Root "data\updater.lock"
+  if (Test-Path $lockFile) {
+    try {
+      $age = ([DateTime]::UtcNow - (Get-Item $lockFile).LastWriteTimeUtc).TotalMinutes
+      $raw = [IO.File]::ReadAllText($lockFile).Trim()
+      $lockObj = $null
+      if ($raw) { $lockObj = $raw | ConvertFrom-Json }
+      $lockPid = if ($lockObj -and $lockObj.pid) { [int]$lockObj.pid } else { 0 }
+      $procAlive = $false
+      if ($lockPid -gt 0) {
+        $procAlive = $null -ne (Get-Process -Id $lockPid -ErrorAction SilentlyContinue)
+      }
+      if ($procAlive -and $age -ge -5 -and $age -lt 30) {
+        return $true
+      }
+      if (-not $procAlive -or $age -ge 30) {
+        Remove-Item $lockFile -Force -ErrorAction SilentlyContinue
+      }
+    } catch {}
+  }
+
+  $updaterMutex = $null
+  try {
+    if ([Threading.Mutex]::TryOpenExisting("Local\NomsodMcpUpdater", [ref]$updaterMutex)) {
+      try {
+        $acquired = $false
+        try {
+          $acquired = $updaterMutex.WaitOne(0)
+        } catch [Threading.AbandonedMutexException] {
+          $acquired = $true
+        }
+        if ($acquired) {
+          try { $updaterMutex.ReleaseMutex() } catch {}
+          return $false
+        }
+        return $true
+      } finally {
+        $updaterMutex.Dispose()
+      }
+    }
+  } catch {}
+  return $false
+}
+
+if (Test-UpdaterInProgress) {
+  Write-WatchdogLog "Skipping watchdog check while updater is running"
+  exit 0
+}
+
 $gatewayHost = Format-HealthHost (Get-EnvValue "NOMSOD_GATEWAY_HOST" "127.0.0.1")
-$gatewayPort = [int](Get-EnvValue "NOMSOD_GATEWAY_PORT" "3219")
-$agentHealthPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "3232")
+$gatewayPort = Parse-PortOrDefault (Get-EnvValue "NOMSOD_GATEWAY_PORT" "3219") 3219
+$agentHealthPort = Parse-PortOrDefault (Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "3232") 3232
 
 $supervisorTask = "NomsodMCP-Supervisor"
 $agentTask = "NomsodMCP-Agent"

@@ -94,7 +94,7 @@ export class ReleaseManager {
         stderr += error.message;
         finish(false);
       });
-      child.on("exit", code => finish(code === 0));
+      child.on("close", code => finish(code === 0));
     });
   }
 

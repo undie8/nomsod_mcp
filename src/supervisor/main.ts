@@ -494,7 +494,9 @@ const deviceIds = () => hub.listDevices().map(device => device.deviceId);
 const clusterMonitor = new ClusterMonitor({
   resolvePeers: resolveDistributionPeers,
   localDeviceIds: deviceIds,
-  intervalMs: Number(process.env.NOMSOD_CLUSTER_CHECK_MS || 60_000)
+  intervalMs: Number(process.env.NOMSOD_CLUSTER_CHECK_MS || 60_000),
+  clusterId,
+  clusterKey
 });
 
 const refreshTunnelReady = async () => {
@@ -1421,6 +1423,7 @@ async function shutdown(): Promise<void> {
   await peerListener.stop();
   await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), clusterSecretsStore.stop()]);
   await runtimeManager.shutdown();
+  hub.close();
 
   const forceExitTimer = setTimeout(() => {
     console.warn("[supervisor] graceful shutdown timed out; forcing exit");

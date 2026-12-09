@@ -181,7 +181,8 @@ function getBlockedLoopbackPorts(): Set<number> {
     "NOMSOD_AGENT_PORT",
     "NOMSOD_RUNTIME_PORT_A",
     "NOMSOD_RUNTIME_PORT_B",
-    "NOMSOD_CLOUDFLARED_METRICS_PORT"
+    "NOMSOD_CLOUDFLARED_METRICS_PORT",
+    "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
   ]) {
     const val = Number(process.env[key]);
     if (Number.isInteger(val) && val > 0 && val <= 65535) {
@@ -258,8 +259,9 @@ export async function assertSafeHttpUpstreamUrlResolved(rawUrl: string): Promise
   let records: Array<{ address: string; family: number }>;
   try {
     records = await dns.lookup(host, { all: true });
-  } catch {
-    return;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Refusing to call HTTP upstream MCP host "${host}": DNS resolution failed (${msg})`);
   }
   for (const entry of records) {
     assertSafeHostOrIp(entry.address, port);
@@ -612,6 +614,7 @@ export class ClusterUpstreamMcpStore {
       if (!params.url || !/^https?:\/\//i.test(params.url.trim())) {
         throw new Error(`http upstream MCP "${id}" requires a valid http:// or https:// url.`);
       }
+      assertSafeHttpUpstreamUrl(params.url.trim());
       assertNoLiteralSecretsInMap(params.headers, "headers");
     }
 
@@ -827,6 +830,9 @@ export class ClusterUpstreamMcpStore {
 
           const didApply = await this.mutex.runExclusive(async () => {
             if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;
+            const localExisting = this.manifest.entries[id];
+            const isNewActive = !localExisting || Boolean(localExisting.deleted);
+            if (isNewActive && this.cache.size >= MAX_MCPS) return false;
             await atomicWriteUtf8(this.recordPath(id), content);
             this.cache.set(id, parsed);
             this.manifest.entries[id] = { ...remoteEntry, id };
@@ -1177,12 +1183,26 @@ function isBlockedLocalUpstreamPath(filePath: string): boolean {
     "NOMSOD_CONTROL_KEY_PATH",
     "NOMSOD_OAUTH_STORE_PATH",
     "NOMSOD_OAUTH_CLIENT_SECRET_PATH",
-    "NOMSOD_IDENTITY_PATH"
+    "NOMSOD_IDENTITY_PATH",
+    "NOMSOD_SSH_MESH_PATH"
   ]) {
     const envPath = (process.env[envKey] || "").trim();
     if (envPath) {
       const normEnv = path.resolve(envPath).replace(/\\/g, "/").toLowerCase();
       if (lower === normEnv) return true;
+    }
+  }
+  for (const dirEnvKey of [
+    "NOMSOD_SECRETS_DIR",
+    "NOMSOD_PROFILE_DIR",
+    "NOMSOD_SESSIONS_DIR",
+    "NOMSOD_MEMORIES_DIR",
+    "NOMSOD_UPSTREAM_MCPS_DIR"
+  ]) {
+    const dirPath = (process.env[dirEnvKey] || "").trim();
+    if (dirPath) {
+      const normDir = path.resolve(dirPath).replace(/\\/g, "/").toLowerCase();
+      if (lower === normDir || lower.startsWith(`${normDir}/`)) return true;
     }
   }
   if (

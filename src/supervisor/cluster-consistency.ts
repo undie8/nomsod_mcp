@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
+import { normalizeUrlHostPort, verifyPeerHealthProof } from "./cluster-sync-utils.js";
 
 export interface PeerHubView {
   base: string;
@@ -54,32 +55,80 @@ export function evaluateCluster(localDeviceIds: string[], peers: PeerHubView[]):
   };
 }
 
-export function fetchJson(url: string, timeoutMs: number): Promise<any | undefined> {
+function fetchJsonWithMeta(
+  url: string,
+  timeoutMs: number
+): Promise<{ parsed: any; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined> {
   return new Promise(resolve => {
+    let settled = false;
+    const finish = (value: { parsed: any; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      resolve(value);
+    };
     const req = http.get(url, { timeout: timeoutMs }, res => {
       const chunks: Buffer[] = [];
       let size = 0;
       res.on("data", chunk => {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         size += buffer.length;
-        if (size <= 64 * 1024) chunks.push(buffer);
+        if (size > 64 * 1024) {
+          res.destroy();
+          req.destroy();
+          finish(undefined);
+          return;
+        }
+        chunks.push(buffer);
       });
       res.on("end", () => {
-        if (res.statusCode !== 200 || size > 64 * 1024) return resolve(undefined);
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
-        catch { resolve(undefined); }
+        if (res.statusCode !== 200 || size > 64 * 1024) return finish(undefined);
+        const rawBody = Buffer.concat(chunks);
+        try { finish({ parsed: JSON.parse(rawBody.toString("utf8")), rawBody, headers: res.headers }); }
+        catch { finish(undefined); }
       });
-      res.on("error", () => resolve(undefined));
+      res.on("error", () => finish(undefined));
     });
-    req.on("timeout", () => { req.destroy(); resolve(undefined); });
-    req.on("error", () => resolve(undefined));
+    const wallTimer = setTimeout(() => {
+      req.destroy();
+      finish(undefined);
+    }, Math.max(timeoutMs + 1_000, 1_500));
+    wallTimer.unref();
+    req.on("timeout", () => { req.destroy(); finish(undefined); });
+    req.on("error", () => finish(undefined));
   });
 }
 
-export async function fetchPeerHubView(base: string, timeoutMs = 2_000): Promise<PeerHubView> {
-  const body = await fetchJson(base + "/health", timeoutMs);
-  if (!body?.ok || !Array.isArray(body.deviceIds)) {
+export async function fetchJson(url: string, timeoutMs: number): Promise<any | undefined> {
+  const result = await fetchJsonWithMeta(url, timeoutMs);
+  return result?.parsed;
+}
+
+export async function fetchPeerHubView(
+  base: string,
+  timeoutMs = 2_000,
+  auth?: { clusterId?: string; clusterKey?: string }
+): Promise<PeerHubView> {
+  const nonce = auth?.clusterKey ? randomBytes(16).toString("base64url") : undefined;
+  const healthUrl = nonce
+    ? `${base}/health?nonce=${encodeURIComponent(nonce)}`
+    : `${base}/health`;
+  const response = await fetchJsonWithMeta(healthUrl, timeoutMs);
+  const body = response?.parsed;
+  if (!response || !body?.ok || !Array.isArray(body.deviceIds)) {
     return { base, reachable: false, deviceIds: [], tunnelReady: false };
+  }
+  if (auth?.clusterKey && nonce) {
+    const proof = String(response.headers["x-nomsod-peer-proof"] || "").trim();
+    const expectedClusterId = auth.clusterId || (typeof body.clusterId === "string" ? body.clusterId : "");
+    const responderHostPort = normalizeUrlHostPort(base);
+    if (
+      !responderHostPort ||
+      !expectedClusterId ||
+      !verifyPeerHealthProof(expectedClusterId, auth.clusterKey, nonce, responderHostPort, response.rawBody, proof)
+    ) {
+      return { base, reachable: false, deviceIds: [], tunnelReady: false };
+    }
   }
   return {
     base,
@@ -95,6 +144,8 @@ export interface ClusterMonitorOptions {
   resolvePeers: () => Promise<string[]>;
   localDeviceIds: () => string[];
   fetchPeer?: (base: string) => Promise<PeerHubView>;
+  clusterId?: string;
+  clusterKey?: string;
   intervalMs?: number;
   /** Consecutive inconsistent rounds before warning. */
   warnAfterRounds?: number;
@@ -121,12 +172,16 @@ export class ClusterMonitor {
   };
   private supersetRounds = 0;
   private timer: NodeJS.Timeout | undefined;
+  private initialTimer: NodeJS.Timeout | undefined;
   private running: Promise<void> | undefined;
   private readonly fetchPeer: (base: string) => Promise<PeerHubView>;
   private readonly log: (message: string) => void;
 
   constructor(private readonly options: ClusterMonitorOptions) {
-    this.fetchPeer = options.fetchPeer ?? (base => fetchPeerHubView(base));
+    const peerAuth = options.clusterKey
+      ? { clusterId: options.clusterId, clusterKey: options.clusterKey }
+      : undefined;
+    this.fetchPeer = options.fetchPeer ?? (base => fetchPeerHubView(base, 2_000, peerAuth));
     this.log = options.log ?? (message => console.warn(message));
   }
 
@@ -135,11 +190,18 @@ export class ClusterMonitor {
     const interval = this.options.intervalMs ?? 60_000;
     this.timer = setInterval(() => void this.check(), interval);
     this.timer.unref();
-    const first = setTimeout(() => void this.check(), Math.min(interval, 20_000));
-    first.unref();
+    this.initialTimer = setTimeout(() => {
+      this.initialTimer = undefined;
+      void this.check();
+    }, Math.min(interval, 20_000));
+    this.initialTimer.unref();
   }
 
   stop(): void {
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer);
+      this.initialTimer = undefined;
+    }
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
   }

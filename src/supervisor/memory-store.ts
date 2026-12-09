@@ -1142,6 +1142,7 @@ export class ClusterMemoryStore {
 
     if (batchSupported) {
       for (let i = 0; i < toFetch.length && totalFetchedBytes < MAX_SYNC_BUFFER_BYTES; i += BATCH_SIZE) {
+        if (this.stopped) break;
         const chunk = toFetch.slice(i, i + BATCH_SIZE);
         const idsParam = chunk.map(c => c.id).join(",");
         const batchTarget = `/peer/memories/batch?ids=${encodeURIComponent(idsParam)}`;
@@ -1192,7 +1193,7 @@ export class ClusterMemoryStore {
             const rawBytes = Buffer.byteLength(raw, "utf8");
             if (rawBytes > this.maxFileBytes || totalFetchedBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) continue;
             const sha = sha256Utf8(raw);
-            if (item.entry.sha256 && sha !== item.entry.sha256) continue;
+            if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
             if (!this.parseMemoryJson(raw, item.id)) continue;
             totalFetchedBytes += rawBytes;
             fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
@@ -1206,7 +1207,7 @@ export class ClusterMemoryStore {
     }
 
     for (const item of remainingForSingle) {
-      if (totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
+      if (this.stopped || totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
       const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
       const itemUrl = new URL(itemTarget, peerBase);
       const { headers: itemHeaders, reqNonce: itemNonce } = createPeerRequestAuth(
@@ -1238,7 +1239,7 @@ export class ClusterMemoryStore {
 
       const raw = decodeStrictUtf8Buffer(itemRes.body);
       const sha = sha256Utf8(raw);
-      if (item.entry.sha256 && sha !== item.entry.sha256) continue;
+      if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
       if (!this.parseMemoryJson(raw, item.id)) continue;
 
       totalFetchedBytes += itemRes.body.length;
@@ -1249,6 +1250,37 @@ export class ClusterMemoryStore {
       await this.mutex.runExclusive(async () => {
         let dirty = false;
         let activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
+        let tombstoneCount = Object.values(this.manifest.entries).filter(e => Boolean(e.deleted)).length;
+        const maxTombstones = Math.max(this.maxMemories * 2, 500);
+        // Apply deletions first so activeCount frees capacity before additions.
+        for (const d of toDelete) {
+          const local = Object.hasOwn(this.manifest.entries, d.id)
+            ? this.manifest.entries[d.id]
+            : undefined;
+          if (!isRemoteNewer(d.entry, local)) continue;
+          const isNewTombstone = !local || !local.deleted;
+          if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
+          const targetPath = this.memoryFilePath(d.id);
+          await assertNoSymlinkInside(targetPath, this.memoriesDir);
+          await safeUnlink(targetPath);
+          this.recordCache.delete(d.id);
+          if (local && !local.deleted) {
+            activeCount = Math.max(0, activeCount - 1);
+          }
+          if (isNewTombstone) {
+            tombstoneCount += 1;
+          }
+          this.manifest.entries[d.id] = {
+            memoryId: d.id,
+            sha256: "",
+            bytes: 0,
+            updatedAtMs: d.entry.updatedAtMs,
+            originNode: d.entry.originNode,
+            deleted: true
+          };
+          applied += 1;
+          dirty = true;
+        }
         for (const p of fetchedPayloads) {
           const local = Object.hasOwn(this.manifest.entries, p.id)
             ? this.manifest.entries[p.id]
@@ -1260,6 +1292,7 @@ export class ClusterMemoryStore {
             continue;
           }
           const targetPath = this.memoryFilePath(p.id);
+          await assertNoSymlinkInside(targetPath, this.memoriesDir);
           await atomicWriteUtf8(targetPath, p.raw);
           const parsedRec = this.parseMemoryJson(p.raw, p.id);
           const syncedStat = await fs.lstat(targetPath).catch(() => null);
@@ -1283,24 +1316,6 @@ export class ClusterMemoryStore {
           if (isNewActive) {
             activeCount += 1;
           }
-          applied += 1;
-          dirty = true;
-        }
-        for (const d of toDelete) {
-          const local = Object.hasOwn(this.manifest.entries, d.id)
-            ? this.manifest.entries[d.id]
-            : undefined;
-          if (!isRemoteNewer(d.entry, local)) continue;
-          await safeUnlink(this.memoryFilePath(d.id));
-          this.recordCache.delete(d.id);
-          this.manifest.entries[d.id] = {
-            memoryId: d.id,
-            sha256: "",
-            bytes: 0,
-            updatedAtMs: d.entry.updatedAtMs,
-            originNode: d.entry.originNode,
-            deleted: true
-          };
           applied += 1;
           dirty = true;
         }

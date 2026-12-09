@@ -628,8 +628,15 @@ async function run(): Promise<void> {
       }
 
       if (message.type === "paired") {
-        await saveDeviceToken(message.deviceToken);
-        console.log(`[agent-guardian] paired via ${gatewayUrl}; persistent device token saved`);
+        try {
+          await saveDeviceToken(message.deviceToken);
+          console.log(`[agent-guardian] paired via ${gatewayUrl}; persistent device token saved`);
+        } catch (error) {
+          console.warn(
+            `[agent-guardian] failed to persist device token from ${gatewayUrl}:`,
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         return;
       }
 
@@ -734,7 +741,16 @@ async function run(): Promise<void> {
   fallbackProbeScheduler = new ReconnectScheduler(connect, fallbackProbeBackoffMs);
 
   const discoverAndConnectPeers = async () => {
-    const livePeerUrls = new Set(await discoverTailscaleGatewayUrls());
+    let livePeerUrls: Set<string>;
+    try {
+      livePeerUrls = new Set(await discoverTailscaleGatewayUrls());
+    } catch (error) {
+      console.warn(
+        "[agent-guardian] Tailscale peer discovery failed:",
+        error instanceof Error ? error.message : String(error)
+      );
+      return;
+    }
 
     // Prune discovered peers that went offline on Tailscale
     for (const peerUrl of discoveredPeerUrls) {
@@ -805,8 +821,14 @@ async function run(): Promise<void> {
   }
 
   scheduleFallbackConnections();
-  void discoverAndConnectPeers();
-  peerDiscoveryTimer = setInterval(() => void discoverAndConnectPeers(), 30_000);
+  void discoverAndConnectPeers().catch(error => {
+    console.warn("[agent-guardian] initial peer discovery error:", error instanceof Error ? error.message : String(error));
+  });
+  peerDiscoveryTimer = setInterval(() => {
+    void discoverAndConnectPeers().catch(error => {
+      console.warn("[agent-guardian] periodic peer discovery error:", error instanceof Error ? error.message : String(error));
+    });
+  }, 30_000);
   peerDiscoveryTimer.unref();
 
   if (sshMeshEnabled) {

@@ -111,7 +111,7 @@ function validRedirectUri(value: string): boolean {
   try {
     const url = new URL(value);
     if (url.protocol === "https:") return true;
-    return url.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+    return url.protocol === "http:" && ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   } catch {
     return false;
   }
@@ -1313,35 +1313,37 @@ ${authControls}
       }
 
       const code = params.get("code") || "";
-      const record = await this.store.consumeAuthorizationCode(code);
-      if (!record) {
-        json(res, 400, { error: "invalid_grant" });
-        return true;
-      }
-
       const redirectUri = params.get("redirect_uri") || "";
       const verifier = params.get("code_verifier") || "";
-      if (
-        record.clientId !== clientId ||
-        record.redirectUri !== redirectUri ||
-        record.resource !== resource
-      ) {
-        json(res, 400, { error: "invalid_grant" });
+      let validationError: string | undefined;
+      const record = await this.store.consumeAuthorizationCode(code, candidate => {
+        if (
+          candidate.clientId !== clientId ||
+          candidate.redirectUri !== redirectUri ||
+          candidate.resource !== resource
+        ) {
+          return false;
+        }
+        if (candidate.codeChallenge) {
+          if (!verifier) {
+            validationError = "code_verifier required";
+            return false;
+          }
+          const expected = createHash("sha256").update(verifier).digest("base64url");
+          if (!safeSecretEqual(expected, candidate.codeChallenge)) {
+            validationError = "PKCE verification failed";
+            return false;
+          }
+        } else if (!client?.clientSecret) {
+          return false;
+        }
         return true;
-      }
-
-      if (record.codeChallenge) {
-        if (!verifier) {
-          json(res, 400, { error: "invalid_grant", error_description: "code_verifier required" });
-          return true;
-        }
-        const expected = createHash("sha256").update(verifier).digest("base64url");
-        if (expected !== record.codeChallenge) {
-          json(res, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
-          return true;
-        }
-      } else if (!client?.clientSecret) {
-        json(res, 400, { error: "invalid_grant" });
+      });
+      if (!record) {
+        json(res, 400, {
+          error: "invalid_grant",
+          ...(validationError ? { error_description: validationError } : {})
+        });
         return true;
       }
 

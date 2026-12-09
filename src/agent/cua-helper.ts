@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
+import { buildWinBatchCommandLine } from "./upstream-mcp-client.js";
 import type {
   CuaClickParams,
   CuaImageBlock,
@@ -461,11 +462,19 @@ export class CuaDriverManager {
       this.activeBinaryPath = binary;
 
       const args = this.buildSpawnArgs();
-      const child = spawn(binary, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        env: { ...this.getEnv() }
-      });
+      const useWinCmdShim = this.getPlatform() === "win32" && /\.(cmd|bat)$/i.test(binary);
+      const child = useWinCmdShim
+        ? spawn("cmd.exe", ["/d", "/s", "/c", buildWinBatchCommandLine(binary, args)], {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            env: { ...this.getEnv() }
+          })
+        : spawn(binary, args, {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: { ...this.getEnv() }
+          });
 
       this.child = child;
       child.stderr.on("data", chunk => this.appendStderr(chunk));

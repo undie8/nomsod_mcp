@@ -316,6 +316,10 @@ export class UpstreamMcpManager {
       );
     }
 
+    if (this.disposed) {
+      throw new Error(`Upstream MCP manager is disposed; cannot spawn "${spec.id}"`);
+    }
+
     const sanitizedBaseEnv: NodeJS.ProcessEnv = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined || isBlockedUpstreamEnvVar(k)) continue;
@@ -368,9 +372,15 @@ export class UpstreamMcpManager {
       session.pending.clear();
     };
 
+    const MAX_STDOUT_BUF_BYTES = 16 * 1024 * 1024;
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       session.stdoutBuf += chunk;
+      if (session.stdoutBuf.length > MAX_STDOUT_BUF_BYTES) {
+        session.stdoutBuf = "";
+        this.closeSession(spec.id, `Upstream MCP "${spec.id}" exceeded maximum stdout buffer (${MAX_STDOUT_BUF_BYTES} bytes)`);
+        return;
+      }
       let idx: number;
       while ((idx = session.stdoutBuf.indexOf("\n")) >= 0) {
         const line = session.stdoutBuf.slice(0, idx).trim();

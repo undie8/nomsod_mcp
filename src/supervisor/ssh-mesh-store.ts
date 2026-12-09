@@ -118,7 +118,10 @@ export class ClusterSshMeshStore {
     this.timer.unref();
   }
 
+  private stopped = false;
+
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.initialTimer) {
       clearTimeout(this.initialTimer);
       this.initialTimer = undefined;
@@ -264,6 +267,10 @@ export class ClusterSshMeshStore {
           count += 1;
           continue;
         }
+        if (existing.revoked && !remote.revoked) {
+          // Never allow peer sync (or clock skew) to silently resurrect a locally revoked device.
+          continue;
+        }
         if (remote.updatedAtMs > existing.updatedAtMs) {
           this.nodes[remote.deviceId] = remote;
           count += 1;
@@ -303,7 +310,7 @@ export class ClusterSshMeshStore {
   private syncPending = false;
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number; error: string | null }> {
-    if (!this.enabled || !this.options.clusterKey) {
+    if (!this.enabled || this.stopped || !this.options.clusterKey) {
       return { peersReached: 0, applied: 0, error: null };
     }
     if (this.syncInFlight) {
@@ -321,6 +328,7 @@ export class ClusterSshMeshStore {
         try {
           const peers = await this.options.resolvePeers();
           for (const baseUrl of peers) {
+            if (this.stopped) break;
             try {
               const auth = createPeerRequestAuth(
                 this.options.clusterId,
@@ -363,7 +371,7 @@ export class ClusterSshMeshStore {
           console.log(`[ssh-mesh] applied ${totalApplied} node update(s) from ${peersReached} peer(s)`);
         }
         lastResult = { peersReached, applied: totalApplied, error: lastError };
-      } while (this.syncPending && this.enabled);
+      } while (this.syncPending && this.enabled && !this.stopped);
       return lastResult;
     })().finally(() => {
       this.syncInFlight = undefined;
@@ -386,13 +394,22 @@ export class ClusterSshMeshStore {
               baseUrl,
               PEER_NOTIFY_PATH
             );
-            await httpRequestBuffer(
+            const res = await httpRequestBuffer(
               baseUrl.replace(/\/+$/, "") + PEER_NOTIFY_PATH,
               "POST",
               4_096,
               2_500,
               auth.headers
             );
+            if (res && res.status === 200) {
+              const sig = typeof res.headers["x-nomsod-peer-sig"] === "string"
+                ? res.headers["x-nomsod-peer-sig"]
+                : undefined;
+              const valid = verifyPeerResponseSig(this.options.clusterId, this.options.clusterKey, auth.reqNonce, res.status, res.body, sig);
+              if (!valid) {
+                console.warn(`[ssh-mesh] invalid peer notify response signature from ${baseUrl}`);
+              }
+            }
           } catch {
             // Best-effort push notification; periodic sync reconciles.
           }

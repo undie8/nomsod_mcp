@@ -448,6 +448,19 @@ $params = @{
 Install-Task "NomsodMCP-Updater" (New-TaskXml @params)
 
 if ($Mode -in @("Both", "Supervisor", "Agent")) {
+  $preserveSystemWatchdog = $false
+  if (-not (Test-IsAdministrator)) {
+    try {
+      $existingWd = Get-ScheduledTask -TaskName "NomsodMCP-Watchdog" -ErrorAction SilentlyContinue
+      if ($existingWd -and $existingWd.Principal.UserId -in @("S-1-5-18", "SYSTEM", "NT AUTHORITY\SYSTEM")) {
+        $preserveSystemWatchdog = $true
+      }
+    } catch {}
+  }
+
+  if ($preserveSystemWatchdog) {
+    Write-Warning "Skipping re-registration: preserving existing SYSTEM task NomsodMCP-Watchdog (run elevated to modify)."
+  } else {
   $watchdogScript = Join-Path $Root "scripts\windows\watchdog.ps1"
   $watchdogTrigger = @"
 <LogonTrigger>
@@ -464,7 +477,9 @@ if ($Mode -in @("Both", "Supervisor", "Agent")) {
 </TimeTrigger>
 "@
 
-  if (Test-IsAdministrator) {
+  # Only register Watchdog as SYSTEM when Supervisor is also SYSTEM (Both/Supervisor elevated install).
+  # On Agent-only installs, keeping Watchdog as LeastPrivilege avoids blocking non-elevated auto-updates.
+  if ((Test-IsAdministrator) -and ($Mode -in @("Both", "Supervisor"))) {
     $watchdogPrincipal = @"
 <Principal id="Author">
   <UserId>S-1-5-18</UserId>
@@ -494,6 +509,7 @@ if ($Mode -in @("Both", "Supervisor", "Agent")) {
   }
 
   Install-Task "NomsodMCP-Watchdog" (New-TaskXml @params)
+  }
 }
 $tunnelId = Get-DotEnvValue "NOMSOD_TUNNEL_ID"
 if ($Mode -in @("Both", "Supervisor") -and $tunnelId) {

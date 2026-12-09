@@ -66,6 +66,27 @@ export class AgentHub {
     return this.hubId;
   }
 
+  close(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    for (const [requestId, pending] of this.pending) {
+      clearTimeout(pending.timer);
+      this.pending.delete(requestId);
+      pending.reject(new Error("AgentHub shutting down"));
+    }
+    for (const ws of this.unauthenticatedSockets) {
+      try { ws.terminate(); } catch {}
+    }
+    this.unauthenticatedSockets.clear();
+    for (const device of this.devices.values()) {
+      try { device.ws.close(1001, "shutting down"); } catch {}
+    }
+    this.devices.clear();
+    try { this.wss.close(); } catch {}
+  }
+
   setSshMeshHooks(hooks: AgentHubSshMeshHooks): void {
     this.sshMeshHooks = hooks;
   }

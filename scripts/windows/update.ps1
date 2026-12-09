@@ -14,9 +14,17 @@ if (-not $Root) {
 
 $mutex = New-Object Threading.Mutex($false, "Local\NomsodMcpUpdater")
 $hasLock = $false
+$updaterLockFile = Join-Path $Root "data\updater.lock"
 try {
   $hasLock = $mutex.WaitOne(0)
   if (-not $hasLock) { exit 0 }
+
+  try {
+    $lockDir = Split-Path -Parent $updaterLockFile
+    if (-not (Test-Path $lockDir)) { New-Item -ItemType Directory -Force -Path $lockDir | Out-Null }
+    $lockPayload = @{ pid = $PID; startedAtUtc = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText($updaterLockFile, $lockPayload, (New-Object Text.UTF8Encoding($false)))
+  } catch {}
 
   $versionFile = Join-Path $Root "VERSION"
   $hadVersionFile = Test-Path $versionFile
@@ -280,6 +288,9 @@ try {
   } catch {}
   throw
 } finally {
-  if ($hasLock) { try { $mutex.ReleaseMutex() } catch {} }
+  if ($hasLock) {
+    try { Remove-Item $updaterLockFile -Force -ErrorAction SilentlyContinue } catch {}
+    try { $mutex.ReleaseMutex() } catch {}
+  }
   $mutex.Dispose()
 }

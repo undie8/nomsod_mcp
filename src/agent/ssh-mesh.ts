@@ -365,16 +365,39 @@ export async function ensureLocalMeshKeypair(
   const keyPath = path.join(sshDir, MESH_KEY_NAME);
   const pubPath = `${keyPath}.pub`;
 
+  let hasKey = false;
   let hasPub = false;
   try {
-    await fs.access(pubPath);
     await fs.access(keyPath);
+    hasKey = true;
+  } catch {
+    hasKey = false;
+  }
+  try {
+    await fs.access(pubPath);
     hasPub = true;
   } catch {
     hasPub = false;
   }
 
-  if (!hasPub) {
+  if (hasKey && !hasPub) {
+    const derived = await runExecFile("ssh-keygen", ["-y", "-f", keyPath], 10_000);
+    const derivedPub = derived.ok ? normalizeOpenSshPublicKey(derived.stdout, true) : undefined;
+    if (derivedPub) {
+      const comment = `nomsod-mesh:${deviceId}`.replace(/[^A-Za-z0-9._:@/+=-]/g, "_");
+      await fs.writeFile(pubPath, `${derivedPub} ${comment}\n`, "utf8");
+      if (process.platform !== "win32") {
+        await fs.chmod(pubPath, 0o644).catch(() => undefined);
+      }
+      hasPub = true;
+    } else {
+      await fs.unlink(keyPath).catch(() => undefined);
+      hasKey = false;
+    }
+  }
+
+  if (!hasKey || !hasPub) {
+    if (hasKey) await fs.unlink(keyPath).catch(() => undefined);
     const comment = `nomsod-mesh:${deviceId}`.replace(/[^A-Za-z0-9._:@/+=-]/g, "_");
     const res = await runExecFile(
       "ssh-keygen",
@@ -425,8 +448,8 @@ async function enforceWindowsAuthorizedKeysAcl(filePath: string): Promise<void> 
       "/inheritance:r",
       "/grant:r",
       `${username}:(F)`,
-      "NT AUTHORITY\\SYSTEM:(F)",
-      "BUILTIN\\Administrators:(F)"
+      "*S-1-5-18:(F)",
+      "*S-1-5-32-544:(F)"
     ],
     4_000
   );

@@ -1285,9 +1285,15 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         if ((err as NodeJS.ErrnoException).code === "EXDEV") {
           crossDevice = true;
           if (srcStat.isSymbolicLink()) {
-            if (destExisted) await fs.unlink(dst);
             const linkTarget = await fs.readlink(src);
-            await fs.symlink(linkTarget, dst);
+            const tmpLink = `${dst}.nomsod-move.${crypto.randomUUID()}.tmp`;
+            try {
+              await fs.symlink(linkTarget, tmpLink);
+              await renameWithRetry(tmpLink, dst);
+            } catch (linkErr) {
+              await fs.unlink(tmpLink).catch(() => undefined);
+              throw linkErr;
+            }
             await fs.unlink(src);
           } else if (srcStat.isDirectory()) {
             const rel = path.relative(src, dst);
@@ -1302,10 +1308,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             });
             await fs.rm(src, { recursive: true, force: true });
           } else {
-            if (destExisted && dstStat?.isSymbolicLink()) {
-              await fs.unlink(dst);
+            const tmpCopy = `${dst}.nomsod-move.${crypto.randomUUID()}.tmp`;
+            try {
+              await fs.copyFile(src, tmpCopy);
+              await renameWithRetry(tmpCopy, dst);
+            } catch (copyErr) {
+              await fs.unlink(tmpCopy).catch(() => undefined);
+              throw copyErr;
             }
-            await fs.copyFile(src, dst);
             await fs.unlink(src);
           }
         } else {

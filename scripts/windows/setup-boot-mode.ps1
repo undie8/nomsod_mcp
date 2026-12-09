@@ -113,19 +113,44 @@ function Register-BootTask([string]$TaskName, [string]$RunnerRole, [string]$Desc
   Write-Host "Registered boot task: $TaskName (SYSTEM, AtStartup -> $RunnerRole)"
 }
 
+function Test-SystemBootTaskExists([string]$TaskName) {
+  try {
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $existing) { return $false }
+    $uid = [string]$existing.Principal.UserId
+    $isSystem = ($uid -in @("S-1-5-18", "SYSTEM", "NT AUTHORITY\SYSTEM")) -or ($uid -match '(^|\\)SYSTEM$')
+    $hasBootTrigger = @($existing.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count -gt 0
+    return ($isSystem -and $hasBootTrigger)
+  } catch {
+    return $false
+  }
+}
+
 if ($Role -in @("Both", "Agent")) {
   Register-BootTask "NomsodMCP-BootAgent" "Agent" "Nomsod MCP pre-login headless Agent & on-demand auto-logon bridge (yields automatically on user logon)"
   Start-ScheduledTask -TaskName "NomsodMCP-BootAgent" -ErrorAction SilentlyContinue
 }
 if ($Role -in @("Both", "Supervisor")) {
-  Register-BootTask "NomsodMCP-BootSupervisor" "Supervisor" "Nomsod MCP pre-login Supervisor gateway (yields automatically on user logon)"
-  Start-ScheduledTask -TaskName "NomsodMCP-BootSupervisor" -ErrorAction SilentlyContinue
+  if (Test-SystemBootTaskExists "NomsodMCP-Supervisor") {
+    & schtasks.exe /End /TN "NomsodMCP-BootSupervisor" 1>$null 2>$null
+    & schtasks.exe /Delete /TN "NomsodMCP-BootSupervisor" /F 1>$null 2>$null
+    Write-Host "NomsodMCP-Supervisor already runs at startup as SYSTEM; skipping redundant NomsodMCP-BootSupervisor."
+  } else {
+    Register-BootTask "NomsodMCP-BootSupervisor" "Supervisor" "Nomsod MCP pre-login Supervisor gateway (yields automatically on user logon)"
+    Start-ScheduledTask -TaskName "NomsodMCP-BootSupervisor" -ErrorAction SilentlyContinue
+  }
 
   $envPath = Join-Path $Root ".env"
   $hasTunnel = (Test-Path $envPath) -and (([IO.File]::ReadAllText($envPath, [Text.Encoding]::UTF8)) -match '(?m)^NOMSOD_TUNNEL_ID=\S+')
   if ($hasTunnel) {
-    Register-BootTask "NomsodMCP-BootCloudflared" "Cloudflared" "Nomsod MCP pre-login Cloudflare tunnel (yields automatically on user logon)"
-    Start-ScheduledTask -TaskName "NomsodMCP-BootCloudflared" -ErrorAction SilentlyContinue
+    if (Test-SystemBootTaskExists "NomsodMCP-Cloudflared") {
+      & schtasks.exe /End /TN "NomsodMCP-BootCloudflared" 1>$null 2>$null
+      & schtasks.exe /Delete /TN "NomsodMCP-BootCloudflared" /F 1>$null 2>$null
+      Write-Host "NomsodMCP-Cloudflared already runs at startup as SYSTEM; skipping redundant NomsodMCP-BootCloudflared."
+    } else {
+      Register-BootTask "NomsodMCP-BootCloudflared" "Cloudflared" "Nomsod MCP pre-login Cloudflare tunnel (yields automatically on user logon)"
+      Start-ScheduledTask -TaskName "NomsodMCP-BootCloudflared" -ErrorAction SilentlyContinue
+    }
   }
 }
 

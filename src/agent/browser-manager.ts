@@ -572,12 +572,24 @@ export class BrowserManager {
       return;
     }
     if (this.browser) await this.close();
-    this.browser = await launchBrowser({ headless: true });
+    const launchGen = this.closeGeneration;
+    const launched = await launchBrowser({ headless: true });
+    if (this.closeGeneration !== launchGen) {
+      await launched.close().catch(() => {});
+      throw new Error("Browser session closed during launch");
+    }
+    this.browser = launched;
     try {
       const available = await this.targets(this.browser.port);
+      if (this.closeGeneration !== launchGen) {
+        throw new Error("Browser session closed during launch");
+      }
       const target = available[0];
       if (!target) throw new Error("No Chrome page found in headless browser");
       await this.connectTarget(target, this.browser.port);
+      if (this.closeGeneration !== launchGen) {
+        throw new Error("Browser session closed during launch");
+      }
       this.scheduleHeadlessIdleClose();
     } catch (err) {
       await this.close().catch(() => {});
@@ -585,22 +597,34 @@ export class BrowserManager {
     }
   }
 
+  private closeGeneration = 0;
+
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
+      let settled = false;
       const timer = setTimeout(() => {
-        ws.close();
+        if (settled) return;
+        settled = true;
+        try { ws.terminate(); } catch {}
         reject(new Error("Timeout connecting to browser WebSocket debugger"));
       }, timeoutMs);
 
       ws.on("open", () => {
         clearTimeout(timer);
+        if (settled) {
+          try { ws.terminate(); } catch {}
+          return;
+        }
+        settled = true;
         this.ws = ws;
         resolve();
       });
 
       ws.on("error", (err) => {
         clearTimeout(timer);
+        if (settled) return;
+        settled = true;
         reject(err);
       });
 
@@ -1361,6 +1385,7 @@ export class BrowserManager {
   }
 
   public async close(): Promise<BrowserCloseResult> {
+    this.closeGeneration += 1;
     this.clearIdleTimer();
     const wasAttached = this.attachedPort !== null;
     for (const [id, pending] of this.pendingRequests.entries()) {

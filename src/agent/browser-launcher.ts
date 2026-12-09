@@ -171,9 +171,14 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
     windowsHide: true
   });
 
+  let spawnError: Error | null = null;
+  child.on("error", (err) => {
+    spawnError = err;
+  });
+
   if (!child.pid) {
     await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-    throw new Error(`Failed to spawn browser process from ${executablePath}`);
+    throw new Error(`Failed to spawn browser process from ${executablePath}${spawnError ? `: ${(spawnError as Error).message}` : ""}`);
   }
 
   const timeoutMs = options.startupTimeoutMs || 10000;
@@ -184,6 +189,10 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
   let wsPath = "";
 
   while (Date.now() - startTime < timeoutMs) {
+    if (spawnError) {
+      await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+      throw new Error(`Failed to spawn browser process from ${executablePath}: ${(spawnError as Error).message}`);
+    }
     if (child.exitCode !== null) {
       await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
       throw new Error(`Browser process exited prematurely with code ${child.exitCode}`);

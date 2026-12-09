@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let repoRoot: String
     private var env: [String: String] = [:]
     private var isCheckingUpdates = false
+    private var isRefreshingStatus = false
     private var lastClusterHealthDetail: String = "Cluster health unavailable (Supervisor not running locally)."
     private var keysWindow: NSWindow?
     private var copyPayloads: [Int: (value: String, defaultTitle: String)] = [:]
@@ -213,59 +214,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatus() {
         headerMenuItem.title = "Nomsod MCP v\(appVersion())"
         env = readEnv()
+        guard !isRefreshingStatus else { return }
+        isRefreshingStatus = true
+
         let port = Int(env["NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"] ?? "34122") ?? 34122
-        let agentJson = httpGet("http://127.0.0.1:\(port)/health")
-        let agentOk = boolValue(agentJson, key: "ok")
-        let connected = boolValue(agentJson, key: "gatewayConnected")
-
-        let identity = readIdentity()
-        let displayName = stringValue(identity, key: "displayName") ?? env["NOMSOD_DEVICE_NAME"] ?? Host.current().localizedName ?? "Mac"
-        let deviceId = stringValue(identity, key: "deviceId") ?? "(not paired)"
-
-        let state: NomsodState
-        if connected {
-            state = .online
-            statusMenuItem.title = "Status: Online"
-        } else if agentOk {
-            state = .agentOnly
-            statusMenuItem.title = "Status: Agent running / Gateway offline"
-        } else {
-            state = .offline
-            statusMenuItem.title = "Status: Offline"
-        }
-
-        deviceMenuItem.title = "Device: \(displayName) [\(shortId(deviceId))]"
-        gatewayMenuItem.title = "Gateway: \(env["NOMSOD_GATEWAY_WS"] ?? "(not configured)")"
-
         let gatewayPort = Int(env["NOMSOD_GATEWAY_PORT"] ?? "3219") ?? 3219
         let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "") ?? (gatewayPort + 2)
         let keyFromFile = (try? String(contentsOfFile: repoRoot + "/data/control.key", encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let controlKey = keyFromFile.isEmpty ? (env["NOMSOD_CONTROL_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : keyFromFile
-        if !controlKey.isEmpty,
-           let clusterJson = httpGet("http://127.0.0.1:\(controlPort)/cluster/health", controlKey: controlKey) {
-            let summary = stringValue(clusterJson, key: "summaryLine") ?? "Cluster: Connected"
-            let detail = stringValue(clusterJson, key: "detailText") ?? summary
-            clusterHealthMenuItem.title = summary
-            lastClusterHealthDetail = detail
-        } else {
-            clusterHealthMenuItem.title = "Cluster: Supervisor offline / Agent-only"
-            lastClusterHealthDetail = "Cluster health is only available on nodes running the Nomsod Supervisor."
-        }
+        let identity = readIdentity()
+        let displayName = stringValue(identity, key: "displayName") ?? env["NOMSOD_DEVICE_NAME"] ?? Host.current().localizedName ?? "Mac"
+        let deviceId = stringValue(identity, key: "deviceId") ?? "(not paired)"
+        let gatewayWs = env["NOMSOD_GATEWAY_WS"] ?? "(not configured)"
 
-        if let button = statusItem.button {
-            button.image = createStatusIcon(state)
-            button.imagePosition = .imageOnly
-            button.title = ""
-            button.toolTip = connected
-                ? "Nomsod MCP - Online"
-                : "Nomsod MCP - Offline"
-        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isRefreshingStatus = false }
 
-        restartAgentItem.isEnabled = launchServiceExists("com.nomsod.mcp.agent", user: true)
-        restartSupervisorItem.isEnabled =
-            launchServiceExists("com.nomsod.mcp.supervisor", user: true) ||
-            launchServiceExists("com.nomsod.mcp.supervisor", user: false)
+            async let agentJsonTask = Self.httpGetJson("http://127.0.0.1:\(port)/health")
+            async let clusterJsonTask: [String: Any]? = controlKey.isEmpty
+                ? nil
+                : Self.httpGetJson("http://127.0.0.1:\(controlPort)/cluster/health", controlKey: controlKey)
+            async let serviceFlagsTask: (Bool, Bool) = Task.detached(priority: .utility) {
+                let agentExists = Self.launchServiceExistsSync("com.nomsod.mcp.agent", user: true)
+                let supervisorExists =
+                    Self.launchServiceExistsSync("com.nomsod.mcp.supervisor", user: true) ||
+                    Self.launchServiceExistsSync("com.nomsod.mcp.supervisor", user: false)
+                return (agentExists, supervisorExists)
+            }.value
+
+            let agentJson = await agentJsonTask
+            let clusterJson = await clusterJsonTask
+            let (agentExists, supervisorExists) = await serviceFlagsTask
+
+            let agentOk = self.boolValue(agentJson, key: "ok")
+            let connected = self.boolValue(agentJson, key: "gatewayConnected")
+
+            let state: NomsodState
+            if connected {
+                state = .online
+                self.statusMenuItem.title = "Status: Online"
+            } else if agentOk {
+                state = .agentOnly
+                self.statusMenuItem.title = "Status: Agent running / Gateway offline"
+            } else {
+                state = .offline
+                self.statusMenuItem.title = "Status: Offline"
+            }
+
+            self.deviceMenuItem.title = "Device: \(displayName) [\(self.shortId(deviceId))]"
+            self.gatewayMenuItem.title = "Gateway: \(gatewayWs)"
+
+            if let clusterJson {
+                let summary = self.stringValue(clusterJson, key: "summaryLine") ?? "Cluster: Connected"
+                let detail = self.stringValue(clusterJson, key: "detailText") ?? summary
+                self.clusterHealthMenuItem.title = summary
+                self.lastClusterHealthDetail = detail
+            } else {
+                self.clusterHealthMenuItem.title = "Cluster: Supervisor offline / Agent-only"
+                self.lastClusterHealthDetail = "Cluster health is only available on nodes running the Nomsod Supervisor."
+            }
+
+            if let button = self.statusItem.button {
+                button.image = self.createStatusIcon(state)
+                button.imagePosition = .imageOnly
+                button.title = ""
+                button.toolTip = connected
+                    ? "Nomsod MCP - Online"
+                    : "Nomsod MCP - Offline"
+            }
+
+            self.restartAgentItem.isEnabled = agentExists
+            self.restartSupervisorItem.isEnabled = supervisorExists
+        }
     }
 
     private func appVersion() -> String {
@@ -326,25 +348,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return String(id.prefix(12)) + "…"
     }
 
-    private func httpGet(_ urlString: String, controlKey: String? = nil) -> [String: Any]? {
+    private nonisolated static func httpGetJson(_ urlString: String, controlKey: String? = nil) async -> [String: Any]? {
         guard let url = URL(string: urlString) else { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        var args = ["-fsS", "--max-time", "2"]
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpMethod = "GET"
         if let key = controlKey, !key.isEmpty {
-            args.append(contentsOf: ["-H", "X-Nomsod-Control-Key: \(key)"])
+            request.setValue(key, forHTTPHeaderField: "X-Nomsod-Control-Key")
         }
-        args.append(url.absoluteString)
-        process.arguments = args
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
         do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return nil
+            }
             return try JSONSerialization.jsonObject(with: data) as? [String: Any]
         } catch {
             return nil
@@ -768,16 +783,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let code = run("/bin/sh", [script, repoRoot, destination])
-        if code != 0 {
-            showEnrollmentError("Recovery exporter failed with exit code \(code).")
-            return
-        }
+        let root = repoRoot
+        Task.detached(priority: .userInitiated) {
+            let code = Self.runProcess("/bin/sh", [script, root, destination])
+            await MainActor.run {
+                if code != 0 {
+                    self.showEnrollmentError("Recovery exporter failed with exit code \(code).")
+                    return
+                }
 
-        let alert = NSAlert()
-        alert.messageText = "Recovery kit created"
-        alert.informativeText = "Store this ZIP outside Nomsod computers. It is the credential backup used to restore the same cluster when no old machine is available."
-        alert.runModal()
+                let alert = NSAlert()
+                alert.messageText = "Recovery kit created"
+                alert.informativeText = "Store this ZIP outside Nomsod computers. It is the credential backup used to restore the same cluster when no old machine is available."
+                alert.runModal()
+            }
+        }
     }
 
     private func readControlKey() -> String? {
@@ -933,18 +953,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
-    private func launchServiceExists(_ label: String, user: Bool) -> Bool {
+    private nonisolated static func launchServiceExistsSync(_ label: String, user: Bool) -> Bool {
         let domain = user ? "gui/\(getuid())" : "system"
-        return run("/bin/launchctl", ["print", "\(domain)/\(label)"]) == 0
+        return runProcess("/bin/launchctl", ["print", "\(domain)/\(label)"]) == 0
     }
 
     private func restart(_ label: String) {
-        if launchServiceExists(label, user: true) {
-            _ = run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"])
-        } else if launchServiceExists(label, user: false) {
-            _ = run("/bin/launchctl", ["kickstart", "-k", "system/\(label)"])
+        Task.detached(priority: .userInitiated) { [weak self] in
+            if Self.launchServiceExistsSync(label, user: true) {
+                _ = Self.runProcess("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"])
+            } else if Self.launchServiceExistsSync(label, user: false) {
+                _ = Self.runProcess("/bin/launchctl", ["kickstart", "-k", "system/\(label)"])
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            await MainActor.run { [weak self] in
+                self?.refreshStatus()
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshStatus() }
     }
 
     @objc private func restartAgent() { restart("com.nomsod.mcp.agent") }
@@ -955,7 +980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         restart("com.nomsod.mcp.agent")
     }
 
-    private func run(_ executable: String, _ args: [String]) -> Int32 {
+    private nonisolated static func runProcess(_ executable: String, _ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args

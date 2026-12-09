@@ -253,6 +253,12 @@ write_plist() {
   LABEL_X=$(xml_escape "$LABEL")
   ASSOCIATED_X=$(xml_escape "$ASSOCIATED_BUNDLE_ID")
 
+  ABANDON_PG_XML=""
+  if [ "$LABEL" = "com.nomsod.mcp.supervisor" ]; then
+    ABANDON_PG_XML="  <key>AbandonProcessGroup</key>
+  <true/>"
+  fi
+
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -279,6 +285,7 @@ write_plist() {
   <integer>5</integer>
   <key>ProcessType</key>
   <string>Background</string>
+${ABANDON_PG_XML}
   <key>StandardOutPath</key>
   <string>$OUT_X</string>
   <key>StandardErrorPath</key>
@@ -396,30 +403,6 @@ install_user_agent() {
 
 if [ "$DRY_RUN" -ne 1 ]; then
   rm -f "$ROOT/data/runtime-state.json" "$ROOT/data/agent-runtime-state.json"
-fi
-
-if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
-  if [ "$SYSTEM_SUPERVISOR" -eq 1 ]; then
-    LABEL=com.nomsod.mcp.supervisor
-    TEMP="$SERVICE_DIR/$LABEL.plist"
-    write_plist "$LABEL" "$ROOT/dist/bootstrap/supervisor.js" "$LOG_DIR/launchd-supervisor.out.log" "$LOG_DIR/launchd-supervisor.err.log" "$TEMP" "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
-    validate_plist "$TEMP"
-
-    if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[dry-run] would install system LaunchDaemon $LABEL"
-    else
-      sudo /bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
-      sudo cp "$TEMP" "/Library/LaunchDaemons/$LABEL.plist"
-      sudo chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
-      sudo chmod 644 "/Library/LaunchDaemons/$LABEL.plist"
-
-      if [ "$NO_START" -eq 0 ]; then
-        sudo /bin/launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
-      fi
-    fi
-  else
-    install_user_agent com.nomsod.mcp.supervisor "$ROOT/dist/bootstrap/supervisor.js" supervisor "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
-  fi
 fi
 
 if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
@@ -562,6 +545,32 @@ fi
 if [ "$DRY_RUN" -ne 1 ]; then
   printf '%s\n' "$MODE" > "$ROOT/data/install-role.txt"
   chmod 600 "$ROOT/data/install-role.txt"
+fi
+
+# Install and restart Supervisor last so self-triggered updates finish configuring
+# Agent, Control, Cloudflared, and install-role.txt before Supervisor cycles.
+if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
+  if [ "$SYSTEM_SUPERVISOR" -eq 1 ]; then
+    LABEL=com.nomsod.mcp.supervisor
+    TEMP="$SERVICE_DIR/$LABEL.plist"
+    write_plist "$LABEL" "$ROOT/dist/bootstrap/supervisor.js" "$LOG_DIR/launchd-supervisor.out.log" "$LOG_DIR/launchd-supervisor.err.log" "$TEMP" "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
+    validate_plist "$TEMP"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] would install system LaunchDaemon $LABEL"
+    else
+      sudo /bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
+      sudo cp "$TEMP" "/Library/LaunchDaemons/$LABEL.plist"
+      sudo chown root:wheel "/Library/LaunchDaemons/$LABEL.plist"
+      sudo chmod 644 "/Library/LaunchDaemons/$LABEL.plist"
+
+      if [ "$NO_START" -eq 0 ]; then
+        sudo /bin/launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
+      fi
+    fi
+  else
+    install_user_agent com.nomsod.mcp.supervisor "$ROOT/dist/bootstrap/supervisor.js" supervisor "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
+  fi
 fi
 
 echo "Nomsod MCP macOS launch services prepared."

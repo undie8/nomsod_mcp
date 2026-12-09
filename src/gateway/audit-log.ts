@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 const SENSITIVE_KEY_RE =
-  /(password|passwd|secret|token|authorization|owner[_-]?key|api[_-]?key|cookie|code[_-]?verifier|refresh|session[_-]?(?:id|token|key|secret))/i;
+  /(password|passwd|secret|token|authorization|bearer|jwt|private[_-]?key|credentials?|owner[_-]?key|api[_-]?key|cookie|code[_-]?verifier|refresh|session[_-]?(?:id|token|key|secret))/i;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file before rotating to .1
 const MAX_STRING_CHARS = 400;
 const MAX_ARRAY_ITEMS = 25;
@@ -29,11 +29,12 @@ export interface ToolAuditLogger {
 function scrubSensitiveString(text: string): string {
   return text
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
-    .replace(/(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
     .replace(
-      /\b(password|passwd|secret|token|api[_-]?key|owner[_-]?key)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      /\b(password|passwd|secret|token|api[_-]?key|owner[_-]?key|private[_-]?key|jwt)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       "$1$2[REDACTED]"
-    );
+    )
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, "[REDACTED]");
 }
 
 export function redactAuditValue(value: unknown, depth = 0): unknown {

@@ -218,7 +218,8 @@ function isRemoteNewer(
   if (!local) return true;
   if (remote.updatedAtMs !== local.updatedAtMs) return remote.updatedAtMs > local.updatedAtMs;
   if (Boolean(remote.deleted) !== Boolean(local.deleted)) return Boolean(remote.deleted);
-  if (remote.sha256 !== local.sha256) return remote.originNode > local.originNode;
+  if (remote.originNode !== local.originNode) return remote.originNode > local.originNode;
+  if (remote.sha256 !== local.sha256) return remote.sha256 > local.sha256;
   return false;
 }
 
@@ -680,6 +681,11 @@ export class ClusterSecretsStore {
 
           const didApply = await this.mutex.runExclusive(async () => {
             if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
+            const localExisting = this.manifest.entries[key];
+            const isNewActive = !localExisting || Boolean(localExisting.deleted);
+            if (isNewActive && this.envelopes.size >= MAX_SECRETS) {
+              return false;
+            }
             await atomicWriteUtf8(this.recordPath(key), content);
             this.envelopes.set(key, parsed);
             this.manifest.entries[key] = { ...remoteEntry, key };

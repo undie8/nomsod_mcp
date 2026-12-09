@@ -412,7 +412,10 @@ export class OAuthStore {
     return code;
   }
 
-  async consumeAuthorizationCode(code: string): Promise<AuthCodeRecord | undefined> {
+  async consumeAuthorizationCode(
+    code: string,
+    validate?: (record: AuthCodeRecord) => boolean
+  ): Promise<AuthCodeRecord | undefined> {
     await this.load();
 
     if (this.clusterKey && code.startsWith("nac2.")) {
@@ -427,6 +430,9 @@ export class OAuthStore {
       if (this.data.revokedClusterTokens && (this.data.revokedClusterTokens[codeHash] ?? 0) > now) {
         return undefined;
       }
+      if (validate && !validate(record)) {
+        return undefined;
+      }
       if (this.usedClusterCodes.size >= 4096) {
         const oldest = this.usedClusterCodes.keys().next().value;
         if (oldest) this.usedClusterCodes.delete(oldest);
@@ -439,8 +445,14 @@ export class OAuthStore {
     }
 
     const record = this.authCodes.get(code);
+    if (!record || record.expiresAt <= Date.now()) {
+      this.authCodes.delete(code);
+      return undefined;
+    }
+    if (validate && !validate(record)) {
+      return undefined;
+    }
     this.authCodes.delete(code);
-    if (!record || record.expiresAt <= Date.now()) return undefined;
     return record;
   }
 
