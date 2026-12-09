@@ -88,12 +88,25 @@ function resolveWindowsExecutable(
   return { executable: command, isBatchShim: isBatch(command) };
 }
 
-function escapeWinCmdArg(arg: string): string {
-  if (/[\r\n\0]/.test(arg)) {
+function quoteWinCmdToken(token: string): string {
+  if (/[\r\n\0]/.test(token)) {
     throw new Error("Upstream MCP argument contains forbidden control characters (CR/LF/NUL)");
   }
-  const escaped = arg.replace(/([()%!^"<>&|])/g, "^$1");
-  return /\s/.test(arg) ? `"${escaped}"` : escaped;
+  if (token.includes("\"")) {
+    throw new Error("Upstream MCP .cmd/.bat argument cannot contain double quotes; use a direct executable instead");
+  }
+  if (token === "" || /[\s&|<>()^%!]/.test(token)) {
+    // Inside double quotes, cmd.exe treats &|<>()^ literally; escape % as %% is only for batch files,
+    // so reject unescaped %VAR% expansion attempts if needed or quote safely.
+    return `"${token}"`;
+  }
+  return token;
+}
+
+export function buildWinBatchCommandLine(executable: string, args: string[]): string {
+  const parts = [quoteWinCmdToken(executable), ...args.map(quoteWinCmdToken)];
+  // With cmd.exe /s /c and windowsVerbatimArguments: true, cmd.exe strips the outer pair of quotes.
+  return `"${parts.join(" ")}"`;
 }
 
 export class UpstreamMcpManager {
@@ -268,7 +281,12 @@ export class UpstreamMcpManager {
       this.closeSession(spec.id, "config changed");
     }
 
-    let { resolved, missingVars } = resolveEnvPlaceholders(spec.env);
+    let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(spec.env);
+    if (blockedVars.length > 0) {
+      throw new Error(
+        `Upstream MCP "${spec.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+      );
+    }
     if (missingVars.length > 0) {
       let dotEnv: { file: string; values: Record<string, string> } | undefined;
       try {
@@ -282,7 +300,12 @@ export class UpstreamMcpManager {
         for (const [k, v] of Object.entries(process.env)) {
           if (v !== undefined && v !== "") mergedEnv[k] = v;
         }
-        ({ resolved, missingVars } = resolveEnvPlaceholders(spec.env, mergedEnv));
+        ({ resolved, missingVars, blockedVars } = resolveEnvPlaceholders(spec.env, mergedEnv));
+        if (blockedVars.length > 0) {
+          throw new Error(
+            `Upstream MCP "${spec.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+          );
+        }
       }
     }
     if (missingVars.length > 0) {
@@ -295,10 +318,11 @@ export class UpstreamMcpManager {
     const isWin = process.platform === "win32";
     const winResolved = isWin ? resolveWindowsExecutable(spec.command, childEnv) : undefined;
     const child = isWin && winResolved?.isBatchShim
-      ? spawn("cmd.exe", ["/d", "/s", "/c", winResolved.executable, ...(spec.args || []).map(escapeWinCmdArg)], {
+      ? spawn("cmd.exe", ["/d", "/s", "/c", buildWinBatchCommandLine(winResolved.executable, spec.args || [])], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childEnv,
-          windowsHide: true
+          windowsHide: true,
+          windowsVerbatimArguments: true
         })
       : spawn(winResolved ? winResolved.executable : spec.command, spec.args || [], {
           stdio: ["pipe", "pipe", "pipe"],

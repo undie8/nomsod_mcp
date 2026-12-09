@@ -83,6 +83,10 @@ export class AgentWorkerManager {
       process.stderr.write(`[agent-worker:${release.id}] ${chunk.toString("utf8")}`)
     );
 
+    processHandle.on("error", err => {
+      console.error(`[agent-guardian] worker ${release.id} spawn/process error: ${err.message}`);
+    });
+
     processHandle.on("exit", (code, signal) => {
       console.warn(`[agent-guardian] worker ${release.id} exited code=${code} signal=${signal || "-"}`);
       if (worker.plannedStop || this.shuttingDown) return;
@@ -197,15 +201,23 @@ export class AgentWorkerManager {
     const check = () => {
       if (worker.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
         worker.plannedStop = true;
-        this.requestGracefulStop(worker);
-
-        setTimeout(() => {
+        if (worker.process.exitCode !== null) {
+          this.draining.delete(worker.id);
+          return;
+        }
+        const cleanup = () => {
+          clearTimeout(killTimer);
+          this.draining.delete(worker.id);
+        };
+        const killTimer = setTimeout(() => {
           if (worker.process.exitCode === null) {
             try { worker.process.kill("SIGKILL"); } catch {}
           }
-        }, 5_000).unref();
-
-        this.draining.delete(worker.id);
+          this.draining.delete(worker.id);
+        }, 5_000);
+        killTimer.unref();
+        worker.process.once("exit", cleanup);
+        this.requestGracefulStop(worker);
         return;
       }
 
@@ -411,14 +423,26 @@ export class AgentWorkerManager {
     this.shuttingDown = true;
 
     const workers = [this.active, ...this.draining.values()].filter((w): w is ManagedWorker => Boolean(w));
-    for (const worker of workers) {
-      worker.plannedStop = true;
-      this.requestGracefulStop(worker);
-      setTimeout(() => {
-        if (worker.process.exitCode === null) {
-          try { worker.process.kill("SIGKILL"); } catch {}
-        }
-      }, 3_000).unref();
-    }
+    await Promise.all(
+      workers.map(worker => {
+        worker.plannedStop = true;
+        if (worker.process.exitCode !== null) return Promise.resolve();
+        return new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            if (worker.process.exitCode === null) {
+              try { worker.process.kill("SIGKILL"); } catch {}
+            }
+            resolve();
+          }, 3_000);
+          timer.unref();
+          worker.process.once("exit", done);
+          this.requestGracefulStop(worker);
+        });
+      })
+    );
   }
 }

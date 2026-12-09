@@ -44,7 +44,11 @@ interface OAuthStoreFile {
   clients: Record<string, OAuthClientRecord>;
   accessTokens: Record<string, TokenRecord>;
   refreshTokens: Record<string, TokenRecord>;
+  revokedClusterTokens?: Record<string, number>;
 }
+
+const MAX_DYNAMIC_CLIENTS = 256;
+const MAX_REVOKED_CLUSTER_TOKENS = 4096;
 
 interface ClusterClientPayload {
   redirectUris: string[];
@@ -163,10 +167,11 @@ export class OAuthStore {
         this.data = {
           clients: parsed.clients || {},
           accessTokens: parsed.accessTokens || {},
-          refreshTokens: parsed.refreshTokens || {}
+          refreshTokens: parsed.refreshTokens || {},
+          revokedClusterTokens: parsed.revokedClusterTokens || {}
         };
       } catch {
-        this.data = { clients: {}, accessTokens: {}, refreshTokens: {} };
+        this.data = { clients: {}, accessTokens: {}, refreshTokens: {}, revokedClusterTokens: {} };
       }
       this.prune();
       this.loaded = true;
@@ -215,6 +220,20 @@ export class OAuthStore {
     }
     for (const [key, expiresAt] of this.usedGoogleAuthStates) {
       if (expiresAt <= now) this.usedGoogleAuthStates.delete(key);
+    }
+    if (this.data.revokedClusterTokens) {
+      for (const [key, expiresAt] of Object.entries(this.data.revokedClusterTokens)) {
+        if (typeof expiresAt !== "number" || expiresAt <= now) {
+          delete this.data.revokedClusterTokens[key];
+        }
+      }
+      const revokedKeys = Object.keys(this.data.revokedClusterTokens);
+      if (revokedKeys.length > MAX_REVOKED_CLUSTER_TOKENS) {
+        const excess = revokedKeys.length - MAX_REVOKED_CLUSTER_TOKENS;
+        for (let i = 0; i < excess; i += 1) {
+          delete this.data.revokedClusterTokens[revokedKeys[i]!];
+        }
+      }
     }
   }
 
@@ -282,6 +301,14 @@ export class OAuthStore {
       createdAt
     };
     this.data.clients[clientId] = record;
+    const clientEntries = Object.entries(this.data.clients);
+    if (clientEntries.length > MAX_DYNAMIC_CLIENTS) {
+      clientEntries.sort((a, b) => (a[1].createdAt || "").localeCompare(b[1].createdAt || ""));
+      const toRemove = clientEntries.length - MAX_DYNAMIC_CLIENTS;
+      for (let i = 0; i < toRemove; i += 1) {
+        delete this.data.clients[clientEntries[i]![0]];
+      }
+    }
     await this.persist();
     return record;
   }
@@ -376,11 +403,17 @@ export class OAuthStore {
       }
       const codeHash = this.hash(code);
       if (this.usedClusterCodes.has(codeHash)) return undefined;
+      if (this.data.revokedClusterTokens && (this.data.revokedClusterTokens[codeHash] ?? 0) > now) {
+        return undefined;
+      }
       if (this.usedClusterCodes.size >= 4096) {
         const oldest = this.usedClusterCodes.keys().next().value;
         if (oldest) this.usedClusterCodes.delete(oldest);
       }
       this.usedClusterCodes.set(codeHash, record.expiresAt);
+      if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+      this.data.revokedClusterTokens[codeHash] = record.expiresAt;
+      await this.persist();
       return record;
     }
 
@@ -546,9 +579,17 @@ export class OAuthStore {
 
     if (this.clusterKey && refreshToken.startsWith("nmr2.")) {
       const record = verifyClusterToken<ClusterTokenPayload>(refreshToken, "nmr2", this.clusterKey);
-      if (!record || record.expiresAt <= Date.now()) return undefined;
+      const now = Date.now();
+      if (!record || record.expiresAt <= now) return undefined;
       if (clientId && record.clientId !== clientId) return undefined;
       if (resource && record.resource !== resource) return undefined;
+      const key = this.hash(refreshToken);
+      if (this.data.revokedClusterTokens && (this.data.revokedClusterTokens[key] ?? 0) > now) {
+        return undefined;
+      }
+      if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+      this.data.revokedClusterTokens[key] = record.expiresAt;
+      await this.persist();
 
       const next = await this.issueTokens(record.clientId, record.scope, record.resource);
       return { ...next, scope: record.scope, resource: record.resource };

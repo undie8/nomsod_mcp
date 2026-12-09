@@ -133,15 +133,27 @@ export function assertNoLiteralSecretsInMap(
   }
 }
 
+const BLOCKED_UPSTREAM_ENV_VAR_RE =
+  /^(NOMSOD_|AWS_SECRET_ACCESS_KEY$|AWS_SESSION_TOKEN$|GOOGLE_APPLICATION_CREDENTIALS$|CLOUDFLARE_API_TOKEN$|CF_API_TOKEN$)/i;
+
+export function isBlockedUpstreamEnvVar(varName: string): boolean {
+  return BLOCKED_UPSTREAM_ENV_VAR_RE.test(varName.trim());
+}
+
 export function resolveEnvPlaceholders(
   map: Record<string, string> | undefined,
   env: NodeJS.ProcessEnv = process.env
-): { resolved: Record<string, string>; missingVars: string[] } {
+): { resolved: Record<string, string>; missingVars: string[]; blockedVars: string[] } {
   const resolved: Record<string, string> = {};
   const missingVars: string[] = [];
-  if (!map) return { resolved, missingVars };
+  const blockedVars: string[] = [];
+  if (!map) return { resolved, missingVars, blockedVars };
   for (const [key, rawVal] of Object.entries(map)) {
     const out = String(rawVal ?? "").replace(ENV_PLACEHOLDER_RE, (_m, varName: string) => {
+      if (isBlockedUpstreamEnvVar(varName)) {
+        if (!blockedVars.includes(varName)) blockedVars.push(varName);
+        return "";
+      }
       const envVal = env[varName];
       if (envVal === undefined || envVal === "") {
         if (!missingVars.includes(varName)) missingVars.push(varName);
@@ -151,5 +163,5 @@ export function resolveEnvPlaceholders(
     });
     resolved[key] = out;
   }
-  return { resolved, missingVars };
+  return { resolved, missingVars, blockedVars };
 }

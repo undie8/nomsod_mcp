@@ -190,7 +190,7 @@ rl.on("line", line => {
     const addr = server.address();
     if (!addr || typeof addr === "string") throw new Error("bind failed");
 
-    process.env.NOMSOD_TEST_HTTP_MCP_TOKEN = "resolved-secret-xyz";
+    process.env.UPSTREAM_TEST_HTTP_MCP_TOKEN = "resolved-secret-xyz";
     try {
       const record = {
         version: 1 as const,
@@ -200,7 +200,7 @@ rl.on("line", line => {
         transport: "http" as const,
         enabled: true,
         url: `http://127.0.0.1:${addr.port}/mcp`,
-        headers: { Authorization: "Bearer ${NOMSOD_TEST_HTTP_MCP_TOKEN}" },
+        headers: { Authorization: "Bearer ${UPSTREAM_TEST_HTTP_MCP_TOKEN}" },
         tags: [],
         originNode: "Undie",
         createdAtMs: Date.now(),
@@ -218,7 +218,7 @@ rl.on("line", line => {
       })) as any;
       expect(callRes.content[0].text).toBe("12");
     } finally {
-      delete process.env.NOMSOD_TEST_HTTP_MCP_TOKEN;
+      delete process.env.UPSTREAM_TEST_HTTP_MCP_TOKEN;
     }
   });
 
@@ -229,17 +229,17 @@ rl.on("line", line => {
       envFile,
       [
         "# newly added tokens after startup",
-        "NOMSOD_TEST_DOTENV_HTTP_TOKEN=from-dotenv-http-999",
-        "NOMSOD_TEST_DOTENV_STDIO_TOKEN=\"from-dotenv-stdio-888\""
+        "UPSTREAM_TEST_DOTENV_HTTP_TOKEN=from-dotenv-http-999",
+        "UPSTREAM_TEST_DOTENV_STDIO_TOKEN=\"from-dotenv-stdio-888\""
       ].join("\n") + "\n",
       "utf8"
     );
 
     const prevEnvFile = process.env.NOMSOD_ENV_FILE;
     process.env.NOMSOD_ENV_FILE = envFile;
-    delete process.env.NOMSOD_TEST_DOTENV_HTTP_TOKEN;
-    delete process.env.NOMSOD_TEST_DOTENV_STDIO_TOKEN;
-    delete process.env.NOMSOD_TEST_TRULY_MISSING_VAR;
+    delete process.env.UPSTREAM_TEST_DOTENV_HTTP_TOKEN;
+    delete process.env.UPSTREAM_TEST_DOTENV_STDIO_TOKEN;
+    delete process.env.UPSTREAM_TEST_TRULY_MISSING_VAR;
 
     try {
       // 1) HTTP upstream MCP fallback
@@ -269,7 +269,7 @@ rl.on("line", line => {
         transport: "http" as const,
         enabled: true,
         url: `http://127.0.0.1:${addr.port}/mcp`,
-        headers: { Authorization: "Bearer ${NOMSOD_TEST_DOTENV_HTTP_TOKEN}" },
+        headers: { Authorization: "Bearer ${UPSTREAM_TEST_DOTENV_HTTP_TOKEN}" },
         tags: [],
         originNode: "Undie",
         createdAtMs: Date.now(),
@@ -279,15 +279,15 @@ rl.on("line", line => {
       const httpTools = (await callHttpUpstreamMcp(httpRecord, "list_tools")) as any[];
       expect(httpTools).toHaveLength(1);
       expect(seenAuth).toBe("Bearer from-dotenv-http-999");
-      expect(process.env.NOMSOD_TEST_DOTENV_HTTP_TOKEN).toBeUndefined();
+      expect(process.env.UPSTREAM_TEST_DOTENV_HTTP_TOKEN).toBeUndefined();
 
       // Still throws clearly when var is missing from both process.env and .env
       await expect(
         callHttpUpstreamMcp(
-          { ...httpRecord, headers: { Authorization: "Bearer ${NOMSOD_TEST_TRULY_MISSING_VAR}" } },
+          { ...httpRecord, headers: { Authorization: "Bearer ${UPSTREAM_TEST_TRULY_MISSING_VAR}" } },
           "list_tools"
         )
-      ).rejects.toThrow(/NOMSOD_TEST_TRULY_MISSING_VAR/);
+      ).rejects.toThrow(/UPSTREAM_TEST_TRULY_MISSING_VAR/);
 
       // 2) stdio upstream MCP fallback
       const mockScript = path.join(dir, "mock-env-mcp.mjs");
@@ -319,21 +319,21 @@ rl.on("line", line => {
           id: "dotenv-stdio",
           command: process.execPath,
           args: [mockScript],
-          env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_DOTENV_STDIO_TOKEN}" }
+          env: { UPSTREAM_TOKEN: "${UPSTREAM_TEST_DOTENV_STDIO_TOKEN}" }
         },
         "read_env",
         {}
       )) as any;
       expect(stdioRes.content[0].text).toBe("from-dotenv-stdio-888");
-      expect(process.env.NOMSOD_TEST_DOTENV_STDIO_TOKEN).toBeUndefined();
+      expect(process.env.UPSTREAM_TEST_DOTENV_STDIO_TOKEN).toBeUndefined();
 
       // 3) UTF-8 BOM on line 1, single-pass \\n escape, process.env precedence, and concurrent stdio spawn dedup
       await fs.writeFile(
         envFile,
-        "\uFEFFNOMSOD_TEST_BOM_KEY=\"literal\\\\nvalue\"\nNOMSOD_TEST_PRECEDENCE=from-dotenv\n",
+        "\uFEFFUPSTREAM_TEST_BOM_KEY=\"literal\\\\nvalue\"\nUPSTREAM_TEST_PRECEDENCE=from-dotenv\n",
         "utf8"
       );
-      process.env.NOMSOD_TEST_PRECEDENCE = "from-process-env";
+      process.env.UPSTREAM_TEST_PRECEDENCE = "from-process-env";
       try {
         const [r1, r2] = (await Promise.all([
           manager.callTool(
@@ -341,7 +341,7 @@ rl.on("line", line => {
               id: "dotenv-concurrent",
               command: process.execPath,
               args: [mockScript],
-              env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_BOM_KEY}|${NOMSOD_TEST_PRECEDENCE}" }
+              env: { UPSTREAM_TOKEN: "${UPSTREAM_TEST_BOM_KEY}|${UPSTREAM_TEST_PRECEDENCE}" }
             },
             "read_env",
             {}
@@ -351,7 +351,7 @@ rl.on("line", line => {
               id: "dotenv-concurrent",
               command: process.execPath,
               args: [mockScript],
-              env: { UPSTREAM_TOKEN: "${NOMSOD_TEST_BOM_KEY}|${NOMSOD_TEST_PRECEDENCE}" }
+              env: { UPSTREAM_TOKEN: "${UPSTREAM_TEST_BOM_KEY}|${UPSTREAM_TEST_PRECEDENCE}" }
             },
             "read_env",
             {}
@@ -360,7 +360,7 @@ rl.on("line", line => {
         expect(r1.content[0].text).toBe("literal\\nvalue|from-process-env");
         expect(r2.content[0].text).toBe("literal\\nvalue|from-process-env");
       } finally {
-        delete process.env.NOMSOD_TEST_PRECEDENCE;
+        delete process.env.UPSTREAM_TEST_PRECEDENCE;
       }
     } finally {
       if (prevEnvFile === undefined) delete process.env.NOMSOD_ENV_FILE;

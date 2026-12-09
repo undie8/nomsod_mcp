@@ -5,10 +5,13 @@ param(
 
 $ErrorActionPreference = "SilentlyContinue"
 
-$tasks = @("NomsodMCP-Control", "NomsodMCP-Updater")
-if ($Mode -in @("Both", "Supervisor")) { $tasks += "NomsodMCP-Supervisor" }
-if ($Mode -in @("Both", "Agent")) { $tasks += "NomsodMCP-Agent" }
-if ($Mode -eq "Both" -or $Mode -eq "Supervisor") { $tasks += "NomsodMCP-Watchdog" }
+$tasks = @("NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog")
+if ($Mode -in @("Both", "Supervisor")) {
+  $tasks += @("NomsodMCP-Supervisor", "NomsodMCP-Cloudflared", "NomsodMCP-Cloudflared-Watchdog", "NomsodMCP-BootSupervisor")
+}
+if ($Mode -in @("Both", "Agent")) {
+  $tasks += @("NomsodMCP-Agent", "NomsodMCP-BootAgent")
+}
 
 foreach ($task in $tasks | Select-Object -Unique) {
   & schtasks.exe /End /TN $task 1>$null 2>$null

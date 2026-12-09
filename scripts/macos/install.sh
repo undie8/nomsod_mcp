@@ -98,12 +98,16 @@ fi
 
 cd "$ROOT"
 "$NODE" --version
-"$NPM" install
-"$NPM" run build
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "[dry-run] would run npm install, npm run build, and build-control.sh"
+else
+  "$NPM" install
+  "$NPM" run build
 
-echo "Building Nomsod MCP Control..."
-/bin/sh "$ROOT/scripts/macos/build-control.sh" "$ROOT"
-chmod 700 "$ROOT/scripts/macos/Nomsod MCP Updater" 2>/dev/null || true
+  echo "Building Nomsod MCP Control..."
+  /bin/sh "$ROOT/scripts/macos/build-control.sh" "$ROOT"
+  chmod 700 "$ROOT/scripts/macos/Nomsod MCP Updater" 2>/dev/null || true
+fi
 
 RUNTIME_DIR="$ROOT/.runtime"
 ROLE_APP_DIR="$RUNTIME_DIR/apps"
@@ -111,7 +115,9 @@ CONTROL_APP="$HOME/Applications/Nomsod MCP.app"
 CONTROL_BIN="$CONTROL_APP/Contents/MacOS/Nomsod MCP Control"
 ROLE_ICON="$CONTROL_APP/Contents/Resources/AppIcon.icns"
 
-mkdir -p "$ROLE_APP_DIR"
+if [ "$DRY_RUN" -ne 1 ]; then
+  mkdir -p "$ROLE_APP_DIR"
+fi
 NODE_SHA=$(/usr/bin/shasum -a 256 "$NODE" | awk '{print $1}')
 
 make_role_app() {
@@ -123,6 +129,11 @@ make_role_app() {
   RESOURCES="$CONTENTS/Resources"
   BINARY="$MACOS/$ROLE_NAME"
   STAMP="$ROLE_APP_DIR/.$BUNDLE_ID.node.sha256"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '%s' "$BINARY"
+    return
+  fi
 
   # Preserve the existing signed role app bundle whenever the underlying Node
   # binary is unchanged and the signature is still valid. Rebuilding and ad-hoc
@@ -325,7 +336,12 @@ install_user_agent() {
   LABEL=$1
   SCRIPT=$2
   NAME=$3
-  PLIST="$LAUNCH_DIR/$LABEL.plist"
+  TARGET_PLIST="$LAUNCH_DIR/$LABEL.plist"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    PLIST="$SERVICE_DIR/$LABEL.dry-run.plist"
+  else
+    PLIST="$TARGET_PLIST"
+  fi
 
   EXECUTABLE=$4
   BUNDLE_ID=$5
@@ -334,7 +350,8 @@ install_user_agent() {
   validate_plist "$PLIST"
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] would install $LABEL from $PLIST"
+    rm -f "$PLIST"
+    echo "[dry-run] would install $LABEL to $TARGET_PLIST"
     return
   fi
 
@@ -416,7 +433,12 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
 fi
 
 CONTROL_LABEL=com.nomsod.mcp.control
-CONTROL_PLIST="$LAUNCH_DIR/$CONTROL_LABEL.plist"
+TARGET_CONTROL_PLIST="$LAUNCH_DIR/$CONTROL_LABEL.plist"
+if [ "$DRY_RUN" -eq 1 ]; then
+  CONTROL_PLIST="$SERVICE_DIR/$CONTROL_LABEL.dry-run.plist"
+else
+  CONTROL_PLIST="$TARGET_CONTROL_PLIST"
+fi
 CONTROL_BIN_X=$(xml_escape "$CONTROL_BIN")
 ROOT_X=$(xml_escape "$ROOT")
 CONTROL_OUT_X=$(xml_escape "$LOG_DIR/launchd-control.out.log")
@@ -454,7 +476,8 @@ EOF
 validate_plist "$CONTROL_PLIST"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] would install $CONTROL_LABEL from $CONTROL_PLIST"
+  rm -f "$CONTROL_PLIST"
+  echo "[dry-run] would install $CONTROL_LABEL to $TARGET_CONTROL_PLIST"
 else
   if [ "$NO_START" -eq 0 ]; then
     if /bin/launchctl print "$DOMAIN/$CONTROL_LABEL" >/dev/null 2>&1; then

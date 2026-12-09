@@ -26,15 +26,17 @@ remove_system_supervisor_if_present() {
 if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
   remove_user com.nomsod.mcp.supervisor
   remove_system_supervisor_if_present
+  remove_user com.nomsod.mcp.cloudflared
 fi
 
 if [ "$MODE" = "both" ] || [ "$MODE" = "agent" ]; then
   remove_user com.nomsod.mcp.agent
 fi
 
-remove_user com.nomsod.mcp.control
+if [ "$MODE" = "both" ]; then
+  remove_user com.nomsod.mcp.control
+fi
 remove_user com.nomsod.mcp.updater
 remove_user com.nomsod.mcp.watchdog
-remove_user com.nomsod.mcp.cloudflared
 
 echo "Nomsod data, releases, .env and device identity were preserved."

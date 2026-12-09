@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import type { URL } from "node:url";
+import { URL } from "node:url";
 import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   assertNoLiteralSecretsInMap,
@@ -124,6 +124,57 @@ async function parseStreamableHttpRpcResponse(res: Response): Promise<any> {
   throw new Error(`Unexpected upstream MCP HTTP response: ${raw.slice(0, 200)}`);
 }
 
+function isTailscaleCgnatIp(host: string): boolean {
+  const m = host.match(/^100\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 64 && second <= 127;
+}
+
+function getBlockedLoopbackPorts(): Set<number> {
+  const ports = new Set<number>([3219, 3221, 3222, 3232, 34100, 34102, 34103]);
+  for (const key of ["NOMSOD_GATEWAY_PORT", "NOMSOD_CONTROL_PORT", "NOMSOD_PEER_PORT", "NOMSOD_AGENT_PORT"]) {
+    const val = Number(process.env[key]);
+    if (Number.isInteger(val) && val > 0 && val <= 65535) {
+      ports.add(val);
+    }
+  }
+  return ports;
+}
+
+export function assertSafeHttpUpstreamUrl(rawUrl: string): void {
+  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid HTTP upstream MCP URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported HTTP upstream MCP URL protocol: ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "metadata.google.internal" ||
+    host === "metadata" ||
+    host === "169.254.169.254" ||
+    host.startsWith("169.254.") ||
+    host.startsWith("fe80:") ||
+    host === "fd00:ec2::254" ||
+    isTailscaleCgnatIp(host)
+  ) {
+    throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
+  }
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+    const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    if (getBlockedLoopbackPorts().has(port)) {
+      throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
+    }
+  }
+}
+
 export async function callHttpUpstreamMcp(
   record: UpstreamMcpRecord,
   action: "list_tools" | "describe_tool" | "call_tool",
@@ -137,7 +188,13 @@ export async function callHttpUpstreamMcp(
   if (record.transport !== "http" || !record.url) {
     throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
   }
-  let { resolved, missingVars } = resolveEnvPlaceholders(record.headers);
+  assertSafeHttpUpstreamUrl(record.url);
+  let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers);
+  if (blockedVars.length > 0) {
+    throw new Error(
+      `Upstream MCP "${record.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+    );
+  }
   if (missingVars.length > 0) {
     let dotEnv: { file: string; values: Record<string, string> } | undefined;
     try {
@@ -153,7 +210,12 @@ export async function callHttpUpstreamMcp(
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined && v !== "") mergedEnv[k] = v;
     }
-    ({ resolved, missingVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
+    ({ resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
+    if (blockedVars.length > 0) {
+      throw new Error(
+        `Upstream MCP "${record.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+      );
+    }
   }
   if (missingVars.length > 0) {
     throw new Error(
@@ -177,6 +239,7 @@ export async function callHttpUpstreamMcp(
         method: "POST",
         headers: sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: rpcParams }),
+        redirect: "error",
         signal: controller.signal
       });
       const nextSession = res.headers.get("mcp-session-id") || sessionId;
@@ -251,6 +314,7 @@ export class ClusterUpstreamMcpStore {
   private stopped = false;
   private syncTimer: NodeJS.Timeout | undefined;
   private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
+  private syncPending = false;
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
   private lastSyncApplied = 0;
@@ -585,8 +649,18 @@ export class ClusterUpstreamMcpStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.syncInFlight) return this.syncInFlight;
-    const run = this.syncWithPeersInternal().finally(() => {
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return this.syncInFlight;
+    }
+    const run = (async () => {
+      let last = { peersReached: 0, applied: 0 };
+      do {
+        this.syncPending = false;
+        last = await this.syncWithPeersInternal();
+      } while (this.syncPending && !this.stopped);
+      return last;
+    })().finally(() => {
       if (this.syncInFlight === run) this.syncInFlight = null;
     });
     this.syncInFlight = run;
@@ -978,7 +1052,17 @@ const BLOCKED_LOCAL_UPSTREAM_BASENAMES = new Set([
   "control.key",
   "oauth.json",
   "ssh-mesh.json",
-  "gemini-client.secret"
+  "gemini-client.secret",
+  "devices.json",
+  "device.json",
+  "runtime-state.json",
+  "credentials",
+  "credentials.json",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  ".npmrc",
+  ".netrc"
 ]);
 
 function isBlockedLocalUpstreamPath(filePath: string): boolean {
@@ -988,10 +1072,21 @@ function isBlockedLocalUpstreamPath(filePath: string): boolean {
   if (BLOCKED_LOCAL_UPSTREAM_BASENAMES.has(base) || base.startsWith(".env.")) {
     return true;
   }
-  if (lower.includes("/data/cluster-secrets/") || lower.endsWith("/data/cluster-secrets")) {
-    return true;
+  const tunnelCreds = (process.env.NOMSOD_TUNNEL_CREDENTIALS || "").trim();
+  if (tunnelCreds) {
+    const normCreds = path.resolve(tunnelCreds).replace(/\\/g, "/").toLowerCase();
+    if (lower === normCreds) return true;
   }
-  if (lower.includes("/.ssh/")) {
+  if (
+    lower.includes("/data/cluster-secrets/") ||
+    lower.endsWith("/data/cluster-secrets") ||
+    lower.includes("/.ssh/") ||
+    lower.includes("/.aws/") ||
+    lower.includes("/.cloudflared/") ||
+    lower.includes("/.nomsod-mcp/") ||
+    lower.includes("/.gnupg/") ||
+    lower.includes("/.kube/")
+  ) {
     return true;
   }
   return false;

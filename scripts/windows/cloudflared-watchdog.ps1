@@ -197,7 +197,7 @@ if ($action -ne "none" -or $reason -ne $state.lastReason) {
   elseif ($reason -notmatch '^(ready|drained)$' -or $state.lastReason -match 'not ready') { Write-Log "state: $reason $detail" }
 }
 $state.lastReason = $reason
-Save-State $state
+if (-not $DryRun -or $PSBoundParameters.ContainsKey("StatePath")) { Save-State $state }
 
 if ($DryRun) { Write-Output "ACTION=$action REASON=$reason" }
 exit 0

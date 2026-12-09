@@ -183,8 +183,10 @@ namespace NomsodMcpControl
                 gatewayItem.Text = "Gateway: " + GetEnv("NOMSOD_GATEWAY_WS", "(not configured)");
                 jobsItem.Text = activeJobs > 0 ? "Active Jobs: " + activeJobs + " running" : "Active Jobs: None";
 
-                int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", "34100"), 34100);
-                string controlKey = GetEnv("NOMSOD_CONTROL_KEY", "");
+                int gatewayPort = ParseInt(GetEnv("NOMSOD_GATEWAY_PORT", "3219"), 3219);
+                int controlPort = ParseInt(GetEnv("NOMSOD_CONTROL_PORT", (gatewayPort + 2).ToString()), gatewayPort + 2);
+                string controlKey = SafeReadAllText(Path.Combine(repoRoot, "data", "control.key")).Trim();
+                if (String.IsNullOrWhiteSpace(controlKey)) controlKey = GetEnv("NOMSOD_CONTROL_KEY", "").Trim();
                 string clusterJson = !String.IsNullOrWhiteSpace(controlKey)
                     ? HttpGet("http://127.0.0.1:" + controlPort + "/cluster/health", 1500, controlKey)
                     : null;
@@ -983,7 +985,54 @@ namespace NomsodMcpControl
             if (String.IsNullOrWhiteSpace(json)) return "";
             var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"(?<v>(?:\\\\.|[^\"\\\\])*)\"");
             if (!m.Success) return "";
-            return Regex.Unescape(m.Groups["v"].Value);
+            return UnescapeJsonString(m.Groups["v"].Value);
+        }
+
+        private static string UnescapeJsonString(string raw)
+        {
+            if (String.IsNullOrEmpty(raw)) return "";
+            var sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\\' && i + 1 < raw.Length)
+                {
+                    char next = raw[++i];
+                    switch (next)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 < raw.Length)
+                            {
+                                string hex = raw.Substring(i + 1, 4);
+                                int code;
+                                if (Int32.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out code))
+                                {
+                                    sb.Append((char)code);
+                                    i += 4;
+                                    break;
+                                }
+                            }
+                            sb.Append("\\u");
+                            break;
+                        default:
+                            sb.Append(next);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
         }
 
         private static int ParseInt(string value, int fallback)

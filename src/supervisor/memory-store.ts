@@ -515,6 +515,13 @@ export class ClusterMemoryStore {
 
     for (const [id, entry] of Object.entries(this.manifest.entries)) {
       if (!entry.deleted && !foundOnDisk.has(id)) {
+        const missing = await fs.lstat(this.memoryFilePath(id)).then(
+          () => false,
+          (err: NodeJS.ErrnoException) => err?.code === "ENOENT"
+        );
+        if (!missing) {
+          continue;
+        }
         this.recordCache.delete(id);
         this.manifest.entries[id] = {
           memoryId: id,
@@ -925,11 +932,21 @@ export class ClusterMemoryStore {
     };
   }
 
+  private syncPending = false;
+
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
     if (this.syncInFlight) {
+      this.syncPending = true;
       return this.syncInFlight;
     }
-    const run = this.syncWithPeersInternal();
+    const run = (async () => {
+      let last = { peersReached: 0, applied: 0 };
+      do {
+        this.syncPending = false;
+        last = await this.syncWithPeersInternal();
+      } while (this.syncPending && !this.stopped);
+      return last;
+    })();
     this.syncInFlight = run;
     try {
       return await run;
@@ -1391,7 +1408,14 @@ export class ClusterMemoryStore {
     }
 
     if (method === "POST" && url.pathname === "/peer/memories/notify") {
-      sendJson(res, 200, { ok: true });
+      const bodyBuf = Buffer.from(JSON.stringify({ ok: true }), "utf8");
+      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-res-sig": sig
+      });
+      res.end(bodyBuf);
       if (!this.stopped) {
         void this.syncWithPeers().catch(err =>
           this.log("warn", `notify sync failed: ${err instanceof Error ? err.message : String(err)}`)

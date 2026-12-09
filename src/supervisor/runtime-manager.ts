@@ -98,25 +98,30 @@ export class RuntimeManager {
   }
 
   private async restartLastGood(release: RuntimeRelease, port: number): Promise<void> {
-    if (this.shuttingDown || this.active || this.restarting) return;
+    if (this.shuttingDown || this.active || this.restarting || this.reloadPromise) return;
     this.restarting = true;
     const backoffMs = [0, 2_000, 5_000, 10_000, 20_000];
     try {
       for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
-        if (this.shuttingDown || this.active) return;
+        if (this.shuttingDown || this.active || this.reloadPromise) return;
         const delay = backoffMs[attempt];
         if (delay > 0) {
           await new Promise(resolve => {
             const t = setTimeout(resolve, delay);
             t.unref();
           });
-          if (this.shuttingDown || this.active) return;
+          if (this.shuttingDown || this.active || this.reloadPromise) return;
         }
 
         console.warn(`[supervisor] restarting last-good runtime ${release.id} (attempt ${attempt + 1}/${backoffMs.length})`);
         const restarted = this.startRuntime(release, port);
 
         if (await this.waitHealthy(restarted, 15_000)) {
+          if (this.shuttingDown || this.active || this.reloadPromise) {
+            restarted.plannedStop = true;
+            try { restarted.process.kill("SIGKILL"); } catch {}
+            return;
+          }
           this.active = restarted;
           console.log(`[supervisor] runtime ${release.id} recovered`);
           return;
@@ -289,9 +294,11 @@ export class RuntimeManager {
 
       const previous = this.active;
       this.active = candidate;
-      await this.releaseManager.markLastGood(candidateRelease, previous);
-
-      if (previous) this.drainAndStop(previous);
+      try {
+        await this.releaseManager.markLastGood(candidateRelease, previous);
+      } finally {
+        if (previous) this.drainAndStop(previous);
+      }
 
       console.log(`[supervisor] cut-over complete: ${previous?.id || "none"} -> ${candidate.id}`);
 
@@ -355,9 +362,11 @@ export class RuntimeManager {
 
       const previous = this.active;
       this.active = candidate;
-      await this.releaseManager.markLastGood(target, previous);
-
-      if (previous) this.drainAndStop(previous);
+      try {
+        await this.releaseManager.markLastGood(target, previous);
+      } finally {
+        if (previous) this.drainAndStop(previous);
+      }
 
       console.log(`[supervisor] rollback complete: ${previous?.id || "none"} -> ${candidate.id}`);
 
@@ -431,9 +440,13 @@ export class RuntimeManager {
           }
           if (!finished) {
             sseTimer = setTimeout(() => {
-              if (!finished && !res.writableEnded) {
+              if (!finished && !res.writableEnded && !res.destroyed) {
                 if (sseAtBoundary) {
-                  res.write(": ping\n\n");
+                  try {
+                    res.write(": ping\n\n");
+                  } catch {
+                    return;
+                  }
                 }
                 resetSseTimer();
               }
@@ -480,7 +493,7 @@ export class RuntimeManager {
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "runtime_proxy_error", message: error.message }));
-      } else {
+      } else if (!res.writableEnded && !res.destroyed) {
         res.destroy(error);
       }
     });
@@ -502,10 +515,26 @@ export class RuntimeManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
-    for (const runtime of [this.active, ...this.draining.values()]) {
-      if (!runtime) continue;
+    const targets = [this.active, ...this.draining.values()].filter(
+      (r): r is ManagedRuntime => Boolean(r)
+    );
+    const waiters = targets.map(runtime => {
       runtime.plannedStop = true;
-      try { runtime.process.kill("SIGTERM"); } catch {}
-    }
+      if (runtime.process.exitCode !== null) return Promise.resolve();
+      return new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          try { runtime.process.kill("SIGKILL"); } catch {}
+          resolve();
+        }, 3_000);
+        timer.unref();
+        runtime.process.once("exit", done);
+        try { runtime.process.kill("SIGTERM"); } catch { done(); }
+      });
+    });
+    await Promise.all(waiters);
   }
 }

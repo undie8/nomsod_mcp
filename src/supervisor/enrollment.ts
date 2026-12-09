@@ -39,6 +39,7 @@ export interface EnrollmentBootstrap {
 export class EnrollmentService {
   private readonly clusterKey = resolveClusterKey();
   private readonly redeemedInvites = new Map<string, number>();
+  private redeemedLoaded = false;
 
   constructor(
     private readonly root: string,
@@ -51,7 +52,7 @@ export class EnrollmentService {
     private readonly getGoogleAuth?: () => GoogleAuthConfig | undefined
   ) {}
 
-  createInvite(platform: EnrollmentPlatform, ttlSeconds = 600): {
+  createInvite(platform: EnrollmentPlatform, ttlSeconds = 300): {
     token: string;
     expiresIn: number;
     platform: EnrollmentPlatform;
@@ -62,7 +63,7 @@ export class EnrollmentService {
       throw new Error("Cluster key is unavailable; configure NOMSOD_PAIRING_TOKEN or NOMSOD_CLUSTER_KEY.");
     }
 
-    const expiresIn = Math.max(60, Math.min(3600, Math.floor(ttlSeconds)));
+    const expiresIn = Math.max(60, Math.min(1800, Math.floor(ttlSeconds)));
     const inviteId = randomBytes(12).toString("hex");
     const token = signClusterToken<EnrollmentInvitePayload>(
       "nen1",
@@ -95,6 +96,44 @@ export class EnrollmentService {
     };
   }
 
+  private redeemedFilePath(): string {
+    return path.join(this.root, "data", "redeemed-invites.json");
+  }
+
+  private async loadRedeemedInvites(now: number): Promise<void> {
+    if (this.redeemedLoaded) return;
+    this.redeemedLoaded = true;
+    try {
+      const raw = await fs.readFile(this.redeemedFilePath(), "utf8");
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [id, exp] of Object.entries(parsed)) {
+          if (typeof exp === "number" && Number.isFinite(exp) && exp > now) {
+            this.redeemedInvites.set(id, exp);
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable file on first run is expected
+    }
+  }
+
+  private async persistRedeemedInvites(): Promise<void> {
+    try {
+      const file = this.redeemedFilePath();
+      await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      const obj: Record<string, number> = {};
+      for (const [id, exp] of this.redeemedInvites) {
+        obj[id] = exp;
+      }
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(obj, null, 2), { encoding: "utf8", mode: 0o600 });
+      await fs.rename(tmp, file);
+    } catch {
+      // Best-effort persistence (in-memory guard remains active)
+    }
+  }
+
   async bootstrap(token: string, requestedPlatform?: string): Promise<EnrollmentBootstrap | undefined> {
     if (!this.clusterKey) return undefined;
 
@@ -111,13 +150,15 @@ export class EnrollmentService {
 
     if (invite.inviteId) {
       const now = Date.now();
+      await this.loadRedeemedInvites(now);
       for (const [id, expiresAt] of this.redeemedInvites) {
         if (expiresAt <= now) this.redeemedInvites.delete(id);
       }
       if (this.redeemedInvites.has(invite.inviteId)) {
         return undefined;
       }
-      this.redeemedInvites.set(invite.inviteId, now + 3_600_000);
+      this.redeemedInvites.set(invite.inviteId, now + 1_800_000);
+      await this.persistRedeemedInvites();
     }
 
     const bundle: EnrollmentBootstrap = {

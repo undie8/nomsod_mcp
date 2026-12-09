@@ -583,9 +583,21 @@ export class ClusterSecretsStore {
     return results.filter(Boolean).length;
   }
 
+  private syncPending = false;
+
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.syncInFlight) return this.syncInFlight;
-    const run = this.syncWithPeersInternal().finally(() => {
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return this.syncInFlight;
+    }
+    const run = (async () => {
+      let last = { peersReached: 0, applied: 0 };
+      do {
+        this.syncPending = false;
+        last = await this.syncWithPeersInternal();
+      } while (this.syncPending && !this.stopped);
+      return last;
+    })().finally(() => {
       if (this.syncInFlight === run) this.syncInFlight = null;
     });
     this.syncInFlight = run;

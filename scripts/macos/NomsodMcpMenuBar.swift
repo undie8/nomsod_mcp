@@ -237,8 +237,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         deviceMenuItem.title = "Device: \(displayName) [\(shortId(deviceId))]"
         gatewayMenuItem.title = "Gateway: \(env["NOMSOD_GATEWAY_WS"] ?? "(not configured)")"
 
-        let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "34100") ?? 34100
-        let controlKey = env["NOMSOD_CONTROL_KEY"] ?? ""
+        let gatewayPort = Int(env["NOMSOD_GATEWAY_PORT"] ?? "3219") ?? 3219
+        let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "") ?? (gatewayPort + 2)
+        let keyFromFile = (try? String(contentsOfFile: repoRoot + "/data/control.key", encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let controlKey = keyFromFile.isEmpty ? (env["NOMSOD_CONTROL_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : keyFromFile
         if !controlKey.isEmpty,
            let clusterJson = httpGet("http://127.0.0.1:\(controlPort)/cluster/health", controlKey: controlKey) {
             let summary = stringValue(clusterJson, key: "summaryLine") ?? "Cluster: Connected"

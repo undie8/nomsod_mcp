@@ -30,7 +30,7 @@ env_value() {
     return
   fi
 
-  VALUE=$(grep -E "^$KEY=" "$FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  VALUE=$(grep -E "^$KEY=" "$FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')
   if [ -z "$VALUE" ]; then
     printf '%s' "$DEFAULT"
     return

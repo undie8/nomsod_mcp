@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -75,11 +75,16 @@ async function serveLocalFile(
   req: IncomingMessage,
   res: ServerResponse,
   pathname: string,
-  file: string
+  file: string,
+  baseDir: string
 ): Promise<boolean> {
   try {
-    const info = await stat(file);
-    if (!info.isFile()) return false;
+    const info = await lstat(file);
+    if (info.isSymbolicLink() || !info.isFile()) return false;
+    const realBase = await realpath(baseDir);
+    const realFile = await realpath(file);
+    const basePrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+    if (realFile !== realBase && !realFile.startsWith(basePrefix)) return false;
 
     res.writeHead(200, {
       "content-type": contentTypeFor(file),
@@ -234,7 +239,10 @@ async function proxyPeerFile(
       if (res.headersSent) res.destroy();
       finish(false);
     });
-    upstream.on("error", () => finish(false));
+    upstream.on("error", () => {
+      if (res.headersSent && !res.writableEnded) res.destroy();
+      finish(false);
+    });
     upstream.end();
   });
 }
@@ -343,7 +351,7 @@ export async function serveDistribution(
 
     for (const candidate of candidates) {
       if (candidate.source === "local") {
-        if (await serveLocalFile(req, res, url.pathname, file)) return true;
+        if (await serveLocalFile(req, res, url.pathname, file, baseDir)) return true;
         continue;
       }
 
@@ -355,7 +363,7 @@ export async function serveDistribution(
     }
   }
 
-  if (await serveLocalFile(req, res, url.pathname, file)) return true;
+  if (await serveLocalFile(req, res, url.pathname, file, baseDir)) return true;
 
   if (peers.length > 0) {
     for (const peer of peers) {

@@ -158,6 +158,24 @@ function parseLastJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
+let autoLogonBridgeQueue: Promise<unknown> = Promise.resolve();
+
+async function renameWithRetry(src: string, dest: string, attempts = 5): Promise<void> {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await fs.rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && i + 1 < attempts) {
+        await new Promise(r => setTimeout(r, 30 * (i + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function dispatchViaBootAgentBridge(
   rootDir: string,
   action: WindowsAutoLogonAction,
@@ -165,43 +183,54 @@ export async function dispatchViaBootAgentBridge(
   lockAfterLogon: boolean,
   timeoutMs = 8_000
 ): Promise<Record<string, unknown>> {
-  const dataDir = path.join(rootDir, "data");
-  await fs.mkdir(dataDir, { recursive: true });
-  const reqPath = path.join(dataDir, "autologon-request.json");
-  const resPath = path.join(dataDir, "autologon-response.json");
-  const tmpPath = path.join(dataDir, `.autologon-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  const nonce = randomBytes(16).toString("hex");
+  const run = async (): Promise<Record<string, unknown>> => {
+    const dataDir = path.join(rootDir, "data");
+    await fs.mkdir(dataDir, { recursive: true });
+    const reqPath = path.join(dataDir, "autologon-request.json");
+    const resPath = path.join(dataDir, "autologon-response.json");
+    const tmpPath = path.join(dataDir, `.autologon-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+    const nonce = randomBytes(16).toString("hex");
 
-  const payload = {
-    nonce,
-    action: mapScriptAction(action),
-    requestedAtMs: Date.now(),
-    rebootDelaySeconds,
-    lockAfterLogon
+    const payload = {
+      nonce,
+      action: mapScriptAction(action),
+      requestedAtMs: Date.now(),
+      rebootDelaySeconds,
+      lockAfterLogon
+    };
+
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(payload) + "\n", { encoding: "utf8", mode: 0o600 });
+      await renameWithRetry(tmpPath, reqPath);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 250));
+      try {
+        const raw = await fs.readFile(resPath, "utf8");
+        const envelope = JSON.parse(raw) as { nonce?: string; result?: Record<string, unknown> };
+        if (envelope?.nonce === nonce && envelope.result && typeof envelope.result === "object") {
+          await fs.unlink(resPath).catch(() => undefined);
+          return envelope.result;
+        }
+      } catch {
+        // Response not ready yet.
+      }
+    }
+
+    await fs.unlink(reqPath).catch(() => undefined);
+    throw new Error(
+      "Timed out waiting for NomsodMCP-BootAgent (SYSTEM service). Run scripts\\windows\\setup-boot-mode.ps1 once from an elevated PowerShell to install and start boot mode."
+    );
   };
 
-  await fs.writeFile(tmpPath, JSON.stringify(payload) + "\n", { encoding: "utf8", mode: 0o600 });
-  await fs.rename(tmpPath, reqPath);
-
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 250));
-    try {
-      const raw = await fs.readFile(resPath, "utf8");
-      const envelope = JSON.parse(raw) as { nonce?: string; result?: Record<string, unknown> };
-      if (envelope?.nonce === nonce && envelope.result && typeof envelope.result === "object") {
-        await fs.unlink(resPath).catch(() => undefined);
-        return envelope.result;
-      }
-    } catch {
-      // Response not ready yet.
-    }
-  }
-
-  await fs.unlink(reqPath).catch(() => undefined);
-  throw new Error(
-    "Timed out waiting for NomsodMCP-BootAgent (SYSTEM service). Run scripts\\windows\\setup-boot-mode.ps1 once from an elevated PowerShell to install and start boot mode."
-  );
+  const next = autoLogonBridgeQueue.then(run, run);
+  autoLogonBridgeQueue = next.catch(() => undefined);
+  return next;
 }
 
 export async function executeWindowsAutoLogon(

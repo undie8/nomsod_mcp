@@ -292,61 +292,71 @@ export class ClusterSshMeshStore {
     }
   }
 
+  private syncPending = false;
+
   async syncWithPeers(): Promise<{ peersReached: number; applied: number; error: string | null }> {
     if (!this.enabled || !this.options.clusterKey) {
       return { peersReached: 0, applied: 0, error: null };
     }
-    if (this.syncInFlight) return this.syncInFlight;
+    if (this.syncInFlight) {
+      this.syncPending = true;
+      return this.syncInFlight;
+    }
 
     this.syncInFlight = (async () => {
-      let peersReached = 0;
-      let totalApplied = 0;
-      let lastError: string | null = null;
-      try {
-        const peers = await this.options.resolvePeers();
-        for (const baseUrl of peers) {
-          try {
-            const auth = createPeerRequestAuth(
-              this.options.clusterId,
-              this.options.clusterKey,
-              "GET",
-              baseUrl,
-              PEER_STATE_PATH
-            );
-            const res = await httpRequestBuffer(
-              baseUrl.replace(/\/+$/, "") + PEER_STATE_PATH,
-              "GET",
-              MAX_STATE_BYTES,
-              4_000,
-              auth.headers
-            );
-            if (!res || res.status !== 200) continue;
-            const sig = typeof res.headers["x-nomsod-peer-sig"] === "string"
-              ? res.headers["x-nomsod-peer-sig"]
-              : undefined;
-            if (!verifyPeerResponseSig(this.options.clusterId, this.options.clusterKey, auth.reqNonce, res.status, res.body, sig)) {
-              continue;
+      let lastResult = { peersReached: 0, applied: 0, error: null as string | null };
+      do {
+        this.syncPending = false;
+        let peersReached = 0;
+        let totalApplied = 0;
+        let lastError: string | null = null;
+        try {
+          const peers = await this.options.resolvePeers();
+          for (const baseUrl of peers) {
+            try {
+              const auth = createPeerRequestAuth(
+                this.options.clusterId,
+                this.options.clusterKey,
+                "GET",
+                baseUrl,
+                PEER_STATE_PATH
+              );
+              const res = await httpRequestBuffer(
+                baseUrl.replace(/\/+$/, "") + PEER_STATE_PATH,
+                "GET",
+                MAX_STATE_BYTES,
+                4_000,
+                auth.headers
+              );
+              if (!res || res.status !== 200) continue;
+              const sig = typeof res.headers["x-nomsod-peer-sig"] === "string"
+                ? res.headers["x-nomsod-peer-sig"]
+                : undefined;
+              if (!verifyPeerResponseSig(this.options.clusterId, this.options.clusterKey, auth.reqNonce, res.status, res.body, sig)) {
+                continue;
+              }
+              peersReached += 1;
+              const payload = JSON.parse(res.body.toString("utf8")) as { nodes?: unknown[] };
+              if (Array.isArray(payload.nodes)) {
+                totalApplied += await this.mergeRemoteNodes(payload.nodes);
+              }
+            } catch (error) {
+              lastError = error instanceof Error ? error.message : String(error);
             }
-            peersReached += 1;
-            const payload = JSON.parse(res.body.toString("utf8")) as { nodes?: unknown[] };
-            if (Array.isArray(payload.nodes)) {
-              totalApplied += await this.mergeRemoteNodes(payload.nodes);
-            }
-          } catch (error) {
-            lastError = error instanceof Error ? error.message : String(error);
           }
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error);
         }
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
-      }
-      this.lastSyncAt = new Date().toISOString();
-      this.lastSyncPeersReached = peersReached;
-      this.lastSyncApplied = totalApplied;
-      this.lastSyncError = lastError;
-      if (totalApplied > 0) {
-        console.log(`[ssh-mesh] applied ${totalApplied} node update(s) from ${peersReached} peer(s)`);
-      }
-      return { peersReached, applied: totalApplied, error: lastError };
+        this.lastSyncAt = new Date().toISOString();
+        this.lastSyncPeersReached = peersReached;
+        this.lastSyncApplied = totalApplied;
+        this.lastSyncError = lastError;
+        if (totalApplied > 0) {
+          console.log(`[ssh-mesh] applied ${totalApplied} node update(s) from ${peersReached} peer(s)`);
+        }
+        lastResult = { peersReached, applied: totalApplied, error: lastError };
+      } while (this.syncPending && this.enabled);
+      return lastResult;
     })().finally(() => {
       this.syncInFlight = undefined;
     });

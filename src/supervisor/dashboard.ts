@@ -155,10 +155,16 @@ function resolveRequestBaseUrl(req: IncomingMessage, url: URL, configured?: stri
   if (configured && /^https?:\/\//i.test(configured.trim())) {
     return configured.trim().replace(/\/$/, "");
   }
-  const host = String(req.headers["x-forwarded-host"] || req.headers.host || url.host || "").split(",")[0].trim();
-  const proto = String(req.headers["x-forwarded-proto"] || url.protocol.replace(":", "") || "http")
-    .split(",")[0]
-    .trim();
+  const remote = req.socket?.remoteAddress || "";
+  const trustForwarded = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  const rawHost = trustForwarded
+    ? (req.headers["x-forwarded-host"] || req.headers.host || url.host || "")
+    : (req.headers.host || url.host || "");
+  const rawProto = trustForwarded
+    ? (req.headers["x-forwarded-proto"] || url.protocol.replace(":", "") || "http")
+    : (url.protocol.replace(":", "") || "http");
+  const host = String(rawHost).split(",")[0].trim();
+  const proto = String(rawProto).split(",")[0].trim();
   return `${proto}://${host}`.replace(/\/$/, "");
 }
 

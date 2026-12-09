@@ -930,7 +930,15 @@ async function shutdown(): Promise<void> {
         resolve();
         return;
       }
-      healthServer.close(() => resolve());
+      const timer = setTimeout(() => resolve(), 2_000);
+      timer.unref();
+      healthServer.close(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+      if (typeof (healthServer as any).closeAllConnections === "function") {
+        try { (healthServer as any).closeAllConnections(); } catch {}
+      }
     })
   ]);
 }

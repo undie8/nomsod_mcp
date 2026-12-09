@@ -30,7 +30,7 @@ env_value() {
     return
   fi
 
-  VALUE=$(grep -E "^$KEY=" "$FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)
+  VALUE=$(grep -E "^$KEY=" "$FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')
   if [ -z "$VALUE" ]; then
     printf '%s' "$DEFAULT"
     return
@@ -60,7 +60,11 @@ AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 3232)
 
 if [ "$CHECK_SUPERVISOR" = "1" ]; then
   if ! healthy "http://$GATEWAY_HOST:$GATEWAY_PORT/health"; then
-    /bin/launchctl kickstart -k "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1 || true
+    if /bin/launchctl print "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+      /bin/launchctl kickstart -k "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1 || true
+    elif /bin/launchctl print "system/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+      /bin/launchctl kickstart -k "system/com.nomsod.mcp.supervisor" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

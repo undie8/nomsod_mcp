@@ -1349,6 +1349,11 @@ export class BrowserManager {
   public async close(): Promise<BrowserCloseResult> {
     this.clearIdleTimer();
     const wasAttached = this.attachedPort !== null;
+    for (const [id, pending] of this.pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Browser session closed"));
+      this.pendingRequests.delete(id);
+    }
     if (this.ws) {
       try {
         this.ws.close();

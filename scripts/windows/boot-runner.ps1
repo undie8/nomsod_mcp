@@ -203,7 +203,9 @@ function Process-AutoLogonBridgeRequest {
       result = [ordered]@{ ok = $false; error = $_.Exception.Message }
     }
     try {
-      [IO.File]::WriteAllText($resPath, ($envelope | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+      $errTmp = "$resPath.$([guid]::NewGuid().ToString('N')).tmp"
+      [IO.File]::WriteAllText($errTmp, ($envelope | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
+      Move-Item -LiteralPath $errTmp -Destination $resPath -Force
     } catch {}
   }
 }
@@ -216,7 +218,7 @@ function Resolve-DesktopWinExecutable {
   foreach ($c in $candidates) {
     if (Test-Path $c) { return $c }
   }
-  $bgDir = Join-Path $Root "background"
+  $bgDir = Join-Path $Root "build\windows\background"
   if (Test-Path $bgDir) {
     $dirs = Get-ChildItem -LiteralPath $bgDir -Directory -ErrorAction SilentlyContinue |
       Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |

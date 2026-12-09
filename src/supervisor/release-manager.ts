@@ -141,34 +141,39 @@ export class ReleaseManager {
     const createdAt = new Date().toISOString();
 
     await fs.mkdir(dir, { recursive: true });
-    await fs.cp(path.join(this.root, "src"), path.join(dir, "src"), {
-      recursive: true,
-      force: false,
-      errorOnExist: true
-    });
+    try {
+      await fs.cp(path.join(this.root, "src"), path.join(dir, "src"), {
+        recursive: true,
+        force: false,
+        errorOnExist: true
+      });
 
-    for (const file of [
-      "package.json",
-      "package-lock.json",
-      "tsconfig.json",
-      "tsconfig.build.json",
-      "VERSION"
-    ]) {
-      await fs.copyFile(path.join(this.root, file), path.join(dir, file));
+      for (const file of [
+        "package.json",
+        "package-lock.json",
+        "tsconfig.json",
+        "tsconfig.build.json",
+        "VERSION"
+      ]) {
+        await fs.copyFile(path.join(this.root, file), path.join(dir, file));
+      }
+
+      await this.buildSnapshot(dir);
+
+      await fs.writeFile(
+        path.join(dir, "release.json"),
+        JSON.stringify({
+          id,
+          createdAt,
+          entryRelativePath: this.entryRelativePath,
+          builtEntryRelativePath: this.builtEntryRelativePath
+        }, null, 2),
+        { encoding: "utf8", mode: 0o600 }
+      );
+    } catch (err) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw err;
     }
-
-    await this.buildSnapshot(dir);
-
-    await fs.writeFile(
-      path.join(dir, "release.json"),
-      JSON.stringify({
-        id,
-        createdAt,
-        entryRelativePath: this.entryRelativePath,
-        builtEntryRelativePath: this.builtEntryRelativePath
-      }, null, 2),
-      { encoding: "utf8", mode: 0o600 }
-    );
 
     const state = await this.readState();
     const keepIds = new Set<string>([id]);

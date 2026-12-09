@@ -369,11 +369,12 @@ export class JobManager {
           process.kill(pid, "SIGTERM");
         }
         const killTimer = setTimeout(() => {
-          if (proc && proc.exitCode !== null) return;
           try {
             process.kill(-pid, "SIGKILL");
           } catch {
-            try { process.kill(pid, "SIGKILL"); } catch {}
+            if (!proc || proc.exitCode === null) {
+              try { process.kill(pid, "SIGKILL"); } catch {}
+            }
           }
         }, 2_000);
         killTimer.unref();

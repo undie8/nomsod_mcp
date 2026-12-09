@@ -147,7 +147,10 @@ function proxyPeerMedia(
       if (res.headersSent) res.destroy();
       finish(false);
     });
-    upstream.on("error", () => finish(false));
+    upstream.on("error", () => {
+      if (res.headersSent && !res.writableEnded) res.destroy();
+      finish(false);
+    });
     upstream.end();
   });
 }

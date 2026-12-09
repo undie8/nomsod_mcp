@@ -59,9 +59,27 @@ if ($LASTEXITCODE -ne 0) {
 
 & schtasks.exe /Run /TN 'NomsodMCP-Control' 1>$null 2>$null
 
+function Read-TargetEnvValue {
+  param([string]$EnvPath, [string]$Key)
+  if (-not (Test-Path $EnvPath)) { return $null }
+  foreach ($line in Get-Content -LiteralPath $EnvPath -ErrorAction SilentlyContinue) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+    if ($trimmed -match ("^" + [regex]::Escape($Key) + "\s*=\s*(.*)$")) {
+      return $Matches[1].Trim().Trim('"').Trim("'")
+    }
+  }
+  return $null
+}
+
+$targetEnvFile = Join-Path $target '.env'
+$targetGatewayPortRaw = Read-TargetEnvValue -EnvPath $targetEnvFile -Key 'NOMSOD_GATEWAY_PORT'
+$targetControlPortRaw = Read-TargetEnvValue -EnvPath $targetEnvFile -Key 'NOMSOD_CONTROL_PORT'
+
 if ($ReloadOnly) {
   $controlKeyPath = Join-Path $target 'data\control.key'
-  $controlPort = if ($env:NOMSOD_CONTROL_PORT) { [int]$env:NOMSOD_CONTROL_PORT } else { 3221 }
+  $resolvedGatewayPort = if ($targetGatewayPortRaw) { [int]$targetGatewayPortRaw } elseif ($env:NOMSOD_GATEWAY_PORT) { [int]$env:NOMSOD_GATEWAY_PORT } else { 3219 }
+  $controlPort = if ($targetControlPortRaw) { [int]$targetControlPortRaw } elseif ($env:NOMSOD_CONTROL_PORT) { [int]$env:NOMSOD_CONTROL_PORT } else { $resolvedGatewayPort + 2 }
   if (-not (Test-Path $controlKeyPath)) {
     throw "ReloadOnly failed: control key not found at $controlKeyPath"
   }
@@ -76,7 +94,7 @@ if ($ReloadOnly) {
 if ($RestartServices) {
   $restartTask = 'NomsodMCP-LocalRestartOnce'
   $restartScript = Join-Path $env:TEMP ("nomsod-local-restart-" + [guid]::NewGuid().ToString('N') + '.ps1')
-  $gatewayPort = if ($env:NOMSOD_GATEWAY_PORT) { [int]$env:NOMSOD_GATEWAY_PORT } else { 3219 }
+  $gatewayPort = if ($targetGatewayPortRaw) { [int]$targetGatewayPortRaw } elseif ($env:NOMSOD_GATEWAY_PORT) { [int]$env:NOMSOD_GATEWAY_PORT } else { 3219 }
   $lines = @(
     'Start-Sleep -Seconds 3'
   )
@@ -106,7 +124,7 @@ if ($RestartServices) {
     Write-Output "Scheduled detached staggered restart task ($restartTask) for $role services (starts in 3s)."
   } catch {
     Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy Bypass', '-File', $restartScript
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $restartScript
     ) | Out-Null
     Write-Output "Scheduled detached staggered restart process for $role services (starts in 3s)."
   }

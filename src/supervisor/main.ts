@@ -256,8 +256,9 @@ const oauth = new OAuthService(publicBase, ownerKey, undefined, { googleAuth });
 await oauth.initialize();
 
 const hub = new AgentHub(registry, pairingToken, clusterId);
-// Rolling-upgrade-tolerant resolver for distribution / tempMedia / clusterMonitor
+// Mutually-authenticated peer resolver for distribution / tempMedia / clusterMonitor
 const resolveDistributionPeers = createDistributionPeerResolver(peerPort, clusterId, 5_000, clusterKey || undefined, {
+  requireProof: Boolean(clusterKey),
   localHubId: hub.id
 });
 // Strict mutually-authenticated peer resolver for profile/session sync (P0-1, P1-2, P1-7)
