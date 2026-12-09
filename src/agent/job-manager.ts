@@ -26,6 +26,10 @@ interface InternalJob extends JobRecord {
   process?: ChildProcess;
   stdoutLines: string[];
   stderrLines: string[];
+  stdoutLineBytes: number[];
+  stderrLineBytes: number[];
+  stdoutBytes: number;
+  stderrBytes: number;
   stdoutPartial: string;
   stderrPartial: string;
   stdoutDecoder: StringDecoder;
@@ -81,7 +85,13 @@ export class JobManager {
       cwd,
       detached: !isWin,
       windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        NO_COLOR: "1",
+        LANG: "en_US.UTF-8",
+        LC_ALL: "en_US.UTF-8",
+        ...process.env
+      }
     });
 
     // Guard against unhandled EPIPE / ERR_STREAM_DESTROYED if child exits while stdin is open
@@ -105,6 +115,10 @@ export class JobManager {
       process: child,
       stdoutLines: [],
       stderrLines: [],
+      stdoutLineBytes: [],
+      stderrLineBytes: [],
+      stdoutBytes: 0,
+      stderrBytes: 0,
       stdoutPartial: "",
       stderrPartial: "",
       stdoutDecoder: new StringDecoder("utf8"),
@@ -119,13 +133,10 @@ export class JobManager {
     if (params.timeoutMs && params.timeoutMs > 0) {
       internalJob.timeoutTimer = setTimeout(async () => {
         try {
-          await this.cancel(jobId);
-          const j = this.jobs.get(jobId);
-          if (j) {
-            j.status = "failed";
-            j.finishedAt = Date.now();
-            j.durationMs = j.finishedAt - j.startedAt;
-          }
+          await this.cancel(jobId, {
+            finalStatus: "failed",
+            reason: `Command timed out after ${params.timeoutMs}ms`
+          });
         } catch {}
       }, params.timeoutMs);
       internalJob.timeoutTimer.unref();
@@ -317,7 +328,10 @@ export class JobManager {
     return this.getStatus(jobId, maxLines);
   }
 
-  public async cancel(jobId: string): Promise<CancelJobResult> {
+  public async cancel(
+    jobId: string,
+    options?: { finalStatus?: "cancelled" | "failed"; reason?: string }
+  ): Promise<CancelJobResult> {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error(`Job not found: ${jobId}`);
@@ -333,23 +347,39 @@ export class JobManager {
       };
     }
 
-    job.status = "cancelled";
+    const targetStatus = options?.finalStatus ?? "cancelled";
+    job.status = targetStatus;
+    if (options?.reason) {
+      this.pushLines(job, [options.reason], true);
+    }
+
+    const pid = job.pid;
+    const proc = job.process;
     try {
       if (process.platform === "win32") {
-        await execFileAsync("taskkill", ["/pid", String(job.pid), "/t", "/f"], { windowsHide: true });
+        await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true });
       } else {
         try {
-          process.kill(-job.pid, "SIGTERM");
+          process.kill(-pid, "SIGTERM");
         } catch {
-          process.kill(job.pid, "SIGTERM");
+          process.kill(pid, "SIGTERM");
         }
+        const killTimer = setTimeout(() => {
+          if (proc && proc.exitCode !== null) return;
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            try { process.kill(pid, "SIGKILL"); } catch {}
+          }
+        }, 2_000);
+        killTimer.unref();
       }
     } catch (err: any) {
       // Ignore if process already exited
     }
 
     try {
-      job.process?.stdin?.destroy();
+      proc?.stdin?.destroy();
     } catch {}
     job.finishedAt = Date.now();
     job.durationMs = job.finishedAt - job.startedAt;
@@ -362,8 +392,16 @@ export class JobManager {
     return {
       jobId,
       status: "cancelled",
-      message: `Job ${jobId} cancelled successfully`
+      message: options?.reason || `Job ${jobId} cancelled successfully`
     };
+  }
+
+  public async cancelAll(): Promise<void> {
+    const runningIds: string[] = [];
+    for (const [id, job] of this.jobs.entries()) {
+      if (job.status === "running") runningIds.push(id);
+    }
+    await Promise.all(runningIds.map(id => this.cancel(id).catch(() => {})));
   }
 
   public async sendInput(
@@ -484,9 +522,14 @@ export class JobManager {
   private pushLines(job: InternalJob, lines: string[], isStderr: boolean) {
     if (lines.length === 0) return;
     const targetLines = isStderr ? job.stderrLines : job.stdoutLines;
+    const targetLineBytes = isStderr ? job.stderrLineBytes : job.stdoutLineBytes;
+    let totalBytes = isStderr ? job.stderrBytes : job.stdoutBytes;
 
     for (const line of lines) {
+      const lineBytes = Buffer.byteLength(line, "utf8");
       targetLines.push(line);
+      targetLineBytes.push(lineBytes);
+      totalBytes += lineBytes;
       if (isStderr) {
         job.totalStderrLines++;
       } else {
@@ -496,19 +539,25 @@ export class JobManager {
 
     while (targetLines.length > this.maxBufferLines) {
       targetLines.shift();
+      totalBytes -= targetLineBytes.shift() ?? 0;
     }
 
-    let tailStr = targetLines.join("\n");
-    if (Buffer.byteLength(tailStr, "utf8") > this.maxBufferBytes) {
-      while (targetLines.length > 0 && Buffer.byteLength(targetLines.join("\n"), "utf8") > this.maxBufferBytes) {
-        targetLines.shift();
-      }
-      tailStr = targetLines.join("\n");
+    while (
+      targetLines.length > 0 &&
+      totalBytes + Math.max(0, targetLines.length - 1) > this.maxBufferBytes
+    ) {
+      targetLines.shift();
+      totalBytes -= targetLineBytes.shift() ?? 0;
     }
 
+    if (totalBytes < 0) totalBytes = 0;
+
+    const tailStr = targetLines.join("\n");
     if (isStderr) {
+      job.stderrBytes = totalBytes;
       job.stderrTail = tailStr;
     } else {
+      job.stdoutBytes = totalBytes;
       job.stdoutTail = tailStr;
     }
   }

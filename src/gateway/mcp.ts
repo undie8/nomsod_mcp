@@ -56,6 +56,12 @@ const CHECKPOINT_RESET_TOOLS = new Set([
   "close_session"
 ]);
 
+const WORK_SESSION_AUDIT_TOOLS = new Set([
+  "get_session",
+  "save_session_checkpoint",
+  "close_session"
+]);
+
 export class CheckpointNudgeTracker {
   private readonly threshold: number;
   private readonly idleResetMs: number;
@@ -175,6 +181,21 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
             ? toolArgs.deviceId
             : undefined;
+        const workSessionId =
+          WORK_SESSION_AUDIT_TOOLS.has(name) &&
+          toolArgs &&
+          typeof toolArgs === "object" &&
+          typeof toolArgs.sessionId === "string" &&
+          toolArgs.sessionId.trim()
+            ? toolArgs.sessionId.trim()
+            : undefined;
+        let payloadBytes: number | undefined;
+        if (auditLogger) {
+          try {
+            payloadBytes =
+              toolArgs === undefined ? 0 : Buffer.byteLength(JSON.stringify(toolArgs), "utf8");
+          } catch {}
+        }
         try {
           let result = await cb(toolArgs, extra);
           const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
@@ -184,6 +205,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               ok: !isErr,
               durationMs: performance.now() - started,
               deviceId,
+              sessionId: workSessionId,
+              payloadBytes,
               args: toolArgs
             });
           }
@@ -205,6 +228,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               ok: false,
               durationMs: performance.now() - started,
               deviceId,
+              sessionId: workSessionId,
+              payloadBytes,
               args: toolArgs,
               error: error instanceof Error ? error.message : String(error)
             });

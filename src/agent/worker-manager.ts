@@ -109,7 +109,12 @@ export class AgentWorkerManager {
         });
         if (response.ok) {
           const body = await response.json() as any;
-          if (body?.ok === true) return true;
+          if (
+            body?.ok === true &&
+            (typeof body?.pid !== "number" || worker.process.pid == null || body.pid === worker.process.pid)
+          ) {
+            return true;
+          }
         }
       } catch {}
 
@@ -119,10 +124,11 @@ export class AgentWorkerManager {
     return false;
   }
 
-  private async restartLastGood(release: RuntimeRelease, port: number): Promise<void> {
+  private async restartLastGood(release: RuntimeRelease, port: number, attempt = 0): Promise<void> {
     if (this.shuttingDown || this.active) return;
 
-    console.warn(`[agent-guardian] restarting last-good worker ${release.id}`);
+    console.warn(`[agent-guardian] restarting last-good worker ${release.id} (attempt ${attempt + 1}/5)`);
+    await this.clearDrainingOnPort(port);
     const worker = this.startWorker(release, port);
 
     if (await this.waitHealthy(worker, 15_000)) {
@@ -133,7 +139,45 @@ export class AgentWorkerManager {
 
     worker.plannedStop = true;
     try { worker.process.kill("SIGKILL"); } catch {}
-    console.error("[agent-guardian] worker recovery failed; device connection remains online but actions are unavailable");
+    if (attempt + 1 < 5 && !this.shuttingDown && !this.active) {
+      const delayMs = Math.min(30_000, 2_000 * (attempt + 1));
+      console.warn(`[agent-guardian] worker recovery attempt ${attempt + 1} failed; retrying in ${delayMs}ms`);
+      const timer = setTimeout(() => {
+        void this.restartLastGood(release, port, attempt + 1);
+      }, delayMs);
+      timer.unref();
+      return;
+    }
+    console.error("[agent-guardian] worker recovery failed after 5 attempts; device connection remains online but actions are unavailable");
+  }
+
+  private async clearDrainingOnPort(port: number): Promise<void> {
+    const victims = [...this.draining.values()].filter(w => w.port === port);
+    if (victims.length === 0) return;
+
+    await Promise.all(
+      victims.map(async w => {
+        w.plannedStop = true;
+        this.draining.delete(w.id);
+        if (w.process.exitCode !== null) return;
+        try { w.process.kill("SIGTERM"); } catch {}
+        const exited = await new Promise<boolean>(resolve => {
+          let done = false;
+          const finish = (ok: boolean) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(ok);
+          };
+          w.process.once("exit", () => finish(true));
+          const timer = setTimeout(() => finish(false), 2_000);
+          timer.unref();
+        });
+        if (!exited && w.process.exitCode === null) {
+          try { w.process.kill("SIGKILL"); } catch {}
+        }
+      })
+    );
   }
 
   private drainAndStop(worker: ManagedWorker): void {
@@ -209,7 +253,7 @@ export class AgentWorkerManager {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ method, params }),
-        signal: AbortSignal.timeout(Math.min(Math.max(timeoutMs, 1_000), 310_000))
+        signal: AbortSignal.timeout(Math.min(Math.max(timeoutMs, 1_000), 330_000))
       });
 
       const text = await response.text();
@@ -244,6 +288,7 @@ export class AgentWorkerManager {
 
       const candidateRelease = await this.releaseManager.createSnapshot();
       const candidatePort = this.active?.port === this.ports[0] ? this.ports[1] : this.ports[0];
+      await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startWorker(candidateRelease, candidatePort);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {
@@ -298,6 +343,7 @@ export class AgentWorkerManager {
       }
 
       const candidatePort = this.active?.port === this.ports[0] ? this.ports[1] : this.ports[0];
+      await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startWorker(target, candidatePort);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {

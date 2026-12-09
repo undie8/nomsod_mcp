@@ -36,13 +36,23 @@ function compileFileFilter(pattern?: string): (fileName: string) => boolean {
   if (patterns.length === 0) return () => true;
 
   const regexes = patterns.map(p => {
-    if (!p.includes("*") && !p.startsWith(".") && p.includes(".")) {
+    if (p.includes("*") || p.includes("?")) {
+      const escaped = p
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*/g, ".*")
+        .replace(/\?/g, ".");
+      return new RegExp(`(?:^|/)${escaped}$`, "i");
+    }
+    if (p.startsWith(".")) {
+      const escaped = p.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`${escaped}$`, "i");
+    }
+    if (p.includes(".")) {
       const escaped = p.replace(/[.+^${}()|[\]\\]/g, "\\$&");
       return new RegExp(`(?:^|/)${escaped}$`, "i");
     }
-    const clean = p.startsWith("*.") ? p.slice(1) : p.startsWith(".") ? p : `.${p}`;
-    const escaped = clean.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    return new RegExp(`${escaped}$`, "i");
+    const escaped = p.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|/|\\.)${escaped}$`, "i");
   });
 
   return (fileName: string) => regexes.some(rx => rx.test(fileName.replace(/\\/g, "/")));
@@ -145,6 +155,11 @@ async function searchFilesWorker(
         for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
           if (state.matches.length >= maxResults) {
             state.truncated = true;
+            break;
+          }
+          if ((lineIdx & 1023) === 1023 && performance.now() >= deadlineMs) {
+            state.truncated = true;
+            state.timedOut = true;
             break;
           }
 
@@ -253,6 +268,11 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
           for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             if (state.matches.length >= maxResults) {
               state.truncated = true;
+              break;
+            }
+            if ((lineIdx & 1023) === 1023 && performance.now() >= deadlineMs) {
+              state.truncated = true;
+              state.timedOut = true;
               break;
             }
             const lineText = lines[lineIdx];

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readDotEnvFile } from "../bootstrap/env.js";
 import {
@@ -90,9 +90,26 @@ export class UpstreamMcpManager {
     try {
       session.child.stdin.end();
     } catch {}
-    try {
-      session.child.kill();
-    } catch {}
+    const pid = session.child.pid;
+    if (pid && Number.isInteger(pid) && pid > 0) {
+      if (process.platform === "win32") {
+        try {
+          execFile("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true }, () => {});
+        } catch {
+          try { session.child.kill(); } catch {}
+        }
+      } else {
+        try {
+          process.kill(-pid, "SIGTERM");
+        } catch {
+          try { session.child.kill(); } catch {}
+        }
+      }
+    } else {
+      try {
+        session.child.kill();
+      } catch {}
+    }
     return true;
   }
 
@@ -208,7 +225,8 @@ export class UpstreamMcpManager {
     }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...resolved };
-    const useWinCmd = process.platform === "win32" && !/[\\/]/.test(spec.command);
+    const isWin = process.platform === "win32";
+    const useWinCmd = isWin && !/[\\/]/.test(spec.command);
     const child = useWinCmd
       ? spawn("cmd.exe", ["/d", "/s", "/c", spec.command, ...(spec.args || [])], {
           stdio: ["pipe", "pipe", "pipe"],
@@ -218,8 +236,10 @@ export class UpstreamMcpManager {
       : spawn(spec.command, spec.args || [], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childEnv,
+          detached: !isWin,
           windowsHide: true
         });
+    child.stdin.on("error", () => {});
 
     const session: ActiveStdioSession = {
       id: spec.id,

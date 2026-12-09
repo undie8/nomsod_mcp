@@ -759,6 +759,7 @@ export class CuaDriverManager {
     if (!Array.isArray(params.expect) || params.expect.length === 0 || params.expect.length > 8) {
       throw new Error("expect must contain 1 to 8 predicates.");
     }
+    const rpcTimeout = clampTimeout((params.timeoutMs ?? 15_000) + 10_000, 25_000);
     return this.callTool(
       "verify_state",
       compactArgs({
@@ -770,7 +771,7 @@ export class CuaDriverManager {
         timeout_ms: params.timeoutMs,
         session: params.session
       }),
-      25_000
+      rpcTimeout
     );
   }
 
@@ -842,9 +843,10 @@ export class CuaDriverManager {
     const modifiers = Array.isArray(params.modifiers) ? params.modifiers : [];
     if (modifiers.length > 0) {
       const normMods = modifiers.map(m => {
-        if (m === "meta") return "cmd";
-        if (m === "alt") return "option";
-        return m;
+        const lower = String(m).trim().toLowerCase();
+        if (lower === "meta") return "cmd";
+        if (lower === "alt") return "option";
+        return lower;
       });
       return this.callTool(
         "hotkey",

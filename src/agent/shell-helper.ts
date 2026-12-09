@@ -176,6 +176,8 @@ export async function prepareShellInvocation(options: {
         "Bypass",
         "-WindowStyle",
         "Hidden",
+        "-OutputFormat",
+        "Text",
         "-File",
         tempScriptPath
       ],

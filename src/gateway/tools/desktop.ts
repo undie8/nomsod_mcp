@@ -96,7 +96,7 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
       {
         title: "Click desktop UI element or coordinates",
         description:
-          "Unified Nomsod desktop click. Pass elementToken (from desktop_inspect_window) or pid/windowId for background-first clicks without stealing user focus; or pass (x, y) alone for direct foreground screen clicks. Works across Windows and macOS.",
+          "Unified Nomsod desktop click. Pass pid + elementToken (from desktop_inspect_window) or pid (+ optional windowId) + (x, y) for background-first clicks without stealing user focus; set targetKind='desktop' with (x, y) for desktop-level clicks; or pass (x, y) alone for direct foreground screen clicks. Works across Windows and macOS.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
           elementToken: z.string().min(1).max(128).optional(),
@@ -142,8 +142,8 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
           engine === "background");
 
       if (wantsBackground) {
-        if (!elementToken && (x === undefined || y === undefined)) {
-          throw new Error("Provide either elementToken or both x and y coordinates.");
+        if (!elementToken && (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y))) {
+          throw new Error("Provide either elementToken or finite x and y coordinates.");
         }
         if ((action === "double_click" || action === "right_click") && pid === undefined) {
           throw new Error(`${action} requires pid (targetKind='desktop' is only supported with action='click').`);
@@ -175,6 +175,10 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
           return formatDesktopEngineResult(res);
         }
         return textResult(res);
+      }
+
+      if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new Error("Foreground desktop_click requires finite x and y coordinates.");
       }
 
       return textResult(

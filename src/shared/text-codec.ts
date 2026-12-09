@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -102,18 +102,33 @@ export async function readTextRangeStreaming(
   const hash = createHash("sha256");
   const decoder = new TextDecoder("utf-8", { fatal: !allowLossyUtf8, ignoreBOM: true });
 
-  let firstChunk = true;
+  let bomChecked = false;
+  let bomPending: Buffer = Buffer.alloc(0);
   let hadBom = false;
   let totalBytes = 0;
   let lineIndex = 0; // 1-based once lines are emitted
   let partial = "";
+  let lastLine: { line: number; text: string } | undefined;
   const collected: Array<{ line: number; text: string }> = [];
 
   const emitLine = (rawLine: string) => {
     lineIndex += 1;
     const text = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const entry = { line: lineIndex, text };
+    lastLine = entry;
     if (lineIndex >= startLineTarget && lineIndex <= endLineTarget) {
-      collected.push({ line: lineIndex, text });
+      collected.push(entry);
+    }
+  };
+
+  const decodeAndEmit = (body: Buffer) => {
+    if (body.length === 0) return;
+    const decoded = decoder.decode(body, { stream: true });
+    const combined = partial + decoded;
+    const parts = combined.split("\n");
+    partial = parts.pop() ?? "";
+    for (const p of parts) {
+      emitLine(p);
     }
   };
 
@@ -123,25 +138,40 @@ export async function readTextRangeStreaming(
       try {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         totalBytes += buf.length;
+        if (totalBytes > maxFileBytes) {
+          stream.destroy();
+          reject(
+            new Error(
+              `File exceeds read_text_range size limit (${totalBytes} > ${maxFileBytes} bytes): ${filePath}.`
+            )
+          );
+          return;
+        }
         hash.update(buf);
 
-        let body = buf;
-        if (firstChunk) {
-          firstChunk = false;
-          if (startsWith(buf, UTF16LE_BOM) || startsWith(buf, UTF16BE_BOM)) {
+        let body: Buffer = buf;
+        if (!bomChecked) {
+          bomPending = bomPending.length ? Buffer.concat([bomPending, buf]) : buf;
+          if (bomPending.length < 3) {
+            return;
+          }
+          bomChecked = true;
+          if (startsWith(bomPending, UTF16LE_BOM) || startsWith(bomPending, UTF16BE_BOM)) {
             stream.destroy();
             reject(new Error(`Refusing to edit non-UTF-8 text file: ${filePath} is UTF-16. Convert it explicitly first.`));
             return;
           }
-          if (startsWith(buf, UTF8_BOM)) {
+          if (startsWith(bomPending, UTF8_BOM)) {
             hadBom = true;
-            body = buf.subarray(UTF8_BOM.length);
+            body = bomPending.subarray(UTF8_BOM.length);
+          } else {
+            body = bomPending;
           }
+          bomPending = Buffer.alloc(0);
         }
 
-        let decoded: string;
         try {
-          decoded = decoder.decode(body, { stream: true });
+          decodeAndEmit(body);
         } catch {
           stream.destroy();
           reject(
@@ -153,13 +183,6 @@ export async function readTextRangeStreaming(
           );
           return;
         }
-
-        const combined = partial + decoded;
-        const parts = combined.split("\n");
-        partial = parts.pop() ?? "";
-        for (const p of parts) {
-          emitLine(p);
-        }
       } catch (err) {
         stream.destroy();
         reject(err);
@@ -169,6 +192,27 @@ export async function readTextRangeStreaming(
     stream.on("error", reject);
     stream.on("end", () => {
       try {
+        if (!bomChecked && bomPending.length > 0) {
+          bomChecked = true;
+          if (startsWith(bomPending, UTF16LE_BOM) || startsWith(bomPending, UTF16BE_BOM)) {
+            reject(new Error(`Refusing to edit non-UTF-8 text file: ${filePath} is UTF-16. Convert it explicitly first.`));
+            return;
+          }
+          try {
+            decodeAndEmit(bomPending);
+          } catch {
+            reject(
+              new Error(
+                `Refusing to edit text file with invalid UTF-8 bytes: ${filePath}. ` +
+                "This prevents mojibake/data loss from Windows ANSI or legacy code pages. " +
+                "(For read-only inspection of mixed-encoding logs, pass allowLossyUtf8: true.)"
+              )
+            );
+            return;
+          }
+          bomPending = Buffer.alloc(0);
+        }
+
         let tail = "";
         try {
           tail = decoder.decode();
@@ -195,9 +239,8 @@ export async function readTextRangeStreaming(
 
   const totalLines = Math.max(lineIndex, 1);
   const clampedStart = Math.min(startLineTarget, totalLines);
-  // If requested startLine exceeded totalLines, return the last line (matching prior clampedStart behavior)
-  if (startLineTarget > totalLines && collected.length === 0) {
-    // Re-read is not needed if we only want empty or clamped; keep consistent with previous slice
+  if (startLineTarget > totalLines && collected.length === 0 && lastLine) {
+    collected.push(lastLine);
   }
 
   return {
@@ -206,7 +249,7 @@ export async function readTextRangeStreaming(
     bytes: totalBytes,
     totalLines,
     startLine: clampedStart,
-    endLine: collected.length ? clampedStart + collected.length - 1 : clampedStart - 1,
+    endLine: collected.length ? clampedStart + collected.length - 1 : clampedStart,
     linesReturned: collected.length,
     complete: clampedStart === 1 && collected.length === totalLines,
     lossyUtf8: allowLossyUtf8,
@@ -239,16 +282,30 @@ export async function writeUtf8TextFile(
   const bytes = includeBom ? Buffer.concat([UTF8_BOM, text]) : text;
 
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.nomsod-${process.pid}-${Date.now()}.tmp`;
+  const tempPath = `${filePath}.nomsod-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
   await fs.writeFile(tempPath, bytes);
 
   try {
-    await fs.rename(tempPath, filePath);
-  } catch {
-    // Windows does not always replace an existing destination atomically.
-    // The temporary file still guarantees bytes were encoded correctly before replacement.
-    await fs.rm(filePath, { force: true });
-    await fs.rename(tempPath, filePath);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await fs.rename(tempPath, filePath);
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && attempt < 4) {
+          lastErr = err;
+          await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    await fs.unlink(tempPath).catch(() => undefined);
+    throw err;
   }
 
   return {

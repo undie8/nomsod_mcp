@@ -23,6 +23,8 @@ interface ClusterDevicePayload {
 export class DeviceRegistry {
   private data: RegistryFile = { devices: {} };
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly file = path.resolve("data", "devices.json"),
@@ -35,20 +37,54 @@ export class DeviceRegistry {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      this.data = JSON.parse(await fs.readFile(this.file, "utf8")) as RegistryFile;
-      this.data.devices ||= {};
-    } catch {
-      this.data = { devices: {} };
-    }
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        this.data = JSON.parse(await fs.readFile(this.file, "utf8")) as RegistryFile;
+        this.data.devices ||= {};
+      } catch {
+        this.data = { devices: {} };
+      }
+      this.loaded = true;
+    })().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
   }
 
   private async persist(): Promise<void> {
-    await fs.mkdir(path.dirname(this.file), { recursive: true });
-    const tmp = this.file + ".tmp";
-    await fs.writeFile(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-    await fs.rename(tmp, this.file);
+    const snapshot = JSON.stringify(this.data, null, 2);
+    const nextWrite = this.writeChain
+      .catch(() => {})
+      .then(async () => {
+        await fs.mkdir(path.dirname(this.file), { recursive: true });
+        const tmp = `${this.file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+        await fs.writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
+        try {
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              await fs.rename(tmp, this.file);
+              lastErr = undefined;
+              break;
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && attempt < 4) {
+                lastErr = err;
+                await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (lastErr) throw lastErr;
+        } catch (err) {
+          try { await fs.unlink(tmp); } catch {}
+          throw err;
+        }
+      });
+    this.writeChain = nextWrite.catch(() => {});
+    return nextWrite;
   }
 
   async pair(device: DeviceDescriptor): Promise<string> {

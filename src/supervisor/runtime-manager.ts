@@ -121,7 +121,12 @@ export class RuntimeManager {
         });
         if (response.ok) {
           const body = await response.json() as any;
-          if (body?.ok === true) return true;
+          if (
+            body?.ok === true &&
+            (typeof body?.pid !== "number" || runtime.process.pid == null || body.pid === runtime.process.pid)
+          ) {
+            return true;
+          }
         }
       } catch {}
 
@@ -129,6 +134,35 @@ export class RuntimeManager {
     }
 
     return false;
+  }
+
+  private async clearDrainingOnPort(port: number): Promise<void> {
+    const victims = [...this.draining.values()].filter(rt => rt.port === port);
+    if (victims.length === 0) return;
+
+    await Promise.all(
+      victims.map(async rt => {
+        rt.plannedStop = true;
+        this.draining.delete(rt.id);
+        if (rt.process.exitCode !== null) return;
+        try { rt.process.kill("SIGTERM"); } catch {}
+        const exited = await new Promise<boolean>(resolve => {
+          let done = false;
+          const finish = (ok: boolean) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(ok);
+          };
+          rt.process.once("exit", () => finish(true));
+          const timer = setTimeout(() => finish(false), 2_000);
+          timer.unref();
+        });
+        if (!exited && rt.process.exitCode === null) {
+          try { rt.process.kill("SIGKILL"); } catch {}
+        }
+      })
+    );
   }
 
   private drainAndStop(runtime: ManagedRuntime): void {
@@ -216,6 +250,7 @@ export class RuntimeManager {
       const candidatePort = this.active?.port === this.runtimePorts[0]
         ? this.runtimePorts[1]
         : this.runtimePorts[0];
+      await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startRuntime(candidateRelease, candidatePort);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {
@@ -281,6 +316,7 @@ export class RuntimeManager {
       const candidatePort = this.active?.port === this.runtimePorts[0]
         ? this.runtimePorts[1]
         : this.runtimePorts[0];
+      await this.clearDrainingOnPort(candidatePort);
       const candidate = this.startRuntime(target, candidatePort);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {
@@ -416,9 +452,17 @@ export class RuntimeManager {
       }
     });
 
-    req.on("aborted", finish);
+    const abortUpstream = () => {
+      finish();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+
+    req.on("aborted", abortUpstream);
     res.on("finish", finish);
-    res.on("close", finish);
+    res.on("close", () => {
+      if (!res.writableEnded) abortUpstream();
+      else finish();
+    });
     req.pipe(upstream);
   }
 

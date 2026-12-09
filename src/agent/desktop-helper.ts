@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,8 +68,9 @@ async function runWindowsDesktopCommand(args: string[]): Promise<any> {
       throw new Error("Desktop automation binary and source not found.");
     }
 
-    // Compile on the fly to temporary exe or run directly
-    const tempExe = path.join(os.tmpdir(), "nomsod-desktop-fallback.exe");
+    // Compile on the fly to a source-hashed temporary exe atomically
+    const srcHash = createHash("sha256").update(fs.readFileSync(csSourcePath)).digest("hex").slice(0, 12);
+    const tempExe = path.join(os.tmpdir(), `nomsod-desktop-fallback-${srcHash}.exe`);
     if (!fs.existsSync(tempExe)) {
       const csc = path.join(
         process.env.WINDIR || "C:\\Windows",
@@ -77,21 +79,33 @@ async function runWindowsDesktopCommand(args: string[]): Promise<any> {
         "v4.0.30319",
         "csc.exe"
       );
-      await execFileAsync(
-        csc,
-        [
-          "/nologo",
-          "/target:exe",
-          "/optimize+",
-          "/reference:System.dll",
-          "/reference:System.Core.dll",
-          "/reference:System.Drawing.dll",
-          "/reference:System.Windows.Forms.dll",
-          `/out:${tempExe}`,
-          csSourcePath
-        ],
-        { windowsHide: true, timeout: 20_000 }
-      );
+      const stageExe = `${tempExe}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        await execFileAsync(
+          csc,
+          [
+            "/nologo",
+            "/target:exe",
+            "/optimize+",
+            "/reference:System.dll",
+            "/reference:System.Core.dll",
+            "/reference:System.Drawing.dll",
+            "/reference:System.Windows.Forms.dll",
+            `/out:${stageExe}`,
+            csSourcePath
+          ],
+          { windowsHide: true, timeout: 20_000 }
+        );
+        try {
+          fs.renameSync(stageExe, tempExe);
+        } catch (renameErr) {
+          if (!fs.existsSync(tempExe)) throw renameErr;
+          try { fs.unlinkSync(stageExe); } catch {}
+        }
+      } catch (err) {
+        try { fs.unlinkSync(stageExe); } catch {}
+        throw err;
+      }
     }
 
     const { stdout } = await execFileAsync(tempExe, args, {
@@ -220,15 +234,21 @@ export async function desktopClick(params: DesktopClickParams = {}): Promise<Des
       var upType = btn === 'right' ? $.kCGEventRightMouseUp : (btn === 'middle' ? $.kCGEventOtherMouseUp : $.kCGEventLeftMouseUp);
       var mouseBtn = btn === 'middle' ? 2 : (btn === 'right' ? 1 : 0);
 
-      var down = $.CGEventCreateMouseEvent(null, downType, pt, mouseBtn);
-      var up = $.CGEventCreateMouseEvent(null, upType, pt, mouseBtn);
+      var down1 = $.CGEventCreateMouseEvent(null, downType, pt, mouseBtn);
+      var up1 = $.CGEventCreateMouseEvent(null, upType, pt, mouseBtn);
+      $.CGEventSetIntegerValueField(down1, $.kCGMouseEventClickState, 1);
+      $.CGEventSetIntegerValueField(up1, $.kCGMouseEventClickState, 1);
+      $.CGEventPost($.kCGHIDEventTap, down1);
+      $.CGEventPost($.kCGHIDEventTap, up1);
 
       if (isDouble) {
-        $.CGEventSetIntegerValueField(down, $.kCGMouseEventClickState, 2);
-        $.CGEventSetIntegerValueField(up, $.kCGMouseEventClickState, 2);
+        var down2 = $.CGEventCreateMouseEvent(null, downType, pt, mouseBtn);
+        var up2 = $.CGEventCreateMouseEvent(null, upType, pt, mouseBtn);
+        $.CGEventSetIntegerValueField(down2, $.kCGMouseEventClickState, 2);
+        $.CGEventSetIntegerValueField(up2, $.kCGMouseEventClickState, 2);
+        $.CGEventPost($.kCGHIDEventTap, down2);
+        $.CGEventPost($.kCGHIDEventTap, up2);
       }
-      $.CGEventPost($.kCGHIDEventTap, down);
-      $.CGEventPost($.kCGHIDEventTap, up);
       JSON.stringify({ ok: true, x: ${x}, y: ${y}, button: btn, double: isDouble });
     `;
     return runMacJxa(code);
@@ -355,7 +375,7 @@ export async function desktopListWindows(params: DesktopListWindowsParams = {}):
       const code = `
         var app = Application('System Events');
         var procs = app.processes.whose({ backgroundOnly: false })();
-        var filter = '${escapeAppleScriptString(filter.toLowerCase())}';
+        var filter = ${JSON.stringify(filter.toLowerCase())};
         var res = [];
         for (var i = 0; i < procs.length; i++) {
           try {

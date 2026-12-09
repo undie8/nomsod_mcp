@@ -237,6 +237,7 @@ export class ClusterSecretsStore {
   private initialized = false;
   private stopped = false;
   private timer: NodeJS.Timeout | null = null;
+  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
   private manifest: ClusterSecretsManifest = {
     version: 1,
     updatedAtMs: 0,
@@ -296,7 +297,7 @@ export class ClusterSecretsStore {
         if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
           const entries = nullProtoRecord<ClusterSecretsManifestEntry>();
           for (const [k, v] of Object.entries(parsed.entries)) {
-            if (!KEY_RE.test(k) || k.startsWith("NOMSOD_") || RESERVED_NODE_KEYS.has(k)) continue;
+            if (!isAllowedClusterSecretKey(k)) continue;
             if (v && typeof v === "object") entries[k] = { ...v, key: k };
           }
           this.manifest = {
@@ -316,7 +317,7 @@ export class ClusterSecretsStore {
       for (const de of dirEntries) {
         if (!de.isFile() || !de.name.endsWith(".enc.json") || de.name === MANIFEST_FILENAME) continue;
         const key = de.name.slice(0, -".enc.json".length);
-        if (!KEY_RE.test(key) || key.startsWith("NOMSOD_") || RESERVED_NODE_KEYS.has(key)) continue;
+        if (!isAllowedClusterSecretKey(key)) continue;
         try {
           const raw = await readBoundedUtf8File(this.recordPath(key), this.storeDir, MAX_FILE_BYTES);
           const parsed = JSON.parse(raw);
@@ -527,6 +528,9 @@ export class ClusterSecretsStore {
       }
     });
 
+    if (importedKeys.length > 0) {
+      await this.emitChange();
+    }
     const syncedPeers = importedKeys.length > 0 ? await this.notifyPeers() : 0;
     return { ok: true, importedKeys: importedKeys.sort(), skippedKeys: skippedKeys.sort(), syncedPeers };
   }
@@ -576,6 +580,15 @@ export class ClusterSecretsStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
+    if (this.syncInFlight) return this.syncInFlight;
+    const run = this.syncWithPeersInternal().finally(() => {
+      if (this.syncInFlight === run) this.syncInFlight = null;
+    });
+    this.syncInFlight = run;
+    return run;
+  }
+
+  private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {
     if (this.stopped) return { peersReached: 0, applied: 0 };
     if (!this.initialized) await this.initialize();
     if (!this.resolvePeers || !this.clusterId || !this.clusterKey) {
@@ -614,14 +627,16 @@ export class ClusterSecretsStore {
           if (!isRemoteNewer(local, remoteEntry)) continue;
 
           if (remoteEntry.deleted) {
-            await this.mutex.runExclusive(async () => {
+            const didApply = await this.mutex.runExclusive(async () => {
+              if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
               await safeUnlink(this.recordPath(key));
               this.envelopes.delete(key);
               this.manifest.entries[key] = { ...remoteEntry, key, deleted: true };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
               await this.saveManifestLocked();
+              return true;
             });
-            applied += 1;
+            if (didApply) applied += 1;
             continue;
           }
 
@@ -644,14 +659,16 @@ export class ClusterSecretsStore {
             continue;
           }
 
-          await this.mutex.runExclusive(async () => {
+          const didApply = await this.mutex.runExclusive(async () => {
+            if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
             await atomicWriteUtf8(this.recordPath(key), content);
             this.envelopes.set(key, parsed);
             this.manifest.entries[key] = { ...remoteEntry, key };
             this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
             await this.saveManifestLocked();
+            return true;
           });
-          applied += 1;
+          if (didApply) applied += 1;
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

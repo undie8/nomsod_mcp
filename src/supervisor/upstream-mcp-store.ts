@@ -250,6 +250,7 @@ export class ClusterUpstreamMcpStore {
   private initialized = false;
   private stopped = false;
   private syncTimer: NodeJS.Timeout | undefined;
+  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
   private lastSyncApplied = 0;
@@ -584,6 +585,15 @@ export class ClusterUpstreamMcpStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
+    if (this.syncInFlight) return this.syncInFlight;
+    const run = this.syncWithPeersInternal().finally(() => {
+      if (this.syncInFlight === run) this.syncInFlight = null;
+    });
+    this.syncInFlight = run;
+    return run;
+  }
+
+  private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {
     if (this.stopped) return { peersReached: 0, applied: 0 };
     if (!this.initialized) await this.initialize();
     if (!this.resolvePeers || !this.clusterId || !this.clusterKey) {
@@ -622,14 +632,16 @@ export class ClusterUpstreamMcpStore {
           if (!isRemoteNewer(local, remoteEntry)) continue;
 
           if (remoteEntry.deleted) {
-            await this.mutex.runExclusive(async () => {
+            const didApply = await this.mutex.runExclusive(async () => {
+              if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;
               await safeUnlink(this.recordPath(id));
               this.cache.delete(id);
               this.manifest.entries[id] = { ...remoteEntry, id, deleted: true };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
               await this.saveManifestLocked();
+              return true;
             });
-            applied += 1;
+            if (didApply) applied += 1;
             continue;
           }
 
@@ -645,14 +657,16 @@ export class ClusterUpstreamMcpStore {
           const parsed = JSON.parse(content);
           if (!isValidRecord(parsed, id)) continue;
 
-          await this.mutex.runExclusive(async () => {
+          const didApply = await this.mutex.runExclusive(async () => {
+            if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;
             await atomicWriteUtf8(this.recordPath(id), content);
             this.cache.set(id, parsed);
             this.manifest.entries[id] = { ...remoteEntry, id };
             this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
             await this.saveManifestLocked();
+            return true;
           });
-          applied += 1;
+          if (didApply) applied += 1;
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

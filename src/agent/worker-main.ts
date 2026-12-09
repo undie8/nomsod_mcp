@@ -1,8 +1,7 @@
 import http from "node:http";
 import { URL } from "node:url";
 import { getNomsodVersion } from "../shared/version.js";
-import { executeAction } from "./actions.js";
-import { cuaManager } from "./cua-helper.js";
+import { executeAction, shutdownActions } from "./actions.js";
 
 const host = "127.0.0.1";
 const port = Number(process.env.NOMSOD_AGENT_WORKER_PORT || 3230);
@@ -64,7 +63,7 @@ const server = http.createServer(async (req, res) => {
 
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 70_000;
-server.requestTimeout = 310_000;
+server.requestTimeout = 330_000;
 
 server.listen(port, host, () => {
   console.log(`[agent-worker] listening on http://${host}:${port}`);
@@ -78,7 +77,7 @@ function shutdownWorker(): void {
   const forceTimer = setTimeout(() => process.exit(0), 2_500);
   forceTimer.unref();
 
-  void cuaManager.close().catch(() => {}).finally(() => {
+  void shutdownActions().catch(() => {}).finally(() => {
     server.close(() => process.exit(0));
   });
 }

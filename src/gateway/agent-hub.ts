@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import type { AgentHello, AgentResponse, DeviceDescriptor, GatewayToAgent } from "../shared/protocol.js";
@@ -22,6 +22,13 @@ interface PendingRequest {
   reject: (reason?: unknown) => void;
   timer: NodeJS.Timeout;
   deviceId: string;
+  ws: WebSocket;
+}
+
+function safeTokenEqual(a: string, b: string): boolean {
+  const ah = createHash("sha256").update(a).digest();
+  const bh = createHash("sha256").update(b).digest();
+  return timingSafeEqual(ah, bh);
 }
 
 export class AgentHub {
@@ -87,7 +94,7 @@ export class AgentHub {
         reject(new Error(`Agent request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
-      this.pending.set(requestId, { resolve, reject, timer, deviceId });
+      this.pending.set(requestId, { resolve, reject, timer, deviceId, ws: device.ws });
       try {
         device.ws.send(JSON.stringify(message));
       } catch (error) {
@@ -100,6 +107,7 @@ export class AgentHub {
 
   private onConnection(ws: WebSocket): void {
     let authenticatedDeviceId: string | undefined;
+    let helloInFlight = false;
     let helloDeadline: NodeJS.Timeout | undefined = setTimeout(() => ws.close(4001, "hello timeout"), 10_000);
     // Ephemeral per-process id; lets an agent decline a route that reaches a hub it already holds.
     try { ws.send(JSON.stringify({ type: "hub", hubId: this.hubId } satisfies GatewayToAgent)); } catch {}
@@ -110,10 +118,15 @@ export class AgentHub {
       catch { ws.close(4002, "invalid json"); return; }
 
       if (!authenticatedDeviceId) {
+        if (helloInFlight) {
+          ws.close(4003, "hello already in progress");
+          return;
+        }
         if (message?.type !== "hello") {
           ws.close(4003, "hello required");
           return;
         }
+        helloInFlight = true;
 
         const hello = message as AgentHello;
         const device = hello.device;
@@ -132,7 +145,13 @@ export class AgentHub {
           accepted = await this.registry.verify(device.deviceId, hello.deviceToken);
         }
 
-        if (!accepted && this.pairingToken && hello.pairingToken === this.pairingToken) {
+        if (
+          !accepted &&
+          this.pairingToken &&
+          typeof hello.pairingToken === "string" &&
+          hello.pairingToken.length > 0 &&
+          safeTokenEqual(hello.pairingToken, this.pairingToken)
+        ) {
           const token = await this.registry.pair(device);
           ws.send(JSON.stringify({ type: "paired", deviceId: device.deviceId, deviceToken: token }));
           accepted = true;
@@ -142,6 +161,8 @@ export class AgentHub {
           ws.close(4005, "authentication failed");
           return;
         }
+
+        if (ws.readyState !== WebSocket.OPEN) return;
 
         authenticatedDeviceId = device.deviceId;
         if (helloDeadline) clearTimeout(helloDeadline);
@@ -216,7 +237,7 @@ export class AgentHub {
       if (connected?.ws === ws) this.devices.delete(authenticatedDeviceId);
 
       for (const [requestId, pending] of this.pending) {
-        if (pending.deviceId !== authenticatedDeviceId) continue;
+        if (pending.deviceId !== authenticatedDeviceId || pending.ws !== ws) continue;
         clearTimeout(pending.timer);
         this.pending.delete(requestId);
         pending.reject(new Error(`Device disconnected during request: ${authenticatedDeviceId}`));

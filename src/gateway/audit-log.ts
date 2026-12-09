@@ -14,6 +14,7 @@ export interface ToolAuditEntry {
   ok: boolean;
   durationMs: number;
   deviceId?: string;
+  sessionId?: string;
   payloadBytes?: number;
   args?: unknown;
   error?: string;
@@ -121,10 +122,15 @@ export function createToolAuditLogger(options?: {
         durationMs: Math.round(entry.durationMs * 100) / 100
       };
       if (entry.deviceId) payload.deviceId = entry.deviceId;
-      if (entry.args !== undefined) {
+      if (entry.sessionId) payload.sessionId = entry.sessionId;
+      if (typeof entry.payloadBytes === "number" && Number.isFinite(entry.payloadBytes)) {
+        payload.payloadBytes = Math.max(0, Math.trunc(entry.payloadBytes));
+      } else if (entry.args !== undefined) {
         try {
           payload.payloadBytes = Buffer.byteLength(JSON.stringify(entry.args), "utf8");
         } catch {}
+      }
+      if (entry.args !== undefined) {
         payload.args = redactAuditValue(entry.args);
       }
       if (entry.error) payload.error = String(redactAuditValue(entry.error));
@@ -187,6 +193,7 @@ export async function readRecentAuditEntries(
             ok: Boolean(parsed.ok),
             durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,
             ...(typeof parsed.deviceId === "string" ? { deviceId: parsed.deviceId } : {}),
+            ...(typeof parsed.sessionId === "string" ? { sessionId: parsed.sessionId } : {}),
             ...(typeof parsed.payloadBytes === "number" ? { payloadBytes: parsed.payloadBytes } : {}),
             ...(parsed.args !== undefined ? { args: parsed.args } : {}),
             ...(typeof parsed.error === "string" ? { error: parsed.error } : {})

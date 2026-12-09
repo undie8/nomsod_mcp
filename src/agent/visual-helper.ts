@@ -606,8 +606,10 @@ export function extractAnnotatableBoxes(
         ) {
           const cx = Math.max(0, Math.min(imageWidth - 1, relX));
           const cy = Math.max(0, Math.min(imageHeight - 1, relY));
-          const cw = Math.min(imageWidth - cx, relW);
-          const ch = Math.min(imageHeight - cy, relH);
+          const right = Math.min(imageWidth, relX + relW);
+          const bottom = Math.min(imageHeight, relY + relH);
+          const cw = Math.max(0, right - cx);
+          const ch = Math.max(0, bottom - cy);
           const dedupKey = `${Math.round(cx / 4)}:${Math.round(cy / 4)}:${Math.round(cw / 4)}:${Math.round(ch / 4)}`;
           if (cw >= 6 && ch >= 6 && !seenKeys.has(dedupKey)) {
             seenKeys.add(dedupKey);

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
-import { signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
+import { resolveClusterKey, signClusterToken, verifyClusterToken } from "../shared/cluster-token.js";
 import { OAuthStore } from "./oauth-store.js";
 
 export interface GoogleAuthConfig {
@@ -374,7 +374,7 @@ ${authControls}
   }
 
   private dashboardSigningKey(): string {
-    return (process.env.NOMSOD_CLUSTER_KEY || this.ownerKey || "").trim();
+    return (resolveClusterKey() || this.ownerKey || "").trim();
   }
 
   private buildDashboardCookie(value: string, maxAgeSeconds: number): string {
@@ -1074,8 +1074,26 @@ ${authControls}
       }
 
       if (grantType === "refresh_token") {
+        const refreshToken = params.get("refresh_token") || "";
+        const tokenClientId = await this.store.peekRefreshTokenClientId(refreshToken);
+        const tokenClient = tokenClientId ? await this.store.getClient(tokenClientId) : undefined;
+        if (tokenClient?.clientSecret) {
+          if (
+            !clientId ||
+            clientId !== tokenClient.clientId ||
+            !clientSecret ||
+            !safeSecretEqual(clientSecret, tokenClient.clientSecret)
+          ) {
+            console.warn("[oauth] refresh_token rejected: invalid_client_secret", {
+              clientId: clientId || "(omitted)",
+              grantType
+            });
+            json(res, 401, { error: "invalid_client", error_description: "Invalid client credentials" });
+            return true;
+          }
+        }
         const rotated = await this.store.rotateRefreshToken(
-          params.get("refresh_token") || "",
+          refreshToken,
           clientId || undefined,
           resource
         );

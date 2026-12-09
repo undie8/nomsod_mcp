@@ -19,6 +19,46 @@ interface FileBackupIndex {
 const BACKUP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,80}$/;
 const DEFAULT_MAX_BACKUPS = 30;
 const DEFAULT_MAX_BACKUP_BYTES = 2 * 1024 * 1024;
+const dirIndexChains = new Map<string, Promise<void>>();
+
+async function withDirLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(dir).toLowerCase();
+  const prev = dirIndexChains.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => current);
+  dirIndexChains.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (dirIndexChains.get(key) === chained) {
+      dirIndexChains.delete(key);
+    }
+  }
+}
+
+async function renameWithRetry(src: string, dest: string): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await fs.rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && attempt < 4) {
+        lastErr = err;
+        await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+}
 
 function resolveBackupDir(overrideDir?: string): string {
   if (overrideDir) return path.resolve(overrideDir);
@@ -74,7 +114,7 @@ async function writeIndexAtomic(dir: string, index: FileBackupIndex): Promise<vo
   const tmp = path.join(dir, `.index.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
     await fs.writeFile(tmp, JSON.stringify(index, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tmp, target);
+    await renameWithRetry(tmp, target);
   } catch (err) {
     await fs.unlink(tmp).catch(() => undefined);
     throw err;
@@ -126,18 +166,20 @@ export async function captureFileBackup(
       createdAtMs: nowMs
     };
 
-    const index = await readIndex(dir);
-    index.entries.unshift(entry);
+    await withDirLock(dir, async () => {
+      const index = await readIndex(dir);
+      index.entries.unshift(entry);
 
-    // Prune excess backups
-    if (index.entries.length > maxBackups) {
-      const removed = index.entries.splice(maxBackups);
-      for (const old of removed) {
-        await fs.unlink(backupFilePath(dir, old.backupId)).catch(() => undefined);
+      // Prune excess backups
+      if (index.entries.length > maxBackups) {
+        const removed = index.entries.splice(maxBackups);
+        for (const old of removed) {
+          await fs.unlink(backupFilePath(dir, old.backupId)).catch(() => undefined);
+        }
       }
-    }
 
-    await writeIndexAtomic(dir, index);
+      await writeIndexAtomic(dir, index);
+    });
     return entry;
   } catch {
     return null;
@@ -205,7 +247,7 @@ export async function restoreFileBackup(
   );
   try {
     await fs.writeFile(tmpDest, buf);
-    await fs.rename(tmpDest, destPath);
+    await renameWithRetry(tmpDest, destPath);
   } catch (err) {
     await fs.unlink(tmpDest).catch(() => undefined);
     throw err;

@@ -103,7 +103,7 @@ export class RemoteComputerHub implements ComputerHub {
         "x-nomsod-control-key": this.controlKey,
         ...(init?.headers || {})
       },
-      signal: AbortSignal.timeout(310_000)
+      signal: AbortSignal.timeout(330_000)
     });
 
     const text = await response.text();

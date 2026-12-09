@@ -50,7 +50,7 @@ const server = http.createServer(async (req, res) => {
 
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 70_000;
-server.requestTimeout = 310_000;
+server.requestTimeout = 330_000;
 
 server.listen(port, host, () => {
   console.log(`[runtime] listening on http://${host}:${port}`);

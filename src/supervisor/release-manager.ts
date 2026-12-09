@@ -170,12 +170,37 @@ export class ReleaseManager {
       { encoding: "utf8", mode: 0o600 }
     );
 
+    const state = await this.readState();
+    const keepIds = new Set<string>([id]);
+    if (state.lastGoodReleaseId) keepIds.add(state.lastGoodReleaseId);
+    if (state.previousGoodReleaseId) keepIds.add(state.previousGoodReleaseId);
+    await this.pruneOldSnapshots(keepIds, 5);
+
     return {
       id,
       dir,
       main: path.join(dir, this.builtEntryRelativePath),
       createdAt
     };
+  }
+
+  private async pruneOldSnapshots(keepIds: Set<string>, maxKeep = 5): Promise<void> {
+    try {
+      const entries = await fs.readdir(this.releasesDir, { withFileTypes: true });
+      const dirs = entries
+        .filter(e => e.isDirectory())
+        .map(e => e.name)
+        .sort((a, b) => b.localeCompare(a));
+      let keptNonPinned = 0;
+      for (const name of dirs) {
+        if (keepIds.has(name)) continue;
+        if (keptNonPinned < maxKeep) {
+          keptNonPinned += 1;
+          continue;
+        }
+        await fs.rm(path.join(this.releasesDir, name), { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {}
   }
 
   async getRelease(id: string): Promise<RuntimeRelease | undefined> {
@@ -222,7 +247,7 @@ export class ReleaseManager {
   async markLastGood(release: RuntimeRelease, previous?: RuntimeRelease): Promise<void> {
     await fs.mkdir(path.dirname(this.statePath), { recursive: true });
     const existing = await this.readState();
-    const temp = this.statePath + ".tmp";
+    const temp = `${this.statePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const value: RuntimeStateFile = {
       lastGoodReleaseId: release.id,
       previousGoodReleaseId: previous?.id ?? existing.previousGoodReleaseId,
@@ -234,7 +259,27 @@ export class ReleaseManager {
       mode: 0o600
     });
 
-    try { await fs.rm(this.statePath, { force: true }); } catch {}
-    await fs.rename(temp, this.statePath);
+    try {
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await fs.rename(temp, this.statePath);
+          lastErr = undefined;
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && attempt < 4) {
+            lastErr = err;
+            await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+    } catch (err) {
+      try { await fs.unlink(temp); } catch {}
+      throw err;
+    }
   }
 }

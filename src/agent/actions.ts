@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +34,14 @@ import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-ba
 import { UpstreamMcpManager } from "./upstream-mcp-client.js";
 
 const upstreamMcpManager = new UpstreamMcpManager();
+
+export async function shutdownActions(): Promise<void> {
+  await Promise.allSettled([
+    Promise.resolve().then(() => upstreamMcpManager.closeAll()),
+    browserManager.close(),
+    cuaManager.close()
+  ]);
+}
 import {
   desktopClick,
   desktopFocusWindow,
@@ -397,6 +405,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
               lineEndingNormalized = true;
             }
           }
+        } else if (fileHasCrlf && effectiveNewText.includes("\n") && !effectiveNewText.includes("\r\n")) {
+          effectiveNewText = effectiveNewText.replace(/\r?\n/g, "\r\n");
+          lineEndingNormalized = true;
         }
 
         if (actualOccurrences !== expectedOccurrences) {
@@ -585,7 +596,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       if (chunk.length > 0) {
         const fh = await fs.open(tempPath, "r+");
         try {
-          await fh.write(chunk, 0, chunk.length, offset);
+          const { bytesWritten } = await fh.write(chunk, 0, chunk.length, offset);
+          if (bytesWritten !== chunk.length) {
+            throw new Error(`Short write at offset ${offset}: expected ${chunk.length}, wrote ${bytesWritten}`);
+          }
         } finally {
           await fh.close();
         }
@@ -629,7 +643,23 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           );
         }
 
-        const backup = overwrite ? await captureFileBackup(target, "fs.transfer") : null;
+        let targetExistsNow = false;
+        try {
+          const targetStat = await fs.lstat(target);
+          if (targetStat.isSymbolicLink() || targetStat.isDirectory()) {
+            throw new Error(`Refusing to overwrite directory or symlink: ${target}`);
+          }
+          targetExistsNow = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+        if (targetExistsNow && !overwrite) {
+          throw new Error(
+            `Target file already exists: ${target}. Pass overwrite=true to replace it.`
+          );
+        }
+
+        const backup = targetExistsNow && overwrite ? await captureFileBackup(target, "fs.transfer") : null;
         await fs.rename(tempPath, target);
         return {
           ok: true,
@@ -802,7 +832,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           }
         }
         const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || undefined;
-        const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}.tmp`;
+        const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
         const hash = createHash("sha256");
         let bytesWritten = 0;
         const ws = createWriteStream(tmpSibling);
@@ -872,7 +902,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             ...(backup ? { backupId: backup.backupId } : {})
           };
         } catch (err) {
-          ws.destroy();
+          await new Promise<void>(resolve => {
+            if (ws.closed || ws.destroyed) {
+              resolve();
+              return;
+            }
+            ws.once("close", () => resolve());
+            ws.destroy();
+          });
           await fs.unlink(tmpSibling).catch(() => undefined);
           throw err;
         }
@@ -938,7 +975,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       }
 
       const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
-      const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}.tmp`;
+      const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
       try {
         await fs.writeFile(tmpSibling, chunk);
         await fs.rename(tmpSibling, target);

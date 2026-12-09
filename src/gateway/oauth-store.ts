@@ -49,7 +49,6 @@ interface OAuthStoreFile {
 interface ClusterClientPayload {
   redirectUris: string[];
   clientName?: string;
-  clientSecret?: string;
   createdAt: string;
 }
 
@@ -124,6 +123,7 @@ function loadOrCreateGeminiClientSecret(
 export class OAuthStore {
   private data: OAuthStoreFile = { clients: {}, accessTokens: {}, refreshTokens: {} };
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly usedClusterCodes = new Map<string, number>();
@@ -156,18 +156,24 @@ export class OAuthStore {
 
   async load(): Promise<void> {
     if (this.loaded) return;
-    this.loaded = true;
-    try {
-      const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as OAuthStoreFile;
-      this.data = {
-        clients: parsed.clients || {},
-        accessTokens: parsed.accessTokens || {},
-        refreshTokens: parsed.refreshTokens || {}
-      };
-    } catch {
-      this.data = { clients: {}, accessTokens: {}, refreshTokens: {} };
-    }
-    this.prune();
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as OAuthStoreFile;
+        this.data = {
+          clients: parsed.clients || {},
+          accessTokens: parsed.accessTokens || {},
+          refreshTokens: parsed.refreshTokens || {}
+        };
+      } catch {
+        this.data = { clients: {}, accessTokens: {}, refreshTokens: {} };
+      }
+      this.prune();
+      this.loaded = true;
+    })().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
   }
 
   private consumeReplayOnce(map: Map<string, number>, token: string, expiresAt: number, now: number): boolean {
@@ -215,15 +221,38 @@ export class OAuthStore {
   private async persist(): Promise<void> {
     this.prune();
     const snapshot = JSON.stringify(this.data, null, 2);
-    this.writeChain = this.writeChain.then(async () => {
-      await fs.mkdir(path.dirname(this.file), { recursive: true });
-      const tmp = this.file + ".tmp";
-      await fs.writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
-      try { await fs.chmod(tmp, 0o600); } catch {}
-      try { await fs.rm(this.file, { force: true }); } catch {}
-      await fs.rename(tmp, this.file);
-    });
-    return this.writeChain;
+    const nextWrite = this.writeChain
+      .catch(() => {})
+      .then(async () => {
+        await fs.mkdir(path.dirname(this.file), { recursive: true });
+        const tmp = `${this.file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+        await fs.writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
+        try { await fs.chmod(tmp, 0o600); } catch {}
+        try {
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              await fs.rename(tmp, this.file);
+              lastErr = undefined;
+              break;
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if ((code === "EBUSY" || code === "EPERM" || code === "EACCES") && attempt < 4) {
+                lastErr = err;
+                await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (lastErr) throw lastErr;
+        } catch (err) {
+          try { await fs.unlink(tmp); } catch {}
+          throw err;
+        }
+      });
+    this.writeChain = nextWrite.catch(() => {});
+    return nextWrite;
   }
 
   async registerClient(input: {
@@ -234,11 +263,10 @@ export class OAuthStore {
     await this.load();
     const createdAt = new Date().toISOString();
 
-    if (this.clusterKey) {
+    if (this.clusterKey && !input.clientSecret) {
       const payload: ClusterClientPayload = {
         redirectUris: [...new Set(input.redirectUris)],
         clientName: input.clientName,
-        clientSecret: input.clientSecret,
         createdAt
       };
       const clientId = signClusterToken("nmc2", payload, this.clusterKey);
@@ -305,7 +333,6 @@ export class OAuthStore {
         clientId,
         redirectUris: payload.redirectUris,
         clientName: payload.clientName,
-        clientSecret: payload.clientSecret,
         createdAt: payload.createdAt
       };
     }
@@ -493,6 +520,19 @@ export class OAuthStore {
     };
     await this.persist();
     return { accessToken, refreshToken, expiresIn };
+  }
+
+  async peekRefreshTokenClientId(refreshToken: string): Promise<string | undefined> {
+    if (!refreshToken) return undefined;
+    await this.load();
+    if (this.clusterKey && refreshToken.startsWith("nmr2.")) {
+      const record = verifyClusterToken<ClusterTokenPayload>(refreshToken, "nmr2", this.clusterKey);
+      if (!record || record.expiresAt <= Date.now()) return undefined;
+      return record.clientId;
+    }
+    const record = this.data.refreshTokens[this.hash(refreshToken)];
+    if (!record || record.expiresAt <= Date.now()) return undefined;
+    return record.clientId;
   }
 
   async rotateRefreshToken(refreshToken: string, clientId?: string, resource?: string): Promise<{

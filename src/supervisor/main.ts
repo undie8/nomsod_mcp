@@ -527,7 +527,18 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/jobs") {
-      sendJson(res, 200, { jobs: hub.listDevices() });
+      const devices = hub.listDevices().filter(d => d.online);
+      const results = await Promise.all(
+        devices.map(async d => {
+          try {
+            const resJobs = (await hub.request(d.deviceId, "job.list", undefined, 3000)) as { jobs?: unknown[] };
+            return { deviceId: d.deviceId, hostname: d.hostname, jobs: resJobs?.jobs || [] };
+          } catch {
+            return { deviceId: d.deviceId, hostname: d.hostname, jobs: [] };
+          }
+        })
+      );
+      sendJson(res, 200, { ok: true, devicesCount: devices.length, devices: results });
       return;
     }
 
@@ -1220,9 +1231,7 @@ const publicServer = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/jobs" && req.method === "GET") {
-    const remote = req.socket.remoteAddress || "";
-    const isLocal = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-    if (!isLocal && !(await oauth.isAuthorized(req))) {
+    if (!(await oauth.isAuthorized(req))) {
       oauth.challenge(res);
       return;
     }
@@ -1383,7 +1392,7 @@ clusterSecretsStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
-publicServer.requestTimeout = 310_000;
+publicServer.requestTimeout = 330_000;
 
 startMacHousekeeping();
 

@@ -542,11 +542,16 @@ export class BrowserManager {
     }
     if (this.browser) await this.close();
     this.browser = await launchBrowser({ headless: true });
-    const available = await this.targets(this.browser.port);
-    const target = available[0];
-    if (!target) throw new Error("No Chrome page found in headless browser");
-    await this.connectTarget(target, this.browser.port);
-    this.scheduleHeadlessIdleClose();
+    try {
+      const available = await this.targets(this.browser.port);
+      const target = available[0];
+      if (!target) throw new Error("No Chrome page found in headless browser");
+      await this.connectTarget(target, this.browser.port);
+      this.scheduleHeadlessIdleClose();
+    } catch (err) {
+      await this.close().catch(() => {});
+      throw err;
+    }
   }
 
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
@@ -573,12 +578,13 @@ export class BrowserManager {
       });
 
       ws.on("close", () => {
+        if (this.ws !== ws) return;
         for (const [, pending] of this.pendingRequests.entries()) {
           clearTimeout(pending.timer);
           pending.reject(new Error(`CDP connection closed while waiting for ${pending.method}`));
         }
         this.pendingRequests.clear();
-        if (this.ws === ws) this.ws = null;
+        this.ws = null;
       });
     });
   }
@@ -676,52 +682,85 @@ export class BrowserManager {
   public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
     await this.ensureBrowser();
     const timeoutMs = params.timeoutMs || 30000;
+    const activeWs = this.ws;
+
+    const readPageInfo = async (): Promise<BrowserNavigateResult> => {
+      try {
+        const evalRes = await this.send("Runtime.evaluate", {
+          expression: "({ title: document.title, url: location.href })",
+          returnByValue: true
+        });
+        const val = evalRes?.result?.value || {};
+        return {
+          ok: true,
+          url: val.url || params.url,
+          title: val.title || ""
+        };
+      } catch {
+        return {
+          ok: true,
+          url: params.url,
+          title: ""
+        };
+      }
+    };
 
     return new Promise(async (resolve, reject) => {
-      let resolved = false;
+      let settled = false;
+      const onWsClose = () => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error(`CDP connection closed while navigating to ${params.url}`));
+        }
+      };
+
       const timer = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
+        if (!settled) {
+          settled = true;
           cleanup();
           reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${params.url}`));
         }
       }, timeoutMs);
 
       const removeListener = this.on("Page.loadEventFired", async () => {
-        if (!resolved) {
-          resolved = true;
+        if (!settled) {
+          settled = true;
           cleanup();
-          try {
-            const evalRes = await this.send("Runtime.evaluate", {
-              expression: "({ title: document.title, url: location.href })",
-              returnByValue: true
-            });
-            const val = evalRes?.result?.value || {};
-            resolve({
-              ok: true,
-              url: val.url || params.url,
-              title: val.title || ""
-            });
-          } catch (e: any) {
-            resolve({
-              ok: true,
-              url: params.url,
-              title: ""
-            });
-          }
+          resolve(await readPageInfo());
         }
       });
 
       const cleanup = () => {
         clearTimeout(timer);
         removeListener();
+        activeWs?.off("close", onWsClose);
       };
 
+      activeWs?.once("close", onWsClose);
+
       try {
-        await this.send("Page.navigate", { url: params.url });
+        const navRes = await this.send("Page.navigate", { url: params.url });
+        if (navRes?.errorText) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new Error(`Navigation failed for ${params.url}: ${navRes.errorText}`));
+          }
+          return;
+        }
+        // Same-document navigation (e.g. hash change) has no loaderId and does not fire Page.loadEventFired.
+        if (!navRes?.loaderId && !settled) {
+          settled = true;
+          cleanup();
+          resolve(await readPageInfo());
+        }
       } catch (err) {
-        cleanup();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
       }
     });
   }
@@ -978,6 +1017,7 @@ export class BrowserManager {
     const fullPage = params.fullPage || false;
 
     // Avoid changing a user-owned Chrome window when capturing a full-page screenshot.
+    let appliedDeviceOverride = false;
     if (fullPage && this.attachedPort === null) {
       try {
         const metrics = await this.send("Page.getLayoutMetrics");
@@ -989,14 +1029,22 @@ export class BrowserManager {
             height: Math.ceil(contentSize.height),
             deviceScaleFactor: 1
           });
+          appliedDeviceOverride = true;
         }
       } catch {}
     }
 
-    const res = await this.send("Page.captureScreenshot", {
-      format: "png",
-      captureBeyondViewport: fullPage
-    });
+    let res: any;
+    try {
+      res = await this.send("Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: fullPage
+      });
+    } finally {
+      if (appliedDeviceOverride) {
+        await this.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+    }
 
     const base64 = res.data;
     const bytes = Math.round((base64.length * 3) / 4);

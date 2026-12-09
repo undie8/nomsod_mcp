@@ -294,13 +294,16 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
   const params = request.params && typeof request.params === "object"
     ? request.params as Record<string, unknown>
     : {};
-  const timeoutMs = typeof params.timeoutMs === "number"
-    ? params.timeoutMs
-    : 120_000;
-  // Route shell.exec through the replaceable action worker (with slight HTTP headroom
-  // so actions.ts can return structured stdout/stderr on command timeout), while keeping
+  const baseTimeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+      ? params.timeoutMs
+      : request.method === "desktop.run_steps" || request.method === "cua.run_steps"
+        ? 150_000
+        : 120_000;
+  // Route actions through the replaceable action worker with HTTP headroom (+15s)
+  // so worker actions can return structured timeout results cleanly, while keeping
   // long-running async jobs (job.start/status/cancel/send_input/list) in the Guardian.
-  const workerTimeoutMs = request.method === "shell.exec" ? timeoutMs + 5_000 : timeoutMs;
+  const workerTimeoutMs = Math.min(330_000, Math.max(15_000, baseTimeoutMs + 15_000));
 
   try {
     const result = await workerManager.execute(request.method, request.params, workerTimeoutMs);
@@ -386,14 +389,20 @@ async function startHealthServer(): Promise<void> {
     }
 
     if (req.method === "POST" && url.pathname === "/jobs/cancel") {
-      let body = "";
-      for await (const chunk of req) {
-        body += chunk;
-      }
       try {
-        const parsed = JSON.parse(body);
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buf.length;
+          if (size > 64 * 1024) {
+            throw new Error("Request body too large");
+          }
+          chunks.push(buf);
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const jobId = String(parsed.jobId || "");
-        const result = jobManager.cancel(jobId);
+        const result = await jobManager.cancel(jobId);
         res.writeHead(200, {
           "content-type": "application/json; charset=utf-8",
           "cache-control": "no-store"
@@ -456,8 +465,11 @@ async function run(): Promise<void> {
     }
 
     identity.deviceToken = deviceToken;
-    identityWriteChain = identityWriteChain.then(() => saveIdentity(identity));
-    await identityWriteChain;
+    const nextWrite = identityWriteChain
+      .catch(() => {})
+      .then(() => saveIdentity(identity));
+    identityWriteChain = nextWrite.catch(() => {});
+    await nextWrite;
   };
 
   function closeFallbackConnections(): void {
@@ -906,6 +918,7 @@ async function shutdown(): Promise<void> {
   socketByGatewayUrl.clear();
 
   await Promise.all([
+    jobManager.cancelAll(),
     workerManager.shutdown(),
     new Promise<void>(resolve => {
       if (!healthServer) {
