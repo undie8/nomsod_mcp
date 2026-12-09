@@ -185,6 +185,10 @@ export class RemoteComputerHub implements ComputerHub {
     const query = new URLSearchParams();
     if (params?.status) query.set("status", params.status);
     if (params?.tag) query.set("tag", params.tag);
+    if (params?.accountEmail) query.set("accountEmail", params.accountEmail);
+    if (params?.chatPlatform) query.set("chatPlatform", params.chatPlatform);
+    if (params?.repo) query.set("repo", params.repo);
+    if (params?.device) query.set("device", params.device);
     if (params?.query) query.set("query", params.query);
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
@@ -224,6 +228,7 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.query) query.set("query", params.query);
     if (params?.category) query.set("category", params.category);
     if (params?.tag) query.set("tag", params.tag);
+    if (params?.accountEmail) query.set("accountEmail", params.accountEmail);
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     if (params?.includeContent) query.set("includeContent", "1");
     const qs = query.toString();

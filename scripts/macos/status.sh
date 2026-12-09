@@ -49,7 +49,7 @@ health_host() {
   printf '%s' "$VALUE"
 }
 
-for LABEL in com.nomsod.mcp.supervisor com.nomsod.mcp.agent com.nomsod.mcp.control com.nomsod.mcp.updater com.nomsod.mcp.watchdog; do
+for LABEL in com.nomsod.mcp.supervisor com.nomsod.mcp.agent com.nomsod.mcp.control com.nomsod.mcp.updater com.nomsod.mcp.watchdog com.nomsod.mcp.cloudflared; do
   echo ""
   echo "=== $LABEL ==="
   /bin/launchctl print "$DOMAIN/$LABEL" 2>/dev/null |
@@ -64,8 +64,8 @@ echo "=== System Supervisor ==="
   echo "Not loaded in system domain"
 
 GATEWAY_HOST=$(health_host)
-GATEWAY_PORT=$(env_value NOMSOD_GATEWAY_PORT 3219)
-AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 3232)
+GATEWAY_PORT=$(env_value NOMSOD_GATEWAY_PORT 34100)
+AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 34122)
 
 echo ""
 echo "=== Health ==="

@@ -31,6 +31,35 @@ export interface SearchableDocument<T> {
 }
 
 const MAX_PERSISTENT_TRIGRAM_CHARS = 512;
+const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
+const thaiWordSegmenter =
+  typeof Intl !== "undefined" && typeof (Intl as any).Segmenter === "function"
+    ? new Intl.Segmenter("th", { granularity: "word" })
+    : null;
+
+export function tokenizeQuery(normalizedLower: string): string[] {
+  const rawParts = normalizedLower
+    .split(/\s+/)
+    .map(t => t.trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  for (const part of rawParts) {
+    if (thaiWordSegmenter && THAI_SCRIPT_RE.test(part)) {
+      const segs: string[] = [];
+      for (const seg of thaiWordSegmenter.segment(part)) {
+        if (!seg.isWordLike) continue;
+        const cleaned = seg.segment.trim();
+        if (cleaned.length >= 2) segs.push(cleaned);
+      }
+      if (segs.length >= 2) {
+        out.push(...segs);
+        continue;
+      }
+    }
+    out.push(part);
+  }
+  return Array.from(new Set(out)).slice(0, 16);
+}
 
 /** Precompute lowercase strings and combined text so repeated queries skip redundant work. */
 export function prepareSearchDocument(buckets: WeightedFieldBucket[]): PreparedSearchDocument {
@@ -111,14 +140,7 @@ export function searchWeightedDocuments<T>(
   const normalized = rawQuery.trim().toLowerCase();
   if (!normalized || docs.length === 0) return [];
 
-  const tokens = Array.from(
-    new Set(
-      normalized
-        .split(/\s+/)
-        .map(t => t.trim())
-        .filter(Boolean)
-    )
-  ).slice(0, 12);
+  const tokens = tokenizeQuery(normalized);
   if (tokens.length === 0) return [];
 
   const tokenTrigrams = new Map<string, Set<string>>();

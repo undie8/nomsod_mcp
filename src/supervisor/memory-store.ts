@@ -28,8 +28,10 @@ import {
   createPeerRequestAuth,
   decodeStrictUtf8Buffer,
   httpRequestBuffer,
+  isRemoteManifestEntryNewer,
   isValidRemoteTimestamp,
   isWindowsReservedSegment,
+  normalizeOptionalEmail,
   nullProtoRecord,
   readBoundedUtf8File,
   safeUnlink,
@@ -122,6 +124,8 @@ function buildMemorySearchBuckets(rec: MemoryRecord): WeightedFieldBucket[] {
     { field: "memoryId", weight: 8, values: [rec.memoryId] },
     { field: "tags", weight: 8, values: rec.tags },
     { field: "category", weight: 6, values: [rec.category] },
+    { field: "accountEmail", weight: 6, values: rec.accountEmail ? [rec.accountEmail] : [] },
+    { field: "sourceSessionId", weight: 4, values: rec.sourceSessionId ? [rec.sourceSessionId] : [] },
     { field: "content", weight: 4, values: [rec.content] }
   ];
 }
@@ -132,23 +136,6 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
     "cache-control": "no-store"
   });
   res.end(JSON.stringify(value));
-}
-
-function isRemoteNewer(
-  remote: { updatedAtMs: number; originNode: string; sha256: string; deleted?: boolean },
-  local: { updatedAtMs: number; originNode: string; sha256: string; deleted?: boolean } | undefined
-): boolean {
-  if (!local) return true;
-  if (remote.updatedAtMs !== local.updatedAtMs) {
-    return remote.updatedAtMs > local.updatedAtMs;
-  }
-  if (Boolean(remote.deleted) !== Boolean(local.deleted)) {
-    return Boolean(remote.deleted);
-  }
-  if (remote.originNode !== local.originNode) {
-    return remote.originNode > local.originNode;
-  }
-  return remote.sha256 > local.sha256;
 }
 
 export class ClusterMemoryStore {
@@ -555,6 +542,29 @@ export class ClusterMemoryStore {
       const validId = validateMemoryId(parsed.memoryId);
       if (expectedId && validId !== expectedId) return null;
       if (typeof parsed.title !== "string" || typeof parsed.content !== "string") return null;
+      const accountEmail = normalizeOptionalEmail(
+        typeof parsed.accountEmail === "string" ? parsed.accountEmail : undefined
+      );
+      const chatPlatform =
+        typeof parsed.chatPlatform === "string" && parsed.chatPlatform.trim()
+          ? parsed.chatPlatform.trim().toLowerCase().slice(0, 64)
+          : undefined;
+      const sourceSessionId =
+        typeof parsed.sourceSessionId === "string" && parsed.sourceSessionId.trim()
+          ? parsed.sourceSessionId.trim().slice(0, 96)
+          : undefined;
+      const lastVerifiedAtMs =
+        typeof parsed.lastVerifiedAtMs === "number" &&
+        Number.isFinite(parsed.lastVerifiedAtMs) &&
+        parsed.lastVerifiedAtMs > 0
+          ? Math.trunc(parsed.lastVerifiedAtMs)
+          : undefined;
+      const expiresAtMs =
+        typeof parsed.expiresAtMs === "number" &&
+        Number.isFinite(parsed.expiresAtMs) &&
+        parsed.expiresAtMs > 0
+          ? Math.trunc(parsed.expiresAtMs)
+          : undefined;
       return {
         version: 1,
         memoryId: validId,
@@ -566,7 +576,12 @@ export class ClusterMemoryStore {
         content: parsed.content,
         createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0,
         updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
-        originNode: typeof parsed.originNode === "string" ? parsed.originNode : this.nodeName
+        originNode: typeof parsed.originNode === "string" ? parsed.originNode : this.nodeName,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(chatPlatform ? { chatPlatform } : {}),
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
       };
     } catch {
       return null;
@@ -626,6 +641,8 @@ export class ClusterMemoryStore {
     const queryText = params?.query?.trim() || "";
     const categoryFilter = params?.category ? normalizeCategory(params.category) : "";
     const tagFilter = params?.tag?.trim().toLowerCase() || "";
+    const accountEmailFilter =
+      normalizeOptionalEmail(params?.accountEmail) || params?.accountEmail?.trim().toLowerCase() || "";
     const limit = clampInt(params?.limit, 20, 1, 50);
     const includeContent = Boolean(params?.includeContent);
 
@@ -649,6 +666,12 @@ export class ClusterMemoryStore {
     for (const loaded of allRecords) {
       if (categoryFilter && loaded.record.category !== categoryFilter) continue;
       if (tagFilter && !loaded.record.tags.some(t => t.toLowerCase() === tagFilter)) continue;
+      if (
+        accountEmailFilter &&
+        (loaded.record.accountEmail || "").toLowerCase() !== accountEmailFilter
+      ) {
+        continue;
+      }
       preFiltered.push(loaded);
     }
 
@@ -676,6 +699,7 @@ export class ClusterMemoryStore {
       scored = preFiltered.map(loaded => ({ loaded, match: null }));
     }
 
+    const nowMs = this.now();
     let remainingContentChars = MAX_SEARCH_CONTENT_TOTAL_CHARS;
     const memories: MemoryListItem[] = scored.slice(0, limit).map(({ loaded, match }) => {
       const rec = loaded.record;
@@ -686,7 +710,13 @@ export class ClusterMemoryStore {
         tags: rec.tags,
         preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
         updatedAtMs: rec.updatedAtMs,
-        originNode: rec.originNode
+        originNode: rec.originNode,
+        ...(rec.accountEmail ? { accountEmail: rec.accountEmail } : {}),
+        ...(rec.chatPlatform ? { chatPlatform: rec.chatPlatform } : {}),
+        ...(rec.sourceSessionId ? { sourceSessionId: rec.sourceSessionId } : {}),
+        ...(rec.lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs: rec.lastVerifiedAtMs } : {}),
+        ...(rec.expiresAtMs !== undefined ? { expiresAtMs: rec.expiresAtMs } : {}),
+        ...(rec.expiresAtMs !== undefined && rec.expiresAtMs <= nowMs ? { expired: true } : {})
       };
       if (includeContent) {
         item.sha256 = loaded.sha256;
@@ -840,7 +870,64 @@ export class ClusterMemoryStore {
         }
       }
 
+      let similarMemories: Array<{ memoryId: string; title: string; score: number }> | undefined;
+      if (!existing && !params.memoryId) {
+        const candidates: Array<{
+          item: MemoryRecord;
+          fallbackText: string;
+          prepared: PreparedSearchDocument;
+        }> = [];
+        for (const entry of Object.values(this.manifest.entries)) {
+          if (entry.deleted || entry.memoryId === memoryId) continue;
+          const loaded = await this.readMemoryRecord(entry.memoryId);
+          if (loaded) {
+            candidates.push({
+              item: loaded.record,
+              fallbackText: loaded.record.title,
+              prepared: loaded.preparedSearch
+            });
+          }
+        }
+        if (candidates.length > 0) {
+          const hits = searchWeightedDocuments(candidates, title)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 3);
+          if (hits.length > 0) {
+            similarMemories = hits.map(h => ({
+              memoryId: h.item.memoryId,
+              title: h.item.title,
+              score: h.score
+            }));
+          }
+        }
+      }
+
       const nowMs = Math.max(this.now(), (existingEntry?.updatedAtMs ?? 0) + 1);
+      const accountEmail =
+        normalizeOptionalEmail(params.accountEmail) ?? existing?.record.accountEmail;
+      const chatPlatform =
+        params.chatPlatform !== undefined
+          ? clipTextSafe(params.chatPlatform.trim().toLowerCase(), 64, "chatPlatform", truncatedFields) ||
+            undefined
+          : existing?.record.chatPlatform;
+      const sourceSessionId =
+        params.sourceSessionId !== undefined
+          ? clipTextSafe(params.sourceSessionId.trim(), 96, "sourceSessionId", truncatedFields) ||
+            undefined
+          : existing?.record.sourceSessionId;
+      const lastVerifiedAtMs =
+        typeof params.lastVerifiedAtMs === "number" &&
+        Number.isFinite(params.lastVerifiedAtMs) &&
+        params.lastVerifiedAtMs > 0
+          ? Math.trunc(params.lastVerifiedAtMs)
+          : existing?.record.lastVerifiedAtMs;
+      const expiresAtMs =
+        typeof params.expiresAtMs === "number" &&
+        Number.isFinite(params.expiresAtMs) &&
+        params.expiresAtMs > 0
+          ? Math.trunc(params.expiresAtMs)
+          : existing?.record.expiresAtMs;
+
       const record: MemoryRecord = {
         version: 1,
         memoryId,
@@ -850,7 +937,12 @@ export class ClusterMemoryStore {
         content,
         createdAtMs: existing?.record.createdAtMs || nowMs,
         updatedAtMs: nowMs,
-        originNode: this.nodeName
+        originNode: this.nodeName,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(chatPlatform ? { chatPlatform } : {}),
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
       };
 
       const serialized = JSON.stringify(record, null, 2);
@@ -885,7 +977,8 @@ export class ClusterMemoryStore {
         title,
         category,
         updatedAtMs: nowMs,
-        sha256: sha
+        sha256: sha,
+        ...(similarMemories ? { similarMemories } : {})
       };
     });
 
@@ -1124,7 +1217,7 @@ export class ClusterMemoryStore {
         const local = Object.hasOwn(this.manifest.entries, validId)
           ? this.manifest.entries[validId]
           : undefined;
-        if (!isRemoteNewer(entry, local)) continue;
+        if (!isRemoteManifestEntryNewer(local, entry)) continue;
         if (entry.deleted) {
           toDelete.push({ id: validId, entry });
         } else if (toFetch.length < MAX_SYNC_BATCH_FILES) {
@@ -1258,7 +1351,7 @@ export class ClusterMemoryStore {
           const local = Object.hasOwn(this.manifest.entries, d.id)
             ? this.manifest.entries[d.id]
             : undefined;
-          if (!isRemoteNewer(d.entry, local)) continue;
+          if (!isRemoteManifestEntryNewer(local, d.entry)) continue;
           const isNewTombstone = !local || !local.deleted;
           if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
           const targetPath = this.memoryFilePath(d.id);
@@ -1286,7 +1379,7 @@ export class ClusterMemoryStore {
           const local = Object.hasOwn(this.manifest.entries, p.id)
             ? this.manifest.entries[p.id]
             : undefined;
-          if (!isRemoteNewer(p.entry, local)) continue;
+          if (!isRemoteManifestEntryNewer(local, p.entry)) continue;
           const isNewActive = !local || Boolean(local.deleted);
           if (isNewActive && activeCount >= this.maxMemories) {
             this.log("warn", `Skipping synced memory "${p.id}": active limit (${this.maxMemories}) reached.`);

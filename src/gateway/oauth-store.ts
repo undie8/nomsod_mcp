@@ -17,6 +17,7 @@ export interface AuthCodeRecord {
   codeChallenge?: string;
   scope: string;
   resource: string;
+  email?: string;
   expiresAt: number;
 }
 
@@ -37,6 +38,7 @@ interface TokenRecord {
   clientId: string;
   scope: string;
   resource: string;
+  email?: string;
   expiresAt: number;
 }
 
@@ -75,6 +77,7 @@ interface ClusterTokenPayload {
   clientId: string;
   scope: string;
   resource: string;
+  email?: string;
   expiresAt: number;
 }
 
@@ -630,7 +633,7 @@ export class OAuthStore {
     return record;
   }
 
-  async issueTokens(clientId: string, scope: string, resource: string): Promise<{
+  async issueTokens(clientId: string, scope: string, resource: string, email?: string): Promise<{
     accessToken: string;
     refreshToken: string;
     expiresIn: number;
@@ -638,18 +641,22 @@ export class OAuthStore {
     await this.load();
     const expiresIn = resolveAccessTokenTtlSeconds();
     const refreshTtlSeconds = Math.max(30 * 24 * 3600, expiresIn * 2);
+    const normalizedEmail =
+      typeof email === "string" && email.trim() ? email.trim().toLowerCase() : undefined;
 
     if (this.clusterKey) {
       const accessPayload: ClusterTokenPayload = {
         clientId,
         scope,
         resource,
+        ...(normalizedEmail ? { email: normalizedEmail } : {}),
         expiresAt: Date.now() + expiresIn * 1000
       };
       const refreshPayload: ClusterTokenPayload = {
         clientId,
         scope,
         resource,
+        ...(normalizedEmail ? { email: normalizedEmail } : {}),
         expiresAt: Date.now() + refreshTtlSeconds * 1000
       };
       return {
@@ -665,12 +672,14 @@ export class OAuthStore {
       clientId,
       scope,
       resource,
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
       expiresAt: Date.now() + expiresIn * 1000
     };
     this.data.refreshTokens[this.hash(refreshToken)] = {
       clientId,
       scope,
       resource,
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
       expiresAt: Date.now() + refreshTtlSeconds * 1000
     };
     await this.persist();
@@ -713,7 +722,7 @@ export class OAuthStore {
       this.data.revokedClusterTokens[key] = record.expiresAt;
       await this.persist();
 
-      const next = await this.issueTokens(record.clientId, record.scope, record.resource);
+      const next = await this.issueTokens(record.clientId, record.scope, record.resource, record.email);
       return { ...next, scope: record.scope, resource: record.resource };
     }
 
@@ -725,7 +734,7 @@ export class OAuthStore {
     delete this.data.refreshTokens[key];
     await this.persist();
 
-    const next = await this.issueTokens(record.clientId, record.scope, record.resource);
+    const next = await this.issueTokens(record.clientId, record.scope, record.resource, record.email);
     return { ...next, scope: record.scope, resource: record.resource };
   }
 

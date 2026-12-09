@@ -252,19 +252,21 @@ $watchdogParams = @{
   ExecutionTimeLimit = "PT5M"
 }
 
-# Stop the old visible connector before replacing its task definition.
-$cloudflaredTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
-if ($cloudflaredTask) {
-  Stop-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
-}
-Get-CimInstance Win32_Process |
-  Where-Object {
-    $_.Name -ieq "cloudflared.exe" -and
-    $_.CommandLine -match [Regex]::Escape($TunnelId)
-  } |
-  ForEach-Object {
-    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+# Stop the old visible connector before replacing its task definition (skip when -NoStart so live tunnel stays up until caller restarts it).
+if (-not $NoStart) {
+  $cloudflaredTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
+  if ($cloudflaredTask) {
+    Stop-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
   }
+  Get-CimInstance Win32_Process |
+    Where-Object {
+      $_.Name -ieq "cloudflared.exe" -and
+      $_.CommandLine -match [Regex]::Escape($TunnelId)
+    } |
+    ForEach-Object {
+      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
 
 Install-TaskXml "NomsodMCP-Cloudflared" (New-TaskXml @tunnelParams)
 Install-TaskXml "NomsodMCP-Cloudflared-Watchdog" (New-TaskXml @watchdogParams)

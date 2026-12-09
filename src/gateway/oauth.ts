@@ -382,6 +382,7 @@ ${authControls}
       codeChallenge: string;
       scope: string;
       resource: string;
+      email?: string;
       extraHeaders?: Record<string, string | string[]>;
     }
   ): Promise<void> {
@@ -409,6 +410,7 @@ ${authControls}
       codeChallenge: opts.codeChallenge || undefined,
       scope: opts.scope,
       resource: opts.resource,
+      ...(opts.email ? { email: opts.email } : {}),
       expiresAt: Date.now() + 5 * 60_000
     });
 
@@ -541,15 +543,28 @@ ${authControls}
     res.end(JSON.stringify({ error: "unauthorized" }));
   }
 
-  async isAuthorized(req: IncomingMessage): Promise<boolean> {
+  async verifyBearerRequest(
+    req: IncomingMessage
+  ): Promise<{ email?: string; tokenKey: string } | null> {
     const auth = req.headers.authorization || "";
     const match = auth.match(/^Bearer\s+(.+)$/i);
-    if (!match) return false;
-    return !!(await this.store.verifyAccessToken(
-      match[1].trim(),
+    if (!match) return null;
+    const rawToken = match[1].trim();
+    const record = await this.store.verifyAccessToken(
+      rawToken,
       `${this.publicBase}/mcp`,
       ["mcp"]
-    ));
+    );
+    if (!record) return null;
+    const tokenKey = createHash("sha256").update(rawToken).digest("hex").slice(0, 16);
+    return {
+      ...(record.email ? { email: record.email } : {}),
+      tokenKey
+    };
+  }
+
+  async isAuthorized(req: IncomingMessage): Promise<boolean> {
+    return (await this.verifyBearerRequest(req)) !== null;
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
@@ -1216,6 +1231,7 @@ ${authControls}
         return true;
       }
 
+      const normalizedEmail = String(email).trim().toLowerCase();
       await this.issueCodeAndRedirect(res, {
         clientId: stateRecord.clientId,
         redirectUri: stateRecord.redirectUri,
@@ -1223,6 +1239,7 @@ ${authControls}
         codeChallenge: stateRecord.codeChallenge,
         scope: stateRecord.scope,
         resource: stateRecord.resource,
+        email: normalizedEmail,
         extraHeaders: { "set-cookie": clearCookie }
       });
       return true;
@@ -1360,7 +1377,12 @@ ${authControls}
         return true;
       }
 
-      const tokens = await this.store.issueTokens(record.clientId, record.scope, record.resource);
+      const tokens = await this.store.issueTokens(
+        record.clientId,
+        record.scope,
+        record.resource,
+        record.email
+      );
       json(res, 200, {
         access_token: tokens.accessToken,
         token_type: "Bearer",

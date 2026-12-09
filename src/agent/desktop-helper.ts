@@ -51,16 +51,24 @@ export function findWindowsDesktopBinary(): string | undefined {
   if (envPath && fs.existsSync(envPath)) return envPath;
 
   const root = process.cwd();
-  const buildPath = path.join(root, "build", "windows", "NomsodDesktopWin.exe");
-  if (fs.existsSync(buildPath)) return buildPath;
-
   const appData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  const localInstall = path.join(appData, "Nomsod MCP", "NomsodDesktopWin.exe");
-  if (fs.existsSync(localInstall)) return localInstall;
+  const directCandidates = [
+    path.join(root, "build", "windows", "NomsodDesktopWin.exe"),
+    path.join(appData, "Nomsod MCP", "build", "windows", "NomsodDesktopWin.exe"),
+    path.join(appData, "Nomsod MCP", "NomsodDesktopWin.exe")
+  ];
+  for (const candidate of directCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
 
-  // Search background directory for current release
-  const bgDir = path.join(appData, "Nomsod MCP", "background");
-  if (fs.existsSync(bgDir)) {
+  // Search versioned background directories (both workspace and installed root)
+  const bgDirs = [
+    path.join(root, "build", "windows", "background"),
+    path.join(appData, "Nomsod MCP", "build", "windows", "background"),
+    path.join(appData, "Nomsod MCP", "background")
+  ];
+  for (const bgDir of bgDirs) {
+    if (!fs.existsSync(bgDir)) continue;
     try {
       const versions = fs.readdirSync(bgDir).sort(compareSemverDesc);
       for (const ver of versions) {

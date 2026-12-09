@@ -30,8 +30,11 @@ import {
   decodeStrictUtf8Buffer,
   httpRequestBuffer,
   isConfirmedMissing,
+  isRemoteManifestEntryNewer,
   isValidRemoteTimestamp,
   isWindowsReservedSegment,
+  normalizeOptionalEmail,
+  normalizeOptionalHttpsUrl,
   nullProtoRecord,
   readBoundedUtf8File,
   safeUnlink,
@@ -114,9 +117,16 @@ export function scoreSessionQuery(rec: SessionRecord, rawQuery: string): Session
   if (tokens.length === 0) return null;
 
   const checkpointsNewestFirst = [...rec.checkpoints].reverse().map(c => c.note);
+  const accountEmails = rec.accountEmails?.length
+    ? rec.accountEmails
+    : rec.accountEmail
+      ? [rec.accountEmail]
+      : [];
   const fieldBuckets: Array<{ field: string; weight: number; values: string[] }> = [
     { field: "title", weight: 10, values: [rec.title] },
     { field: "tags", weight: 8, values: rec.tags },
+    { field: "accountEmails", weight: 8, values: accountEmails },
+    { field: "chatTitle", weight: 7, values: rec.chatTitle ? [rec.chatTitle] : [] },
     { field: "summary", weight: 5, values: [rec.summary] },
     { field: "currentState", weight: 4, values: [rec.currentState] },
     { field: "decisions", weight: 4, values: rec.decisions },
@@ -285,24 +295,87 @@ function isValidSessionRecord(value: unknown, expectedId: string): value is Sess
   );
 }
 
-function isRemoteEntryNewer(
-  local: SessionManifestEntry | undefined,
-  remote: SessionManifestEntry
-): boolean {
-  if (!local) return true;
-  if (local.sha256 === remote.sha256 && Boolean(local.deleted) === Boolean(remote.deleted)) {
-    return false;
+function mergeConcurrentSessionRecord(
+  local: SessionRecord,
+  remote: SessionRecord,
+  maxCheckpoints: number,
+  nowMs: number,
+  nodeName: string
+): SessionRecord | null {
+  const remoteCpIds = new Set(remote.checkpoints.map(c => c.id));
+  const missingCps = local.checkpoints.filter(c => !remoteCpIds.has(c.id));
+
+  const remoteEmails = new Set(
+    [...(remote.accountEmails || []), ...(remote.accountEmail ? [remote.accountEmail] : [])].map(
+      e => e.toLowerCase()
+    )
+  );
+  const localEmails = [
+    ...(local.accountEmails || []),
+    ...(local.accountEmail ? [local.accountEmail] : [])
+  ].filter(Boolean);
+  const missingEmails = localEmails.filter(e => !remoteEmails.has(e.toLowerCase()));
+
+  const remoteTags = new Set(remote.tags.map(t => t.toLowerCase()));
+  const missingTags = local.tags.filter(t => !remoteTags.has(t.toLowerCase()));
+
+  if (missingCps.length === 0 && missingEmails.length === 0 && missingTags.length === 0) {
+    return null;
   }
-  if (remote.updatedAtMs !== local.updatedAtMs) {
-    return remote.updatedAtMs > local.updatedAtMs;
+
+  const mergedCheckpoints = [...remote.checkpoints, ...missingCps].sort((a, b) =>
+    a.atMs !== b.atMs ? a.atMs - b.atMs : a.id.localeCompare(b.id)
+  );
+  if (mergedCheckpoints.length > maxCheckpoints) {
+    mergedCheckpoints.splice(0, mergedCheckpoints.length - maxCheckpoints);
   }
-  if (remote.originNode !== local.originNode) {
-    return remote.originNode > local.originNode;
+
+  const remoteEmailList = Array.from(
+    new Set(
+      [...(remote.accountEmails || []), ...(remote.accountEmail ? [remote.accountEmail] : [])].filter(
+        Boolean
+      )
+    )
+  );
+  const mergedEmails = Array.from(new Set([...remoteEmailList, ...missingEmails])).slice(0, 20);
+
+  const mergedTags = [...remote.tags, ...missingTags].slice(0, 20);
+
+  const checkpointsChanged =
+    mergedCheckpoints.length !== remote.checkpoints.length ||
+    mergedCheckpoints.some((cp, i) => cp.id !== remote.checkpoints[i]?.id);
+  const emailsChanged =
+    mergedEmails.length !== remoteEmailList.length ||
+    mergedEmails.some((e, i) => e.toLowerCase() !== remoteEmailList[i]?.toLowerCase());
+  const tagsChanged =
+    mergedTags.length !== remote.tags.length ||
+    mergedTags.some((t, i) => t.toLowerCase() !== remote.tags[i]?.toLowerCase());
+
+  if (!checkpointsChanged && !emailsChanged && !tagsChanged) {
+    return null;
   }
-  if (remote.sha256 !== local.sha256) {
-    return remote.sha256 > local.sha256;
-  }
-  return Boolean(remote.deleted) && !local.deleted;
+
+  const mergedUpdatedAtMs = Math.max(nowMs, remote.updatedAtMs + 1, local.updatedAtMs + 1);
+
+  return {
+    ...remote,
+    tags: mergedTags,
+    ...(mergedEmails.length > 0 ? { accountEmails: mergedEmails } : {}),
+    ...(!remote.accountEmail && local.accountEmail ? { accountEmail: local.accountEmail } : {}),
+    ...(!remote.chatPlatform && local.chatPlatform ? { chatPlatform: local.chatPlatform } : {}),
+    ...(!remote.chatTitle && local.chatTitle ? { chatTitle: local.chatTitle } : {}),
+    ...(!remote.conversationUrl && local.conversationUrl
+      ? { conversationUrl: local.conversationUrl }
+      : {}),
+    checkpoints: mergedCheckpoints,
+    totalCheckpointsRecorded: Math.max(
+      remote.totalCheckpointsRecorded,
+      local.totalCheckpointsRecorded,
+      mergedCheckpoints.length
+    ),
+    updatedAtMs: mergedUpdatedAtMs,
+    originNode: nodeName
+  };
 }
 
 export class ClusterSessionStore {
@@ -513,9 +586,26 @@ export class ClusterSessionStore {
     await atomicWriteUtf8(this.manifestPath(), json);
   }
 
+  private putRecordCache(
+    sessionId: string,
+    entry: { record: SessionRecord; sha256: string; mtimeMs: number; size: number }
+  ): void {
+    this.recordCache.delete(sessionId);
+    this.recordCache.set(sessionId, entry);
+    while (this.recordCache.size > 500) {
+      const oldestKey = this.recordCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.recordCache.delete(oldestKey);
+    }
+  }
+
   private async readSessionRecord(sessionId: string): Promise<SessionRecord | null> {
     const cached = this.recordCache.get(sessionId);
-    if (cached) return cached.record;
+    if (cached) {
+      this.recordCache.delete(sessionId);
+      this.recordCache.set(sessionId, cached);
+      return cached.record;
+    }
     try {
       const abs = this.sessionFilePath(sessionId);
       const stat = await fs.lstat(abs);
@@ -523,7 +613,7 @@ export class ClusterSessionStore {
       const raw = await readBoundedUtf8File(abs, this.sessionsDir, this.maxFileBytes);
       const parsed = JSON.parse(raw);
       if (!isValidSessionRecord(parsed, sessionId)) return null;
-      this.recordCache.set(sessionId, {
+      this.putRecordCache(sessionId, {
         record: parsed,
         sha256: sha256Utf8(raw),
         mtimeMs: stat.mtimeMs,
@@ -582,18 +672,12 @@ export class ClusterSessionStore {
           const parsed = JSON.parse(content);
           if (isValidSessionRecord(parsed, sessionId)) {
             parsedStatus = parsed.status;
-            this.recordCache.delete(sessionId);
-            this.recordCache.set(sessionId, {
+            this.putRecordCache(sessionId, {
               record: parsed,
               sha256: sha,
               mtimeMs: stat.mtimeMs,
               size: stat.size
             });
-            while (this.recordCache.size > 500) {
-              const oldestKey = this.recordCache.keys().next().value;
-              if (oldestKey === undefined) break;
-              this.recordCache.delete(oldestKey);
-            }
           } else {
             this.recordCache.delete(sessionId);
           }
@@ -971,7 +1055,7 @@ export class ClusterSessionStore {
           const localSnapshot = Object.hasOwn(this.manifest.entries, sessionId)
             ? this.manifest.entries[sessionId]
             : undefined;
-          if (!isRemoteEntryNewer(localSnapshot, normalizedRemote)) continue;
+          if (!isRemoteManifestEntryNewer(localSnapshot, normalizedRemote)) continue;
 
           if (normalizedRemote.deleted) {
             if (!localSnapshot && normalizedRemote.updatedAtMs < tombstoneCutoff) {
@@ -1157,7 +1241,7 @@ export class ClusterSessionStore {
                 const current = Object.hasOwn(this.manifest.entries, sessionId)
                   ? this.manifest.entries[sessionId]
                   : undefined;
-                if (!isRemoteEntryNewer(current, delEntry)) continue;
+                if (!isRemoteManifestEntryNewer(current, delEntry)) continue;
                 const absPath = this.sessionFilePath(sessionId);
                 await assertNoSymlinkInside(absPath, this.sessionsDir);
                 await safeUnlink(absPath);
@@ -1177,7 +1261,7 @@ export class ClusterSessionStore {
                 const current = Object.hasOwn(this.manifest.entries, sessionId)
                   ? this.manifest.entries[sessionId]
                   : undefined;
-                if (!isRemoteEntryNewer(current, entry)) continue;
+                if (!isRemoteManifestEntryNewer(current, entry)) continue;
                 const wasActive =
                   Boolean(current && !current.deleted) &&
                   (this.statusCache.get(sessionId) ?? "active") === "active";
@@ -1189,28 +1273,61 @@ export class ClusterSessionStore {
                   lastErr = `max active sessions (${MAX_ACTIVE_SESSIONS}) reached`;
                   continue;
                 }
-                const absPath = this.sessionFilePath(sessionId);
-                await assertNoSymlinkInside(absPath, this.sessionsDir);
-                await atomicWriteUtf8(absPath, content);
-                this.statusCache.set(sessionId, status);
+                let finalContent = content;
+                let finalEntry = entry;
+                let finalParsed: SessionRecord | null = null;
                 try {
-                  const parsed = JSON.parse(content);
-                  if (isValidSessionRecord(parsed, sessionId)) {
-                    const st = await fs.lstat(absPath).catch(() => null);
-                    this.recordCache.set(sessionId, {
-                      record: parsed,
-                      sha256: entry.sha256,
-                      mtimeMs: st?.mtimeMs ?? entry.updatedAtMs,
-                      size: st?.size ?? entry.bytes
-                    });
-                  } else {
-                    this.recordCache.delete(sessionId);
+                  const remoteParsed = JSON.parse(content);
+                  if (isValidSessionRecord(remoteParsed, sessionId)) {
+                    finalParsed = remoteParsed;
+                    if (current && !current.deleted && current.sha256 !== entry.sha256) {
+                      const localRec = await this.readSessionRecord(sessionId);
+                      if (localRec) {
+                        const merged = mergeConcurrentSessionRecord(
+                          localRec,
+                          remoteParsed,
+                          this.maxCheckpoints,
+                          this.now(),
+                          this.nodeName
+                        );
+                        if (merged) {
+                          const mergedSerialized = JSON.stringify(merged, null, 2) + "\n";
+                          const mergedBytes = Buffer.byteLength(mergedSerialized, "utf8");
+                          if (mergedBytes <= this.maxFileBytes) {
+                            finalContent = mergedSerialized;
+                            finalParsed = merged;
+                            finalEntry = {
+                              sessionId,
+                              sha256: sha256Utf8(mergedSerialized),
+                              bytes: mergedBytes,
+                              updatedAtMs: merged.updatedAtMs,
+                              originNode: this.nodeName
+                            };
+                          }
+                        }
+                      }
+                    }
                   }
                 } catch {
+                  finalParsed = null;
+                }
+                const absPath = this.sessionFilePath(sessionId);
+                await assertNoSymlinkInside(absPath, this.sessionsDir);
+                await atomicWriteUtf8(absPath, finalContent);
+                this.statusCache.set(sessionId, status);
+                if (finalParsed) {
+                  const st = await fs.lstat(absPath).catch(() => null);
+                  this.putRecordCache(sessionId, {
+                    record: finalParsed,
+                    sha256: finalEntry.sha256,
+                    mtimeMs: st?.mtimeMs ?? finalEntry.updatedAtMs,
+                    size: st?.size ?? finalEntry.bytes
+                  });
+                } else {
                   this.recordCache.delete(sessionId);
                 }
-                this.manifest.entries[sessionId] = entry;
-                this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, entry.updatedAtMs);
+                this.manifest.entries[sessionId] = finalEntry;
+                this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, finalEntry.updatedAtMs);
                 dirty = true;
                 count += 1;
                 if (status === "done") hasDoneWrite = true;
@@ -1274,6 +1391,10 @@ export class ClusterSessionStore {
     const queryText = params?.query?.trim() || "";
     const statusFilter = params?.status || (queryText ? "all" : "active");
     const tagFilter = params?.tag?.trim().toLowerCase() || "";
+    const accountEmailFilter = normalizeOptionalEmail(params?.accountEmail) || params?.accountEmail?.trim().toLowerCase() || "";
+    const chatPlatformFilter = params?.chatPlatform?.trim().toLowerCase() || "";
+    const repoFilter = params?.repo?.trim().toLowerCase() || "";
+    const deviceFilter = params?.device?.trim().toLowerCase() || "";
     const limit = clampInt(params?.limit, 10, 1, 50);
 
     // Pre-sort manifest entries newest-first
@@ -1298,6 +1419,26 @@ export class ClusterSessionStore {
     const preFiltered = allRecords.filter(rec => {
       if (statusFilter !== "all" && rec.status !== statusFilter) return false;
       if (tagFilter && !rec.tags.some(t => t.toLowerCase() === tagFilter)) return false;
+      if (accountEmailFilter) {
+        const recEmails = [
+          ...(rec.accountEmails || []),
+          ...(rec.accountEmail ? [rec.accountEmail] : [])
+        ].map(e => e.toLowerCase());
+        if (!recEmails.includes(accountEmailFilter)) return false;
+      }
+      if (chatPlatformFilter && (rec.chatPlatform || "").toLowerCase() !== chatPlatformFilter) {
+        return false;
+      }
+      if (repoFilter && !rec.relatedRepos.some(r => r.toLowerCase().includes(repoFilter))) {
+        return false;
+      }
+      if (
+        deviceFilter &&
+        rec.originNode.toLowerCase() !== deviceFilter &&
+        !rec.devices.some(d => d.toLowerCase() === deviceFilter)
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -1310,6 +1451,16 @@ export class ClusterSessionStore {
           buckets: [
             { field: "title", weight: 10, values: [rec.title] },
             { field: "tags", weight: 8, values: rec.tags },
+            {
+              field: "accountEmails",
+              weight: 8,
+              values: rec.accountEmails?.length
+                ? rec.accountEmails
+                : rec.accountEmail
+                  ? [rec.accountEmail]
+                  : []
+            },
+            { field: "chatTitle", weight: 7, values: rec.chatTitle ? [rec.chatTitle] : [] },
             { field: "summary", weight: 5, values: [rec.summary] },
             { field: "currentState", weight: 4, values: [rec.currentState] },
             { field: "decisions", weight: 4, values: rec.decisions },
@@ -1344,7 +1495,11 @@ export class ClusterSessionStore {
         summaryPreview: clipTextSafe(rec.summary, 160),
         checkpointCount: rec.checkpoints.length,
         updatedAtMs: rec.updatedAtMs,
-        originNode: rec.originNode
+        originNode: rec.originNode,
+        ...(rec.accountEmail ? { accountEmail: rec.accountEmail } : {}),
+        ...(rec.accountEmails?.length ? { accountEmails: rec.accountEmails } : {}),
+        ...(rec.chatPlatform ? { chatPlatform: rec.chatPlatform } : {}),
+        ...(rec.chatTitle ? { chatTitle: rec.chatTitle } : {})
       };
       if (match) {
         item.matchScore = match.score;
@@ -1458,10 +1613,15 @@ export class ClusterSessionStore {
             checkpoints: slicedCheckpoints
           };
 
+    const sha256 =
+      this.recordCache.get(record.sessionId)?.sha256 ||
+      this.manifest.entries[record.sessionId]?.sha256;
+
     return {
       found: true,
       mode,
       session: viewSession,
+      ...(sha256 ? { sha256 } : {}),
       checkpointsReturned: slicedCheckpoints.length,
       checkpointsTotal: totalCheckpoints,
       hasMoreCheckpoints,
@@ -1515,6 +1675,20 @@ export class ClusterSessionStore {
       const prevManifest = Object.hasOwn(this.manifest.entries, sessionId)
         ? this.manifest.entries[sessionId]
         : undefined;
+      if (params.expectedSha256) {
+        const expected = params.expectedSha256.trim().toLowerCase();
+        if (!SHA256_HEX_RE.test(expected)) {
+          throw new Error("expectedSha256 must be a 64-character lowercase hex SHA-256 string.");
+        }
+        const actualSha =
+          this.recordCache.get(sessionId)?.sha256 ||
+          (prevManifest && !prevManifest.deleted ? prevManifest.sha256 : undefined);
+        if (!existing || actualSha !== expected) {
+          throw new Error(
+            `SHA-256 mismatch for session "${sessionId}": expected ${expected}, actual ${actualSha || "missing"}. Re-read with get_session before overwriting.`
+          );
+        }
+      }
       const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
       const title = clipTextSafe(
@@ -1536,10 +1710,14 @@ export class ClusterSessionStore {
               truncatedFields
             )
           : existing?.currentState ?? "";
-      const tags =
+      const baseTags =
         params.tags !== undefined
           ? normalizeStringList(params.tags, 20, 48, "tags", truncatedFields, true)
           : existing?.tags ?? [];
+      const tags =
+        params.addTags && params.addTags.length > 0
+          ? normalizeStringList([...baseTags, ...params.addTags], 20, 48, "tags", truncatedFields, true)
+          : baseTags;
       const relatedRepos =
         params.relatedRepos !== undefined
           ? normalizeStringList(params.relatedRepos, 20, 260, "relatedRepos", truncatedFields, true)
@@ -1548,7 +1726,7 @@ export class ClusterSessionStore {
         params.devices !== undefined
           ? normalizeStringList(params.devices, 20, 64, "devices", truncatedFields, true)
           : existing?.devices ?? [];
-      const decisions =
+      const baseDecisions =
         params.decisions !== undefined
           ? normalizeStringList(
               params.decisions,
@@ -1558,7 +1736,17 @@ export class ClusterSessionStore {
               truncatedFields
             )
           : existing?.decisions ?? [];
-      const nextSteps =
+      const decisions =
+        params.appendDecisions && params.appendDecisions.length > 0
+          ? normalizeStringList(
+              [...baseDecisions, ...params.appendDecisions],
+              this.maxListItems,
+              this.maxItemChars,
+              "decisions",
+              truncatedFields
+            )
+          : baseDecisions;
+      const baseNextSteps =
         params.nextSteps !== undefined
           ? normalizeStringList(
               params.nextSteps,
@@ -1568,6 +1756,52 @@ export class ClusterSessionStore {
               truncatedFields
             )
           : existing?.nextSteps ?? [];
+      const nextSteps =
+        params.appendNextSteps && params.appendNextSteps.length > 0
+          ? normalizeStringList(
+              [...baseNextSteps, ...params.appendNextSteps],
+              this.maxListItems,
+              this.maxItemChars,
+              "nextSteps",
+              truncatedFields
+            )
+          : baseNextSteps;
+
+      const normalizedAccountEmail = normalizeOptionalEmail(params.accountEmail);
+      const accountEmail = normalizedAccountEmail ?? existing?.accountEmail;
+      const accountEmails = Array.from(
+        new Set(
+          [
+            ...(existing?.accountEmails ?? []),
+            ...(existing?.accountEmail ? [existing.accountEmail] : []),
+            ...(accountEmail ? [accountEmail] : [])
+          ].filter(Boolean)
+        )
+      ).slice(0, 20);
+      const chatPlatform =
+        params.chatPlatform !== undefined
+          ? clipTextSafe(params.chatPlatform.trim().toLowerCase(), 64, "chatPlatform", truncatedFields) ||
+            undefined
+          : existing?.chatPlatform;
+      const chatTitle =
+        params.chatTitle !== undefined
+          ? clipTextSafe(params.chatTitle.trim(), 200, "chatTitle", truncatedFields) || undefined
+          : existing?.chatTitle;
+      const conversationUrl =
+        params.conversationUrl !== undefined
+          ? normalizeOptionalHttpsUrl(params.conversationUrl)
+          : existing?.conversationUrl;
+      const relatedMemoryIds =
+        params.relatedMemoryIds !== undefined
+          ? normalizeStringList(
+              params.relatedMemoryIds,
+              20,
+              96,
+              "relatedMemoryIds",
+              truncatedFields,
+              true
+            )
+          : existing?.relatedMemoryIds;
 
       const checkpoints: SessionCheckpoint[] = [...(existing?.checkpoints ?? [])];
       let totalCheckpointsRecorded = existing?.totalCheckpointsRecorded ?? checkpoints.length;
@@ -1583,7 +1817,10 @@ export class ClusterSessionStore {
           id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
           atMs: updatedAtMs,
           note,
-          nodeName: this.nodeName
+          nodeName: this.nodeName,
+          ...(accountEmail ? { accountEmail } : {}),
+          ...(chatPlatform ? { chatPlatform } : {}),
+          ...(chatTitle ? { chatTitle } : {})
         });
         totalCheckpointsRecorded += 1;
         if (checkpoints.length > this.maxCheckpoints) {
@@ -1608,7 +1845,13 @@ export class ClusterSessionStore {
         createdAtMs: existing?.createdAtMs ?? updatedAtMs,
         updatedAtMs,
         closedAtMs: null,
-        originNode: this.nodeName
+        originNode: this.nodeName,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(accountEmails.length > 0 ? { accountEmails } : {}),
+        ...(chatPlatform ? { chatPlatform } : {}),
+        ...(chatTitle ? { chatTitle } : {}),
+        ...(conversationUrl ? { conversationUrl } : {}),
+        ...(relatedMemoryIds && relatedMemoryIds.length > 0 ? { relatedMemoryIds } : {})
       };
 
       const serialized = JSON.stringify(record, null, 2) + "\n";
@@ -1623,7 +1866,7 @@ export class ClusterSessionStore {
       const writtenSha = sha256Utf8(serialized);
       const writtenStat = await fs.lstat(abs).catch(() => null);
       this.statusCache.set(sessionId, "active");
-      this.recordCache.set(sessionId, {
+      this.putRecordCache(sessionId, {
         record,
         sha256: writtenSha,
         mtimeMs: writtenStat?.mtimeMs ?? updatedAtMs,
@@ -1645,7 +1888,8 @@ export class ClusterSessionStore {
         title,
         updatedAtMs,
         checkpointCount: checkpoints.length,
-        truncatedFields
+        truncatedFields,
+        sha256: writtenSha
       };
     });
 
@@ -1659,7 +1903,8 @@ export class ClusterSessionStore {
       updatedAtMs: result.updatedAtMs,
       checkpointCount: result.checkpointCount,
       truncatedFields: result.truncatedFields,
-      syncedPeers
+      syncedPeers,
+      sha256: result.sha256
     };
   }
 
@@ -1723,7 +1968,7 @@ export class ClusterSessionStore {
       const closedSha = sha256Utf8(serialized);
       const closedStat = await fs.lstat(abs).catch(() => null);
       this.statusCache.set(sessionId, "done");
-      this.recordCache.set(sessionId, {
+      this.putRecordCache(sessionId, {
         record,
         sha256: closedSha,
         mtimeMs: closedStat?.mtimeMs ?? updatedAtMs,

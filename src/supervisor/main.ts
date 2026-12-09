@@ -674,6 +674,10 @@ const controlServer = http.createServer(async (req, res) => {
           ? statusRaw
           : undefined;
       const tag = url.searchParams.get("tag") || undefined;
+      const accountEmail = url.searchParams.get("accountEmail") || undefined;
+      const chatPlatform = url.searchParams.get("chatPlatform") || undefined;
+      const repo = url.searchParams.get("repo") || undefined;
+      const device = url.searchParams.get("device") || undefined;
       const queryText = url.searchParams.get("query") || undefined;
       const limitRaw = Number(url.searchParams.get("limit") || "");
       sendJson(
@@ -682,6 +686,10 @@ const controlServer = http.createServer(async (req, res) => {
         await sessionStore.listSessions({
           status,
           tag,
+          accountEmail,
+          chatPlatform,
+          repo,
+          device,
           query: queryText,
           limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
         })
@@ -703,14 +711,23 @@ const controlServer = http.createServer(async (req, res) => {
           sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
           title: typeof body.title === "string" ? body.title : undefined,
           tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+          addTags: Array.isArray(body.addTags) ? body.addTags.map(String) : undefined,
           relatedRepos: Array.isArray(body.relatedRepos) ? body.relatedRepos.map(String) : undefined,
           devices: Array.isArray(body.devices) ? body.devices.map(String) : undefined,
           summary: typeof body.summary === "string" ? body.summary : undefined,
           currentState: typeof body.currentState === "string" ? body.currentState : undefined,
           decisions: Array.isArray(body.decisions) ? body.decisions.map(String) : undefined,
+          appendDecisions: Array.isArray(body.appendDecisions) ? body.appendDecisions.map(String) : undefined,
           nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
+          appendNextSteps: Array.isArray(body.appendNextSteps) ? body.appendNextSteps.map(String) : undefined,
           checkpointNote: typeof body.checkpointNote === "string" ? body.checkpointNote : undefined,
-          reopen: body.reopen === true
+          reopen: body.reopen === true,
+          accountEmail: typeof body.accountEmail === "string" ? body.accountEmail : undefined,
+          chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
+          chatTitle: typeof body.chatTitle === "string" ? body.chatTitle : undefined,
+          conversationUrl: typeof body.conversationUrl === "string" ? body.conversationUrl : undefined,
+          relatedMemoryIds: Array.isArray(body.relatedMemoryIds) ? body.relatedMemoryIds.map(String) : undefined,
+          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
         })
       );
       return;
@@ -739,6 +756,7 @@ const controlServer = http.createServer(async (req, res) => {
       const queryText = url.searchParams.get("query") || undefined;
       const category = url.searchParams.get("category") || undefined;
       const tag = url.searchParams.get("tag") || undefined;
+      const accountEmail = url.searchParams.get("accountEmail") || undefined;
       const limitRaw = Number(url.searchParams.get("limit") || "");
       const includeContentParam = (url.searchParams.get("includeContent") || "").toLowerCase();
       const includeContent = includeContentParam === "1" || includeContentParam === "true";
@@ -749,6 +767,7 @@ const controlServer = http.createServer(async (req, res) => {
           query: queryText,
           category,
           tag,
+          accountEmail,
           limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
           includeContent
         })
@@ -773,7 +792,12 @@ const controlServer = http.createServer(async (req, res) => {
           category: typeof body.category === "string" ? body.category : undefined,
           tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
           content: typeof body.content === "string" ? body.content : "",
-          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
+          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined,
+          accountEmail: typeof body.accountEmail === "string" ? body.accountEmail : undefined,
+          chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
+          sourceSessionId: typeof body.sourceSessionId === "string" ? body.sourceSessionId : undefined,
+          lastVerifiedAtMs: typeof body.lastVerifiedAtMs === "number" ? body.lastVerifiedAtMs : undefined,
+          expiresAtMs: typeof body.expiresAtMs === "number" ? body.expiresAtMs : undefined
         })
       );
       return;
@@ -1256,10 +1280,17 @@ const publicServer = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === "/mcp") {
-    if (!(await oauth.isAuthorized(req))) {
+    const verified = await oauth.verifyBearerRequest(req);
+    if (!verified) {
       oauth.challenge(res);
       return;
     }
+    delete req.headers["x-nomsod-account-email"];
+    delete req.headers["x-nomsod-token-key"];
+    if (verified.email) {
+      req.headers["x-nomsod-account-email"] = verified.email;
+    }
+    req.headers["x-nomsod-token-key"] = verified.tokenKey;
     runtimeManager.proxy(req, res);
     return;
   }

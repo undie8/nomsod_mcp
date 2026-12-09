@@ -541,3 +541,57 @@ export async function isConfirmedMissing(targetPath: string): Promise<boolean> {
     return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
+
+export interface SyncManifestComparable {
+  updatedAtMs: number;
+  originNode: string;
+  sha256: string;
+  deleted?: boolean;
+}
+
+/** Deterministic LWW tie-breaker shared across cluster stores (timestamp > deleted > originNode > sha256). */
+export function isRemoteManifestEntryNewer(
+  local: SyncManifestComparable | undefined,
+  remote: SyncManifestComparable
+): boolean {
+  if (!local) return true;
+  if (local.sha256 === remote.sha256 && Boolean(local.deleted) === Boolean(remote.deleted)) {
+    return false;
+  }
+  if (remote.updatedAtMs !== local.updatedAtMs) {
+    return remote.updatedAtMs > local.updatedAtMs;
+  }
+  if (Boolean(remote.deleted) !== Boolean(local.deleted)) {
+    return Boolean(remote.deleted);
+  }
+  if (remote.originNode !== local.originNode) {
+    return remote.originNode > local.originNode;
+  }
+  return remote.sha256 > local.sha256;
+}
+
+export function normalizeOptionalEmail(raw?: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function normalizeOptionalHttpsUrl(raw?: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString().slice(0, 512);
+  } catch {
+    return undefined;
+  }
+}
+

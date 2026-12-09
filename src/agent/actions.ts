@@ -1578,9 +1578,11 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         params.engine !== "legacy" &&
         (Boolean(elementToken) ||
           pid !== undefined ||
+          windowId !== undefined ||
           targetKind !== undefined ||
           deliveryMode !== undefined ||
-          explicitAction !== undefined);
+          explicitAction !== undefined ||
+          params.engine === "background");
 
       const rawX = typeof params.x === "number" ? params.x : undefined;
       const rawY = typeof params.y === "number" ? params.y : undefined;
@@ -1702,7 +1704,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           : undefined;
       const useBackgroundEngine =
         params.engine !== "legacy" &&
-        (Boolean(elementToken) || pid !== undefined || deliveryMode !== undefined || params.engine === "background");
+        (Boolean(elementToken) || pid !== undefined || windowId !== undefined || deliveryMode !== undefined || params.engine === "background");
       if (useBackgroundEngine) {
         return cuaManager.typeText({
           text,
@@ -1733,7 +1735,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           : undefined;
       const useBackgroundEngine =
         params.engine !== "legacy" &&
-        (Boolean(elementToken) || pid !== undefined || deliveryMode !== undefined || params.engine === "background");
+        (Boolean(elementToken) || pid !== undefined || windowId !== undefined || deliveryMode !== undefined || params.engine === "background");
       if (useBackgroundEngine) {
         return cuaManager.keyPress({
           key,

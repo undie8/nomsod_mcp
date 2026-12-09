@@ -3,7 +3,11 @@ import { URL } from "node:url";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { RemoteComputerHub } from "./hub-client.js";
 import { getNomsodVersion } from "../shared/version.js";
-import { createNomsodMcpHandler, MCP_MAX_REQUEST_BODY_BYTES } from "./mcp.js";
+import {
+  createNomsodMcpHandler,
+  MCP_MAX_REQUEST_BODY_BYTES,
+  runWithMcpRequestContext
+} from "./mcp.js";
 import { createToolAuditLogger, isToolAuditEnabled } from "./audit-log.js";
 
 const host = "127.0.0.1";
@@ -48,7 +52,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/mcp") {
-      await mcpNodeHandler(req, res);
+      const rawEmail = req.headers["x-nomsod-account-email"];
+      const rawTokenKey = req.headers["x-nomsod-token-key"];
+      const accountEmail =
+        typeof rawEmail === "string" && rawEmail.trim()
+          ? rawEmail.trim().toLowerCase()
+          : undefined;
+      const tokenKey =
+        typeof rawTokenKey === "string" && rawTokenKey.trim()
+          ? rawTokenKey.trim()
+          : undefined;
+      await runWithMcpRequestContext({ accountEmail, tokenKey }, () =>
+        mcpNodeHandler(req, res)
+      );
       return;
     }
 

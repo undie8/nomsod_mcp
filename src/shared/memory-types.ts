@@ -4,6 +4,11 @@ export interface MemoryRecord {
   title: string;
   category: string;
   tags: string[];
+  accountEmail?: string;
+  chatPlatform?: string;
+  sourceSessionId?: string;
+  lastVerifiedAtMs?: number;
+  expiresAtMs?: number;
   content: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -31,6 +36,10 @@ export interface MemoryListItem {
   title: string;
   category: string;
   tags: string[];
+  accountEmail?: string;
+  chatPlatform?: string;
+  sourceSessionId?: string;
+  expired?: boolean;
   preview: string;
   content?: string;
   contentTruncated?: boolean;
@@ -46,6 +55,7 @@ export interface MemorySearchParams {
   query?: string;
   category?: string;
   tag?: string;
+  accountEmail?: string;
   limit?: number;
   includeContent?: boolean;
 }
@@ -72,6 +82,11 @@ export interface MemorySaveParams {
   title: string;
   category?: string;
   tags?: string[];
+  accountEmail?: string;
+  chatPlatform?: string;
+  sourceSessionId?: string;
+  lastVerifiedAtMs?: number;
+  expiresAtMs?: number;
   content: string;
   expectedSha256?: string;
 }
@@ -86,6 +101,7 @@ export interface MemorySaveResult {
   sha256: string;
   truncatedFields: string[];
   syncedPeers: number;
+  similarMemories?: Array<{ memoryId: string; title: string; score: number }>;
 }
 
 export interface MemoryDeleteParams {

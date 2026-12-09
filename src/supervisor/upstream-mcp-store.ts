@@ -1,6 +1,7 @@
 import dns from "node:dns/promises";
 import { promises as fs } from "node:fs";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { URL } from "node:url";
@@ -142,11 +143,10 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-async function parseStreamableHttpRpcResponse(res: Response): Promise<any> {
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  const raw = await readBoundedResponseText(res, MAX_UPSTREAM_HTTP_RESPONSE_BYTES);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${raw.slice(0, 300)}`);
+function parseStreamableHttpRpcText(status: number, contentType: string, raw: string): any {
+  const ct = contentType.toLowerCase();
+  if (status < 200 || status >= 300) {
+    throw new Error(`HTTP ${status}: ${raw.slice(0, 300)}`);
   }
   if (ct.includes("application/json")) {
     return JSON.parse(raw);
@@ -163,6 +163,109 @@ async function parseStreamableHttpRpcResponse(res: Response): Promise<any> {
     }
   }
   throw new Error(`Unexpected upstream MCP HTTP response: ${raw.slice(0, 200)}`);
+}
+
+async function postPinnedUpstreamHttp(
+  rawUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+  pinnedAddress?: { address: string; family: number }
+): Promise<{ status: number; contentType: string; sessionId?: string; raw: string }> {
+  const parsed = new URL(rawUrl);
+  const isHttps = parsed.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const payload = Buffer.from(body, "utf8");
+  const reqHeaders: Record<string, string | number> = {
+    ...headers,
+    "content-length": payload.byteLength
+  };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, value?: { status: number; contentType: string; sessionId?: string; raw: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const reqOptions: http.RequestOptions = {
+      method: "POST",
+      headers: reqHeaders,
+      ...(pinnedAddress
+        ? {
+            lookup: ((_hostname: string, options: any, cb: any) => {
+              const callback = typeof options === "function" ? options : cb;
+              if (options && typeof options === "object" && options.all) {
+                callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+              } else {
+                callback(null, pinnedAddress.address, pinnedAddress.family);
+              }
+            }) as any
+          }
+        : {})
+    };
+
+    const req = mod.request(parsed, reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        finish(new Error(`Upstream MCP HTTP request redirected (HTTP ${status}), redirects are not allowed.`));
+        return;
+      }
+      const contentLength = Number(res.headers["content-length"] || "");
+      if (Number.isFinite(contentLength) && contentLength > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
+        res.destroy();
+        finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
+          res.destroy();
+          finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on("end", () => {
+        const ctHeader = res.headers["content-type"];
+        const sidHeader = res.headers["mcp-session-id"];
+        finish(null, {
+          status,
+          contentType: Array.isArray(ctHeader) ? ctHeader.join(", ") : String(ctHeader || ""),
+          sessionId: Array.isArray(sidHeader) ? sidHeader[0] : sidHeader,
+          raw: Buffer.concat(chunks, total).toString("utf8")
+        });
+      });
+      res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Upstream MCP HTTP request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref();
+
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    req.end(payload);
+  });
+}
+
+function isSafeUpstreamRecordForIngest(record: UpstreamMcpRecord): boolean {
+  try {
+    assertNoLiteralSecretsInMap(record.headers, "headers");
+    assertNoLiteralSecretsInMap(record.env, "env");
+    if (record.transport === "http" && record.url) {
+      assertSafeHttpUpstreamUrl(record.url);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isTailscaleCgnatIp(host: string): boolean {
@@ -247,13 +350,15 @@ export function assertSafeHttpUpstreamUrl(rawUrl: string): void {
   assertSafeHostOrIp(parsed.hostname, port);
 }
 
-export async function assertSafeHttpUpstreamUrlResolved(rawUrl: string): Promise<void> {
+export async function assertSafeHttpUpstreamUrlResolved(
+  rawUrl: string
+): Promise<{ address: string; family: number } | undefined> {
   assertSafeHttpUpstreamUrl(rawUrl);
-  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return;
+  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return undefined;
   const parsed = new URL(rawUrl);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (host === "localhost" || net.isIP(host) !== 0) {
-    return;
+    return undefined;
   }
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
   let records: Array<{ address: string; family: number }>;
@@ -266,6 +371,7 @@ export async function assertSafeHttpUpstreamUrlResolved(rawUrl: string): Promise
   for (const entry of records) {
     assertSafeHostOrIp(entry.address, port);
   }
+  return records[0] ? { address: records[0].address, family: records[0].family } : undefined;
 }
 
 export async function callHttpUpstreamMcp(
@@ -281,7 +387,7 @@ export async function callHttpUpstreamMcp(
   if (record.transport !== "http" || !record.url) {
     throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
   }
-  await assertSafeHttpUpstreamUrlResolved(record.url);
+  const pinnedAddress = await assertSafeHttpUpstreamUrlResolved(record.url);
   let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers);
   if (blockedVars.length > 0) {
     throw new Error(
@@ -324,26 +430,19 @@ export async function callHttpUpstreamMcp(
   };
 
   const rpc = async (method: string, rpcParams: unknown, sessionId?: string): Promise<{ result: any; sessionId?: string }> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    timer.unref();
-    try {
-      const res = await fetch(record.url!, {
-        method: "POST",
-        headers: sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: rpcParams }),
-        redirect: "error",
-        signal: controller.signal
-      });
-      const nextSession = res.headers.get("mcp-session-id") || sessionId;
-      const body = await parseStreamableHttpRpcResponse(res);
-      if (body?.error) {
-        throw new Error(body.error.message || `Upstream MCP error (${body.error.code ?? "unknown"})`);
-      }
-      return { result: body?.result, sessionId: nextSession };
-    } finally {
-      clearTimeout(timer);
+    const res = await postPinnedUpstreamHttp(
+      record.url!,
+      sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: rpcParams }),
+      timeoutMs,
+      pinnedAddress
+    );
+    const nextSession = res.sessionId || sessionId;
+    const body = parseStreamableHttpRpcText(res.status, res.contentType, res.raw);
+    if (body?.error) {
+      throw new Error(body.error.message || `Upstream MCP error (${body.error.code ?? "unknown"})`);
     }
+    return { result: body?.result, sessionId: nextSession };
   };
 
   // Initialize session (best-effort for stateless servers)
@@ -534,6 +633,7 @@ export class ClusterUpstreamMcpStore {
         const raw = await readBoundedUtf8File(abs, this.storeDir, MAX_FILE_BYTES);
         const parsed = JSON.parse(raw);
         if (!isValidRecord(parsed, id)) continue;
+        if (!isSafeUpstreamRecordForIngest(parsed)) continue;
         this.cache.set(id, parsed);
         const sha = sha256Utf8(raw);
         const existing = this.manifest.entries[id];
@@ -827,6 +927,7 @@ export class ClusterUpstreamMcpStore {
           if (sha256Utf8(content) !== remoteEntry.sha256) continue;
           const parsed = JSON.parse(content);
           if (!isValidRecord(parsed, id)) continue;
+          if (!isSafeUpstreamRecordForIngest(parsed)) continue;
 
           const didApply = await this.mutex.runExclusive(async () => {
             if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;

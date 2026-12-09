@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { getMcpRequestContext } from "../mcp.js";
 import { textResult, type ToolRegistrationContext } from "../tool-security.js";
 
 export function registerClusterContextTools(ctx: ToolRegistrationContext): void {
@@ -134,24 +135,30 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         inputSchema: z.object({
           status: z.enum(["active", "done", "all"]).optional(),
           tag: z.string().min(1).optional(),
+          accountEmail: z.string().min(1).max(254).optional().describe("Filter sessions associated with a specific account email."),
+          chatPlatform: z.string().min(1).max(64).optional().describe("Filter sessions by chat platform (e.g. gemini, chatgpt, claude)."),
+          repo: z.string().min(1).max(260).optional().describe("Filter sessions by related repo substring."),
+          device: z.string().min(1).max(64).optional().describe("Filter sessions by device name/ID."),
           query: z
             .string()
             .min(1)
             .max(200)
             .optional()
             .describe(
-              "Optional keyword/phrase search across title, summary, currentState, decisions, nextSteps, tags, and checkpoints (defaults status to 'all' when provided)."
+              "Optional keyword/phrase search across title, summary, currentState, decisions, nextSteps, tags, accountEmails, chatTitle, and checkpoints (defaults status to 'all' when provided)."
             ),
           limit: z.number().int().min(1).max(50).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ status, tag, query, limit }) => {
+    async ({ status, tag, accountEmail, chatPlatform, repo, device, query, limit }) => {
       if (!hub.listSessions) {
         throw new Error("Session tracker service is not available on this gateway.");
       }
-      return textResult(await hub.listSessions({ status, tag, query, limit }));
+      return textResult(
+        await hub.listSessions({ status, tag, accountEmail, chatPlatform, repo, device, query, limit })
+      );
     }
   );
 
@@ -192,14 +199,23 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           sessionId: z.string().min(1).optional(),
           title: z.string().min(1).optional(),
           tags: z.array(z.string()).optional().describe("Replaces existing tags when provided."),
+          addTags: z.array(z.string()).optional().describe("Appends/merges tags into existing tags without overwriting."),
           relatedRepos: z.array(z.string()).optional().describe("Replaces existing relatedRepos when provided."),
           devices: z.array(z.string()).optional().describe("Replaces existing devices when provided."),
           summary: z.string().optional(),
           currentState: z.string().optional(),
           decisions: z.array(z.string()).optional().describe("Replaces existing decisions list when provided."),
+          appendDecisions: z.array(z.string()).optional().describe("Appends new items to existing decisions without overwriting."),
           nextSteps: z.array(z.string()).optional().describe("Replaces existing nextSteps list when provided."),
+          appendNextSteps: z.array(z.string()).optional().describe("Appends new items to existing nextSteps without overwriting."),
           checkpointNote: z.string().optional().describe("Appended as a new timestamped checkpoint."),
-          reopen: z.boolean().optional().describe("Must be true to update a session already marked done.")
+          reopen: z.boolean().optional().describe("Must be true to update a session already marked done."),
+          accountEmail: z.string().min(1).max(254).optional().describe("Active account email for multi-account chat discovery (auto-filled from OAuth identity when available)."),
+          chatPlatform: z.string().min(1).max(64).optional().describe("Chat platform where this checkpoint was recorded (e.g. gemini, chatgpt, claude)."),
+          chatTitle: z.string().min(1).max(200).optional().describe("Chat/thread title to help locate the original conversation."),
+          conversationUrl: z.string().min(1).max(512).optional().describe("Optional https:// link to the original chat conversation."),
+          relatedMemoryIds: z.array(z.string().min(1).max(96)).optional().describe("Optional related memoryId links."),
+          expectedSha256: z.string().length(64).optional().describe("Optional optimistic concurrency guard matching the last read sha256.")
         })
       },
       writeAnnotations
@@ -208,7 +224,13 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       if (!hub.saveSessionCheckpoint) {
         throw new Error("Session tracker service is not available on this gateway.");
       }
-      return textResult(await hub.saveSessionCheckpoint(params));
+      const reqCtx = getMcpRequestContext();
+      return textResult(
+        await hub.saveSessionCheckpoint({
+          ...params,
+          accountEmail: params.accountEmail ?? reqCtx?.accountEmail
+        })
+      );
     }
   );
 
@@ -246,6 +268,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           query: z.string().min(1).max(200).optional(),
           category: z.string().min(1).max(48).optional(),
           tag: z.string().min(1).max(48).optional(),
+          accountEmail: z.string().min(1).max(254).optional().describe("Filter memories recorded under a specific account email."),
           limit: z.number().int().min(1).max(50).optional(),
           includeContent: z
             .boolean()
@@ -257,11 +280,13 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       },
       readOnlyAnnotations
     ),
-    async ({ query, category, tag, limit, includeContent }) => {
+    async ({ query, category, tag, accountEmail, limit, includeContent }) => {
       if (!hub.searchMemories) {
         throw new Error("Long-term memory service is not available on this gateway.");
       }
-      return textResult(await hub.searchMemories({ query, category, tag, limit, includeContent }));
+      return textResult(
+        await hub.searchMemories({ query, category, tag, accountEmail, limit, includeContent })
+      );
     }
   );
 
@@ -299,7 +324,12 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           category: z.string().min(1).max(48).optional(),
           tags: z.array(z.string()).optional(),
           content: z.string().min(1).max(16000),
-          expectedSha256: z.string().length(64).optional()
+          expectedSha256: z.string().length(64).optional(),
+          accountEmail: z.string().min(1).max(254).optional().describe("Active account email for provenance (auto-filled from OAuth identity when available)."),
+          chatPlatform: z.string().min(1).max(64).optional().describe("Chat platform where this memory was recorded."),
+          sourceSessionId: z.string().min(1).max(96).optional().describe("Optional originating sessionId."),
+          lastVerifiedAtMs: z.number().int().positive().optional().describe("Optional timestamp (epoch ms) when this fact was last verified."),
+          expiresAtMs: z.number().int().positive().optional().describe("Optional expiry timestamp (epoch ms) for time-bound facts.")
         })
       },
       writeAnnotations
@@ -308,7 +338,13 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       if (!hub.saveMemory) {
         throw new Error("Long-term memory service is not available on this gateway.");
       }
-      return textResult(await hub.saveMemory(params));
+      const reqCtx = getMcpRequestContext();
+      return textResult(
+        await hub.saveMemory({
+          ...params,
+          accountEmail: params.accountEmail ?? reqCtx?.accountEmail
+        })
+      );
     }
   );
 

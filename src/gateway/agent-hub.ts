@@ -195,7 +195,23 @@ export class AgentHub {
 
         const hello = message as AgentHello;
         const device = hello.device;
-        if (!device?.deviceId || !device?.displayName || !device?.platform) {
+        if (
+          !device ||
+          typeof device.deviceId !== "string" ||
+          device.deviceId.length === 0 ||
+          device.deviceId.length > 256 ||
+          typeof device.displayName !== "string" ||
+          device.displayName.length === 0 ||
+          device.displayName.length > 256 ||
+          typeof device.platform !== "string" ||
+          device.platform.length === 0 ||
+          device.platform.length > 64
+        ) {
+          ws.close(4004, "invalid device descriptor");
+          return;
+        }
+
+        if (device.clusterId !== undefined && typeof device.clusterId !== "string") {
           ws.close(4004, "invalid device descriptor");
           return;
         }
@@ -206,7 +222,11 @@ export class AgentHub {
         }
 
         let accepted = false;
-        if (hello.deviceToken) {
+        if (
+          typeof hello.deviceToken === "string" &&
+          hello.deviceToken.length > 0 &&
+          hello.deviceToken.length <= 4096
+        ) {
           accepted = await this.registry.verify(device.deviceId, hello.deviceToken);
         }
 

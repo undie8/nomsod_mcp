@@ -115,6 +115,9 @@ export class DeviceRegistry {
   }
 
   async verify(deviceId: string, token: string): Promise<boolean> {
+    if (typeof deviceId !== "string" || !deviceId || typeof token !== "string" || !token) {
+      return false;
+    }
     await this.load();
     if (this.clusterKey && token.startsWith("ndt2.")) {
       const payload = verifyClusterToken<{ deviceId: string }>(token, "ndt2", this.clusterKey);

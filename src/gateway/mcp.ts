@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { getNomsodVersion } from "../shared/version.js";
 import type { ComputerHub } from "./hub-client.js";
@@ -29,6 +30,21 @@ export {
 };
 
 export const MCP_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
+
+export interface McpRequestContext {
+  accountEmail?: string;
+  tokenKey?: string;
+}
+
+const mcpRequestContextStorage = new AsyncLocalStorage<McpRequestContext>();
+
+export function runWithMcpRequestContext<T>(ctx: McpRequestContext, fn: () => T): T {
+  return mcpRequestContextStorage.run(ctx, fn);
+}
+
+export function getMcpRequestContext(): McpRequestContext | undefined {
+  return mcpRequestContextStorage.getStore();
+}
 
 const MUTATING_WORK_TOOLS = new Set([
   "write_text_file",
@@ -95,7 +111,7 @@ export class CheckpointNudgeTracker {
 
     this.mutatingCalls += 1;
     if (this.mutatingCalls > 0 && this.mutatingCalls % this.threshold === 0) {
-      return `Soft reminder: ${this.mutatingCalls} mutating operations have completed since your last session checkpoint. Consider calling save_session_checkpoint at the next milestone to preserve progress across chats/accounts.`;
+      return `Soft reminder: ${this.mutatingCalls} mutating operations have completed since your last session checkpoint. Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) at the next milestone to preserve progress across chats/accounts.`;
     }
     return null;
   }
@@ -211,10 +227,15 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             });
           }
           if (!isErr) {
+            const reqCtx = getMcpRequestContext();
             const sessionKey =
               typeof extra?.sessionId === "string" && extra.sessionId
                 ? extra.sessionId
-                : "default";
+                : reqCtx?.accountEmail
+                  ? `acct:${reqCtx.accountEmail}`
+                  : reqCtx?.tokenKey
+                    ? `tok:${reqCtx.tokenKey}`
+                    : "default";
             const reminder = getCheckpointTracker(sessionKey).recordToolSuccess(name);
             if (reminder) {
               result = attachCheckpointReminder(result, reminder);

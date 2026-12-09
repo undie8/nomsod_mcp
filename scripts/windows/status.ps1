@@ -37,7 +37,7 @@ function Format-HealthHost {
   return $HostValue
 }
 
-foreach ($task in @("NomsodMCP-Supervisor", "NomsodMCP-Agent", "NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog")) {
+foreach ($task in @("NomsodMCP-Supervisor", "NomsodMCP-Agent", "NomsodMCP-Control", "NomsodMCP-Updater", "NomsodMCP-Watchdog", "NomsodMCP-Cloudflared", "NomsodMCP-Cloudflared-Watchdog")) {
   Write-Host ""
   Write-Host "=== $task ==="
   & schtasks.exe /Query /TN $task /V /FO LIST 2>$null |
@@ -46,8 +46,8 @@ foreach ($task in @("NomsodMCP-Supervisor", "NomsodMCP-Agent", "NomsodMCP-Contro
 }
 
 $gatewayHost = Format-HealthHost (Get-EnvValue "NOMSOD_GATEWAY_HOST" "127.0.0.1")
-$gatewayPort = [int](Get-EnvValue "NOMSOD_GATEWAY_PORT" "3219")
-$agentPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "3232")
+$gatewayPort = [int](Get-EnvValue "NOMSOD_GATEWAY_PORT" "34100")
+$agentPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "34122")
 
 Write-Host ""
 Write-Host "=== Health ==="

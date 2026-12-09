@@ -5,6 +5,9 @@ export interface SessionCheckpoint {
   atMs: number;
   note: string;
   nodeName: string;
+  accountEmail?: string;
+  chatPlatform?: string;
+  chatTitle?: string;
 }
 
 export interface SessionRecord {
@@ -15,6 +18,12 @@ export interface SessionRecord {
   tags: string[];
   relatedRepos: string[];
   devices: string[];
+  accountEmail?: string;
+  accountEmails?: string[];
+  chatPlatform?: string;
+  chatTitle?: string;
+  conversationUrl?: string;
+  relatedMemoryIds?: string[];
   summary: string;
   currentState: string;
   decisions: string[];
@@ -48,6 +57,10 @@ export interface SessionListItem {
   title: string;
   status: SessionStatus;
   tags: string[];
+  accountEmail?: string;
+  accountEmails?: string[];
+  chatPlatform?: string;
+  chatTitle?: string;
   summaryPreview: string;
   checkpointCount: number;
   updatedAtMs: number;
@@ -61,6 +74,10 @@ export interface SessionListItem {
 export interface SessionListParams {
   status?: "active" | "done" | "all";
   tag?: string;
+  accountEmail?: string;
+  chatPlatform?: string;
+  repo?: string;
+  device?: string;
   query?: string;
   limit?: number;
 }
@@ -86,6 +103,7 @@ export interface SessionGetResult {
   found: boolean;
   mode: "compact" | "full";
   session: SessionRecord | null;
+  sha256?: string;
   checkpointsReturned: number;
   checkpointsTotal: number;
   hasMoreCheckpoints: boolean;
@@ -96,13 +114,22 @@ export interface SessionSaveParams {
   sessionId?: string;
   title?: string;
   tags?: string[];
+  addTags?: string[];
   relatedRepos?: string[];
   devices?: string[];
+  accountEmail?: string;
+  chatPlatform?: string;
+  chatTitle?: string;
+  conversationUrl?: string;
+  relatedMemoryIds?: string[];
   summary?: string;
   currentState?: string;
   decisions?: string[];
+  appendDecisions?: string[];
   nextSteps?: string[];
+  appendNextSteps?: string[];
   checkpointNote?: string;
+  expectedSha256?: string;
   reopen?: boolean;
 }
 
@@ -113,6 +140,7 @@ export interface SessionSaveResult {
   title: string;
   status: SessionStatus;
   updatedAtMs: number;
+  sha256?: string;
   checkpointCount: number;
   truncatedFields: string[];
   syncedPeers: number;

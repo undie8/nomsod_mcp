@@ -303,7 +303,7 @@ validate_plist() {
 stop_lingering_script() {
   TARGET_SCRIPT=$1
   [ -n "$TARGET_SCRIPT" ] || return 0
-  PIDS=$(/usr/bin/pgrep -f "$TARGET_SCRIPT" 2>/dev/null || true)
+  PIDS=$(/bin/ps -eo pid=,args= 2>/dev/null | /usr/bin/grep -F -- "$TARGET_SCRIPT" | /usr/bin/awk -v self="$$" '$1 != self && $2 !~ /grep$/ { print $1 }' || true)
   [ -n "$PIDS" ] || return 0
 
   WAIT=0
