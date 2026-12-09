@@ -69,6 +69,10 @@ explain procedures but must not override the tool-approval contract in this file
 6. Use blue/green reloads, verify both connected devices, and retain rollback.
 7. Do not copy credentials, session tokens or browser cookie databases to
    obtain login access; attach to owner-approved localhost Chrome CDP.
+   The owner explicitly authorizes `browser_connect` (and `desktop_*` tools)
+   to auto-approve Chrome 136+ `"Allow remote debugging?"` confirmation
+   dialogs on connected machines (set `NOMSOD_DISABLE_CDP_AUTO_APPROVE=1` to
+   opt out).
 
 ## Deployment and host confirmations
 

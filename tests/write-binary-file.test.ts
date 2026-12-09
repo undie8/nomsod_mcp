@@ -1,0 +1,149 @@
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { executeAction } from "../src/agent/actions.js";
+
+describe("fs.write_binary (write_binary_file)", () => {
+  it("writes binary data atomically from base64 (including data URI prefix) and verifies SHA-256", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-bin-test-"));
+    const target = path.join(tmpDir, "sample.jpg");
+    const payload = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const expectedSha256 = createHash("sha256").update(payload).digest("hex");
+
+    try {
+      const res = (await executeAction("fs.write_binary", {
+        path: target,
+        contentBase64: `data:image/jpeg;base64,${payload.toString("base64")}`,
+        expectedSha256
+      })) as Record<string, unknown>;
+
+      expect(res.ok).toBe(true);
+      expect(res.path).toBe(target);
+      expect(res.bytesWritten).toBe(payload.length);
+      expect(res.totalBytes).toBe(payload.length);
+      expect(res.sha256).toBe(expectedSha256);
+
+      const disk = await fs.readFile(target);
+      expect(disk.equals(payload)).toBe(true);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          contentBase64: payload.toString("base64"),
+          overwrite: false
+        })
+      ).rejects.toThrow("already exists");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports chunked append mode and validates final SHA-256", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-bin-chunk-"));
+    const target = path.join(tmpDir, "chunked.bin");
+    const part1 = Buffer.from("hello-binary-");
+    const part2 = Buffer.from("world-12345");
+    const combined = Buffer.concat([part1, part2]);
+    const expectedSha256 = createHash("sha256").update(combined).digest("hex");
+
+    try {
+      const r1 = (await executeAction("fs.write_binary", {
+        path: target,
+        contentBase64: part1.toString("base64")
+      })) as Record<string, unknown>;
+      expect(r1.totalBytes).toBe(part1.length);
+
+      const r2 = (await executeAction("fs.write_binary", {
+        path: target,
+        contentBase64: part2.toString("base64"),
+        append: true,
+        expectedSha256
+      })) as Record<string, unknown>;
+      expect(r2.ok).toBe(true);
+      expect(r2.appended).toBe(true);
+      expect(r2.totalBytes).toBe(combined.length);
+      expect(r2.sha256).toBe(expectedSha256);
+
+      const disk = await fs.readFile(target);
+      expect(disk.equals(combined)).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes to managed temp dir when temp=true and cleans up stale files", async () => {
+    const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
+    await fs.mkdir(uploadDir, { recursive: true });
+    const staleFile = path.join(uploadDir, "stale-test-expired.bin");
+    await fs.writeFile(staleFile, Buffer.from("old"));
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await fs.utimes(staleFile, twoHoursAgo, twoHoursAgo);
+
+    let createdPath = "";
+    try {
+      const res = (await executeAction("fs.write_binary", {
+        temp: true,
+        filename: "cert 2569.jpg",
+        ttlMinutes: 60,
+        contentBase64: Buffer.from("jpeg-bytes").toString("base64")
+      })) as Record<string, unknown>;
+
+      expect(res.ok).toBe(true);
+      expect(res.temp).toBe(true);
+      createdPath = String(res.path);
+      expect(createdPath).toContain("nomsod-uploads");
+      expect(createdPath).toMatch(/cert_2569\.jpg$/);
+
+      // Stale file should have been cleaned up
+      await expect(fs.stat(staleFile)).rejects.toThrow();
+    } finally {
+      if (createdPath) await fs.unlink(createdPath).catch(() => undefined);
+      await fs.unlink(staleFile).catch(() => undefined);
+    }
+  });
+
+  it("rejects invalid base64 length, temp+append without path, and rolls back append on SHA-256 mismatch", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-bin-neg-"));
+    const target = path.join(tmpDir, "rollback.bin");
+    const part1 = Buffer.from("original-bytes-");
+    const part2 = Buffer.from("appended-bytes");
+
+    try {
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          contentBase64: "abc"
+        })
+      ).rejects.toThrow(/base64/i);
+
+      await expect(
+        executeAction("fs.write_binary", {
+          temp: true,
+          append: true,
+          contentBase64: part1.toString("base64")
+        })
+      ).rejects.toThrow(/append/i);
+
+      await executeAction("fs.write_binary", {
+        path: target,
+        contentBase64: part1.toString("base64")
+      });
+
+      await expect(
+        executeAction("fs.write_binary", {
+          path: target,
+          contentBase64: part2.toString("base64"),
+          append: true,
+          expectedSha256: "0".repeat(64)
+        })
+      ).rejects.toThrow(/sha-?256/i);
+
+      const diskAfterRollback = await fs.readFile(target);
+      expect(diskAfterRollback.equals(part1)).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

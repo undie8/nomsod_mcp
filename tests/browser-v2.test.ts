@@ -105,7 +105,9 @@ describe("Nomsod Browser V2", () => {
     });
     const wss = new WebSocketServer({ server, path: "/devtools/browser/test-browser-id" });
     const receivedSessions: Array<{ method: string; sessionId?: string }> = [];
+    let wsConnectionCount = 0;
     wss.on("connection", (ws) => {
+      wsConnectionCount += 1;
       ws.on("message", (raw) => {
         const msg = JSON.parse(raw.toString());
         receivedSessions.push({ method: msg.method, sessionId: msg.sessionId });
@@ -160,6 +162,8 @@ describe("Nomsod Browser V2", () => {
 
       expect(receivedSessions.some(e => e.method === "Page.enable" && e.sessionId === "sess-tab-2")).toBe(true);
       expect(receivedSessions.some(e => e.method === "Page.enable" && e.sessionId === "sess-tab-1")).toBe(true);
+      // Single persistent browser-level WebSocket reused across getTargets, attachToTarget, listTabs, and selectTab
+      expect(wsConnectionCount).toBe(1);
     } finally {
       if (prevEnv === undefined) delete process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT;
       else process.env.NOMSOD_CHROME_DEVTOOLS_ACTIVE_PORT = prevEnv;

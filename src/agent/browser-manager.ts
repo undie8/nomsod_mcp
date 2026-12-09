@@ -22,6 +22,7 @@ import type {
   BrowserUploadFilesResult
 } from "../shared/browser-types.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
+import { cuaManager } from "./cua-helper.js";
 
 type BrowserNetworkRecord = {
   requestId: string; method?: string; url: string; type?: string;
@@ -116,10 +117,106 @@ export class BrowserManager {
     return null;
   }
 
+  private async tryAutoApproveRemoteDebuggingDialog(signal: AbortSignal): Promise<boolean> {
+    if (process.env.NOMSOD_DISABLE_CDP_AUTO_APPROVE === "1") return false;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, ms);
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+
+    // Wait briefly so fast/already-approved/mocked connections never touch desktop UI.
+    await sleep(600);
+    if (signal.aborted) return false;
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (signal.aborted) return false;
+      try {
+        const listed = await cuaManager.listWindows();
+        if (signal.aborted) return false;
+        const listText = typeof listed.windows?.text === "string" ? listed.windows.text : "";
+        const candidates: Array<{ proc: string; pid: number; title: string; windowId: number; dedicated: boolean }> = [];
+        const fallbackCandidates: Array<{ proc: string; pid: number; title: string; windowId: number; dedicated: boolean }> = [];
+        const lineRe = /^-\s+(.+?)\s+\(pid\s+(\d+)\)\s+"([^"]*)"\s+\[window_id:\s*(-?\d+)\]/gm;
+        let m: RegExpExecArray | null;
+        while ((m = lineRe.exec(listText)) !== null) {
+          const proc = m[1];
+          const pid = Number(m[2]);
+          const title = m[3];
+          const windowId = Number(m[4]);
+          if (
+            Number.isFinite(pid) &&
+            Number.isFinite(windowId) &&
+            /chrome|chromium|msedge|brave/i.test(proc)
+          ) {
+            if (/allow remote debugging|remote debugging|อนุญาตการแก้ไขข้อบกพร่อง|แก้ไขข้อบกพร่องจากระยะไกล/i.test(title)) {
+              candidates.push({ proc, pid, title, windowId, dedicated: true });
+            } else if (fallbackCandidates.length < 3) {
+              fallbackCandidates.push({ proc, pid, title, windowId, dedicated: false });
+            }
+          }
+        }
+
+        const targetsToInspect = candidates.length > 0 ? candidates : fallbackCandidates;
+        let clickedAny = false;
+        for (const win of targetsToInspect) {
+          if (signal.aborted) return clickedAny;
+          try {
+            const st = await cuaManager.windowState({
+              pid: win.pid,
+              windowId: win.windowId,
+              includeScreenshot: false,
+              includeAccessibilityTree: true,
+              maxElements: win.dedicated ? 40 : 80
+            });
+            if (signal.aborted) return clickedAny;
+            const treeText = typeof st.text === "string" ? st.text : "";
+            if (
+              !win.dedicated &&
+              !/allow remote debugging|remote debugging|อนุญาตการแก้ไขข้อบกพร่อง|แก้ไขข้อบกพร่องจากระยะไกล/i.test(treeText)
+            ) {
+              continue;
+            }
+            const snapMatch = /snapshot_id=([A-Za-z0-9_-]+)/.exec(treeText);
+            const btnMatch = /\[(\d+)\]\s+Button\s+"(?:Allow|อนุญาต)"/i.exec(treeText);
+            if (!snapMatch || !btnMatch) continue;
+            const elementToken = `${snapMatch[1]}:${btnMatch[1]}`;
+            const clickRes = await cuaManager.click({
+              pid: win.pid,
+              windowId: win.windowId,
+              elementToken,
+              deliveryMode: "background"
+            });
+            if (!clickRes.isError) clickedAny = true;
+          } catch {
+            // Try next candidate dialog.
+          }
+        }
+        if (clickedAny) return true;
+      } catch {
+        // Best-effort only: cua-driver may be unavailable or not authorized.
+        return false;
+      }
+      await sleep(1200);
+    }
+    return false;
+  }
+
   private async targetsViaBrowserWs(wsUrl: string): Promise<BrowserTargetInfo[]> {
     const canReuseWs = this.browserWsUrl === wsUrl && this.ws && this.ws.readyState === WebSocket.OPEN;
     if (canReuseWs) {
-      const res = await this.sendRaw("Target.getTargets", {}, 5000);
+      const res = await this.sendRaw("Target.getTargets", {}, 10000);
       const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
       return infos
         .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
@@ -132,51 +229,50 @@ export class BrowserManager {
         }));
     }
 
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
-      const timer = setTimeout(() => {
-        try { ws.close(); } catch {}
-        reject(new Error("Timeout querying Chrome DevTools targets via DevToolsActivePort"));
-      }, 5000);
+    // Open and REUSE a single persistent browser-level WebSocket so Chrome 136+
+    // remote debugging only prompts once (and can be auto-approved while pending).
+    if (this.ws) {
+      const previous = this.ws;
+      this.ws = null;
+      try { previous.close(); } catch {}
+    }
+    this.activeSessionId = null;
 
-      ws.on("open", () => {
-        ws.send(JSON.stringify({ id: 1, method: "Target.getTargets", params: {} }));
-      });
-
-      ws.on("message", (raw) => {
-        try {
-          const msg = JSON.parse(raw.toString());
-          if (msg.id !== 1) return;
-          clearTimeout(timer);
-          try { ws.close(); } catch {}
-          if (msg.error) {
-            reject(new Error(`CDP Error [Target.getTargets]: ${msg.error.message}`));
-            return;
-          }
-          const infos = Array.isArray(msg.result?.targetInfos) ? msg.result.targetInfos : [];
-          resolve(
-            infos
-              .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
-              .map((item: any) => ({
-                id: item.targetId,
-                type: item.type,
-                title: typeof item.title === "string" ? item.title : "",
-                url: typeof item.url === "string" ? item.url : "",
-                viaBrowserSession: true
-              }))
-          );
-        } catch (err) {
-          clearTimeout(timer);
-          try { ws.close(); } catch {}
-          reject(err);
-        }
-      });
-
-      ws.on("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
+    const abortController = new AbortController();
+    const autoApprovePromise = this.tryAutoApproveRemoteDebuggingDialog(abortController.signal).catch(() => false);
+    try {
+      await this.connectWs(wsUrl, 15000);
+      this.browserWsUrl = wsUrl;
+      const res = await this.sendRaw("Target.getTargets", {}, 15000);
+      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+      return infos
+        .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
+        .map((item: any) => ({
+          id: item.targetId,
+          type: item.type,
+          title: typeof item.title === "string" ? item.title : "",
+          url: typeof item.url === "string" ? item.url : "",
+          viaBrowserSession: true
+        }));
+    } catch (err: any) {
+      const failedWs = this.ws as WebSocket | null;
+      if (failedWs) {
+        this.ws = null;
+        try { failedWs.close(); } catch {}
+      }
+      this.browserWsUrl = null;
+      this.activeSessionId = null;
+      const msg = String(err?.message || err || "");
+      if (/timeout/i.test(msg)) {
+        throw new Error(
+          "Timeout querying Chrome DevTools targets via DevToolsActivePort (Chrome 136+ may be waiting for the 'Allow remote debugging?' confirmation dialog; auto-approval was attempted)."
+        );
+      }
+      throw err;
+    } finally {
+      abortController.abort();
+      void autoApprovePromise;
+    }
   }
 
   private async targets(port: number): Promise<BrowserTargetInfo[]> {
@@ -377,13 +473,13 @@ export class BrowserManager {
     await this.connectTarget(target, this.browser.port);
   }
 
-  private async connectWs(url: string): Promise<void> {
+  private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
       const timer = setTimeout(() => {
         ws.close();
         reject(new Error("Timeout connecting to browser WebSocket debugger"));
-      }, 10000);
+      }, timeoutMs);
 
       ws.on("open", () => {
         clearTimeout(timer);

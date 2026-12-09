@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { createReadStream, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -596,6 +596,146 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         await fs.unlink(tempPath).catch(() => undefined);
         throw err;
       }
+    }
+
+    case "fs.write_binary": {
+      const MAX_BINARY_WRITE_BYTES = 100 * 1024 * 1024;
+      const rawBase64 = requiredString(params, "contentBase64").trim();
+      const cleanedBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+      if (
+        cleanedBase64.length > 0 &&
+        (cleanedBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64))
+      ) {
+        throw new Error("contentBase64 is not valid base64");
+      }
+      const chunk = cleanedBase64.length > 0 ? Buffer.from(cleanedBase64, "base64") : Buffer.alloc(0);
+      const isTemp = params.temp === true;
+      const append = params.append === true;
+      const overwrite = params.overwrite !== false;
+      const expectedSha256 =
+        typeof params.expectedSha256 === "string" && params.expectedSha256.trim().length > 0
+          ? params.expectedSha256.trim().toLowerCase()
+          : undefined;
+      if (expectedSha256 && !/^[a-f0-9]{64}$/.test(expectedSha256)) {
+        throw new Error("expectedSha256 must be a 64-character lowercase hex SHA-256 digest");
+      }
+
+      let target: string;
+      if (typeof params.path === "string" && params.path.trim().length > 0) {
+        target = path.resolve(params.path.trim());
+      } else if (isTemp) {
+        if (append) {
+          throw new Error("append=true requires an explicit path");
+        }
+        const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
+        await fs.mkdir(uploadDir, { recursive: true });
+        const ttlMinutes =
+          typeof params.ttlMinutes === "number" && Number.isFinite(params.ttlMinutes)
+            ? Math.min(Math.max(Math.trunc(params.ttlMinutes), 1), 1440)
+            : 60;
+        const cutoffMs = Date.now() - ttlMinutes * 60_000;
+        try {
+          const entries = await fs.readdir(uploadDir);
+          for (const entry of entries) {
+            const full = path.join(uploadDir, entry);
+            try {
+              const st = await fs.lstat(full);
+              if (st.isFile() && st.mtimeMs < cutoffMs) {
+                await fs.unlink(full).catch(() => undefined);
+              }
+            } catch {}
+          }
+        } catch {}
+        const rawFilename =
+          typeof params.filename === "string" && params.filename.trim().length > 0
+            ? path.basename(params.filename.trim()).replace(/[^A-Za-z0-9._-]/g, "_")
+            : "upload.bin";
+        const safeFilename = rawFilename.length > 0 ? rawFilename.slice(-80) : "upload.bin";
+        const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        target = path.join(uploadDir, `${suffix}-${safeFilename}`);
+      } else {
+        throw new Error("path is required unless temp=true");
+      }
+
+      await fs.mkdir(path.dirname(target), { recursive: true });
+
+      let destExists = false;
+      let existingSize = 0;
+      try {
+        const st = await fs.lstat(target);
+        if (st.isSymbolicLink() || st.isDirectory()) {
+          throw new Error(`Refusing to write to directory or symlink: ${target}`);
+        }
+        destExists = true;
+        existingSize = st.size;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+
+      if (append) {
+        if (existingSize + chunk.length > MAX_BINARY_WRITE_BYTES) {
+          throw new Error(`File exceeds maximum size of ${MAX_BINARY_WRITE_BYTES} bytes.`);
+        }
+        await fs.appendFile(target, chunk);
+        const totalBytes = existingSize + chunk.length;
+        const actualSha256 = await new Promise<string>((resolve, reject) => {
+          const hash = createHash("sha256");
+          const stream = createReadStream(target);
+          stream.on("data", (data) => hash.update(data));
+          stream.on("error", reject);
+          stream.on("end", () => resolve(hash.digest("hex")));
+        });
+        if (expectedSha256 && actualSha256 !== expectedSha256) {
+          if (destExists) {
+            await fs.truncate(target, existingSize).catch(() => undefined);
+          } else {
+            await fs.unlink(target).catch(() => undefined);
+          }
+          throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+        }
+        return {
+          ok: true,
+          path: target,
+          bytesWritten: chunk.length,
+          totalBytes,
+          sha256: actualSha256,
+          temp: isTemp,
+          appended: true
+        };
+      }
+
+      if (destExists && !overwrite) {
+        throw new Error(`Target file already exists: ${target}. Pass overwrite=true to replace it.`);
+      }
+      if (chunk.length > MAX_BINARY_WRITE_BYTES) {
+        throw new Error(`File exceeds maximum size of ${MAX_BINARY_WRITE_BYTES} bytes.`);
+      }
+
+      const actualSha256 = createHash("sha256").update(chunk).digest("hex");
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}.`);
+      }
+
+      const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
+      const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}.tmp`;
+      try {
+        await fs.writeFile(tmpSibling, chunk);
+        await fs.rename(tmpSibling, target);
+      } catch (err) {
+        await fs.unlink(tmpSibling).catch(() => undefined);
+        throw err;
+      }
+
+      return {
+        ok: true,
+        path: target,
+        bytesWritten: chunk.length,
+        totalBytes: chunk.length,
+        sha256: actualSha256,
+        temp: isTemp,
+        appended: false,
+        ...(backup ? { backupId: backup.backupId } : {})
+      };
     }
 
     case "fs.read_multiple": {

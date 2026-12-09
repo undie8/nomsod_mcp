@@ -29,6 +29,7 @@ export interface NomsodMcpHandlerOptions {
 
 const MUTATING_WORK_TOOLS = new Set([
   "write_text_file",
+  "write_binary_file",
   "patch_text_file",
   "restore_file_backup",
   "transfer_file",
@@ -2227,6 +2228,52 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           await hub.request(deviceId, "fs.write", {
             path,
             content,
+            expectedSha256
+          })
+        )
+    );
+
+    server.registerTool(
+      "write_binary_file",
+      securedToolConfig(
+        {
+          title: "Write binary file from base64",
+          description:
+            "Write a binary file (images, PDFs, archives, etc.) directly from base64 content onto a connected computer with atomic write, SHA-256 verification, optional chunked append, and optional managed temp storage (temp=true) with TTL cleanup.",
+          inputSchema: z.object({
+            deviceId: z.string().min(1),
+            path: z.string().min(1).optional(),
+            filename: z.string().min(1).max(120).optional(),
+            contentBase64: z.string(),
+            temp: z.boolean().optional(),
+            ttlMinutes: z.number().int().min(1).max(1440).optional(),
+            append: z.boolean().optional(),
+            overwrite: z.boolean().optional(),
+            expectedSha256: z.string().length(64).optional()
+          })
+        },
+        destructiveAnnotations
+      ),
+      async ({
+        deviceId,
+        path,
+        filename,
+        contentBase64,
+        temp,
+        ttlMinutes,
+        append,
+        overwrite,
+        expectedSha256
+      }) =>
+        textResult(
+          await hub.request(deviceId, "fs.write_binary", {
+            path,
+            filename,
+            contentBase64,
+            temp,
+            ttlMinutes,
+            append,
+            overwrite,
             expectedSha256
           })
         )
