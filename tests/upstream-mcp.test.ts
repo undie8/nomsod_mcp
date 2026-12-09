@@ -522,16 +522,116 @@ rl.on("line", line => {
 
     await expect(
       resolveUpstreamFileBase64Fields({
+        fields: [{ field: "attachment.__proto__.polluted", path: jpgPath }]
+      })
+    ).rejects.toThrow(/not allowed/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "files.0.constructor.prototype", path: jpgPath }]
+      })
+    ).rejects.toThrow(/not allowed/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "files[0].prototype.x", path: jpgPath }]
+      })
+    ).rejects.toThrow(/not allowed/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "a..b", path: jpgPath }]
+      })
+    ).rejects.toThrow(/malformed path/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "files[-1].base64", path: jpgPath }]
+      })
+    ).rejects.toThrow(/non-negative integer/i);
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
+        fields: [{ field: "0.base64", path: jpgPath }]
+      })
+    ).rejects.toThrow(/top-level segment cannot be an array index/i);
+
+    // 5) Nested object, dot array index, and bracket array index paths (without mutating baseArgs)
+    const nestedBaseArgs: Record<string, unknown> = {
+      title: "Nested test",
+      files: [{ role: "primary" }]
+    };
+    const nestedResolved = await resolveUpstreamFileBase64Fields({
+      baseArgs: nestedBaseArgs,
+      fields: [
+        {
+          field: "attachment.contentBase64",
+          path: jpgPath,
+          filenameField: "attachment.filename",
+          mimeTypeField: "attachment.mimeType"
+        },
+        {
+          field: "files.0.base64",
+          path: jpgPath,
+          filenameField: "files.0.name",
+          mimeTypeField: "files.0.mimeType"
+        },
+        {
+          field: "files[1].base64",
+          path: pdfPath,
+          filenameField: "files[1].name",
+          mimeTypeField: "files[1].mimeType",
+          dataUri: true
+        }
+      ]
+    });
+
+    expect((nestedBaseArgs.files as Array<Record<string, unknown>>)[0]).toEqual({ role: "primary" });
+    expect((nestedResolved.attachment as Record<string, unknown>)).toEqual({
+      contentBase64: jpgBytes.toString("base64"),
+      filename: "cert-2569.jpg",
+      mimeType: "image/jpeg"
+    });
+    expect(nestedResolved.files).toEqual([
+      {
+        role: "primary",
+        base64: jpgBytes.toString("base64"),
+        name: "cert-2569.jpg",
+        mimeType: "image/jpeg"
+      },
+      {
+        base64: `data:application/pdf;base64,${pdfBytes.toString("base64")}`,
+        name: "report.pdf",
+        mimeType: "application/pdf"
+      }
+    ]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    await expect(
+      resolveUpstreamFileBase64Fields({
         fields: [{ field: "fileBase64", path: jpgPath, deviceId: "device_x" }]
       })
     ).rejects.toThrow(/remote chunk reader is unavailable/i);
   });
 
-  it("forwards fileBase64Fields through MCP call_upstream_mcp tool handler", async () => {
+  it("resolves fileBase64Fields directly in MCP call_upstream_mcp tool handler", async () => {
+    const filePayload = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33]);
     const upstreamMcpCallTool = vi.fn(async (params: unknown) => ({ ok: true, forwarded: params }));
+    const requestMock = vi.fn(async (_deviceId: string, method: string, _params?: unknown) => {
+      if (method === "fs.read_chunk") {
+        return {
+          bytesRead: filePayload.length,
+          nextOffset: filePayload.length,
+          totalBytes: filePayload.length,
+          eof: true,
+          dataBase64: filePayload.toString("base64")
+        };
+      }
+      return {};
+    });
     const mcpHandler = createNomsodMcpHandler({
       listDevices: async () => [],
-      request: async () => ({}),
+      request: requestMock,
       listUpstreamMcps: async () => ({ mcps: [] }),
       upstreamMcpListTools: async () => ({ tools: [] }),
       upstreamMcpDescribeTool: async () => ({ found: false }),
@@ -567,8 +667,8 @@ rl.on("line", line => {
                   field: "imageBase64",
                   path: "D:\\Temp\\cert.jpg",
                   deviceId: "device_undie",
-                  filenameField: "filename",
-                  mimeTypeField: "mimeType"
+                  filenameField: "imageFilename",
+                  mimeTypeField: "imageMimeType"
                 }
               ]
             }
@@ -576,19 +676,21 @@ rl.on("line", line => {
         })
       });
       expect(response.status).toBe(200);
+      expect(requestMock).toHaveBeenCalledWith(
+        "device_undie",
+        "fs.read_chunk",
+        { path: "D:\\Temp\\cert.jpg", offset: 0, length: 512 * 1024 },
+        60_000
+      );
       expect(upstreamMcpCallTool).toHaveBeenCalledWith({
         mcpId: "kksm-lab",
         toolName: "certificate_create_preview",
-        arguments: { title: "ทดสอบ" },
-        fileBase64Fields: [
-          {
-            field: "imageBase64",
-            path: "D:\\Temp\\cert.jpg",
-            deviceId: "device_undie",
-            filenameField: "filename",
-            mimeTypeField: "mimeType"
-          }
-        ],
+        arguments: {
+          title: "ทดสอบ",
+          imageBase64: filePayload.toString("base64"),
+          imageFilename: "cert.jpg",
+          imageMimeType: "image/jpeg"
+        },
         deviceId: undefined,
         timeoutMs: undefined
       });

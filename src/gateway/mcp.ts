@@ -5,6 +5,10 @@ import { getNomsodVersion } from "../shared/version.js";
 import type { CuaToolCallResult } from "../shared/cua-types.js";
 import type { ComputerHub } from "./hub-client.js";
 import {
+  resolveUpstreamFileBase64Fields,
+  type RemoteFileChunkResponse
+} from "../supervisor/upstream-mcp-store.js";
+import {
   readRecentAuditEntries,
   resolveToolAuditPath,
   type ToolAuditLogger
@@ -2865,17 +2869,32 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           },
           writeAnnotations
         ),
-        async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) =>
-          textResult(
+        async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) => {
+          const resolvedArgs =
+            fileBase64Fields && fileBase64Fields.length > 0
+              ? await resolveUpstreamFileBase64Fields({
+                  baseArgs: toolArgs,
+                  fields: fileBase64Fields,
+                  defaultDeviceId: deviceId,
+                  readRemoteChunk: async (devId, filePath, offset, length) =>
+                    (await hub.request(
+                      devId,
+                      "fs.read_chunk",
+                      { path: filePath, offset, length },
+                      60_000
+                    )) as RemoteFileChunkResponse
+                })
+              : toolArgs;
+          return textResult(
             await hub.upstreamMcpCallTool!({
               mcpId,
               toolName,
-              arguments: toolArgs,
-              fileBase64Fields,
+              arguments: resolvedArgs,
               deviceId,
               timeoutMs
             })
-          )
+          );
+        }
       );
     }
 

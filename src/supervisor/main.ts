@@ -892,7 +892,10 @@ const controlServer = http.createServer(async (req, res) => {
         url.pathname === "/upstream-mcps/call" ||
         url.pathname === "/upstream-mcps/stop")
     ) {
-      const body = await readJsonBody(req, 512 * 1024);
+      const body = await readJsonBody(
+        req,
+        url.pathname === "/upstream-mcps/call" ? 80 * 1024 * 1024 : 512 * 1024
+      );
       const mcpId = String(body.mcpId || body.id || "").trim();
       const record = await upstreamMcpStore.get(mcpId);
       if (!record) {

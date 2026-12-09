@@ -765,15 +765,177 @@ function extractBaseFilename(filePath: string): string {
   return filePath.includes("\\") ? path.win32.basename(filePath) : path.posix.basename(filePath);
 }
 
-function assertSafeArgKey(key: string, label: string): string {
-  const trimmed = key.trim();
+const MAX_NESTED_ARRAY_INDEX = 1000;
+type ArgPathSegment = string | number;
+
+function parseArgPath(rawPath: string, label: string): ArgPathSegment[] {
+  const trimmed = rawPath.trim();
   if (!trimmed) {
     throw new Error(`${label} must be a non-empty string`);
   }
-  if (UNSAFE_ARG_KEYS.has(trimmed)) {
-    throw new Error(`Invalid ${label}: "${trimmed}" is not allowed`);
+  const segments: ArgPathSegment[] = [];
+  let i = 0;
+  const len = trimmed.length;
+
+  while (i < len) {
+    if (trimmed[i] === ".") {
+      throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+    }
+    if (trimmed[i] === "[") {
+      const closeIdx = trimmed.indexOf("]", i + 1);
+      if (closeIdx === -1) {
+        throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+      }
+      const inside = trimmed.slice(i + 1, closeIdx);
+      if (!/^\d+$/.test(inside)) {
+        throw new Error(`Invalid ${label}: array index must be a non-negative integer in "${trimmed}"`);
+      }
+      const idx = Number(inside);
+      if (!Number.isSafeInteger(idx) || idx > MAX_NESTED_ARRAY_INDEX) {
+        throw new Error(`Invalid ${label}: array index out of range (${idx}) in "${trimmed}"`);
+      }
+      segments.push(idx);
+      i = closeIdx + 1;
+      if (i < len) {
+        if (trimmed[i] === ".") {
+          i += 1;
+          if (i >= len || trimmed[i] === "[" || trimmed[i] === ".") {
+            throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+          }
+        } else if (trimmed[i] !== "[") {
+          throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+        }
+      }
+      continue;
+    }
+
+    let end = i;
+    while (end < len && trimmed[end] !== "." && trimmed[end] !== "[" && trimmed[end] !== "]") {
+      end += 1;
+    }
+    if (trimmed[end] === "]") {
+      throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+    }
+    const token = trimmed.slice(i, end);
+    if (!token) {
+      throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+    }
+    if (UNSAFE_ARG_KEYS.has(token)) {
+      throw new Error(`Invalid ${label}: "${token}" is not allowed`);
+    }
+    if (/^\d+$/.test(token)) {
+      const idx = Number(token);
+      if (!Number.isSafeInteger(idx) || idx > MAX_NESTED_ARRAY_INDEX) {
+        throw new Error(`Invalid ${label}: array index out of range (${idx}) in "${trimmed}"`);
+      }
+      segments.push(idx);
+    } else {
+      segments.push(token);
+    }
+
+    i = end;
+    if (i < len && trimmed[i] === ".") {
+      i += 1;
+      if (i >= len || trimmed[i] === "[" || trimmed[i] === ".") {
+        throw new Error(`Invalid ${label}: malformed path "${trimmed}"`);
+      }
+    }
   }
-  return trimmed;
+
+  if (segments.length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (typeof segments[0] === "number") {
+    throw new Error(`Invalid ${label}: top-level segment cannot be an array index ("${trimmed}")`);
+  }
+  return segments;
+}
+
+function getNestedArgValue(root: Record<string, unknown>, segments: ArgPathSegment[]): unknown {
+  let current: unknown = root;
+  for (const seg of segments) {
+    if (current === null || typeof current !== "object") {
+      return undefined;
+    }
+    if (typeof seg === "number") {
+      if (!Array.isArray(current)) return undefined;
+      current = current[seg];
+    } else {
+      if (Array.isArray(current)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(current, seg)) return undefined;
+      current = (current as Record<string, unknown>)[seg];
+    }
+  }
+  return current;
+}
+
+function setNestedArgValue(
+  root: Record<string, unknown>,
+  segments: ArgPathSegment[],
+  value: unknown,
+  label: string
+): void {
+  let current: unknown = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i]!;
+    const nextSeg = segments[i + 1]!;
+    const expectArray = typeof nextSeg === "number";
+
+    if (typeof seg === "number") {
+      if (!Array.isArray(current)) {
+        throw new Error(`Invalid ${label}: expected array before index [${seg}]`);
+      }
+      let next = current[seg];
+      if (next === undefined || next === null) {
+        next = expectArray ? [] : {};
+        current[seg] = next;
+      } else if (
+        typeof next !== "object" ||
+        (expectArray && !Array.isArray(next)) ||
+        (!expectArray && Array.isArray(next))
+      ) {
+        throw new Error(`Invalid ${label}: conflicting container type at index [${seg}]`);
+      }
+      current = next;
+    } else {
+      if (current === null || typeof current !== "object" || Array.isArray(current)) {
+        throw new Error(`Invalid ${label}: expected object before property "${seg}"`);
+      }
+      const obj = current as Record<string, unknown>;
+      let next = Object.prototype.hasOwnProperty.call(obj, seg) ? obj[seg] : undefined;
+      if (next === undefined || next === null) {
+        next = expectArray ? [] : {};
+        obj[seg] = next;
+      } else if (
+        typeof next !== "object" ||
+        (expectArray && !Array.isArray(next)) ||
+        (!expectArray && Array.isArray(next))
+      ) {
+        throw new Error(`Invalid ${label}: conflicting container type at property "${seg}"`);
+      }
+      current = next;
+    }
+  }
+
+  const last = segments[segments.length - 1]!;
+  if (typeof last === "number") {
+    if (!Array.isArray(current)) {
+      throw new Error(`Invalid ${label}: expected array for final index [${last}]`);
+    }
+    current[last] = value;
+  } else {
+    if (current === null || typeof current !== "object" || Array.isArray(current)) {
+      throw new Error(`Invalid ${label}: expected object for final property "${last}"`);
+    }
+    (current as Record<string, unknown>)[last] = value;
+  }
+}
+
+function cloneBaseArgs(baseArgs?: Record<string, unknown>): Record<string, unknown> {
+  if (!baseArgs || typeof baseArgs !== "object" || Array.isArray(baseArgs)) {
+    return {};
+  }
+  return structuredClone(baseArgs);
 }
 
 export interface RemoteFileChunkResponse {
@@ -800,7 +962,7 @@ export interface ResolveUpstreamFileBase64Options {
 export async function resolveUpstreamFileBase64Fields(
   options: ResolveUpstreamFileBase64Options
 ): Promise<Record<string, unknown>> {
-  const resolvedArgs: Record<string, unknown> = { ...(options.baseArgs || {}) };
+  const resolvedArgs = cloneBaseArgs(options.baseArgs);
   const fields = options.fields;
   if (!Array.isArray(fields) || fields.length === 0) {
     return resolvedArgs;
@@ -815,18 +977,19 @@ export async function resolveUpstreamFileBase64Fields(
     if (!entry || typeof entry !== "object") {
       throw new Error("Each fileBase64Fields entry must be an object");
     }
-    const fieldName = assertSafeArgKey(String(entry.field || ""), "fileBase64Fields.field");
+    const rawFieldName = String(entry.field || "").trim();
+    const fieldSegments = parseArgPath(rawFieldName, "fileBase64Fields.field");
     const rawPath = typeof entry.path === "string" ? entry.path.trim() : "";
     if (!rawPath) {
-      throw new Error(`fileBase64Fields.path is required for field "${fieldName}"`);
+      throw new Error(`fileBase64Fields.path is required for field "${rawFieldName}"`);
     }
-    const filenameField =
+    const filenameSegments =
       typeof entry.filenameField === "string" && entry.filenameField.trim().length > 0
-        ? assertSafeArgKey(entry.filenameField, "fileBase64Fields.filenameField")
+        ? parseArgPath(entry.filenameField, "fileBase64Fields.filenameField")
         : undefined;
-    const mimeTypeField =
+    const mimeTypeSegments =
       typeof entry.mimeTypeField === "string" && entry.mimeTypeField.trim().length > 0
-        ? assertSafeArgKey(entry.mimeTypeField, "fileBase64Fields.mimeTypeField")
+        ? parseArgPath(entry.mimeTypeField, "fileBase64Fields.mimeTypeField")
         : undefined;
 
     const sourceDeviceId =
@@ -888,18 +1051,23 @@ export async function resolveUpstreamFileBase64Fields(
     const filename = extractBaseFilename(rawPath) || "file.bin";
     const mimeType = inferMimeTypeFromFilename(filename);
     const base64 = fileBuffer.toString("base64");
-    resolvedArgs[fieldName] = entry.dataUri ? `data:${mimeType};base64,${base64}` : base64;
+    setNestedArgValue(
+      resolvedArgs,
+      fieldSegments,
+      entry.dataUri ? `data:${mimeType};base64,${base64}` : base64,
+      "fileBase64Fields.field"
+    );
 
-    if (filenameField) {
-      const existingFilename = resolvedArgs[filenameField];
+    if (filenameSegments) {
+      const existingFilename = getNestedArgValue(resolvedArgs, filenameSegments);
       if (existingFilename === undefined || existingFilename === null || existingFilename === "") {
-        resolvedArgs[filenameField] = filename;
+        setNestedArgValue(resolvedArgs, filenameSegments, filename, "fileBase64Fields.filenameField");
       }
     }
-    if (mimeTypeField) {
-      const existingMime = resolvedArgs[mimeTypeField];
+    if (mimeTypeSegments) {
+      const existingMime = getNestedArgValue(resolvedArgs, mimeTypeSegments);
       if (existingMime === undefined || existingMime === null || existingMime === "") {
-        resolvedArgs[mimeTypeField] = mimeType;
+        setNestedArgValue(resolvedArgs, mimeTypeSegments, mimeType, "fileBase64Fields.mimeTypeField");
       }
     }
   }
