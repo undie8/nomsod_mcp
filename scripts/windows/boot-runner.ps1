@@ -186,9 +186,13 @@ function Process-AutoLogonBridgeRequest {
     $req = $raw | ConvertFrom-Json
     $nonce = [string]$req.nonce
     $reqAt = [int64]$req.requestedAtMs
-    $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $reqAt
+    $nowUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $ageMs = $nowUnixMs - $reqAt
     if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
       throw "Stale auto-logon request expired (ageMs=$ageMs)."
+    }
+    if ($null -ne $req.PSObject.Properties['expiresAtMs'] -and $null -ne $req.expiresAtMs -and $nowUnixMs -gt [int64]$req.expiresAtMs) {
+      throw "Auto-logon request past expiresAtMs."
     }
     $act = [string]$req.action
     if ($act -notin @("status", "arm", "arm_and_reboot", "disarm", "reconnect_console")) {
@@ -265,9 +269,13 @@ function Process-SecureDesktopBridgeRequest {
       throw "Invalid secure desktop bridge nonce."
     }
     $reqAt = [int64]$req.requestedAtMs
-    $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $reqAt
+    $nowUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $ageMs = $nowUnixMs - $reqAt
     if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
       throw "Stale secure desktop request expired (ageMs=$ageMs)."
+    }
+    if ($null -ne $req.PSObject.Properties['expiresAtMs'] -and $null -ne $req.expiresAtMs -and $nowUnixMs -gt [int64]$req.expiresAtMs) {
+      throw "Secure desktop request past expiresAtMs."
     }
     $cmd = ([string]$req.command).Trim().ToLowerInvariant()
     $allowedCmds = @("screenshot", "windows", "pos", "move", "click", "key", "type", "focus")

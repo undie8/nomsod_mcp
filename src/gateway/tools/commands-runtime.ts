@@ -413,7 +413,7 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
             timeoutMs: z.number().int().min(1000).max(180000).optional()
           })
         },
-        writeAnnotations
+        destructiveAnnotations
       ),
       async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) => {
         const resolvedArgs =
@@ -469,7 +469,7 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
             deviceId: z.string().min(1).max(128).optional()
           })
         },
-        writeAnnotations
+        destructiveAnnotations
       ),
       async params => {
         if (params.action === "enable") {

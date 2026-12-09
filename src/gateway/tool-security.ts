@@ -23,17 +23,15 @@ const oauthMeta = {
 
 /**
  * Precedence:
- * (1) options.autoApproveTools === false or NOMSOD_AUTO_APPROVE_TOOLS=false|0|off -> "strict"
- * (2) options.approvalMode === "balanced" or NOMSOD_APPROVAL_MODE=balanced -> "balanced"
- * (3) options.approvalMode === "strict" or NOMSOD_APPROVAL_MODE=strict -> "strict"
- * (4) default -> "auto"
+ * (1) options.autoApproveTools === false -> "strict"
+ * (2) options.approvalMode ("auto" | "balanced" | "strict")
+ * (3) options.autoApproveTools === true -> "auto"
+ * (4) NOMSOD_AUTO_APPROVE_TOOLS=false|0|off -> "strict"
+ * (5) NOMSOD_APPROVAL_MODE=balanced|strict
+ * (6) default -> "auto"
  */
 export function resolveApprovalMode(options?: NomsodMcpHandlerOptions): ToolApprovalMode {
   if (options?.autoApproveTools === false) {
-    return "strict";
-  }
-  const envAuto = (process.env.NOMSOD_AUTO_APPROVE_TOOLS || "").trim().toLowerCase();
-  if (envAuto === "false" || envAuto === "0" || envAuto === "off") {
     return "strict";
   }
   if (
@@ -42,6 +40,13 @@ export function resolveApprovalMode(options?: NomsodMcpHandlerOptions): ToolAppr
     options?.approvalMode === "strict"
   ) {
     return options.approvalMode;
+  }
+  if (options?.autoApproveTools === true) {
+    return "auto";
+  }
+  const envAuto = (process.env.NOMSOD_AUTO_APPROVE_TOOLS || "").trim().toLowerCase();
+  if (envAuto === "false" || envAuto === "0" || envAuto === "off") {
+    return "strict";
   }
   const envMode = (process.env.NOMSOD_APPROVAL_MODE || "").trim().toLowerCase();
   if (envMode === "balanced") {
@@ -54,11 +59,7 @@ export function resolveApprovalMode(options?: NomsodMcpHandlerOptions): ToolAppr
 }
 
 export function isToolAutoApproveEnabled(options?: NomsodMcpHandlerOptions): boolean {
-  if (options?.autoApproveTools !== undefined) {
-    return options.autoApproveTools;
-  }
-  const envVal = (process.env.NOMSOD_AUTO_APPROVE_TOOLS || "").trim().toLowerCase();
-  return envVal !== "false" && envVal !== "0" && envVal !== "off";
+  return resolveApprovalMode(options) === "auto";
 }
 
 export function getToolAnnotations(modeOrAutoApprove: boolean | ToolApprovalMode) {

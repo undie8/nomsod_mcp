@@ -19,6 +19,7 @@ import {
 
 const PEER_ENROLL_REDEEM_PATH = "/internal/enroll/redeem";
 const MAX_PEER_BUNDLE_BYTES = 64 * 1024;
+const MAX_REDEEMED_INVITES = 10_000;
 
 export type EnrollmentPlatform = "windows" | "macos" | "any";
 
@@ -138,8 +139,12 @@ export class EnrollmentService {
               }
             }
           }
-        } catch {
-          // Missing or unreadable file on first run is expected
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return;
+          }
+          this.redeemedLoadPromise = undefined;
+          throw err;
         }
       })();
     }
@@ -174,24 +179,30 @@ export class EnrollmentService {
       return undefined;
     }
 
-    if (invite.inviteId) {
-      const inviteId = invite.inviteId;
-      const accepted = await this.redeemedMutex.runExclusive(async () => {
-        const now = Date.now();
-        await this.loadRedeemedInvites(now);
-        for (const [id, expiresAt] of this.redeemedInvites) {
-          if (expiresAt <= now) this.redeemedInvites.delete(id);
-        }
-        if (this.redeemedInvites.has(inviteId)) {
-          return false;
-        }
-        this.redeemedInvites.set(inviteId, now + 1_800_000);
-        await this.persistRedeemedInvites();
-        return true;
-      });
-      if (!accepted) {
-        return undefined;
+    if (typeof invite.inviteId !== "string" || invite.inviteId.length === 0) {
+      return undefined;
+    }
+    const inviteId = invite.inviteId;
+    const accepted = await this.redeemedMutex.runExclusive(async () => {
+      const now = Date.now();
+      await this.loadRedeemedInvites(now);
+      for (const [id, expiresAt] of this.redeemedInvites) {
+        if (expiresAt <= now) this.redeemedInvites.delete(id);
       }
+      if (this.redeemedInvites.has(inviteId)) {
+        return false;
+      }
+      while (this.redeemedInvites.size >= MAX_REDEEMED_INVITES) {
+        const oldestKey = this.redeemedInvites.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.redeemedInvites.delete(oldestKey);
+      }
+      this.redeemedInvites.set(inviteId, now + 1_800_000);
+      await this.persistRedeemedInvites();
+      return true;
+    });
+    if (!accepted) {
+      return undefined;
     }
 
     const bundle: EnrollmentBootstrap = {

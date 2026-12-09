@@ -78,11 +78,14 @@ const MEDIA_SECURITY_HEADERS: Record<string, string> = {
   "content-security-policy": "default-src 'none'; img-src 'self'; style-src 'none'; script-src 'none'; sandbox"
 };
 
+const MEDIA_HOP_HEADER = "x-nomsod-media-hop";
+
 function proxyPeerMedia(
   req: IncomingMessage,
   res: ServerResponse,
   pathname: string,
-  base: string
+  base: string,
+  maxItemBytes: number
 ): Promise<boolean> {
   return new Promise(resolve => {
     let settled = false;
@@ -96,7 +99,10 @@ function proxyPeerMedia(
       base.replace(/\/$/, "") + pathname,
       {
         method: req.method,
-        timeout: 2_500
+        timeout: 2_500,
+        headers: {
+          [MEDIA_HOP_HEADER]: "1"
+        }
       },
       upstreamRes => {
         if (upstreamRes.statusCode !== 200) {
@@ -112,9 +118,16 @@ function proxyPeerMedia(
           "content-type": contentType,
           ...MEDIA_SECURITY_HEADERS
         };
-        const contentLength = upstreamRes.headers["content-length"];
-        if (contentLength) {
-          headers["content-length"] = String(contentLength);
+        const rawLength = upstreamRes.headers["content-length"];
+        if (rawLength !== undefined) {
+          const lenStr = String(rawLength).trim();
+          if (!/^\d+$/.test(lenStr) || Number(lenStr) > maxItemBytes) {
+            upstreamRes.resume();
+            upstream.destroy();
+            finish(false);
+            return;
+          }
+          headers["content-length"] = lenStr;
         }
         const rawDisposition = upstreamRes.headers["content-disposition"];
         if (rawDisposition) {
@@ -140,6 +153,15 @@ function proxyPeerMedia(
         }
 
         upstream.setTimeout(30_000);
+        let streamedBytes = 0;
+        upstreamRes.on("data", (chunk: Buffer | string) => {
+          streamedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+          if (streamedBytes > maxItemBytes) {
+            upstream.destroy();
+            upstreamRes.destroy();
+            if (!res.destroyed) res.destroy();
+          }
+        });
         res.on("close", () => {
           if (!res.writableEnded && !upstream.destroyed) upstream.destroy();
         });
@@ -314,10 +336,11 @@ export class TempMediaStore {
     const item = this.get(token, !isHead);
 
     if (!item) {
-      if (TOKEN_PATTERN.test(token) && peerProvider) {
+      const isPeerHop = Boolean(req.headers[MEDIA_HOP_HEADER]);
+      if (!isPeerHop && TOKEN_PATTERN.test(token) && peerProvider) {
         const peers = await peerProvider().catch(() => []);
         for (const peer of peers) {
-          if (await proxyPeerMedia(req, res, url.pathname, peer)) {
+          if (await proxyPeerMedia(req, res, url.pathname, peer, this.maxItemBytes)) {
             return true;
           }
         }

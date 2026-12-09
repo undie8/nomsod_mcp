@@ -210,12 +210,20 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
     ),
     async ({ deviceId, path, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
       const res = (await hub.request(deviceId, "fs.read_image", { path })) as {
-        base64: string;
-        mimeType: string;
-        bytes: number;
+        base64?: string;
+        mimeType?: string;
+        bytes?: number;
         width?: number;
         height?: number;
       };
+      if (
+        typeof res?.base64 !== "string" ||
+        res.base64.length === 0 ||
+        typeof res?.mimeType !== "string" ||
+        res.mimeType.length === 0
+      ) {
+        throw new Error(`Invalid image response for "${path}" (missing base64 or mimeType).`);
+      }
       const preview = await tryCreatePreviewLink(
         res.base64,
         res.mimeType,
@@ -344,6 +352,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
               })
             )
             .min(1)
+            .max(200)
         })
       },
       writeAnnotations
@@ -368,7 +377,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           path: z.string().min(1),
-          content: z.string(),
+          content: z.string().max(16 * 1024 * 1024),
           expectedSha256: z.string().length(64).optional()
         })
       },
@@ -395,7 +404,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1),
           path: z.string().min(1).optional(),
           filename: z.string().min(1).max(120).optional(),
-          contentBase64: z.string().optional(),
+          contentBase64: z.string().max(Math.ceil((100 * 1024 * 1024 * 4) / 3) + 64).optional(),
           sourceUrl: z.string().min(1).max(4096).optional(),
           temp: z.boolean().optional(),
           ttlMinutes: z.number().int().min(1).max(1440).optional(),
@@ -491,7 +500,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           targetPath: z.string().min(1).optional()
         })
       },
-      writeAnnotations
+      destructiveAnnotations
     ),
     async ({ deviceId, backupId, targetPath }) =>
       textResult(
@@ -517,12 +526,15 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           overwrite: z.boolean().optional()
         })
       },
-      writeAnnotations
+      destructiveAnnotations
     ),
     async ({ sourceDeviceId, sourcePath, targetDeviceId, targetPath, overwrite }) => {
       const tempId = randomBytes(12).toString("hex");
+      const maxTransferBytes = 100 * 1024 * 1024;
+      const maxChunks = 256;
       let offset = 0;
       let totalBytes = 0;
+      let cumulativeBytes = 0;
       let fileSha256 = "";
       let chunksTransferred = 0;
       let finalWrite: any = null;
@@ -547,6 +559,18 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           if (offset === 0) {
             totalBytes = readRes.totalBytes;
             fileSha256 = readRes.fileSha256 || "";
+            if (typeof totalBytes === "number" && totalBytes > maxTransferBytes) {
+              throw new Error(`Transfer exceeds 100 MB limit (${totalBytes} bytes) for "${sourcePath}"`);
+            }
+          }
+
+          const chunkBytes =
+            typeof readRes.bytesRead === "number" && Number.isFinite(readRes.bytesRead) && readRes.bytesRead >= 0
+              ? readRes.bytesRead
+              : Buffer.byteLength(readRes.dataBase64 || "", "base64");
+          cumulativeBytes += chunkBytes;
+          if (cumulativeBytes > maxTransferBytes) {
+            throw new Error(`Transfer cumulative bytes exceeded 100 MB limit (${cumulativeBytes} bytes) for "${sourcePath}"`);
           }
 
           writeAttempted = true;
@@ -574,8 +598,8 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
             throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
           }
-          if (chunksTransferred >= 1000) {
-            throw new Error(`Transfer exceeded maximum chunk count (1000) for "${sourcePath}"`);
+          if (chunksTransferred >= maxChunks) {
+            throw new Error(`Transfer exceeded maximum chunk count (${maxChunks}) for "${sourcePath}"`);
           }
           offset = readRes.nextOffset;
         }
@@ -640,7 +664,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           overwrite: z.boolean().optional()
         })
       },
-      writeAnnotations
+      destructiveAnnotations
     ),
     async ({ deviceId, sourcePath, destinationPath, overwrite }) =>
       textResult(

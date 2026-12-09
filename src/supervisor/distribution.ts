@@ -1,9 +1,11 @@
 import { createReadStream } from "node:fs";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { URL } from "node:url";
+
+const DIST_PEER_HOP_HEADER = "x-nomsod-peer-hop";
 
 const contentTypes: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
@@ -60,15 +62,6 @@ function cacheControlFor(pathname: string): string {
   return pathname.startsWith("/releases/latest/") || pathname.startsWith("/install/")
     ? "no-store, max-age=0"
     : "public, max-age=31536000, immutable";
-}
-
-async function localFileExists(file: string): Promise<boolean> {
-  try {
-    const info = await stat(file);
-    return info.isFile();
-  } catch {
-    return false;
-  }
 }
 
 async function serveLocalFile(
@@ -149,7 +142,10 @@ function peerBuffer(
       resolve(value);
     };
 
-    const req = http.get(base + pathname, { timeout: 1_500 }, res => {
+    const req = http.get(
+      base + pathname,
+      { timeout: 1_500, headers: { [DIST_PEER_HOP_HEADER]: "1" } },
+      res => {
       if (res.statusCode !== 200) {
         res.resume();
         done();
@@ -212,7 +208,8 @@ async function proxyPeerFile(
 
     const upstream = http.request(base + pathname, {
       method: req.method,
-      timeout: 2_500
+      timeout: 2_500,
+      headers: { [DIST_PEER_HOP_HEADER]: "1" }
     }, upstreamRes => {
       if (upstreamRes.statusCode !== 200) {
         upstreamRes.resume();
@@ -221,12 +218,17 @@ async function proxyPeerFile(
       }
 
       const headers: Record<string, string> = {
-        "content-type": String(upstreamRes.headers["content-type"] || contentTypeFor(pathname)),
+        "content-type": contentTypeFor(pathname),
         "cache-control": cacheControlFor(pathname),
         "x-content-type-options": "nosniff"
       };
-      const length = upstreamRes.headers["content-length"];
-      if (length) headers["content-length"] = String(length);
+      const rawLength = upstreamRes.headers["content-length"];
+      if (rawLength !== undefined) {
+        const lenStr = String(rawLength).trim();
+        if (/^\d+$/.test(lenStr)) {
+          headers["content-length"] = lenStr;
+        }
+      }
 
       res.writeHead(200, headers);
 
@@ -348,7 +350,8 @@ export async function serveDistribution(
     return true;
   }
 
-  const peers = peerProvider ? await peerProvider().catch(() => []) : [];
+  const isPeerHop = Boolean(req.headers[DIST_PEER_HOP_HEADER]);
+  const peers = !isPeerHop && peerProvider ? await peerProvider().catch(() => []) : [];
   const latestPlatform = platformForLatest(url.pathname);
 
   if (latestPlatform && peers.length > 0) {

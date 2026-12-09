@@ -60,39 +60,6 @@ export function parseQuerySessionOutput(
   return rows;
 }
 
-function runWinCmd(
-  command: string,
-  args: string[],
-  timeoutMs = 10_000
-): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
-  return new Promise(resolve => {
-    try {
-      execFile(
-        command,
-        args,
-        { encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 },
-        (error, stdout, stderr) => {
-          const exitCode =
-            error && typeof (error as any).code === "number" ? (error as any).code : error ? 1 : 0;
-          resolve({
-            ok: !error,
-            stdout: typeof stdout === "string" ? stdout : "",
-            stderr: typeof stderr === "string" ? stderr : "",
-            code: exitCode
-          });
-        }
-      );
-    } catch (error) {
-      resolve({
-        ok: false,
-        stdout: "",
-        stderr: error instanceof Error ? error.message : String(error),
-        code: 1
-      });
-    }
-  });
-}
-
 export interface WindowsAutoLogonParams {
   action: WindowsAutoLogonAction;
   rebootDelaySeconds?: number;
@@ -191,10 +158,12 @@ export async function dispatchViaBootAgentBridge(
     const tmpPath = path.join(dataDir, `.autologon-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
     const nonce = randomBytes(16).toString("hex");
 
+    const now = Date.now();
     const payload = {
       nonce,
       action: mapScriptAction(action),
-      requestedAtMs: Date.now(),
+      requestedAtMs: now,
+      expiresAtMs: now + timeoutMs,
       rebootDelaySeconds,
       lockAfterLogon
     };
@@ -223,6 +192,7 @@ export async function dispatchViaBootAgentBridge(
     }
 
     await fs.unlink(reqPath).catch(() => undefined);
+    await fs.unlink(resPath).catch(() => undefined);
     throw new Error(
       "Timed out waiting for NomsodMCP-BootAgent (SYSTEM service). Run scripts\\windows\\setup-boot-mode.ps1 once from an elevated PowerShell to install and start boot mode."
     );
@@ -328,13 +298,23 @@ export async function consumeLockAfterLogonFlag(rootDir = process.cwd()): Promis
   } catch {
     return false;
   }
-  await fs.unlink(flagPath).catch(() => undefined);
-  await new Promise<void>(resolve => {
-    try {
-      execFile("rundll32.exe", ["user32.dll,LockWorkStation"], { windowsHide: true, timeout: 5_000 }, () => resolve());
-    } catch {
-      resolve();
+  let locked = false;
+  for (let attempt = 0; attempt < 3 && !locked; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise(r => setTimeout(r, 250 * attempt));
     }
-  });
-  return true;
+    locked = await new Promise<boolean>(resolve => {
+      try {
+        execFile("rundll32.exe", ["user32.dll,LockWorkStation"], { windowsHide: true, timeout: 5_000 }, err =>
+          resolve(!err)
+        );
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+  if (locked) {
+    await fs.unlink(flagPath).catch(() => undefined);
+  }
+  return locked;
 }

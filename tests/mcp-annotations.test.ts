@@ -264,7 +264,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("browser_dialog")?.readOnlyHint).toBe(false);
     expect(byName.get("browser_dialog")?.destructiveHint).toBe(false);
     expect(byName.get("browser_upload_files")?.readOnlyHint).toBe(false);
-    expect(byName.get("browser_upload_files")?.destructiveHint).toBe(false);
+    expect(byName.get("browser_upload_files")?.destructiveHint).toBe(true);
     expect(byName.get("execute_command")?.readOnlyHint).toBe(false);
     expect(byName.get("execute_command")?.destructiveHint).toBe(true);
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);
@@ -299,9 +299,9 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("list_file_backups")?.readOnlyHint).toBe(true);
     expect(byName.get("list_file_backups")?.destructiveHint).toBe(false);
     expect(byName.get("restore_file_backup")?.readOnlyHint).toBe(false);
-    expect(byName.get("restore_file_backup")?.destructiveHint).toBe(false);
+    expect(byName.get("restore_file_backup")?.destructiveHint).toBe(true);
     expect(byName.get("transfer_file")?.readOnlyHint).toBe(false);
-    expect(byName.get("transfer_file")?.destructiveHint).toBe(false);
+    expect(byName.get("transfer_file")?.destructiveHint).toBe(true);
     expect(byName.get("read_multiple_files")?.readOnlyHint).toBe(true);
     expect(byName.get("read_multiple_files")?.destructiveHint).toBe(false);
     expect(byName.get("get_file_info")?.readOnlyHint).toBe(true);
@@ -309,7 +309,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("create_directory")?.readOnlyHint).toBe(false);
     expect(byName.get("create_directory")?.destructiveHint).toBe(false);
     expect(byName.get("move_file")?.readOnlyHint).toBe(false);
-    expect(byName.get("move_file")?.destructiveHint).toBe(false);
+    expect(byName.get("move_file")?.destructiveHint).toBe(true);
     expect(byName.get("send_command_input")?.readOnlyHint).toBe(false);
     expect(byName.get("send_command_input")?.destructiveHint).toBe(true);
     expect(byName.get("list_commands")?.readOnlyHint).toBe(true);

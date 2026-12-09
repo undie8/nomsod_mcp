@@ -133,7 +133,7 @@ function startMacHousekeeping(): void {
 
   const runUpdater = () => {
     if (!existsSync(updaterRunner)) return;
-    launchDetached(updaterRunner, [root]);
+    launchDetached("/bin/sh", [updaterRunner, root]);
   };
 
   const checkAgent = async () => {

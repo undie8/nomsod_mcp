@@ -18,7 +18,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       {
         title: "Attach to an already open Chrome",
         description: "Attach to an explicitly enabled local Chrome CDP port. Reuse the existing logged-in browser session without reading/exporting cookies, tokens or passwords.",
-        inputSchema: z.object({ deviceId: z.string().min(1), port: z.number().int().min(1024).max(65535), urlContains: z.string().optional() })
+        inputSchema: z.object({ deviceId: z.string().min(1), port: z.number().int().min(1024).max(65535), urlContains: z.string().max(1024).optional() })
       },
       writeAnnotations
     ),
@@ -168,7 +168,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           "Navigate the browser page to a specified URL with optional timeout. Automatically launches an isolated headless browser session if not already running.",
         inputSchema: z.object({
           deviceId: z.string().min(1),
-          url: z.string().min(1),
+          url: z.string().min(1).max(8192),
           timeoutMs: z.number().int().min(100).max(300_000).optional()
         })
       },
@@ -184,7 +184,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
             url,
             timeoutMs: effectiveTimeout
           },
-          Math.min(300_000, Math.max(45_000, effectiveTimeout + 15_000))
+          Math.min(315_000, Math.max(45_000, effectiveTimeout + 15_000))
         )
       );
     }
@@ -213,7 +213,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
             selector,
             timeoutMs
           },
-          Math.min(300_000, Math.max(30_000, (timeoutMs ?? 10_000) + 15_000))
+          Math.min(315_000, Math.max(30_000, (timeoutMs ?? 10_000) + 15_000))
         )
       )
   );
@@ -228,7 +228,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           selector: z.string().min(1),
-          text: z.string(),
+          text: z.string().max(100_000),
           clearFirst: z.boolean().optional()
         })
       },
@@ -359,7 +359,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           action: z.enum(["inspect", "accept", "dismiss"]),
-          promptText: z.string().optional()
+          promptText: z.string().max(10_000).optional()
         })
       },
       writeAnnotations
@@ -380,10 +380,10 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1),
           selector: z.string().min(1),
-          files: z.array(z.string().min(1)).min(1).max(20)
+          files: z.array(z.string().min(1).max(4096)).min(1).max(20)
         })
       },
-      writeAnnotations
+      destructiveAnnotations
     ),
     async ({ deviceId, selector, files }) =>
       textResult(

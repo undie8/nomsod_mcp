@@ -87,7 +87,9 @@ const MANIFEST_FILENAME = ".cluster-secrets-manifest.json";
 const MAX_FILE_BYTES = 32 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_SECRETS = 200;
+const MAX_MANIFEST_ENTRIES = 1_000;
 const MAX_SECRET_VALUE_BYTES = 16 * 1024;
+const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 const RESERVED_NODE_KEYS = new Set([
@@ -186,8 +188,11 @@ export function decryptClusterSecret(
   const aesKey = deriveSecretAesKey(clusterKey);
   const iv = Buffer.from(envelope.iv, "base64url");
   const tag = Buffer.from(envelope.tag, "base64url");
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error("Invalid cluster secret AES-GCM IV or authentication tag length.");
+  }
   const ciphertext = Buffer.from(envelope.ciphertext, "base64url");
-  const decipher = createDecipheriv("aes-256-gcm", aesKey, iv);
+  const decipher = createDecipheriv("aes-256-gcm", aesKey, iv, { authTagLength: 16 });
   decipher.setAAD(Buffer.from(`nomsod-secret:${validKey}`, "utf8"));
   decipher.setAuthTag(tag);
   const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
@@ -282,6 +287,7 @@ export class ClusterSecretsStore {
   }
 
   private async saveManifestLocked(): Promise<void> {
+    await assertNoSymlinkInside(this.manifestPath(), this.storeDir);
     await atomicWriteUtf8(this.manifestPath(), JSON.stringify(this.manifest, null, 2) + "\n");
   }
 
@@ -339,6 +345,17 @@ export class ClusterSecretsStore {
           }
         } catch (err) {
           this.log("warn", `Skipping corrupt cluster secret ${de.name}: ${String(err)}`);
+        }
+      }
+
+      const nowMs = this.now();
+      for (const [k, entry] of Object.entries(this.manifest.entries)) {
+        if (!entry.deleted && !this.envelopes.has(k)) {
+          delete this.manifest.entries[k];
+          manifestChanged = true;
+        } else if (entry.deleted && nowMs - entry.updatedAtMs > TOMBSTONE_RETENTION_MS) {
+          delete this.manifest.entries[k];
+          manifestChanged = true;
         }
       }
 
@@ -428,6 +445,7 @@ export class ClusterSecretsStore {
         originNode: this.nodeName
       });
       const content = JSON.stringify(envelope, null, 2) + "\n";
+      await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
       await atomicWriteUtf8(this.recordPath(key), content);
       this.envelopes.set(key, envelope);
       this.manifest.entries[key] = {
@@ -454,6 +472,7 @@ export class ClusterSecretsStore {
     const key = validateClusterSecretKey(rawKey);
     const deleted = await this.mutex.runExclusive(async () => {
       const existed = this.envelopes.delete(key);
+      await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
       await safeUnlink(this.recordPath(key));
       const existing = Object.hasOwn(this.manifest.entries, key) ? this.manifest.entries[key] : undefined;
       if (!existed && existing?.deleted) return false;
@@ -497,7 +516,7 @@ export class ClusterSecretsStore {
     const candidates = Object.entries(dotEnv?.values || {}).filter(([k]) => !filter || filter.has(k));
     await this.mutex.runExclusive(async () => {
       for (const [rawKey, rawVal] of candidates) {
-        if (!rawVal) {
+        if (!rawVal || Buffer.byteLength(rawVal, "utf8") > MAX_SECRET_VALUE_BYTES) {
           skippedKeys.push(rawKey);
           continue;
         }
@@ -519,6 +538,7 @@ export class ClusterSecretsStore {
           originNode: this.nodeName
         });
         const content = JSON.stringify(envelope, null, 2) + "\n";
+        await assertNoSymlinkInside(this.recordPath(validKey), this.storeDir);
         await atomicWriteUtf8(this.recordPath(validKey), content);
         this.envelopes.set(validKey, envelope);
         this.manifest.entries[validKey] = {
@@ -628,6 +648,7 @@ export class ClusterSecretsStore {
     const nowMs = this.now();
 
     for (const base of peers) {
+      if (this.stopped) break;
       const clean = base.replace(/\/$/, "");
       try {
         const target = "/internal/cluster-secrets/manifest";
@@ -637,21 +658,32 @@ export class ClusterSecretsStore {
         const sig = String(res.headers["x-nomsod-peer-sig"] || "");
         if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, auth.reqNonce, res.status, res.body, sig)) continue;
         const remote = JSON.parse(decodeStrictUtf8Buffer(res.body)) as ClusterSecretsManifest;
-        if (!remote || remote.version !== 1 || !remote.entries) continue;
+        if (!remote || remote.version !== 1 || !remote.entries || typeof remote.entries !== "object") continue;
         peersReached += 1;
 
-        for (const [key, remoteEntry] of Object.entries(remote.entries)) {
-          if (!isAllowedClusterSecretKey(key) || !remoteEntry) continue;
+        const remoteEntries = Object.entries(remote.entries).slice(0, MAX_MANIFEST_ENTRIES);
+        for (const [key, remoteEntry] of remoteEntries) {
+          if (this.stopped) break;
+          if (!isAllowedClusterSecretKey(key) || !remoteEntry || typeof remoteEntry !== "object") continue;
           if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) continue;
+          const safeOriginNode = typeof remoteEntry.originNode === "string" ? remoteEntry.originNode.slice(0, 128) : "";
           const local = this.manifest.entries[key];
           if (!isRemoteNewer(local, remoteEntry)) continue;
 
           if (remoteEntry.deleted) {
             const didApply = await this.mutex.runExclusive(async () => {
               if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
+              await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
               await safeUnlink(this.recordPath(key));
               this.envelopes.delete(key);
-              this.manifest.entries[key] = { ...remoteEntry, key, deleted: true };
+              this.manifest.entries[key] = {
+                key,
+                sha256: "",
+                bytes: 0,
+                updatedAtMs: remoteEntry.updatedAtMs,
+                originNode: safeOriginNode,
+                deleted: true
+              };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
               await this.saveManifestLocked();
               return true;
@@ -661,6 +693,27 @@ export class ClusterSecretsStore {
           }
 
           if (!SHA256_HEX_RE.test(remoteEntry.sha256)) continue;
+
+          if (local && !local.deleted && local.sha256 === remoteEntry.sha256 && this.envelopes.has(key)) {
+            const didBump = await this.mutex.runExclusive(async () => {
+              const cur = this.manifest.entries[key];
+              if (!cur || cur.deleted || cur.sha256 !== remoteEntry.sha256) return false;
+              if (!isRemoteNewer(cur, remoteEntry)) return false;
+              this.manifest.entries[key] = {
+                key,
+                sha256: cur.sha256,
+                bytes: cur.bytes,
+                updatedAtMs: remoteEntry.updatedAtMs,
+                originNode: safeOriginNode
+              };
+              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
+              await this.saveManifestLocked();
+              return true;
+            });
+            if (didBump) applied += 1;
+            continue;
+          }
+
           const fTarget = `/internal/cluster-secrets/file?key=${encodeURIComponent(key)}`;
           const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);
           const fRes = await httpRequestBuffer(clean + fTarget, "GET", MAX_FILE_BYTES, 3_000, fAuth.headers);
@@ -686,9 +739,16 @@ export class ClusterSecretsStore {
             if (isNewActive && this.envelopes.size >= MAX_SECRETS) {
               return false;
             }
+            await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
             await atomicWriteUtf8(this.recordPath(key), content);
             this.envelopes.set(key, parsed);
-            this.manifest.entries[key] = { ...remoteEntry, key };
+            this.manifest.entries[key] = {
+              key,
+              sha256: remoteEntry.sha256,
+              bytes: Buffer.byteLength(content, "utf8"),
+              updatedAtMs: remoteEntry.updatedAtMs,
+              originNode: safeOriginNode
+            };
             this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
             await this.saveManifestLocked();
             return true;
@@ -714,7 +774,7 @@ export class ClusterSecretsStore {
     if (!url.pathname.startsWith("/internal/cluster-secrets/")) return false;
     const auth = verifyPeerAuthRequest(req, url.pathname + url.search, this.clusterId, this.clusterKey);
     if (!auth.ok) {
-      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
+      res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify({ error: "unauthorized_peer" }));
       return true;
     }
@@ -723,35 +783,59 @@ export class ClusterSecretsStore {
       if (!this.initialized) await this.initialize();
       const body = JSON.stringify(this.manifest);
       const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "x-nomsod-peer-sig": sig });
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
       res.end(body);
       return true;
     }
 
     if (req.method === "GET" && url.pathname === "/internal/cluster-secrets/file") {
+      if (!this.initialized) await this.initialize();
       const key = (url.searchParams.get("key") || "").trim();
       if (!isAllowedClusterSecretKey(key)) {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify({ error: "invalid_key" }));
         return true;
       }
       try {
         const content = await readBoundedUtf8File(this.recordPath(key), this.storeDir, MAX_FILE_BYTES);
         const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, content);
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8", "x-nomsod-peer-sig": sig });
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-nomsod-peer-sig": sig
+        });
         res.end(content);
       } catch {
-        res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+        res.writeHead(404, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify({ error: "not_found" }));
       }
       return true;
     }
 
     if (req.method === "POST" && url.pathname === "/internal/cluster-secrets/notify") {
-      void this.syncWithPeers().catch(() => undefined);
-      const body = JSON.stringify({ ok: true, synced: true });
+      let synced = false;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const syncPromise = this.syncWithPeers().then(() => true).catch(() => false);
+        const timeoutPromise = new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(false), 1_500);
+          timer.unref?.();
+        });
+        synced = await Promise.race([syncPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const body = JSON.stringify({ ok: true, synced });
       const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "x-nomsod-peer-sig": sig });
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-nomsod-peer-sig": sig
+      });
       res.end(body);
       return true;
     }

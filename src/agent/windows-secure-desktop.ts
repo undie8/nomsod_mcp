@@ -60,6 +60,9 @@ export async function dispatchSecureDesktopBridge(
   if (!isSecureDesktopCommand(command)) {
     throw new Error(`Unsupported secure desktop bridge command: ${command}`);
   }
+  if (args.length > 64) {
+    throw new Error("Too many secure desktop bridge arguments (max 64).");
+  }
 
   const run = async (): Promise<Record<string, unknown>> => {
     const dataDir = path.join(rootDir, "data");
@@ -71,26 +74,38 @@ export async function dispatchSecureDesktopBridge(
       `.secure-desktop-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     );
     const nonce = randomBytes(16).toString("hex");
+    const now = Date.now();
 
     const payload = {
       nonce,
       command,
       args: args.map(a => String(a)),
-      requestedAtMs: Date.now()
+      requestedAtMs: now,
+      expiresAtMs: now + timeoutMs
     };
+    const serialized = JSON.stringify(payload) + "\n";
+    if (Buffer.byteLength(serialized, "utf8") > 256 * 1024) {
+      throw new Error("Secure desktop bridge request payload exceeds 256 KB limit.");
+    }
 
     try {
-      await fs.writeFile(tmpPath, JSON.stringify(payload) + "\n", { encoding: "utf8", mode: 0o600 });
+      await fs.writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
       await renameWithRetry(tmpPath, reqPath);
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => undefined);
       throw err;
     }
 
+    const maxResponseBytes = 16 * 1024 * 1024;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 80));
       try {
+        const st = await fs.stat(resPath);
+        if (st.size > maxResponseBytes) {
+          await fs.unlink(resPath).catch(() => undefined);
+          throw new Error(`Secure desktop bridge response exceeded ${maxResponseBytes} byte limit.`);
+        }
         const raw = await fs.readFile(resPath, "utf8");
         const envelope = JSON.parse(raw) as {
           nonce?: string;
@@ -100,12 +115,16 @@ export async function dispatchSecureDesktopBridge(
           await fs.unlink(resPath).catch(() => undefined);
           return envelope.result;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("byte limit")) {
+          throw err;
+        }
         // Response not ready yet.
       }
     }
 
     await fs.unlink(reqPath).catch(() => undefined);
+    await fs.unlink(resPath).catch(() => undefined);
     throw new Error(
       "Windows Secure Desktop (UAC / Lock Screen) is active, but NomsodMCP-BootAgent (SYSTEM service) did not respond. Run scripts\\windows\\setup-boot-mode.ps1 -BootOnly once from an elevated PowerShell to enable UAC screen visibility and control."
     );
