@@ -154,7 +154,11 @@ export async function captureScreenshot(params: ScreenshotParams = {}): Promise<
   const format = process.platform === "linux" ? "png" : requestedFormat;
   const ext = format === "jpeg" ? ".jpg" : ".png";
   const tempPath = path.join(os.tmpdir(), `nomsod-screenshot-${tempId}${ext}`);
-  const screenMode = params.screenMode || "primary";
+  const rawScreenMode = params.screenMode ?? "primary";
+  if (rawScreenMode !== "primary" && rawScreenMode !== "virtual") {
+    throw new Error(`Invalid screenMode: ${String(rawScreenMode)}. Expected 'primary' or 'virtual'.`);
+  }
+  const screenMode: "primary" | "virtual" = rawScreenMode;
   const maxEdge =
     typeof params.maxEdge === "number" && Number.isFinite(params.maxEdge)
       ? Math.max(0, Math.min(8192, Math.trunc(params.maxEdge)))

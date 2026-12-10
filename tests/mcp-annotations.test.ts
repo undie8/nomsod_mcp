@@ -206,6 +206,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("browser_resize");
     expect(tools.map(t => t.name)).toContain("browser_dialog");
     expect(tools.map(t => t.name)).toContain("browser_upload_files");
+    expect(tools.map(t => t.name)).toContain("browser_run_steps");
     expect(tools.map(t => t.name)).toContain("execute_command");
     expect(tools.map(t => t.name)).toContain("get_project_context");
     expect(tools.map(t => t.name)).toContain("get_global_context");
@@ -234,6 +235,9 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("ping_device");
     expect(tools.map(t => t.name)).toContain("get_recent_activity");
     expect(tools.map(t => t.name)).toContain("windows_autologon");
+    expect(tools.map(t => t.name)).toContain("list_relays");
+    expect(tools.map(t => t.name)).toContain("manage_relay");
+    expect(tools.map(t => t.name)).toContain("send_relay_message");
     for (const desktopName of [
       "desktop_status",
       "desktop_list_windows",
@@ -265,6 +269,8 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("browser_dialog")?.destructiveHint).toBe(false);
     expect(byName.get("browser_upload_files")?.readOnlyHint).toBe(false);
     expect(byName.get("browser_upload_files")?.destructiveHint).toBe(true);
+    expect(byName.get("browser_run_steps")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_run_steps")?.destructiveHint).toBe(true);
     expect(byName.get("execute_command")?.readOnlyHint).toBe(false);
     expect(byName.get("execute_command")?.destructiveHint).toBe(true);
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);
@@ -322,6 +328,12 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("get_recent_activity")?.destructiveHint).toBe(false);
     expect(byName.get("windows_autologon")?.readOnlyHint).toBe(false);
     expect(byName.get("windows_autologon")?.destructiveHint).toBe(true);
+    expect(byName.get("list_relays")?.readOnlyHint).toBe(true);
+    expect(byName.get("list_relays")?.destructiveHint).toBe(false);
+    expect(byName.get("manage_relay")?.readOnlyHint).toBe(false);
+    expect(byName.get("manage_relay")?.destructiveHint).toBe(true);
+    expect(byName.get("send_relay_message")?.readOnlyHint).toBe(false);
+    expect(byName.get("send_relay_message")?.destructiveHint).toBe(false);
     for (const ro of ["desktop_status", "desktop_list_windows", "desktop_inspect_window", "desktop_verify_window"]) {
       expect(byName.get(ro)?.readOnlyHint, ro).toBe(true);
       expect(byName.get(ro)?.destructiveHint, ro).toBe(false);

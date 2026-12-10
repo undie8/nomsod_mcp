@@ -211,15 +211,24 @@ export class UpstreamMcpManager {
           try { session.child.kill(); } catch {}
         }
         const killTimer = setTimeout(() => {
-          if (session.child.exitCode !== null) return;
+          let groupAlive = false;
           try {
-            process.kill(-pid, "SIGKILL");
-          } catch {
-            try { session.child.kill("SIGKILL"); } catch {}
+            process.kill(-pid, 0);
+            groupAlive = true;
+          } catch (err: any) {
+            groupAlive = err?.code !== "ESRCH";
+          }
+          if (groupAlive) {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch (err: any) {
+              if (err?.code !== "ESRCH" && session.child.exitCode === null && session.child.signalCode === null) {
+                try { session.child.kill("SIGKILL"); } catch {}
+              }
+            }
           }
         }, 2_500);
         killTimer.unref();
-        session.child.once("exit", () => clearTimeout(killTimer));
       }
     } else {
       try {

@@ -260,9 +260,24 @@ export async function readTextRangeStreaming(
 export async function writeUtf8TextFile(
   filePath: string,
   content: string,
-  options?: { expectedSha256?: string; preserveBom?: boolean; maxExistingBytes?: number }
+  options?: { expectedSha256?: string; preserveBom?: boolean; maxExistingBytes?: number; mode?: number }
 ): Promise<{ path: string; bytesWritten: number; sha256: string; bom: boolean }> {
   let hadBom = false;
+  let prevMode: number | undefined;
+
+  try {
+    const lstat = await fs.lstat(filePath);
+    if (lstat.isSymbolicLink()) {
+      throw new Error(`Refusing to write UTF-8 text file through symlink: ${filePath}`);
+    }
+    if (lstat.isDirectory()) {
+      throw new Error(`Refusing to overwrite directory with text file: ${filePath}`);
+    }
+    prevMode = lstat.mode & 0o777;
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code !== "ENOENT") throw error;
+  }
 
   try {
     const current = await readUtf8TextFile(filePath, {
@@ -287,12 +302,16 @@ export async function writeUtf8TextFile(
   const includeBom = options?.preserveBom !== false && hadBom;
   const text = Buffer.from(content, "utf8");
   const bytes = includeBom ? Buffer.concat([UTF8_BOM, text]) : text;
+  const targetMode = options?.mode ?? prevMode;
 
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.nomsod-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tempPath, bytes);
+  await fs.writeFile(tempPath, bytes, targetMode !== undefined ? { mode: targetMode } : undefined);
 
   try {
+    if (targetMode !== undefined && process.platform !== "win32") {
+      await fs.chmod(tempPath, targetMode);
+    }
     let lastErr: unknown;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {

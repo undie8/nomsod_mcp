@@ -316,10 +316,13 @@ function mergeConcurrentSessionRecord(
   ].filter(Boolean);
   const missingEmails = localEmails.filter(e => !remoteEmails.has(e.toLowerCase()));
 
+  const diverged = missingCps.length > 0;
   const remoteTags = new Set(remote.tags.map(t => t.toLowerCase()));
-  const missingTags = local.tags.filter(t => !remoteTags.has(t.toLowerCase()));
+  const missingTags = diverged
+    ? local.tags.filter(t => !remoteTags.has(t.toLowerCase()))
+    : [];
 
-  if (missingCps.length === 0 && missingEmails.length === 0 && missingTags.length === 0) {
+  if (missingCps.length === 0 && missingEmails.length === 0) {
     return null;
   }
 
@@ -634,7 +637,17 @@ export class ClusterSessionStore {
       return false;
     }
 
-    const onDisk = new Map<string, { sha256: string; bytes: number; mtimeMs: number; status?: "active" | "done" }>();
+    const onDisk = new Map<
+      string,
+      {
+        sha256: string;
+        bytes: number;
+        mtimeMs: number;
+        status?: "active" | "done";
+        parsedUpdatedAtMs?: number;
+        parsedOriginNode?: string;
+      }
+    >();
     const presentIds = new Set<string>();
 
     for (const entry of entries) {
@@ -656,7 +669,9 @@ export class ClusterSessionStore {
             sha256: cached.sha256,
             bytes: stat.size,
             mtimeMs: Math.round(stat.mtimeMs),
-            status: cached.record.status
+            status: cached.record.status,
+            parsedUpdatedAtMs: cached.record.updatedAtMs,
+            parsedOriginNode: cached.record.originNode
           });
           continue;
         }
@@ -668,10 +683,14 @@ export class ClusterSessionStore {
         const content = decodeStrictUtf8Buffer(buf);
         const sha = sha256Utf8(content);
         let parsedStatus: "active" | "done" | undefined;
+        let parsedUpdatedAtMs: number | undefined;
+        let parsedOriginNode: string | undefined;
         try {
           const parsed = JSON.parse(content);
           if (isValidSessionRecord(parsed, sessionId)) {
             parsedStatus = parsed.status;
+            parsedUpdatedAtMs = parsed.updatedAtMs;
+            parsedOriginNode = parsed.originNode;
             this.putRecordCache(sessionId, {
               record: parsed,
               sha256: sha,
@@ -688,7 +707,9 @@ export class ClusterSessionStore {
           sha256: sha,
           bytes: Buffer.byteLength(content, "utf8"),
           mtimeMs: Math.round(stat.mtimeMs),
-          status: parsedStatus
+          status: parsedStatus,
+          parsedUpdatedAtMs,
+          parsedOriginNode
         });
       } catch {
         // Transient read error: presentIds prevents false tombstone
@@ -703,9 +724,29 @@ export class ClusterSessionStore {
       const existing = Object.hasOwn(this.manifest.entries, sessionId)
         ? this.manifest.entries[sessionId]
         : undefined;
-      if (!existing || existing.deleted || existing.sha256 !== file.sha256) {
-        const clampedMtime = Math.min(file.mtimeMs, nowMs);
-        const updatedAtMs = Math.max(nowMs, clampedMtime, (existing?.updatedAtMs ?? 0) + 1);
+      if (!existing) {
+        const clampedMtime = Math.max(0, Math.min(file.mtimeMs, nowMs));
+        const seededUpdatedAtMs =
+          typeof file.parsedUpdatedAtMs === "number" &&
+          Number.isFinite(file.parsedUpdatedAtMs) &&
+          file.parsedUpdatedAtMs > 0
+            ? Math.min(Math.trunc(file.parsedUpdatedAtMs), nowMs)
+            : clampedMtime;
+        const seededOriginNode =
+          typeof file.parsedOriginNode === "string" && file.parsedOriginNode.trim().length > 0
+            ? clipTextSafe(file.parsedOriginNode.trim(), 64)
+            : this.nodeName;
+        this.manifest.entries[sessionId] = {
+          sessionId,
+          sha256: file.sha256,
+          bytes: file.bytes,
+          updatedAtMs: seededUpdatedAtMs,
+          originNode: seededOriginNode
+        };
+        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, seededUpdatedAtMs);
+        changed = true;
+      } else if (existing.deleted || existing.sha256 !== file.sha256) {
+        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[sessionId] = {
           sessionId,
           sha256: file.sha256,

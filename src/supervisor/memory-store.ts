@@ -1219,6 +1219,9 @@ export class ClusterMemoryStore {
           : undefined;
         if (!isRemoteManifestEntryNewer(local, entry)) continue;
         if (entry.deleted) {
+          if ((!local || local.deleted) && entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
+            continue;
+          }
           toDelete.push({ id: validId, entry });
         } else if (toFetch.length < MAX_SYNC_BATCH_FILES) {
           toFetch.push({ id: validId, entry });
@@ -1352,6 +1355,9 @@ export class ClusterMemoryStore {
             ? this.manifest.entries[d.id]
             : undefined;
           if (!isRemoteManifestEntryNewer(local, d.entry)) continue;
+          if ((!local || local.deleted) && d.entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
+            continue;
+          }
           const isNewTombstone = !local || !local.deleted;
           if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
           const targetPath = this.memoryFilePath(d.id);

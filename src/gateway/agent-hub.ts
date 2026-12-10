@@ -149,7 +149,17 @@ export class AgentHub {
     let authenticatedDeviceId: string | undefined;
     let helloInFlight = false;
     this.unauthenticatedSockets.add(ws);
-    let helloDeadline: NodeJS.Timeout | undefined = setTimeout(() => ws.close(4001, "hello timeout"), 10_000);
+    let helloDeadline: NodeJS.Timeout | undefined = setTimeout(() => {
+      this.unauthenticatedSockets.delete(ws);
+      try { ws.close(4001, "hello timeout"); } catch {}
+      const terminateTimer = setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          try { ws.terminate(); } catch {}
+        }
+      }, 1_000);
+      terminateTimer.unref();
+    }, 10_000);
+    helloDeadline.unref();
     // Ephemeral per-process id; lets an agent decline a route that reaches a hub it already holds.
     try { ws.send(JSON.stringify({ type: "hub", hubId: this.hubId } satisfies GatewayToAgent)); } catch {}
 
@@ -238,12 +248,15 @@ export class AgentHub {
           safeTokenEqual(hello.pairingToken, this.pairingToken)
         ) {
           const token = await this.registry.pair(device);
+          if (ws.readyState !== WebSocket.OPEN) return;
           ws.send(JSON.stringify({ type: "paired", deviceId: device.deviceId, deviceToken: token }));
           accepted = true;
         }
 
         if (!accepted) {
-          ws.close(4005, "authentication failed");
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(4005, "authentication failed");
+          }
           return;
         }
 
@@ -255,7 +268,22 @@ export class AgentHub {
         helloDeadline = undefined;
 
         const old = this.devices.get(device.deviceId);
-        if (old && old.ws !== ws) old.ws.close(4000, "superseded by reconnect");
+        if (old && old.ws !== ws) {
+          for (const [requestId, pending] of this.pending) {
+            if (pending.deviceId !== device.deviceId || pending.ws !== old.ws) continue;
+            clearTimeout(pending.timer);
+            this.pending.delete(requestId);
+            pending.reject(new Error(`Device disconnected (superseded by reconnect): ${device.deviceId}`));
+          }
+          try { old.ws.close(4000, "superseded by reconnect"); } catch {}
+          const oldWs = old.ws;
+          const terminateTimer = setTimeout(() => {
+            if (oldWs.readyState !== WebSocket.CLOSED) {
+              try { oldWs.terminate(); } catch {}
+            }
+          }, 1_000);
+          terminateTimer.unref();
+        }
 
         this.devices.set(device.deviceId, {
           descriptor: device,
@@ -264,11 +292,18 @@ export class AgentHub {
           lastSeen: Date.now()
         });
         await this.registry.seen(device);
+        if (ws.readyState !== WebSocket.OPEN || this.devices.get(device.deviceId)?.ws !== ws) {
+          return;
+        }
         ws.send(JSON.stringify({ type: "ready", deviceId: device.deviceId, hubId: this.hubId }));
         if (this.sshMeshHooks) {
           try {
             const nodes = this.sshMeshHooks.getSnapshot();
-            if (nodes.length > 0) {
+            if (
+              nodes.length > 0 &&
+              ws.readyState === WebSocket.OPEN &&
+              this.devices.get(device.deviceId)?.ws === ws
+            ) {
               ws.send(JSON.stringify({ type: "ssh_mesh_state", nodes } satisfies GatewayToAgent));
             }
           } catch {}

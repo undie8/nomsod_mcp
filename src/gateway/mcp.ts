@@ -19,6 +19,7 @@ import { registerFilesystemTools } from "./tools/filesystem.js";
 import { registerBrowserTools } from "./tools/browser.js";
 import { registerDesktopTools } from "./tools/desktop.js";
 import { registerCommandsRuntimeTools } from "./tools/commands-runtime.js";
+import { registerRelayTools } from "./tools/relay.js";
 
 export {
   applyToolApprovalPolicy,
@@ -218,7 +219,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) => {
       const riskTier = (config && typeof config === "object" ? toolRiskTierByConfig.get(config) : undefined) ?? "destructive";
       const approvalProvenance = resolveApprovalProvenance(riskTier);
-      return rawRegisterTool(name, config, async (toolArgs: any, extra: any) => {
+      const hasInputSchema = Boolean(config?.inputSchema);
+      const runWrapped = async (toolArgs: any, extra: any) => {
         const started = performance.now();
         const reqCtx = getMcpRequestContext();
         const deviceId =
@@ -241,7 +243,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           } catch {}
         }
         try {
-          let result = await cb(toolArgs, extra);
+          let result = hasInputSchema ? await cb(toolArgs, extra) : await cb(extra);
           const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
           if (auditLogger) {
             auditLogger.record({
@@ -290,7 +292,14 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           }
           throw error;
         }
-      });
+      };
+      return rawRegisterTool(
+        name,
+        config,
+        hasInputSchema
+          ? async (toolArgs: any, extra: any) => runWrapped(toolArgs, extra)
+          : async (extra: any) => runWrapped(undefined, extra)
+      );
     };
 
     const ctx: ToolRegistrationContext = {
@@ -309,6 +318,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     registerBrowserTools(ctx);
     registerDesktopTools(ctx);
     registerCommandsRuntimeTools(ctx);
+    registerRelayTools(ctx);
 
     return server;
   }, {

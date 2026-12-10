@@ -6,6 +6,8 @@ import { validateSessionId, type ClusterSessionStore } from "./session-store.js"
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
+import type { ClusterRelayStore } from "./relay-store.js";
+import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
 
 export interface DashboardDeviceJobs {
@@ -66,6 +68,8 @@ export interface DashboardDeps {
   memoryStore: ClusterMemoryStore;
   sshMeshStore: ClusterSshMeshStore;
   upstreamMcpStore?: ClusterUpstreamMcpStore;
+  relayStore?: ClusterRelayStore;
+  clusterSecretsStore?: ClusterSecretsStore;
 }
 
 const DASHBOARD_CSP =
@@ -947,6 +951,91 @@ async function toggleUpstreamMcp(id, enabled) {
   }
 }
 
+function openRelayModal(r) {
+  activeModalSessionId = null;
+  const toggleBtn = el(
+    "button",
+    r.enabled ? "status-btn-reopen" : "status-btn-done",
+    r.enabled ? "Disable" : "Enable"
+  );
+  toggleBtn.type = "button";
+  toggleBtn.addEventListener("click", () => { void toggleRelay(r.id, !r.enabled); closeModal(); });
+  const testBtn = el("button", "", "Test");
+  testBtn.type = "button";
+  testBtn.addEventListener("click", () => { void testRelayChannel(r.id); });
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Configuration"));
+  const lines = [
+    "ID: " + r.id,
+    "Provider: " + r.provider,
+    "Status: " + (r.enabled ? "ENABLED" : "DISABLED"),
+    "Events: " + ((r.events && r.events.length) ? r.events.join(", ") : "manual only"),
+    "Deliveries: " + (r.delivery ? r.delivery.deliveryCount : 0),
+    "Last Delivered: " + (r.delivery && r.delivery.lastDeliveredAtMs ? fmtTime(r.delivery.lastDeliveredAtMs) : "-"),
+    "Last Error: " + (r.delivery && r.delivery.lastError ? r.delivery.lastError : "none"),
+    "Origin Node: " + (r.originNode || "-"),
+    "Updated: " + fmtTime(r.updatedAtMs)
+  ];
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
+  nodes.push(meta);
+  if (r.description) {
+    const ds = el("div");
+    ds.appendChild(el("div", "sec-label", "Description"));
+    ds.appendChild(el("div", "sec-text", r.description));
+    nodes.push(ds);
+  }
+  if (r.config && Object.keys(r.config).length) {
+    const cs = el("div");
+    cs.appendChild(el("div", "sec-label", "Channel Config (Placeholders)"));
+    cs.appendChild(el("pre", "sec-pre", JSON.stringify(r.config, null, 2)));
+    nodes.push(cs);
+  }
+  openModal(r.name || r.id, "RELAY · " + r.provider.toUpperCase() + " · " + (r.enabled ? "ENABLED" : "DISABLED"), [testBtn, toggleBtn], nodes);
+}
+
+async function toggleRelay(id, enabled) {
+  try {
+    const res = await fetch("/dashboard/api/relay/toggle", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id, enabled })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Toggle failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast((enabled ? "Enabled relay " : "Disabled relay ") + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
+async function testRelayChannel(id) {
+  try {
+    const res = await fetch("/dashboard/api/relay/test", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Test failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast("Test sent to " + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
 async function openSkillModal(skillName, fileName) {
   activeModalSessionId = null;
   openModal(skillName, fileName || "SKILL.md", [], [el("div", "empty", "Loading skill...")]);
@@ -1485,7 +1574,15 @@ function renderList() {
       (m.description || "").toLowerCase().includes(q) ||
       "mcp".includes(q)
     );
-    if (!showPolicy && !items.length && !mcps.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
+    const relays = (lastData.relays || []).filter(r =>
+      !q ||
+      (r.id || "").toLowerCase().includes(q) ||
+      (r.name || "").toLowerCase().includes(q) ||
+      (r.provider || "").toLowerCase().includes(q) ||
+      (r.description || "").toLowerCase().includes(q) ||
+      "relay".includes(q)
+    );
+    if (!showPolicy && !items.length && !mcps.length && !relays.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
     if (showPolicy) {
       const prow = el("div", "item");
       prow.addEventListener("click", () => { void openPolicyModal(); });
@@ -1519,6 +1616,37 @@ function renderList() {
       mrow.appendChild(el("div", "item-foot", ""));
       mrow.lastChild.appendChild(el("span", "mono-meta", m.id + " · " + (m.transport === "stdio" ? (m.command || "") : (m.url || ""))));
       list.appendChild(mrow);
+    }
+    for (const r of relays) {
+      const rrow = el("div", "item");
+      rrow.addEventListener("click", () => openRelayModal(r));
+      const rtop = el("div", "item-top");
+      const tw = el("div", "item-title-wrap");
+      tw.appendChild(el("span", "dot " + (r.enabled ? "ok" : "")));
+      tw.appendChild(el("div", "item-title", r.name || r.id));
+      rtop.appendChild(tw);
+      const right = el("div", "item-right");
+      right.appendChild(el("span", "tag", "Relay · " + r.provider));
+      const testBtn = el("button", "status-btn", "Test");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void testRelayChannel(r.id);
+      });
+      right.appendChild(testBtn);
+      const tbtn = el("button", "status-btn " + (r.enabled ? "status-btn-reopen" : "status-btn-done"), r.enabled ? "Disable" : "Enable");
+      tbtn.type = "button";
+      tbtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void toggleRelay(r.id, !r.enabled);
+      });
+      right.appendChild(tbtn);
+      rtop.appendChild(right);
+      rrow.appendChild(rtop);
+      if (r.description) rrow.appendChild(el("div", "item-desc", r.description));
+      rrow.appendChild(el("div", "item-foot", ""));
+      rrow.lastChild.appendChild(el("span", "mono-meta", r.id + " · events: " + ((r.events && r.events.length) ? r.events.join(", ") : "manual")));
+      list.appendChild(rrow);
     }
     for (const sk of items) {
       const row = el("div", "item");
@@ -1698,11 +1826,12 @@ export class ClusterDashboard {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
 
-      const [ctx, sessRes, memRes, upstreamMcps] = await Promise.all([
+      const [ctx, sessRes, memRes, upstreamMcps, relays] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
         this.deps.sessionStore.listSessions({ status: "all", query, limit: 30 }),
         this.deps.memoryStore.searchMemories({ query, limit: 30 }),
-        this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([])
+        this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([]),
+        this.deps.relayStore ? this.deps.relayStore.list() : Promise.resolve([])
       ]);
 
       sendJson(res, 200, {
@@ -1746,7 +1875,8 @@ export class ClusterDashboard {
         })),
         sessions: sessRes.sessions,
         memories: memRes.memories,
-        upstreamMcps
+        upstreamMcps,
+        relays
       });
       return true;
     }
@@ -1895,6 +2025,19 @@ export class ClusterDashboard {
           changed: true,
           syncedPeers: closed.syncedPeers
         });
+        if (this.deps.relayStore) {
+          void (async () => {
+            try {
+              const detail = await this.deps.sessionStore.getSession({ sessionId: closed.sessionId, mode: "compact" });
+              if (detail.session) {
+                const fallbackEnv = this.deps.clusterSecretsStore
+                  ? await this.deps.clusterSecretsStore.getDecryptedMap()
+                  : undefined;
+                await this.deps.relayStore!.notifySessionEvent("session.close", detail.session, undefined, fallbackEnv);
+              }
+            } catch {}
+          })();
+        }
         return true;
       }
       const reopened = await this.deps.sessionStore.saveSessionCheckpoint({
@@ -2055,6 +2198,58 @@ export class ClusterDashboard {
         sendJson(res, 200, { ok: true, id: result.record.id, enabled: result.record.enabled, syncedPeers: result.syncedPeers });
       } catch (err) {
         sendJson(res, 404, { error: err instanceof Error ? err.message : "not_found" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && (url.pathname === "/dashboard/api/relay/toggle" || url.pathname === "/dashboard/api/relay/test")) {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.relayStore) {
+        sendJson(res, 501, { error: "relay_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) {
+        sendJson(res, 400, { error: "invalid_params" });
+        return true;
+      }
+      if (url.pathname === "/dashboard/api/relay/toggle") {
+        if (typeof body.enabled !== "boolean") {
+          sendJson(res, 400, { error: "invalid_params" });
+          return true;
+        }
+        try {
+          const result = await this.deps.relayStore.setEnabled(id, body.enabled);
+          sendJson(res, 200, { ok: true, id: result.record.id, enabled: result.record.enabled, syncedPeers: result.syncedPeers });
+        } catch (err) {
+          sendJson(res, 404, { error: err instanceof Error ? err.message : "not_found" });
+        }
+        return true;
+      }
+      try {
+        const fallbackEnv = this.deps.clusterSecretsStore
+          ? await this.deps.clusterSecretsStore.getDecryptedMap()
+          : undefined;
+        const result = await this.deps.relayStore.testRelay(id, fallbackEnv, session.email);
+        sendJson(res, result.ok ? 200 : 502, result);
+      } catch (err) {
+        sendJson(res, 404, { ok: false, error: err instanceof Error ? err.message : "not_found" });
       }
       return true;
     }

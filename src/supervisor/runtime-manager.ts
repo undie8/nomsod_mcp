@@ -9,12 +9,18 @@ interface ManagedRuntime extends RuntimeRelease {
   inFlight: number;
   draining: boolean;
   plannedStop: boolean;
+  stopping?: boolean;
 }
 
 export class RuntimeManager {
   private active?: ManagedRuntime;
   private readonly draining = new Map<string, ManagedRuntime>();
+  private readonly candidates = new Set<ManagedRuntime>();
   private reloadPromise?: Promise<any>;
+  private restartPromise?: Promise<void>;
+  private restartAbort?: () => void;
+  private lastGoodRelease?: RuntimeRelease;
+  private lastGoodPort?: number;
   private restarting = false;
   private shuttingDown = false;
 
@@ -94,60 +100,129 @@ export class RuntimeManager {
       if (this.active?.id !== runtime.id) return;
 
       this.active = undefined;
-      if (this.restartTimer) clearTimeout(this.restartTimer);
-      this.restartTimer = setTimeout(() => {
-        this.restartTimer = undefined;
-        void this.restartLastGood(release, runtimePort);
-      }, 1_000);
-      this.restartTimer.unref();
+      this.lastGoodRelease = release;
+      this.lastGoodPort = runtimePort;
+      this.scheduleRestartLastGood(release, runtimePort, 1_000);
     });
 
     return runtime;
+  }
+
+  private scheduleRestartLastGood(
+    release: RuntimeRelease,
+    port: number,
+    delayMs = 1_000
+  ): void {
+    if (this.shuttingDown || this.active || this.reloadPromise || this.restartPromise) return;
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = undefined;
+      void this.restartLastGood(release, port);
+    }, delayMs);
+    this.restartTimer.unref();
+  }
+
+  private async recoverIfStranded(): Promise<void> {
+    if (this.shuttingDown || this.active || this.reloadPromise || this.restartPromise) return;
+    const release =
+      this.lastGoodRelease ?? (await this.releaseManager.getLastGood().catch(() => null));
+    if (!release || this.shuttingDown || this.active || this.reloadPromise || this.restartPromise) {
+      return;
+    }
+    this.scheduleRestartLastGood(release, this.lastGoodPort ?? this.runtimePorts[0], 0);
+  }
+
+  private cancelPendingRestart(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+    if (this.restartAbort) {
+      const abort = this.restartAbort;
+      this.restartAbort = undefined;
+      abort();
+    }
   }
 
   private async restartLastGood(release: RuntimeRelease, port: number): Promise<void> {
     if (this.shuttingDown || this.active || this.restarting || this.reloadPromise) return;
     this.restarting = true;
     const backoffMs = [0, 2_000, 5_000, 10_000, 20_000];
-    try {
-      for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
-        if (this.shuttingDown || this.active || this.reloadPromise) return;
-        const delay = backoffMs[attempt];
-        if (delay > 0) {
-          await new Promise(resolve => {
-            const t = setTimeout(resolve, delay);
-            t.unref();
-          });
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
           if (this.shuttingDown || this.active || this.reloadPromise) return;
-        }
+          const delay = backoffMs[attempt];
+          if (delay > 0) {
+            await new Promise<void>(resolve => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(t);
+                if (this.restartAbort === finish) this.restartAbort = undefined;
+                resolve();
+              };
+              this.restartAbort = finish;
+              const t = setTimeout(finish, delay);
+              t.unref();
+            });
+            if (this.shuttingDown || this.active || this.reloadPromise) return;
+          }
 
-        console.warn(`[supervisor] restarting last-good runtime ${release.id} (attempt ${attempt + 1}/${backoffMs.length})`);
-        const restarted = this.startRuntime(release, port);
+          console.warn(`[supervisor] restarting last-good runtime ${release.id} (attempt ${attempt + 1}/${backoffMs.length})`);
+          const restarted = this.startRuntime(release, port);
+          this.candidates.add(restarted);
 
-        if (await this.waitHealthy(restarted, 15_000)) {
-          if (this.shuttingDown || this.active || this.reloadPromise) {
-            restarted.plannedStop = true;
-            try { restarted.process.kill("SIGKILL"); } catch {}
+          const healthy = await this.waitHealthy(
+            restarted,
+            15_000,
+            () => Boolean(this.active || this.reloadPromise)
+          );
+          if (healthy) {
+            if (this.shuttingDown || this.active || this.reloadPromise) {
+              restarted.plannedStop = true;
+              this.candidates.delete(restarted);
+              try { restarted.process.kill("SIGKILL"); } catch {}
+              await this.waitForExit(restarted, 2_000);
+              return;
+            }
+            this.candidates.delete(restarted);
+            this.active = restarted;
+            this.lastGoodRelease = release;
+            this.lastGoodPort = port;
+            console.log(`[supervisor] runtime ${release.id} recovered`);
             return;
           }
-          this.active = restarted;
-          console.log(`[supervisor] runtime ${release.id} recovered`);
-          return;
-        }
 
-        restarted.plannedStop = true;
-        try { restarted.process.kill("SIGKILL"); } catch {}
+          restarted.plannedStop = true;
+          this.candidates.delete(restarted);
+          try { restarted.process.kill("SIGKILL"); } catch {}
+          await this.waitForExit(restarted, 2_000);
+        }
+        console.error("[supervisor] runtime recovery failed after bounded retries; public gateway remains online");
+      } finally {
+        this.restarting = false;
+        this.restartAbort = undefined;
+        if (this.restartPromise === run) {
+          this.restartPromise = undefined;
+        }
       }
-      console.error("[supervisor] runtime recovery failed after bounded retries; public gateway remains online");
-    } finally {
-      this.restarting = false;
-    }
+    })();
+    this.restartPromise = run;
+    await run;
   }
 
-  private async waitHealthy(runtime: ManagedRuntime, timeoutMs: number): Promise<boolean> {
+  private async waitHealthy(
+    runtime: ManagedRuntime,
+    timeoutMs: number,
+    shouldAbort?: () => boolean
+  ): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
+      if (this.shuttingDown || shouldAbort?.()) return false;
       if (runtime.process.exitCode !== null) return false;
       try {
         const response = await fetch(`http://127.0.0.1:${runtime.port}/health`, {
@@ -164,10 +239,31 @@ export class RuntimeManager {
         }
       } catch {}
 
+      if (this.shuttingDown || shouldAbort?.()) return false;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
 
     return false;
+  }
+
+  private waitForExit(runtime: ManagedRuntime, timeoutMs = 2_000): Promise<boolean> {
+    if (runtime.process.exitCode !== null || runtime.process.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>(resolve => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        runtime.process.off("exit", onExit);
+        resolve(ok);
+      };
+      const onExit = () => finish(true);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref();
+      runtime.process.once("exit", onExit);
+    });
   }
 
   private async clearDrainingOnPort(port: number): Promise<void> {
@@ -177,54 +273,85 @@ export class RuntimeManager {
     await Promise.all(
       victims.map(async rt => {
         rt.plannedStop = true;
-        this.draining.delete(rt.id);
-        if (rt.process.exitCode !== null) return;
-        try { rt.process.kill("SIGTERM"); } catch {}
-        const exited = await new Promise<boolean>(resolve => {
-          let done = false;
-          const finish = (ok: boolean) => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            resolve(ok);
-          };
-          rt.process.once("exit", () => finish(true));
-          const timer = setTimeout(() => finish(false), 2_000);
-          timer.unref();
-        });
-        if (!exited && rt.process.exitCode === null) {
-          try { rt.process.kill("SIGKILL"); } catch {}
+        if (rt.process.exitCode !== null || rt.process.signalCode !== null) {
+          this.draining.delete(rt.id);
+          return;
         }
+        if (!rt.stopping) {
+          rt.stopping = true;
+          try { rt.process.kill("SIGTERM"); } catch {}
+        }
+        const exited = await this.waitForExit(rt, 2_000);
+        if (!exited && rt.process.exitCode === null && rt.process.signalCode === null) {
+          try { rt.process.kill("SIGKILL"); } catch {}
+          await this.waitForExit(rt, 2_000);
+        }
+        this.draining.delete(rt.id);
       })
     );
   }
 
   private drainAndStop(runtime: ManagedRuntime): void {
     runtime.draining = true;
+    if (runtime.process.exitCode !== null || runtime.process.signalCode !== null) {
+      this.draining.delete(runtime.id);
+      return;
+    }
     this.draining.set(runtime.id, runtime);
     const deadline = Date.now() + this.drainTimeoutMs;
+    let checkTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const cleanupOnExit = () => {
+      if (checkTimer) {
+        clearTimeout(checkTimer);
+        checkTimer = undefined;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      this.draining.delete(runtime.id);
+    };
+
+    runtime.process.once("exit", cleanupOnExit);
 
     const check = () => {
-      if (runtime.inFlight <= 0 || runtime.process.exitCode !== null || Date.now() >= deadline || this.shuttingDown) {
+      checkTimer = undefined;
+      if (runtime.process.exitCode !== null || runtime.process.signalCode !== null) {
+        runtime.process.off("exit", cleanupOnExit);
+        cleanupOnExit();
+        return;
+      }
+      if (runtime.stopping) {
+        return;
+      }
+      if (runtime.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
         runtime.plannedStop = true;
-        if (runtime.process.exitCode === null) {
-          try { runtime.process.kill("SIGTERM"); } catch {}
+        runtime.stopping = true;
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          if (runtime.process.exitCode === null && runtime.process.signalCode === null) {
+            try { runtime.process.kill("SIGKILL"); } catch {}
+          }
+        }, 5_000);
+        killTimer.unref?.();
 
-          setTimeout(() => {
-            if (runtime.process.exitCode === null) {
-              try { runtime.process.kill("SIGKILL"); } catch {}
-            }
-          }, 5_000).unref();
+        try {
+          runtime.process.kill("SIGTERM");
+        } catch {
+          runtime.process.off("exit", cleanupOnExit);
+          cleanupOnExit();
         }
-
-        this.draining.delete(runtime.id);
         return;
       }
 
-      setTimeout(check, 500).unref();
+      checkTimer = setTimeout(check, 500);
+      checkTimer.unref?.();
     };
 
-    setTimeout(check, 500).unref();
+    checkTimer = setTimeout(check, 500);
+    checkTimer.unref?.();
   }
 
   async initialize(): Promise<void> {
@@ -240,10 +367,13 @@ export class RuntimeManager {
     }
 
     let runtime = this.startRuntime(release, this.runtimePorts[0]);
+    this.candidates.add(runtime);
 
     if (!(await this.waitHealthy(runtime, 20_000))) {
       runtime.plannedStop = true;
+      this.candidates.delete(runtime);
       try { runtime.process.kill("SIGKILL"); } catch {}
+      await this.waitForExit(runtime, 2_000);
 
       console.warn("[supervisor] last-good runtime failed; trying current workspace");
       const checked = await this.releaseManager.runTypecheck();
@@ -251,25 +381,65 @@ export class RuntimeManager {
 
       release = await this.releaseManager.createSnapshot();
       runtime = this.startRuntime(release, this.runtimePorts[0]);
+      this.candidates.add(runtime);
 
       if (!(await this.waitHealthy(runtime, 20_000))) {
         runtime.plannedStop = true;
+        this.candidates.delete(runtime);
         try { runtime.process.kill("SIGKILL"); } catch {}
         throw new Error("No healthy runtime could be started.");
       }
     }
 
+    this.candidates.delete(runtime);
+    if (this.shuttingDown) {
+      runtime.plannedStop = true;
+      try { runtime.process.kill("SIGKILL"); } catch {}
+      return;
+    }
     this.active = runtime;
+    this.lastGoodRelease = release;
+    this.lastGoodPort = runtime.port;
     await this.releaseManager.markLastGood(release);
     console.log(`[supervisor] active runtime ${runtime.id} pid=${runtime.process.pid}`);
   }
 
   async reload(): Promise<any> {
+    if (this.shuttingDown) {
+      return {
+        ok: false,
+        switched: false,
+        stage: "shutting-down",
+        active: this.summary(this.active)
+      };
+    }
     if (this.reloadPromise) return this.reloadPromise;
 
     this.reloadPromise = (async () => {
+      this.cancelPendingRestart();
+      if (this.restartPromise) {
+        await this.restartPromise.catch(() => undefined);
+      }
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
       console.log("[supervisor] runtime reload requested; running typecheck");
       const checked = await this.releaseManager.runTypecheck();
+
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
 
       if (!checked.ok) {
         return {
@@ -283,27 +453,62 @@ export class RuntimeManager {
       }
 
       const candidateRelease = await this.releaseManager.createSnapshot();
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
       const candidatePort = this.active?.port === this.runtimePorts[0]
         ? this.runtimePorts[1]
         : this.runtimePorts[0];
       await this.clearDrainingOnPort(candidatePort);
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
       const candidate = this.startRuntime(candidateRelease, candidatePort);
+      this.candidates.add(candidate);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {
         candidate.plannedStop = true;
+        this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
 
         return {
           ok: false,
           switched: false,
-          stage: "candidate-health",
+          stage: this.shuttingDown ? "shutting-down" : "candidate-health",
           candidate: candidateRelease.id,
           active: this.summary(this.active)
         };
       }
 
+      if (this.shuttingDown) {
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
+      this.candidates.delete(candidate);
       const previous = this.active;
       this.active = candidate;
+      this.lastGoodRelease = candidateRelease;
+      this.lastGoodPort = candidate.port;
       try {
         await this.releaseManager.markLastGood(candidateRelease, previous);
       } finally {
@@ -325,14 +530,46 @@ export class RuntimeManager {
       return await this.reloadPromise;
     } finally {
       this.reloadPromise = undefined;
+      if (!this.active && !this.shuttingDown) {
+        void this.recoverIfStranded();
+      }
     }
   }
 
   async rollback(): Promise<any> {
+    if (this.shuttingDown) {
+      return {
+        ok: false,
+        switched: false,
+        stage: "shutting-down",
+        active: this.summary(this.active)
+      };
+    }
     if (this.reloadPromise) return this.reloadPromise;
 
     this.reloadPromise = (async () => {
+      this.cancelPendingRestart();
+      if (this.restartPromise) {
+        await this.restartPromise.catch(() => undefined);
+      }
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
       const target = await this.releaseManager.getPreviousGood();
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
       if (!target) {
         return {
           ok: false,
@@ -355,23 +592,49 @@ export class RuntimeManager {
         ? this.runtimePorts[1]
         : this.runtimePorts[0];
       await this.clearDrainingOnPort(candidatePort);
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
       const candidate = this.startRuntime(target, candidatePort);
+      this.candidates.add(candidate);
 
       if (!(await this.waitHealthy(candidate, 20_000))) {
         candidate.plannedStop = true;
+        this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
 
         return {
           ok: false,
           switched: false,
-          stage: "rollback-health",
+          stage: this.shuttingDown ? "shutting-down" : "rollback-health",
           target: target.id,
           active: this.summary(this.active)
         };
       }
 
+      if (this.shuttingDown) {
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        return {
+          ok: false,
+          switched: false,
+          stage: "shutting-down",
+          active: this.summary(this.active)
+        };
+      }
+
+      this.candidates.delete(candidate);
       const previous = this.active;
       this.active = candidate;
+      this.lastGoodRelease = target;
+      this.lastGoodPort = candidate.port;
       try {
         await this.releaseManager.markLastGood(target, previous);
       } finally {
@@ -392,6 +655,9 @@ export class RuntimeManager {
       return await this.reloadPromise;
     } finally {
       this.reloadPromise = undefined;
+      if (!this.active && !this.shuttingDown) {
+        void this.recoverIfStranded();
+      }
     }
   }
 
@@ -422,6 +688,11 @@ export class RuntimeManager {
     const headers = { ...req.headers };
     delete headers.host;
     delete headers.authorization;
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "x-nomsod-runtime-key") {
+        delete headers[key];
+      }
+    }
 
     const upstream = http.request({
       hostname: "127.0.0.1",
@@ -430,7 +701,8 @@ export class RuntimeManager {
       method: req.method,
       headers: {
         ...headers,
-        host: `127.0.0.1:${runtime.port}`
+        host: `127.0.0.1:${runtime.port}`,
+        "x-nomsod-runtime-key": this.controlKey
       }
     }, upstreamRes => {
       const contentType = String(upstreamRes.headers["content-type"] || "");
@@ -526,29 +798,39 @@ export class RuntimeManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = undefined;
-    }
+    this.cancelPendingRestart();
 
-    const targets = [this.active, ...this.draining.values()].filter(
-      (r): r is ManagedRuntime => Boolean(r)
+    const targets = Array.from(
+      new Set<ManagedRuntime>(
+        [this.active, ...this.draining.values(), ...this.candidates.values()].filter(
+          (r): r is ManagedRuntime => Boolean(r)
+        )
+      )
     );
+    this.candidates.clear();
     const waiters = targets.map(runtime => {
       runtime.plannedStop = true;
-      if (runtime.process.exitCode !== null) return Promise.resolve();
+      if (runtime.process.exitCode !== null || runtime.process.signalCode !== null) {
+        this.draining.delete(runtime.id);
+        return Promise.resolve();
+      }
       return new Promise<void>(resolve => {
         const done = () => {
           clearTimeout(timer);
+          this.draining.delete(runtime.id);
           resolve();
         };
         const timer = setTimeout(() => {
           try { runtime.process.kill("SIGKILL"); } catch {}
+          this.draining.delete(runtime.id);
           resolve();
         }, 3_000);
         timer.unref();
         runtime.process.once("exit", done);
-        try { runtime.process.kill("SIGTERM"); } catch { done(); }
+        if (!runtime.stopping) {
+          runtime.stopping = true;
+          try { runtime.process.kill("SIGTERM"); } catch { done(); }
+        }
       });
     });
     await Promise.all(waiters);

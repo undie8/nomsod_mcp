@@ -254,11 +254,12 @@ export class OAuthStore {
           delete this.data.revokedClusterTokens[key];
         }
       }
-      const revokedKeys = Object.keys(this.data.revokedClusterTokens);
-      if (revokedKeys.length > MAX_REVOKED_CLUSTER_TOKENS) {
-        const excess = revokedKeys.length - MAX_REVOKED_CLUSTER_TOKENS;
+      const revokedEntries = Object.entries(this.data.revokedClusterTokens);
+      if (revokedEntries.length > MAX_REVOKED_CLUSTER_TOKENS) {
+        revokedEntries.sort((a, b) => a[1] - b[1]);
+        const excess = revokedEntries.length - MAX_REVOKED_CLUSTER_TOKENS;
         for (let i = 0; i < excess; i += 1) {
-          delete this.data.revokedClusterTokens[revokedKeys[i]!];
+          delete this.data.revokedClusterTokens[revokedEntries[i]![0]];
         }
       }
     }

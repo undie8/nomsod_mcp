@@ -7,7 +7,13 @@ import { executeAction, shutdownActions } from "./actions.js";
 const host = "127.0.0.1";
 const port = Number(process.env.NOMSOD_AGENT_WORKER_PORT || 3230);
 const workerAuthToken = (process.env.NOMSOD_AGENT_WORKER_TOKEN || "").trim();
+const allowInsecureWorker = process.env.NOMSOD_ALLOW_INSECURE_WORKER === "true";
 const version = getNomsodVersion(process.cwd());
+
+if (!workerAuthToken && !allowInsecureWorker) {
+  console.error("[agent-worker] FATAL: NOMSOD_AGENT_WORKER_TOKEN is required unless NOMSOD_ALLOW_INSECURE_WORKER=true");
+  process.exit(1);
+}
 
 function isAuthorizedExecuteRequest(req: http.IncomingMessage): { ok: true } | { ok: false; status: number; error: string } {
   if (req.headers.origin) {
@@ -17,14 +23,18 @@ function isAuthorizedExecuteRequest(req: http.IncomingMessage): { ok: true } | {
   if (!contentType.startsWith("application/json")) {
     return { ok: false, status: 415, error: "unsupported_media_type" };
   }
-  if (workerAuthToken) {
-    const header = String(req.headers.authorization || "");
-    const expected = `Bearer ${workerAuthToken}`;
-    const a = Buffer.from(header, "utf8");
-    const b = Buffer.from(expected, "utf8");
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return { ok: false, status: 401, error: "unauthorized" };
+  if (!workerAuthToken) {
+    if (allowInsecureWorker) {
+      return { ok: true };
     }
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+  const header = String(req.headers.authorization || "");
+  const expected = `Bearer ${workerAuthToken}`;
+  const a = Buffer.from(header, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, status: 401, error: "unauthorized" };
   }
   return { ok: true };
 }

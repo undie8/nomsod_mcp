@@ -60,6 +60,9 @@ const MANIFEST_FILENAME = ".upstream-mcps-manifest.json";
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_MCPS = 100;
+const MAX_REMOTE_MANIFEST_ENTRIES = 1_000;
+const MAX_TOMBSTONES = 500;
+const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function isValidRecord(v: unknown, expectedId: string): v is UpstreamMcpRecord {
@@ -277,8 +280,8 @@ function isTailscaleCgnatIp(host: string): boolean {
   return second >= 64 && second <= 127;
 }
 
-function getBlockedLoopbackPorts(): Set<number> {
-  const ports = new Set<number>([3219, 3220, 3221, 3222, 3232, 34100, 34102, 34103, 34106]);
+export function getBlockedLoopbackPorts(): Set<number> {
+  const ports = new Set<number>([3219, 3220, 3221, 3222, 3224, 3232, 34100, 34102, 34103, 34106]);
   for (const key of [
     "NOMSOD_GATEWAY_PORT",
     "NOMSOD_CONTROL_PORT",
@@ -292,6 +295,13 @@ function getBlockedLoopbackPorts(): Set<number> {
     const val = Number(process.env[key]);
     if (Number.isInteger(val) && val > 0 && val <= 65535) {
       ports.add(val);
+      if (key === "NOMSOD_GATEWAY_PORT") {
+        for (const offset of [1, 2, 3, 5]) {
+          if (val + offset <= 65535) {
+            ports.add(val + offset);
+          }
+        }
+      }
     }
   }
   return ports;
@@ -617,8 +627,34 @@ export class ClusterUpstreamMcpStore {
     }
   }
 
+  private pruneTombstonesLocked(nowMs = this.now()): boolean {
+    let pruned = false;
+    const cutoff = nowMs - TOMBSTONE_RETENTION_MS;
+    const tombstones: UpstreamMcpManifestEntry[] = [];
+    for (const [id, entry] of Object.entries(this.manifest.entries)) {
+      if (!entry.deleted) continue;
+      if (entry.updatedAtMs < cutoff) {
+        delete this.manifest.entries[id];
+        pruned = true;
+      } else {
+        tombstones.push(entry);
+      }
+    }
+    if (tombstones.length > MAX_TOMBSTONES) {
+      tombstones.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+      const removeCount = tombstones.length - MAX_TOMBSTONES;
+      for (let i = 0; i < removeCount; i++) {
+        delete this.manifest.entries[tombstones[i].id];
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
   private async saveManifestLocked(): Promise<void> {
     this.manifest.nodeName = this.nodeName;
+    this.pruneTombstonesLocked();
+    await assertNoSymlinkInside(this.manifestPath(), this.storeDir);
     await atomicWriteUtf8(this.manifestPath(), JSON.stringify(this.manifest, null, 2) + "\n");
   }
 
@@ -646,9 +682,31 @@ export class ClusterUpstreamMcpStore {
         if (!isSafeUpstreamRecordForIngest(parsed)) continue;
         this.cache.set(id, parsed);
         const sha = sha256Utf8(raw);
-        const existing = this.manifest.entries[id];
-        if (!existing || existing.deleted || existing.sha256 !== sha) {
-          const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
+        const existing = Object.hasOwn(this.manifest.entries, id)
+          ? this.manifest.entries[id]
+          : undefined;
+        if (!existing) {
+          const seededUpdatedAtMs =
+            typeof parsed.updatedAtMs === "number" &&
+            Number.isFinite(parsed.updatedAtMs) &&
+            parsed.updatedAtMs > 0
+              ? Math.min(Math.trunc(parsed.updatedAtMs), nowMs)
+              : nowMs;
+          const seededOriginNode =
+            typeof parsed.originNode === "string" && parsed.originNode.trim().length > 0
+              ? clipTextSafe(parsed.originNode.trim(), 64)
+              : this.nodeName;
+          this.manifest.entries[id] = {
+            id,
+            sha256: sha,
+            bytes: Buffer.byteLength(raw, "utf8"),
+            updatedAtMs: seededUpdatedAtMs,
+            originNode: seededOriginNode
+          };
+          this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, seededUpdatedAtMs);
+          changed = true;
+        } else if (existing.deleted || existing.sha256 !== sha) {
+          const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
           this.manifest.entries[id] = {
             id,
             sha256: sha,
@@ -678,6 +736,10 @@ export class ClusterUpstreamMcpStore {
         this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
         changed = true;
       }
+    }
+
+    if (this.pruneTombstonesLocked(nowMs)) {
+      changed = true;
     }
 
     if (changed) await this.saveManifestLocked();
@@ -794,24 +856,43 @@ export class ClusterUpstreamMcpStore {
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<{ ok: true; record: UpstreamMcpRecord; syncedPeers: number }> {
-    const existing = await this.get(id);
-    if (!existing) throw new Error(`Upstream MCP not found: ${id}`);
-    return this.save({
-      id: existing.id,
-      name: existing.name,
-      description: existing.description,
-      transport: existing.transport,
-      enabled,
-      command: existing.command,
-      args: existing.args,
-      url: existing.url,
-      headers: existing.headers,
-      env: existing.env,
-      idleTimeoutMs: existing.idleTimeoutMs,
-      allowedTools: existing.allowedTools,
-      disabledTools: existing.disabledTools,
-      tags: existing.tags
+    if (!this.initialized) await this.initialize();
+    const valid = validateUpstreamMcpId(id);
+    const record = await this.mutex.runExclusive(async () => {
+      const existing = this.cache.get(valid);
+      const prevEntry = Object.hasOwn(this.manifest.entries, valid)
+        ? this.manifest.entries[valid]
+        : undefined;
+      if (!existing || prevEntry?.deleted) {
+        throw new Error(`Upstream MCP not found: ${valid}`);
+      }
+      const nowMs = this.now();
+      const updatedAtMs = Math.max(nowMs, (prevEntry?.updatedAtMs ?? existing.updatedAtMs) + 1);
+      const next: UpstreamMcpRecord = {
+        ...existing,
+        enabled: Boolean(enabled),
+        originNode: this.nodeName,
+        updatedAtMs
+      };
+      const raw = JSON.stringify(next, null, 2) + "\n";
+      const abs = this.recordPath(valid);
+      await assertNoSymlinkInside(abs, this.storeDir);
+      await atomicWriteUtf8(abs, raw);
+      this.cache.set(valid, next);
+      this.manifest.entries[valid] = {
+        id: valid,
+        sha256: sha256Utf8(raw),
+        bytes: Buffer.byteLength(raw, "utf8"),
+        updatedAtMs,
+        originNode: this.nodeName
+      };
+      this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+      await this.saveManifestLocked();
+      return next;
     });
+
+    const syncedPeers = await this.notifyPeers();
+    return { ok: true, record, syncedPeers };
   }
 
   async delete(id: string): Promise<{ ok: true; deleted: boolean; id: string; syncedPeers: number }> {
@@ -904,8 +985,16 @@ export class ClusterUpstreamMcpStore {
     let applied = 0;
     let lastErr: string | null = null;
     const nowMs = this.now();
+    const tombstoneCutoff = nowMs - TOMBSTONE_RETENTION_MS;
+
+    await this.mutex.runExclusive(async () => {
+      if (this.pruneTombstonesLocked(nowMs)) {
+        await this.saveManifestLocked();
+      }
+    });
 
     for (const base of peers) {
+      if (this.stopped) break;
       const clean = base.replace(/\/$/, "");
       try {
         const target = "/internal/upstream-mcps/manifest";
@@ -915,22 +1004,63 @@ export class ClusterUpstreamMcpStore {
         const sig = String(res.headers["x-nomsod-peer-sig"] || "");
         if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, auth.reqNonce, res.status, res.body, sig)) continue;
         const remote = JSON.parse(decodeStrictUtf8Buffer(res.body)) as UpstreamMcpManifest;
-        if (!remote || remote.version !== 1 || !remote.entries) continue;
+        if (!remote || remote.version !== 1 || !remote.entries || typeof remote.entries !== "object" || Array.isArray(remote.entries)) continue;
         peersReached += 1;
 
-        for (const [id, remoteEntry] of Object.entries(remote.entries)) {
-          if (!ID_RE.test(id) || isWindowsReservedSegment(id) || !remoteEntry) continue;
+        const remoteEntries = Object.entries(remote.entries).slice(0, MAX_REMOTE_MANIFEST_ENTRIES);
+        for (const [id, remoteEntry] of remoteEntries) {
+          if (this.stopped) break;
+          if (!ID_RE.test(id) || isWindowsReservedSegment(id) || !remoteEntry || typeof remoteEntry !== "object") continue;
           if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) continue;
-          const local = this.manifest.entries[id];
-          if (!isRemoteNewer(local, remoteEntry)) continue;
 
-          if (remoteEntry.deleted) {
+          const normalizedRemote: UpstreamMcpManifestEntry = {
+            id,
+            sha256: typeof remoteEntry.sha256 === "string" ? remoteEntry.sha256 : "",
+            bytes:
+              typeof remoteEntry.bytes === "number" && Number.isFinite(remoteEntry.bytes) && remoteEntry.bytes >= 0
+                ? Math.trunc(remoteEntry.bytes)
+                : 0,
+            updatedAtMs: Math.trunc(remoteEntry.updatedAtMs),
+            originNode:
+              typeof remoteEntry.originNode === "string" && remoteEntry.originNode.trim().length > 0
+                ? clipTextSafe(remoteEntry.originNode.trim(), 64)
+                : typeof remote.nodeName === "string" && remote.nodeName.trim().length > 0
+                  ? clipTextSafe(remote.nodeName.trim(), 64)
+                  : "peer",
+            ...(remoteEntry.deleted ? { deleted: true } : {})
+          };
+
+          const local = Object.hasOwn(this.manifest.entries, id)
+            ? this.manifest.entries[id]
+            : undefined;
+          if (!isRemoteNewer(local, normalizedRemote)) continue;
+
+          if (normalizedRemote.deleted) {
+            const hasActiveLocal = Boolean(local && !local.deleted);
+            if (!hasActiveLocal && normalizedRemote.updatedAtMs < tombstoneCutoff) {
+              continue;
+            }
             const didApply = await this.mutex.runExclusive(async () => {
-              if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;
+              const cur = Object.hasOwn(this.manifest.entries, id)
+                ? this.manifest.entries[id]
+                : undefined;
+              if (!isRemoteNewer(cur, normalizedRemote)) return false;
+              const curActive = Boolean(cur && !cur.deleted);
+              if (!curActive && normalizedRemote.updatedAtMs < tombstoneCutoff) {
+                return false;
+              }
+              await assertNoSymlinkInside(this.recordPath(id), this.storeDir);
               await safeUnlink(this.recordPath(id));
               this.cache.delete(id);
-              this.manifest.entries[id] = { ...remoteEntry, id, deleted: true };
-              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
+              this.manifest.entries[id] = {
+                id,
+                sha256: "",
+                bytes: 0,
+                updatedAtMs: normalizedRemote.updatedAtMs,
+                originNode: normalizedRemote.originNode,
+                deleted: true
+              };
+              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
               await this.saveManifestLocked();
               return true;
             });
@@ -938,32 +1068,49 @@ export class ClusterUpstreamMcpStore {
             continue;
           }
 
-          if (!SHA256_HEX_RE.test(remoteEntry.sha256)) continue;
-          const fTarget = `/internal/upstream-mcps/file?id=${encodeURIComponent(id)}`;
-          const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);
-          const fRes = await httpRequestBuffer(clean + fTarget, "GET", MAX_FILE_BYTES, 3_000, fAuth.headers);
-          if (!fRes || fRes.status !== 200) continue;
-          const fSig = String(fRes.headers["x-nomsod-peer-sig"] || "");
-          if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fAuth.reqNonce, fRes.status, fRes.body, fSig)) continue;
-          const content = decodeStrictUtf8Buffer(fRes.body);
-          if (sha256Utf8(content) !== remoteEntry.sha256) continue;
-          const parsed = JSON.parse(content);
-          if (!isValidRecord(parsed, id)) continue;
-          if (!isSafeUpstreamRecordForIngest(parsed)) continue;
+          if (!SHA256_HEX_RE.test(normalizedRemote.sha256)) continue;
+          if (normalizedRemote.bytes > MAX_FILE_BYTES) continue;
+          try {
+            const fTarget = `/internal/upstream-mcps/file?id=${encodeURIComponent(id)}`;
+            const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);
+            const fRes = await httpRequestBuffer(clean + fTarget, "GET", MAX_FILE_BYTES, 3_000, fAuth.headers);
+            if (!fRes || fRes.status !== 200) continue;
+            const fSig = String(fRes.headers["x-nomsod-peer-sig"] || "");
+            if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fAuth.reqNonce, fRes.status, fRes.body, fSig)) continue;
+            const content = decodeStrictUtf8Buffer(fRes.body);
+            const actualSha = sha256Utf8(content);
+            if (actualSha !== normalizedRemote.sha256) continue;
+            const contentBytes = Buffer.byteLength(content, "utf8");
+            if (contentBytes > MAX_FILE_BYTES) continue;
+            const parsed = JSON.parse(content);
+            if (!isValidRecord(parsed, id)) continue;
+            if (!isSafeUpstreamRecordForIngest(parsed)) continue;
 
-          const didApply = await this.mutex.runExclusive(async () => {
-            if (!isRemoteNewer(this.manifest.entries[id], remoteEntry)) return false;
-            const localExisting = this.manifest.entries[id];
-            const isNewActive = !localExisting || Boolean(localExisting.deleted);
-            if (isNewActive && this.cache.size >= MAX_MCPS) return false;
-            await atomicWriteUtf8(this.recordPath(id), content);
-            this.cache.set(id, parsed);
-            this.manifest.entries[id] = { ...remoteEntry, id };
-            this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-            await this.saveManifestLocked();
-            return true;
-          });
-          if (didApply) applied += 1;
+            const didApply = await this.mutex.runExclusive(async () => {
+              const localExisting = Object.hasOwn(this.manifest.entries, id)
+                ? this.manifest.entries[id]
+                : undefined;
+              if (!isRemoteNewer(localExisting, normalizedRemote)) return false;
+              const isNewActive = !localExisting || Boolean(localExisting.deleted);
+              if (isNewActive && this.cache.size >= MAX_MCPS) return false;
+              await assertNoSymlinkInside(this.recordPath(id), this.storeDir);
+              await atomicWriteUtf8(this.recordPath(id), content);
+              this.cache.set(id, parsed);
+              this.manifest.entries[id] = {
+                id,
+                sha256: actualSha,
+                bytes: contentBytes,
+                updatedAtMs: normalizedRemote.updatedAtMs,
+                originNode: normalizedRemote.originNode
+              };
+              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
+              await this.saveManifestLocked();
+              return true;
+            });
+            if (didApply) applied += 1;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

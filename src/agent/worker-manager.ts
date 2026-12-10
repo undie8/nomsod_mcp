@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
+import { promisify } from "node:util";
 import { ReleaseManager, type RuntimeRelease } from "../supervisor/release-manager.js";
+
+const execFileAsync = promisify(execFile);
 
 interface ManagedWorker extends RuntimeRelease {
   port: number;
@@ -18,6 +21,14 @@ export class AgentWorkerManager {
   private readonly startingWorkers = new Set<ManagedWorker>();
   private operationPromise?: Promise<any>;
   private shuttingDown = false;
+  private restartTimer: NodeJS.Timeout | null = null;
+
+  private clearRestartTimer(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
 
   constructor(
     private readonly root: string,
@@ -62,6 +73,7 @@ export class AgentWorkerManager {
       [release.main],
       {
         cwd: this.root,
+        detached: process.platform !== "win32",
         windowsHide: true,
         env: {
           ...process.env,
@@ -102,9 +114,13 @@ export class AgentWorkerManager {
       if (this.active?.id !== worker.id) return;
 
       this.active = undefined;
-      setTimeout(() => {
+      this.clearRestartTimer();
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (this.shuttingDown) return;
         void this.restartLastGood(release, port);
       }, 1_000);
+      this.restartTimer.unref();
     });
 
     return worker;
@@ -159,7 +175,8 @@ export class AgentWorkerManager {
       }
 
       worker.plannedStop = true;
-      try { worker.process.kill("SIGKILL"); } catch {}
+      await this.forceKillWorkerTree(worker);
+      await this.waitForWorkerExit(worker, 2_000);
       return false;
     });
 
@@ -168,15 +185,67 @@ export class AgentWorkerManager {
     if (attempt + 1 < 5 && !this.shuttingDown && !this.active) {
       const delayMs = Math.min(30_000, 2_000 * (attempt + 1));
       console.warn(`[agent-guardian] worker recovery attempt ${attempt + 1} failed; retrying in ${delayMs}ms`);
-      const timer = setTimeout(() => {
+      this.clearRestartTimer();
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (this.shuttingDown) return;
         void this.restartLastGood(release, port, attempt + 1);
       }, delayMs);
-      timer.unref();
+      this.restartTimer.unref();
       return;
     }
     if (!this.shuttingDown && !this.active) {
       console.error("[agent-guardian] worker recovery failed after 5 attempts; device connection remains online but actions are unavailable");
     }
+  }
+
+  private async forceKillWorkerTree(worker: ManagedWorker): Promise<void> {
+    const proc = worker.process;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    const pid = proc.pid;
+    if (pid && Number.isInteger(pid) && pid > 0) {
+      if (process.platform === "win32") {
+        try {
+          await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], {
+            windowsHide: true,
+            timeout: 5_000
+          });
+          return;
+        } catch {
+          // Fall back to direct kill if taskkill fails or process already exited
+        }
+      } else {
+        try {
+          process.kill(-pid, "SIGKILL");
+          return;
+        } catch (err: any) {
+          if (err?.code === "ESRCH") return;
+        }
+      }
+    }
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+  }
+
+  private waitForWorkerExit(worker: ManagedWorker, timeoutMs: number): Promise<boolean> {
+    if (worker.process.exitCode !== null || worker.process.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>(resolve => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        worker.process.off("exit", onExit);
+        resolve(ok);
+      };
+      const onExit = () => finish(true);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref();
+      worker.process.once("exit", onExit);
+    });
   }
 
   private requestGracefulStop(worker: ManagedWorker): void {
@@ -196,22 +265,12 @@ export class AgentWorkerManager {
       victims.map(async w => {
         w.plannedStop = true;
         this.draining.delete(w.id);
-        if (w.process.exitCode !== null) return;
+        if (w.process.exitCode !== null || w.process.signalCode !== null) return;
         this.requestGracefulStop(w);
-        const exited = await new Promise<boolean>(resolve => {
-          let done = false;
-          const finish = (ok: boolean) => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            resolve(ok);
-          };
-          w.process.once("exit", () => finish(true));
-          const timer = setTimeout(() => finish(false), 3_000);
-          timer.unref();
-        });
-        if (!exited && w.process.exitCode === null) {
-          try { w.process.kill("SIGKILL"); } catch {}
+        const exited = await this.waitForWorkerExit(w, 3_000);
+        if (!exited && w.process.exitCode === null && w.process.signalCode === null) {
+          await this.forceKillWorkerTree(w);
+          await this.waitForWorkerExit(w, 2_000);
         }
       })
     );
@@ -225,7 +284,7 @@ export class AgentWorkerManager {
     const check = () => {
       if (worker.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
         worker.plannedStop = true;
-        if (worker.process.exitCode !== null) {
+        if (worker.process.exitCode !== null || worker.process.signalCode !== null) {
           this.draining.delete(worker.id);
           return;
         }
@@ -234,8 +293,8 @@ export class AgentWorkerManager {
           this.draining.delete(worker.id);
         };
         const killTimer = setTimeout(() => {
-          if (worker.process.exitCode === null) {
-            try { worker.process.kill("SIGKILL"); } catch {}
+          if (worker.process.exitCode === null && worker.process.signalCode === null) {
+            void this.forceKillWorkerTree(worker);
           }
           this.draining.delete(worker.id);
         }, 5_000);
@@ -274,13 +333,15 @@ export class AgentWorkerManager {
 
     if (this.shuttingDown) {
       worker.plannedStop = true;
-      try { worker.process.kill("SIGKILL"); } catch {}
+      await this.forceKillWorkerTree(worker);
+      await this.waitForWorkerExit(worker, 2_000);
       throw new Error("Agent worker manager is shutting down.");
     }
 
     if (!healthy) {
       worker.plannedStop = true;
-      try { worker.process.kill("SIGKILL"); } catch {}
+      await this.forceKillWorkerTree(worker);
+      await this.waitForWorkerExit(worker, 2_000);
 
       const checked = await this.releaseManager.runTypecheck();
       if (!checked.ok) throw new Error("Agent workspace typecheck failed and last-good worker could not start.");
@@ -297,13 +358,15 @@ export class AgentWorkerManager {
 
       if (this.shuttingDown) {
         worker.plannedStop = true;
-        try { worker.process.kill("SIGKILL"); } catch {}
+        await this.forceKillWorkerTree(worker);
+        await this.waitForWorkerExit(worker, 2_000);
         throw new Error("Agent worker manager is shutting down.");
       }
 
       if (!fallbackHealthy) {
         worker.plannedStop = true;
-        try { worker.process.kill("SIGKILL"); } catch {}
+        await this.forceKillWorkerTree(worker);
+        await this.waitForWorkerExit(worker, 2_000);
         throw new Error("No healthy agent worker could be started.");
       }
     }
@@ -374,7 +437,8 @@ export class AgentWorkerManager {
 
       if (this.shuttingDown || !candidateHealthy) {
         candidate.plannedStop = true;
-        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
 
         return {
           ok: false,
@@ -436,7 +500,8 @@ export class AgentWorkerManager {
 
       if (this.shuttingDown || !candidateHealthy) {
         candidate.plannedStop = true;
-        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
 
         return {
           ok: false,
@@ -488,6 +553,7 @@ export class AgentWorkerManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.clearRestartTimer();
 
     const workers = [
       ...new Set(
@@ -497,24 +563,15 @@ export class AgentWorkerManager {
       )
     ];
     await Promise.all(
-      workers.map(worker => {
+      workers.map(async worker => {
         worker.plannedStop = true;
-        if (worker.process.exitCode !== null) return Promise.resolve();
-        return new Promise<void>(resolve => {
-          const done = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          const timer = setTimeout(() => {
-            if (worker.process.exitCode === null) {
-              try { worker.process.kill("SIGKILL"); } catch {}
-            }
-            resolve();
-          }, 3_000);
-          timer.unref();
-          worker.process.once("exit", done);
-          this.requestGracefulStop(worker);
-        });
+        if (worker.process.exitCode !== null || worker.process.signalCode !== null) return;
+        this.requestGracefulStop(worker);
+        const exited = await this.waitForWorkerExit(worker, 3_000);
+        if (!exited && worker.process.exitCode === null && worker.process.signalCode === null) {
+          await this.forceKillWorkerTree(worker);
+          await this.waitForWorkerExit(worker, 2_000);
+        }
       })
     );
   }

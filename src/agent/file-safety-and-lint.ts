@@ -14,7 +14,9 @@ function getWindowsSystemPrefixes(): string[] {
     `${sysRoot}/system32/config/`,
     `${sysRoot}/system32/drivers/etc/`,
     `${sysRoot}/sysnative/config/`,
-    `${sysRoot}/sysnative/drivers/etc/`
+    `${sysRoot}/sysnative/drivers/etc/`,
+    `${sysRoot}/syswow64/config/`,
+    `${sysRoot}/syswow64/drivers/etc/`
   ];
 }
 
@@ -28,7 +30,9 @@ const SENSITIVE_SYSTEM_PATH_PREFIXES = [
   "/usr/lib/systemd/",
   "/lib/systemd/",
   "c:/windows/system32/config/",
-  "c:/windows/system32/drivers/etc/"
+  "c:/windows/system32/drivers/etc/",
+  "c:/windows/syswow64/config/",
+  "c:/windows/syswow64/drivers/etc/"
 ];
 
 const SENSITIVE_SYSTEM_EXACT_PATHS = new Set([
@@ -87,25 +91,60 @@ function resolveRealPathOrAncestor(absPath: string): string {
   }
 }
 
-function checkSingleTextWriteCandidate(candidatePath: string, originalTarget: string): void {
-  const normalized = candidatePath
-    .replace(/\\/g, "/")
-    .replace(/^\/\/\?\//, "");
+function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: string): void {
+  const slashed = candidatePath.replace(/\\/g, "/");
+  if (/^\/\/[?.]\//.test(slashed)) {
+    const afterPrefix = slashed.replace(/^\/\/[?.]\//, "");
+    if (!/^[a-zA-Z]:\//.test(afterPrefix) && !/^unc\//i.test(afterPrefix)) {
+      throw new Error(
+        `Refusing write to raw Windows device path: ${originalTarget}. Use an explicit shell command if raw device access is truly intended.`
+      );
+    }
+  }
+  const normalized = slashed.replace(/^\/\/[?.]\//, "");
   const lower = normalized.toLowerCase();
 
   if (SENSITIVE_SYSTEM_EXACT_PATHS.has(lower)) {
     throw new Error(
-      `Refusing text write to sensitive system path: ${originalTarget}. Edit system sockets/configs explicitly via shell if intended.`
+      `Refusing write to sensitive system path: ${originalTarget}. Edit system sockets/configs explicitly via shell if intended.`
     );
   }
   const allPrefixes = [...SENSITIVE_SYSTEM_PATH_PREFIXES, ...getWindowsSystemPrefixes()];
   for (const prefix of allPrefixes) {
-    if (lower.startsWith(prefix)) {
+    if (lower.startsWith(prefix) || `${lower}/` === prefix) {
       throw new Error(
-        `Refusing text write to sensitive system directory (${prefix}): ${originalTarget}. Use an explicit shell command if system modification is truly intended.`
+        `Refusing write to sensitive system directory (${prefix}): ${originalTarget}. Use an explicit shell command if system modification is truly intended.`
       );
     }
   }
+}
+
+/**
+ * Guards file write/restore operations against OS-protected sensitive system paths
+ * (checking both lexical and resolved real/ancestor paths) without blocking
+ * legitimate binary or backup extensions.
+ */
+export function assertSafeSystemWritePath(targetPath: string): void {
+  if (/^(\\\\[?.]\\|\/\/[?.]\/)/.test(targetPath)) {
+    checkSingleSystemPathCandidate(targetPath, targetPath);
+  } else if (targetPath.startsWith("/")) {
+    checkSingleSystemPathCandidate(path.posix.normalize(targetPath), targetPath);
+  }
+  const lexical = path.resolve(targetPath);
+  checkSingleSystemPathCandidate(lexical, targetPath);
+  const real = resolveRealPathOrAncestor(lexical);
+  if (real !== lexical) {
+    checkSingleSystemPathCandidate(real, targetPath);
+  }
+}
+
+function checkSingleTextWriteCandidate(candidatePath: string, originalTarget: string): void {
+  checkSingleSystemPathCandidate(candidatePath, originalTarget);
+
+  const normalized = candidatePath
+    .replace(/\\/g, "/")
+    .replace(/^\/\/[?.]\//, "");
+  const lower = normalized.toLowerCase();
 
   const base = path.posix.basename(lower);
   const ext = path.posix.extname(base);
@@ -131,6 +170,11 @@ function checkSingleTextWriteCandidate(candidatePath: string, originalTarget: st
  * and opaque binary / SQLite WAL sidecar files (including via symlinks).
  */
 export function assertSafeTextWriteTarget(targetPath: string): void {
+  if (/^(\\\\[?.]\\|\/\/[?.]\/)/.test(targetPath)) {
+    checkSingleTextWriteCandidate(targetPath, targetPath);
+  } else if (targetPath.startsWith("/")) {
+    checkSingleTextWriteCandidate(path.posix.normalize(targetPath), targetPath);
+  }
   const lexical = path.resolve(targetPath);
   checkSingleTextWriteCandidate(lexical, targetPath);
   const real = resolveRealPathOrAncestor(lexical);

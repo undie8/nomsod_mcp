@@ -474,6 +474,7 @@ export class CuaDriverManager {
           })
         : spawn(binary, args, {
             stdio: ["pipe", "pipe", "pipe"],
+            detached: process.platform !== "win32",
             windowsHide: true,
             env: { ...this.getEnv() }
           });
@@ -1005,14 +1006,17 @@ export class CuaDriverManager {
     this.closing = true;
     this.rejectAllPending(new Error("Cua Driver client closed."));
 
-    const alreadyExited = child.exitCode !== null || child.killed;
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
     if (!alreadyExited) {
       await new Promise<void>(resolve => {
         let done = false;
+        let killEscalationTimer: NodeJS.Timeout | undefined;
         const finish = () => {
           if (done) return;
           done = true;
           clearTimeout(forceTimer);
+          if (killEscalationTimer) clearTimeout(killEscalationTimer);
+          child.off("exit", finish);
           resolve();
         };
 
@@ -1021,16 +1025,43 @@ export class CuaDriverManager {
           child.stdin.end();
         } catch {}
 
-        const forceTimer = setTimeout(() => {
-          try {
-            child.kill("SIGTERM");
-          } catch {}
-          setTimeout(() => {
+        const signalChildTree = (sig: NodeJS.Signals) => {
+          if (process.platform !== "win32" && child.pid && Number.isInteger(child.pid) && child.pid > 0) {
             try {
-              if (child.exitCode === null) child.kill("SIGKILL");
-            } catch {}
+              process.kill(-child.pid, sig);
+              return;
+            } catch (err: any) {
+              if (err?.code === "ESRCH") return;
+            }
+          }
+          try {
+            child.kill(sig);
+          } catch {}
+        };
+
+        const forceTimer = setTimeout(() => {
+          if (process.platform === "win32" && child.pid && Number.isInteger(child.pid) && child.pid > 0) {
+            execFile(
+              "taskkill",
+              ["/pid", String(child.pid), "/t", "/f"],
+              { windowsHide: true, timeout: 5_000 },
+              () => {
+                if (child.exitCode === null && child.signalCode === null) {
+                  try { child.kill("SIGKILL"); } catch {}
+                }
+                finish();
+              }
+            );
+            return;
+          }
+          signalChildTree("SIGTERM");
+          killEscalationTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              signalChildTree("SIGKILL");
+            }
             finish();
-          }, 300).unref();
+          }, 300);
+          killEscalationTimer.unref();
         }, CLOSE_GRACE_MS);
         forceTimer.unref();
       });

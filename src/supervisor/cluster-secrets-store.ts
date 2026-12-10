@@ -286,7 +286,19 @@ export class ClusterSecretsStore {
     return path.join(this.storeDir, `${key}.enc.json`);
   }
 
+  private pruneExpiredTombstonesLocked(nowMs = this.now()): boolean {
+    let pruned = false;
+    for (const [k, entry] of Object.entries(this.manifest.entries)) {
+      if (entry.deleted && nowMs - entry.updatedAtMs > TOMBSTONE_RETENTION_MS) {
+        delete this.manifest.entries[k];
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
   private async saveManifestLocked(): Promise<void> {
+    this.pruneExpiredTombstonesLocked();
     await assertNoSymlinkInside(this.manifestPath(), this.storeDir);
     await atomicWriteUtf8(this.manifestPath(), JSON.stringify(this.manifest, null, 2) + "\n");
   }
@@ -475,7 +487,7 @@ export class ClusterSecretsStore {
       await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
       await safeUnlink(this.recordPath(key));
       const existing = Object.hasOwn(this.manifest.entries, key) ? this.manifest.entries[key] : undefined;
-      if (!existed && existing?.deleted) return false;
+      if (!existed && (!existing || existing.deleted)) return false;
       const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
       this.manifest.entries[key] = {
         key,
@@ -647,6 +659,12 @@ export class ClusterSecretsStore {
     let lastErr: string | null = null;
     const nowMs = this.now();
 
+    await this.mutex.runExclusive(async () => {
+      if (this.pruneExpiredTombstonesLocked(nowMs)) {
+        await this.saveManifestLocked();
+      }
+    });
+
     for (const base of peers) {
       if (this.stopped) break;
       const clean = base.replace(/\/$/, "");
@@ -671,8 +689,19 @@ export class ClusterSecretsStore {
           if (!isRemoteNewer(local, remoteEntry)) continue;
 
           if (remoteEntry.deleted) {
+            const hasActiveLocal = Boolean(local && !local.deleted);
+            if (!hasActiveLocal && nowMs - remoteEntry.updatedAtMs > TOMBSTONE_RETENTION_MS) {
+              continue;
+            }
             const didApply = await this.mutex.runExclusive(async () => {
-              if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
+              const cur = Object.hasOwn(this.manifest.entries, key)
+                ? this.manifest.entries[key]
+                : undefined;
+              if (!isRemoteNewer(cur, remoteEntry)) return false;
+              const curActive = Boolean(cur && !cur.deleted);
+              if (!curActive && nowMs - remoteEntry.updatedAtMs > TOMBSTONE_RETENTION_MS) {
+                return false;
+              }
               await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
               await safeUnlink(this.recordPath(key));
               this.envelopes.delete(key);
@@ -714,46 +743,50 @@ export class ClusterSecretsStore {
             continue;
           }
 
-          const fTarget = `/internal/cluster-secrets/file?key=${encodeURIComponent(key)}`;
-          const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);
-          const fRes = await httpRequestBuffer(clean + fTarget, "GET", MAX_FILE_BYTES, 3_000, fAuth.headers);
-          if (!fRes || fRes.status !== 200) continue;
-          const fSig = String(fRes.headers["x-nomsod-peer-sig"] || "");
-          if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fAuth.reqNonce, fRes.status, fRes.body, fSig)) continue;
-          const content = decodeStrictUtf8Buffer(fRes.body);
-          if (sha256Utf8(content) !== remoteEntry.sha256) continue;
-          const parsed = JSON.parse(content);
-          if (!isValidEnvelope(parsed, key)) continue;
-
-          // Verify ciphertext authenticates with our clusterKey before accepting
           try {
-            decryptClusterSecret(parsed, this.clusterKey);
-          } catch {
-            continue;
-          }
+            const fTarget = `/internal/cluster-secrets/file?key=${encodeURIComponent(key)}`;
+            const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);
+            const fRes = await httpRequestBuffer(clean + fTarget, "GET", MAX_FILE_BYTES, 3_000, fAuth.headers);
+            if (!fRes || fRes.status !== 200) continue;
+            const fSig = String(fRes.headers["x-nomsod-peer-sig"] || "");
+            if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fAuth.reqNonce, fRes.status, fRes.body, fSig)) continue;
+            const content = decodeStrictUtf8Buffer(fRes.body);
+            if (sha256Utf8(content) !== remoteEntry.sha256) continue;
+            const parsed = JSON.parse(content);
+            if (!isValidEnvelope(parsed, key)) continue;
 
-          const didApply = await this.mutex.runExclusive(async () => {
-            if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
-            const localExisting = this.manifest.entries[key];
-            const isNewActive = !localExisting || Boolean(localExisting.deleted);
-            if (isNewActive && this.envelopes.size >= MAX_SECRETS) {
-              return false;
+            // Verify ciphertext authenticates with our clusterKey before accepting
+            try {
+              decryptClusterSecret(parsed, this.clusterKey);
+            } catch {
+              continue;
             }
-            await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
-            await atomicWriteUtf8(this.recordPath(key), content);
-            this.envelopes.set(key, parsed);
-            this.manifest.entries[key] = {
-              key,
-              sha256: remoteEntry.sha256,
-              bytes: Buffer.byteLength(content, "utf8"),
-              updatedAtMs: remoteEntry.updatedAtMs,
-              originNode: safeOriginNode
-            };
-            this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-            await this.saveManifestLocked();
-            return true;
-          });
-          if (didApply) applied += 1;
+
+            const didApply = await this.mutex.runExclusive(async () => {
+              if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
+              const localExisting = this.manifest.entries[key];
+              const isNewActive = !localExisting || Boolean(localExisting.deleted);
+              if (isNewActive && this.envelopes.size >= MAX_SECRETS) {
+                return false;
+              }
+              await assertNoSymlinkInside(this.recordPath(key), this.storeDir);
+              await atomicWriteUtf8(this.recordPath(key), content);
+              this.envelopes.set(key, parsed);
+              this.manifest.entries[key] = {
+                key,
+                sha256: remoteEntry.sha256,
+                bytes: Buffer.byteLength(content, "utf8"),
+                updatedAtMs: remoteEntry.updatedAtMs,
+                originNode: safeOriginNode
+              };
+              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
+              await this.saveManifestLocked();
+              return true;
+            });
+            if (didApply) applied += 1;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

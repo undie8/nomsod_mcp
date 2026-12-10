@@ -51,6 +51,7 @@ export interface ClusterProfileStoreOptions {
   resolvePeers?: ProfilePeerProvider;
   syncIntervalMs?: number;
   tombstoneRetentionDays?: number;
+  reconcileIntervalMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
 }
@@ -262,12 +263,18 @@ export class ClusterProfileStore {
   private readonly resolvePeers?: ProfilePeerProvider;
   private readonly syncIntervalMs: number;
   private readonly tombstoneRetentionDays: number;
+  private readonly reconcileIntervalMs: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
 
   private readonly mutex = new AsyncMutex();
   private manifest: ProfileManifest;
+  private fileHashCache = new Map<
+    string,
+    { sha256: string; bytes: number; mtimeMs: number; size: number }
+  >();
   private initialized = false;
+  private lastReconcileMs = 0;
   private stopped = false;
   private syncTimer: NodeJS.Timeout | undefined;
   private notifyTimer: NodeJS.Timeout | undefined;
@@ -289,6 +296,7 @@ export class ClusterProfileStore {
     this.resolvePeers = options.resolvePeers;
     this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 30_000);
     this.tombstoneRetentionDays = clampInt(options.tombstoneRetentionDays, 30, 1, 3650);
+    this.reconcileIntervalMs = clampInt(options.reconcileIntervalMs, 5_000, 0, 300_000);
     this.now = options.now ?? (() => Date.now());
     this.log =
       options.log ??
@@ -482,16 +490,39 @@ export class ClusterProfileStore {
         if (lstat.isSymbolicLink() || !lstat.isFile()) return;
         presentPaths.add(relPath);
         if (lstat.size > MAX_PROFILE_FILE_BYTES) {
+          this.fileHashCache.delete(relPath);
           this.log("warn", `[profile-sync] skipping oversize file (${lstat.size} bytes): ${relPath}`);
           return;
         }
+        const cached = this.fileHashCache.get(relPath);
+        if (cached && cached.mtimeMs === lstat.mtimeMs && cached.size === lstat.size) {
+          files.set(relPath, {
+            sha256: cached.sha256,
+            bytes: cached.bytes,
+            mtimeMs: Math.round(lstat.mtimeMs)
+          });
+          return;
+        }
         const buf = await fs.readFile(absPath);
-        if (buf.length > MAX_PROFILE_FILE_BYTES) return;
+        if (buf.length > MAX_PROFILE_FILE_BYTES) {
+          this.fileHashCache.delete(relPath);
+          return;
+        }
         const content = decodeStrictUtf8Buffer(buf);
         const bytes = Buffer.byteLength(content, "utf8");
-        if (bytes > MAX_PROFILE_FILE_BYTES) return;
+        if (bytes > MAX_PROFILE_FILE_BYTES) {
+          this.fileHashCache.delete(relPath);
+          return;
+        }
+        const sha256 = sha256Utf8(content);
+        this.fileHashCache.set(relPath, {
+          sha256,
+          bytes,
+          mtimeMs: lstat.mtimeMs,
+          size: lstat.size
+        });
         files.set(relPath, {
-          sha256: sha256Utf8(content),
+          sha256,
           bytes,
           mtimeMs: Math.round(lstat.mtimeMs)
         });
@@ -549,9 +580,19 @@ export class ClusterProfileStore {
       const existing = Object.hasOwn(this.manifest.entries, relPath)
         ? this.manifest.entries[relPath]
         : undefined;
-      if (!existing || existing.deleted || existing.sha256 !== file.sha256) {
-        const clampedMtime = Math.min(file.mtimeMs, nowMs);
-        const updatedAtMs = Math.max(nowMs, clampedMtime, (existing?.updatedAtMs ?? 0) + 1);
+      if (!existing) {
+        const clampedMtime = Math.max(0, Math.min(file.mtimeMs, nowMs));
+        this.manifest.entries[relPath] = {
+          relativePath: relPath,
+          sha256: file.sha256,
+          bytes: file.bytes,
+          updatedAtMs: clampedMtime,
+          originNode: this.nodeName
+        };
+        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, clampedMtime);
+        changed = true;
+      } else if (existing.deleted || existing.sha256 !== file.sha256) {
+        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[relPath] = {
           relativePath: relPath,
           sha256: file.sha256,
@@ -568,6 +609,7 @@ export class ClusterProfileStore {
       if (!existing.deleted && !presentPaths.has(relPath)) {
         const abs = this.resolveSafePath(relPath);
         if (!(await isConfirmedMissing(abs))) continue;
+        this.fileHashCache.delete(relPath);
         const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[relPath] = {
           relativePath: relPath,
@@ -590,15 +632,32 @@ export class ClusterProfileStore {
       }
     }
 
+    this.lastReconcileMs = nowMs;
     if (changed) {
       await this.saveManifestLocked();
     }
     return changed;
   }
 
-  async reconcileLocalDisk(): Promise<boolean> {
+  async reconcileLocalDisk(force = true): Promise<boolean> {
     if (!this.initialized) await this.initialize();
-    return this.mutex.runExclusive(() => this.reconcileLocalDiskLocked());
+    if (
+      !force &&
+      this.reconcileIntervalMs > 0 &&
+      this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+    ) {
+      return false;
+    }
+    return this.mutex.runExclusive(async () => {
+      if (
+        !force &&
+        this.reconcileIntervalMs > 0 &&
+        this.now() - this.lastReconcileMs < this.reconcileIntervalMs
+      ) {
+        return false;
+      }
+      return this.reconcileLocalDiskLocked();
+    });
   }
 
   async getManifest(): Promise<ProfileManifest> {
@@ -929,6 +988,7 @@ export class ClusterProfileStore {
                   await safeUnlink(absPath);
                   await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
                 }
+                this.fileHashCache.delete(relPath);
                 this.manifest.entries[relPath] = delEntry;
                 this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, delEntry.updatedAtMs);
                 dirty = true;
@@ -955,6 +1015,7 @@ export class ClusterProfileStore {
                 const absPath = this.resolveSafePath(relPath);
                 await assertNoSymlinkInside(absPath, this.profileDir);
                 await atomicWriteUtf8(absPath, content);
+                this.fileHashCache.delete(relPath);
                 this.manifest.entries[relPath] = entry;
                 this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, entry.updatedAtMs);
                 dirty = true;
@@ -1201,6 +1262,7 @@ export class ClusterProfileStore {
       const sha256 = sha256Utf8(content);
       const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
       await atomicWriteUtf8(abs, content);
+      this.fileHashCache.delete("AGENTS.md");
       this.manifest.entries["AGENTS.md"] = {
         relativePath: "AGENTS.md",
         sha256,
@@ -1275,6 +1337,7 @@ export class ClusterProfileStore {
       const sha256 = sha256Utf8(content);
       const updatedAtMs = Math.max(this.now(), (existing?.updatedAtMs ?? 0) + 1);
       await atomicWriteUtf8(abs, content);
+      this.fileHashCache.delete(relPath);
       this.manifest.entries[relPath] = {
         relativePath: relPath,
         sha256,
@@ -1343,6 +1406,7 @@ export class ClusterProfileStore {
           await assertNoSymlinkInside(absPath, this.profileDir);
           await safeUnlink(absPath);
           await pruneEmptyDirs(path.dirname(absPath), this.profileDir);
+          this.fileHashCache.delete(relPath);
           const updatedAtMs = Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1);
           maxTs = Math.max(maxTs, updatedAtMs);
           this.manifest.entries[relPath] = {
@@ -1407,7 +1471,7 @@ export class ClusterProfileStore {
         res.end(JSON.stringify({ error: "invalid_profile_path" }));
         return true;
       }
-      await this.reconcileLocalDisk();
+      await this.reconcileLocalDisk(false);
       const entry = Object.hasOwn(this.manifest.entries, relPath)
         ? this.manifest.entries[relPath]
         : undefined;

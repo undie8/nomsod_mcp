@@ -176,8 +176,16 @@ describe("Round 13 Hermes-inspired upgrades", () => {
       const realDb = path.join(symDir, "real.sqlite");
       await fs.writeFile(realDb, "binary-placeholder", "utf8");
       const linkPath = path.join(symDir, "innocent.txt");
-      await fs.symlink(realDb, linkPath);
-      expect(() => assertSafeTextWriteTarget(linkPath)).toThrow(/binary\/opaque/i);
+      let symlinkCreated = false;
+      try {
+        await fs.symlink(realDb, linkPath);
+        symlinkCreated = true;
+      } catch (err: any) {
+        if (!(process.platform === "win32" && err?.code === "EPERM")) throw err;
+      }
+      if (symlinkCreated) {
+        expect(() => assertSafeTextWriteTarget(linkPath)).toThrow(/binary\/opaque/i);
+      }
     } finally {
       await fs.rm(symDir, { recursive: true, force: true });
     }

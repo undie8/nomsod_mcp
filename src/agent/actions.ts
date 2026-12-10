@@ -21,6 +21,7 @@ import {
 } from "./shell-helper.js";
 import {
   applyFuzzyReplacement,
+  assertSafeSystemWritePath,
   assertSafeTextWriteTarget,
   runFastSyntaxLint,
   type PatchMatchStrategy
@@ -497,9 +498,16 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
       let exists = false;
       try {
-        await fs.access(target);
+        const st = await fs.lstat(target);
+        if (st.isSymbolicLink() || st.isDirectory()) {
+          throw new Error(`Refusing to write text file to symlink or directory: ${target}`);
+        }
         exists = true;
-      } catch {}
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+      }
 
       if (exists && !expectedSha256) {
         throw new Error(
@@ -598,7 +606,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.write_chunk": {
       const MAX_TRANSFER_BYTES = 100 * 1024 * 1024;
-      const target = path.resolve(requiredString(params, "path"));
+      const rawTarget = requiredString(params, "path");
+      assertSafeSystemWritePath(rawTarget);
+      const target = path.resolve(rawTarget);
+      assertSafeSystemWritePath(target);
       const tempId = requiredString(params, "tempId");
       if (!/^[a-z0-9]{8,48}$/i.test(tempId)) {
         throw new Error(`Invalid transfer tempId: ${tempId}`);
@@ -785,7 +796,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       let target: string;
       let ttlMinutes = 60;
       if (typeof params.path === "string" && params.path.trim().length > 0) {
-        target = path.resolve(params.path.trim());
+        const rawPath = params.path.trim();
+        assertSafeSystemWritePath(rawPath);
+        target = path.resolve(rawPath);
       } else if (isTemp) {
         if (append) {
           throw new Error("append=true requires an explicit path");
@@ -855,6 +868,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         throw new Error("path is required unless temp=true");
       }
 
+      assertSafeSystemWritePath(target);
       await fs.mkdir(path.dirname(target), { recursive: true });
 
       let destExists = false;
@@ -1279,8 +1293,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "fs.move": {
-      const src = path.resolve(requiredString(params, "sourcePath"));
-      const dst = path.resolve(requiredString(params, "destinationPath"));
+      const rawSrc = requiredString(params, "sourcePath");
+      const rawDst = requiredString(params, "destinationPath");
+      assertSafeSystemWritePath(rawSrc);
+      assertSafeSystemWritePath(rawDst);
+      const src = path.resolve(rawSrc);
+      const dst = path.resolve(rawDst);
+      assertSafeSystemWritePath(src);
+      assertSafeSystemWritePath(dst);
       const overwrite = params.overwrite === true;
 
       const srcStat = await fs.lstat(src, { bigint: true });
@@ -1502,7 +1522,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "browser.select_tab":
       return browserManager.selectTab(requiredString(params, "targetId"));
     case "browser.hover":
-      return browserManager.hover(requiredString(params, "selector"));
+      return browserManager.hover({
+        selector: typeof params.selector === "string" ? params.selector : undefined,
+        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined
+      });
     case "browser.keypress": {
       const key = requiredString(params, "key");
       const modifiers = Array.isArray(params.modifiers)
@@ -1520,9 +1543,15 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       });
     case "browser.wait":
       return browserManager.waitFor({
-        selector: requiredString(params, "selector"),
+        selector: typeof params.selector === "string" ? params.selector : undefined,
+        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined,
+        text: typeof params.text === "string" ? params.text : undefined,
+        textGone: typeof params.textGone === "string" ? params.textGone : undefined,
+        urlContains: typeof params.urlContains === "string" ? params.urlContains : undefined,
+        hidden: params.hidden === true,
         timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
-        visible: params.visible === true
+        visible: params.visible === true,
+        networkIdleMs: typeof params.networkIdleMs === "number" ? params.networkIdleMs : undefined
       });
     case "browser.console":
       return browserManager.consoleMessages({
@@ -1544,16 +1573,28 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "browser.click": {
-      const selector = requiredString(params, "selector");
+      const selector = typeof params.selector === "string" ? params.selector : undefined;
+      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const x = typeof params.x === "number" ? params.x : undefined;
+      const y = typeof params.y === "number" ? params.y : undefined;
+      const button = params.button === "right" || params.button === "middle" ? params.button : "left";
+      const clickCount = typeof params.clickCount === "number" ? params.clickCount : undefined;
+      const synthetic = params.synthetic === true;
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-      return browserManager.click({ selector, timeoutMs });
+      return browserManager.click({ selector, target, x, y, button, clickCount, synthetic, timeoutMs });
     }
 
     case "browser.type": {
-      const selector = requiredString(params, "selector");
+      const selector = typeof params.selector === "string" ? params.selector : undefined;
+      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
       const text = typeof params.text === "string" ? params.text : "";
       const clearFirst = typeof params.clearFirst === "boolean" ? params.clearFirst : true;
-      return browserManager.type({ selector, text, clearFirst });
+      const pressEnter = params.pressEnter === true;
+      const inputMode =
+        params.inputMode === "insertText" || params.inputMode === "dom" || params.inputMode === "auto"
+          ? params.inputMode
+          : "auto";
+      return browserManager.type({ selector, target, text, clearFirst, pressEnter, inputMode });
     }
 
     case "browser.snapshot": {
@@ -1563,7 +1604,14 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         : undefined;
       const textOnly = typeof params.textOnly === "boolean" ? params.textOnly : undefined;
       const maxChars = typeof params.maxChars === "number" ? params.maxChars : undefined;
-      return browserManager.snapshot({ maxDepth, selector, textOnly, maxChars });
+      const mode =
+        params.mode === "compact" || params.mode === "interactive" || params.mode === "full"
+          ? params.mode
+          : undefined;
+      const diff = params.diff === true;
+      const query = typeof params.query === "string" ? params.query : undefined;
+      const includeConsole = params.includeConsole === true;
+      return browserManager.snapshot({ maxDepth, selector, textOnly, maxChars, mode, diff, query, includeConsole });
     }
 
     case "browser.screenshot": {
@@ -1585,11 +1633,26 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     }
 
     case "browser.upload_files": {
-      const selector = requiredString(params, "selector");
+      const selector = typeof params.selector === "string" ? params.selector : undefined;
+      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const triggerSelector = typeof params.triggerSelector === "string" ? params.triggerSelector : undefined;
+      const triggerTarget = params.triggerTarget && typeof params.triggerTarget === "object" ? (params.triggerTarget as any) : undefined;
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
       const files = Array.isArray(params.files)
         ? params.files.filter((f): f is string => typeof f === "string" && f.length > 0)
         : [];
-      return browserManager.uploadFiles({ selector, files });
+      return browserManager.uploadFiles({ selector, target, triggerSelector, triggerTarget, files, timeoutMs });
+    }
+
+    case "browser.run_steps": {
+      const steps = Array.isArray(params.steps) ? (params.steps as any[]) : [];
+      const stopOnError = typeof params.stopOnError === "boolean" ? params.stopOnError : true;
+      const observe =
+        params.observe === "compact" || params.observe === "interactive" || params.observe === "diff"
+          ? params.observe
+          : "none";
+      const observeMaxChars = typeof params.observeMaxChars === "number" ? params.observeMaxChars : undefined;
+      return browserManager.runSteps({ steps, stopOnError, observe, observeMaxChars });
     }
 
     case "desktop.click": {

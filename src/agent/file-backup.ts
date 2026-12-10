@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { assertSafeSystemWritePath } from "./file-safety-and-lint.js";
 
 export interface FileBackupEntry {
   backupId: string;
@@ -155,7 +156,8 @@ export async function captureFileBackup(
     const backupId = `${nowMs}-${baseSlug || "file"}-${randomBytes(4).toString("hex")}`;
 
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    await fs.writeFile(backupFilePath(dir, backupId), buf, { mode: 0o600 });
+    const backupFile = backupFilePath(dir, backupId);
+    await fs.writeFile(backupFile, buf, { mode: 0o600 });
 
     const entry: FileBackupEntry = {
       backupId,
@@ -166,20 +168,25 @@ export async function captureFileBackup(
       createdAtMs: nowMs
     };
 
-    await withDirLock(dir, async () => {
-      const index = await readIndex(dir);
-      index.entries.unshift(entry);
+    try {
+      await withDirLock(dir, async () => {
+        const index = await readIndex(dir);
+        index.entries.unshift(entry);
 
-      // Prune excess backups
-      if (index.entries.length > maxBackups) {
-        const removed = index.entries.splice(maxBackups);
-        for (const old of removed) {
-          await fs.unlink(backupFilePath(dir, old.backupId)).catch(() => undefined);
+        // Prune excess backups
+        if (index.entries.length > maxBackups) {
+          const removed = index.entries.splice(maxBackups);
+          for (const old of removed) {
+            await fs.unlink(backupFilePath(dir, old.backupId)).catch(() => undefined);
+          }
         }
-      }
 
-      await writeIndexAtomic(dir, index);
-    });
+        await writeIndexAtomic(dir, index);
+      });
+    } catch (err) {
+      await fs.unlink(backupFile).catch(() => undefined);
+      throw err;
+    }
     return entry;
   } catch {
     return null;
@@ -237,8 +244,26 @@ export async function restoreFileBackup(
     );
   }
 
-  const destPath = path.resolve(options?.targetPath || entry.path);
-  const prevStat = await fs.stat(destPath).catch(() => null);
+  const rawDestPath = options?.targetPath || entry.path;
+  assertSafeSystemWritePath(rawDestPath);
+  const destPath = path.resolve(rawDestPath);
+
+  let prevStat: import("node:fs").Stats | null = null;
+  try {
+    prevStat = await fs.lstat(destPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (prevStat) {
+    if (prevStat.isSymbolicLink() || prevStat.isDirectory()) {
+      throw new Error(`Refusing to restore backup to symlink or directory: ${destPath}`);
+    }
+    if (!prevStat.isFile()) {
+      throw new Error(`Refusing to restore backup to non-regular file: ${destPath}`);
+    }
+  }
   const prevMode = prevStat ? (prevStat.mode & 0o777) : undefined;
   const preRestore = await captureFileBackup(destPath, "fs.restore", { backupDir: dir });
 

@@ -614,7 +614,7 @@ rl.on("line", line => {
     ).rejects.toThrow(/remote chunk reader is unavailable/i);
   });
 
-  it("resolves fileBase64Fields directly in MCP call_upstream_mcp tool handler", async () => {
+  it("forwards fileBase64Fields to hub.upstreamMcpCallTool instead of eagerly reading files in gateway", async () => {
     const filePayload = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33]);
     const upstreamMcpCallTool = vi.fn(async (params: unknown) => ({ ok: true, forwarded: params }));
     const requestMock = vi.fn(async (_deviceId: string, method: string, _params?: unknown) => {
@@ -676,21 +676,22 @@ rl.on("line", line => {
         })
       });
       expect(response.status).toBe(200);
-      expect(requestMock).toHaveBeenCalledWith(
-        "device_undie",
-        "fs.read_chunk",
-        { path: "D:\\Temp\\cert.jpg", offset: 0, length: 512 * 1024 },
-        60_000
-      );
+      expect(requestMock).not.toHaveBeenCalled();
       expect(upstreamMcpCallTool).toHaveBeenCalledWith({
         mcpId: "kksm-lab",
         toolName: "certificate_create_preview",
         arguments: {
-          title: "ทดสอบ",
-          imageBase64: filePayload.toString("base64"),
-          imageFilename: "cert.jpg",
-          imageMimeType: "image/jpeg"
+          title: "ทดสอบ"
         },
+        fileBase64Fields: [
+          {
+            field: "imageBase64",
+            path: "D:\\Temp\\cert.jpg",
+            deviceId: "device_undie",
+            filenameField: "imageFilename",
+            mimeTypeField: "imageMimeType"
+          }
+        ],
         deviceId: undefined,
         timeoutMs: undefined
       });

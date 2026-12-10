@@ -227,7 +227,11 @@ export async function desktopMouseMove(params: DesktopMouseMoveParams): Promise<
 }
 
 export async function desktopClick(params: DesktopClickParams = {}): Promise<DesktopClickResult> {
-  const button = params.button || "left";
+  const rawButton = params.button ?? "left";
+  if (rawButton !== "left" && rawButton !== "right" && rawButton !== "middle") {
+    throw new Error(`Invalid mouse button: ${String(rawButton)}. Expected 'left', 'right', or 'middle'.`);
+  }
+  const button: "left" | "right" | "middle" = rawButton;
   const double = Boolean(params.double);
 
   if (process.platform === "win32") {

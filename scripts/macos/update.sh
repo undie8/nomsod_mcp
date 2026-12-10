@@ -44,6 +44,7 @@ LOCK_DIR="$ROOT/data/update.lock"
 LOG_DIR="$ROOT/data/logs"
 LOG_FILE="$LOG_DIR/updater.log"
 TMP=
+BACKUP_DIR=
 UPDATE_STARTED=0
 UPDATE_COMMITTED=0
 HAD_VERSION=0
@@ -68,12 +69,23 @@ cleanup() {
   trap - EXIT HUP INT TERM
 
   if [ "$UPDATE_STARTED" = "1" ] && [ "$UPDATE_COMMITTED" != "1" ]; then
+    if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+      for bitem in "$BACKUP_DIR"/* "$BACKUP_DIR"/.[!.]* "$BACKUP_DIR"/..?*; do
+        [ -e "$bitem" ] || [ -L "$bitem" ] || continue
+        bname=$(basename "$bitem")
+        case "$bname" in
+          .env|data|.runtime|build|node_modules) continue ;;
+        esac
+        rm -rf "$ROOT/$bname"
+        cp -Rp "$bitem" "$ROOT/$bname" || true
+      done
+    fi
     if [ "$HAD_VERSION" = "1" ]; then
       printf '%s\n' "$CURRENT" > "$ROOT/VERSION"
     else
       rm -f "$ROOT/VERSION"
     fi
-    log "update rolled back version marker to $CURRENT"
+    log "update rolled back files and version marker to $CURRENT"
   fi
 
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
@@ -257,6 +269,19 @@ if [ ! -f "$RELEASE_ROOT/VERSION" ]; then
     exit 4
   fi
 fi
+
+BACKUP_DIR="$TMP/backup"
+mkdir -p "$BACKUP_DIR"
+for item in "$RELEASE_ROOT"/* "$RELEASE_ROOT"/.[!.]* "$RELEASE_ROOT"/..?*; do
+  [ -e "$item" ] || continue
+  name=$(basename "$item")
+  case "$name" in
+    .env|data|.runtime|build|node_modules) continue ;;
+  esac
+  if [ -e "$ROOT/$name" ] || [ -L "$ROOT/$name" ]; then
+    cp -Rp "$ROOT/$name" "$BACKUP_DIR/$name"
+  fi
+done
 
 UPDATE_STARTED=1
 

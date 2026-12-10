@@ -12,16 +12,34 @@ import type {
   BrowserDialogResult,
   BrowserNavigateParams,
   BrowserNavigateResult,
+  BrowserRunStepsParams,
+  BrowserRunStepsResult,
   BrowserScreenshotParams,
   BrowserScreenshotResult,
+  BrowserScrollParams,
+  BrowserScrollResult,
+  BrowserSelectParams,
+  BrowserSelectResult,
+  BrowserSemanticTarget,
+  BrowserSnapshotMode,
   BrowserSnapshotParams,
   BrowserSnapshotResult,
+  BrowserStepOutcome,
   BrowserTypeParams,
   BrowserTypeResult,
   BrowserUploadFilesParams,
-  BrowserUploadFilesResult
+  BrowserUploadFilesResult,
+  BrowserWaitParams,
+  BrowserWaitResult
 } from "../shared/browser-types.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
+import {
+  computeSnapshotDiff,
+  filterSnapshotLinesByQuery,
+  IN_PAGE_FINDER_JS,
+  normalizeTargetSpec,
+  type RefSnapshotMeta
+} from "./browser-dom-helpers.js";
 import { cuaManager } from "./cua-helper.js";
 
 type BrowserNetworkRecord = {
@@ -140,6 +158,11 @@ export class BrowserManager {
   private launchPromise: Promise<void> | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
+  private inflightRequests = new Set<string>();
+  private lastNetworkActivityAt = Date.now();
+  private refMetadata = new Map<string, RefSnapshotMeta>();
+  private lastSnapshotUrl: string | null = null;
+  private lastSnapshotLines: string[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
   private activeOperations = 0;
 
@@ -304,9 +327,7 @@ export class BrowserManager {
     // Open and REUSE a single persistent browser-level WebSocket so Chrome 136+
     // remote debugging only prompts once (and can be auto-approved while pending).
     if (this.ws) {
-      const previous = this.ws;
-      this.ws = null;
-      try { previous.close(); } catch {}
+      this.closeCurrentWs("replacing browser websocket");
     }
     this.activeSessionId = null;
 
@@ -327,10 +348,8 @@ export class BrowserManager {
           viaBrowserSession: true
         }));
     } catch (err: any) {
-      const failedWs = this.ws as WebSocket | null;
-      if (failedWs) {
-        this.ws = null;
-        try { failedWs.close(); } catch {}
+      if (this.ws) {
+        this.closeCurrentWs("replacing browser websocket");
       }
       this.browserWsUrl = null;
       this.activeSessionId = null;
@@ -408,6 +427,11 @@ export class BrowserManager {
     this.consoleLogs = [];
     this.hasErrors = false;
     this.networkRequests = [];
+    this.inflightRequests.clear();
+    this.lastNetworkActivityAt = Date.now();
+    this.refMetadata.clear();
+    this.lastSnapshotUrl = null;
+    this.lastSnapshotLines = [];
     this.activeDialog = null;
     this.on("Page.javascriptDialogOpening", (params: any) => {
       this.activeDialog = {
@@ -445,6 +469,8 @@ export class BrowserManager {
     this.on("Network.requestWillBeSent", (params: any) => {
       const requestId = String(params.requestId || "");
       if (!requestId) return;
+      this.inflightRequests.add(requestId);
+      this.lastNetworkActivityAt = Date.now();
       this.rememberRequest(requestId, {
         url: this.safeUrl(params.request?.url || ""),
         method: params.request?.method || "GET",
@@ -455,24 +481,38 @@ export class BrowserManager {
     this.on("Network.responseReceived", (params: any) => {
       const requestId = String(params.requestId || "");
       if (!requestId) return;
+      this.lastNetworkActivityAt = Date.now();
       this.rememberRequest(requestId, {
         url: this.safeUrl(params.response?.url || ""),
         status: params.response?.status,
         type: params.type || "Other"
       });
     });
+    this.on("Network.loadingFinished", (params: any) => {
+      const requestId = String(params.requestId || "");
+      if (!requestId) return;
+      this.inflightRequests.delete(requestId);
+      this.lastNetworkActivityAt = Date.now();
+    });
     this.on("Network.loadingFailed", (params: any) => {
       const requestId = String(params.requestId || "");
       if (!requestId) return;
+      this.inflightRequests.delete(requestId);
+      this.lastNetworkActivityAt = Date.now();
       this.rememberRequest(requestId, {
         error: String(params.errorText || "Network loading failed").slice(0, 250)
       });
     });
   }
 
-  private closeCurrentWs(): void {
+  private closeCurrentWs(reason = "CDP WebSocket closed"): void {
     const previous = this.ws;
     this.ws = null;
+    for (const [id, pending] of this.pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`${reason} while waiting for ${pending.method}`));
+      this.pendingRequests.delete(id);
+    }
     if (previous) {
       try {
         previous.close();
@@ -535,8 +575,12 @@ export class BrowserManager {
       this.touchHeadlessActivity();
       return;
     }
-    if (this.launchPromise) {
-      await this.launchPromise;
+    while (this.launchPromise) {
+      try {
+        await this.launchPromise;
+      } catch {
+        // Previous launch/connect failed; re-check state and retry cleanly
+      }
       if (this.hasReadyPageSession()) {
         this.touchHeadlessActivity();
         return;
@@ -740,237 +784,463 @@ export class BrowserManager {
 
   public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
     await this.ensureBrowser();
-    const timeoutMs = params.timeoutMs || 30000;
-    const activeWs = this.ws;
+    this.activeOperations++;
+    this.clearIdleTimer();
+    try {
+      const timeoutMs = params.timeoutMs || 30000;
+      const activeWs = this.ws;
 
-    const readPageInfo = async (): Promise<BrowserNavigateResult> => {
-      try {
-        const evalRes = await this.send("Runtime.evaluate", {
-          expression: "({ title: document.title, url: location.href })",
-          returnByValue: true
-        });
-        const val = evalRes?.result?.value || {};
-        return {
-          ok: true,
-          url: val.url || params.url,
-          title: val.title || ""
-        };
-      } catch {
-        return {
-          ok: true,
-          url: params.url,
-          title: ""
-        };
-      }
-    };
-
-    return new Promise(async (resolve, reject) => {
-      let settled = false;
-      const onWsClose = () => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(new Error(`CDP connection closed while navigating to ${params.url}`));
+      const readPageInfo = async (): Promise<BrowserNavigateResult> => {
+        try {
+          const evalRes = await this.send("Runtime.evaluate", {
+            expression: "({ title: document.title, url: location.href })",
+            returnByValue: true
+          });
+          const val = evalRes?.result?.value || {};
+          return {
+            ok: true,
+            url: val.url || params.url,
+            title: val.title || ""
+          };
+        } catch {
+          return {
+            ok: true,
+            url: params.url,
+            title: ""
+          };
         }
       };
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${params.url}`));
-        }
-      }, timeoutMs);
-
-      const removeListener = this.on("Page.loadEventFired", async () => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          resolve(await readPageInfo());
-        }
-      });
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        removeListener();
-        activeWs?.off("close", onWsClose);
-      };
-
-      activeWs?.once("close", onWsClose);
-
-      try {
-        const navRes = await this.send("Page.navigate", { url: params.url }, timeoutMs);
-        if (navRes?.errorText) {
+      return await new Promise<BrowserNavigateResult>(async (resolve, reject) => {
+        let settled = false;
+        const onWsClose = () => {
           if (!settled) {
             settled = true;
             cleanup();
-            reject(new Error(`Navigation failed for ${params.url}: ${navRes.errorText}`));
+            reject(new Error(`CDP connection closed while navigating to ${params.url}`));
           }
-          return;
+        };
+
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${params.url}`));
+          }
+        }, timeoutMs);
+
+        const removeListener = this.on("Page.loadEventFired", async () => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve(await readPageInfo());
+          }
+        });
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          removeListener();
+          activeWs?.off("close", onWsClose);
+        };
+
+        activeWs?.once("close", onWsClose);
+
+        try {
+          const navRes = await this.send("Page.navigate", { url: params.url }, timeoutMs);
+          if (navRes?.errorText) {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(new Error(`Navigation failed for ${params.url}: ${navRes.errorText}`));
+            }
+            return;
+          }
+          // Same-document navigation (e.g. hash change) has no loaderId and does not fire Page.loadEventFired.
+          if (!navRes?.loaderId && !settled) {
+            settled = true;
+            cleanup();
+            resolve(await readPageInfo());
+          }
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
         }
-        // Same-document navigation (e.g. hash change) has no loaderId and does not fire Page.loadEventFired.
-        if (!navRes?.loaderId && !settled) {
-          settled = true;
-          cleanup();
-          resolve(await readPageInfo());
-        }
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
+      });
+    } finally {
+      this.activeOperations = Math.max(0, this.activeOperations - 1);
+      this.scheduleHeadlessIdleClose();
+    }
+  }
+
+  private buildTargetSpecWithHealing(selector?: string, target?: BrowserSemanticTarget) {
+    const spec = normalizeTargetSpec(selector, target, resolveBrowserSelector);
+    let fallbackSemantic: BrowserSemanticTarget | undefined;
+    if (spec.isRef && spec.refId) {
+      const meta = this.refMetadata.get(spec.refId);
+      if (meta && (meta.name || meta.placeholder)) {
+        fallbackSemantic = {
+          role: meta.role || undefined,
+          text: meta.name || undefined,
+          placeholder: meta.placeholder || undefined
+        };
       }
+    }
+    return { spec, fallbackSemantic };
+  }
+
+  private async dispatchTrustedMouseClick(
+    x: number,
+    y: number,
+    button: "left" | "right" | "middle" = "left",
+    clickCount = 1
+  ): Promise<void> {
+    const buttonsMap: Record<"left" | "right" | "middle", number> = {
+      left: 1,
+      right: 2,
+      middle: 4
+    };
+    const clampedClicks = Math.min(Math.max(Math.trunc(clickCount || 1), 1), 3);
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    await this.send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: rx,
+      y: ry,
+      button: "none",
+      buttons: 0,
+      clickCount: 0
     });
+    for (let c = 1; c <= clampedClicks; c++) {
+      await this.send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x: rx,
+        y: ry,
+        button,
+        buttons: buttonsMap[button],
+        clickCount: c
+      });
+      await this.send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: rx,
+        y: ry,
+        button,
+        buttons: 0,
+        clickCount: c
+      });
+    }
   }
 
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
     await this.ensureBrowser();
-    const rawSelector = params.selector;
-    const selector = resolveBrowserSelector(rawSelector);
-    const isRef = selector !== rawSelector;
+    const button = params.button ?? "left";
+    const clickCount = params.clickCount ?? 1;
+
+    if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
+      await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
+      return {
+        ok: true,
+        selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
+        x: Math.round(params.x),
+        y: Math.round(params.y),
+        trusted: true
+      };
+    }
+
+    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+    const synthetic = params.synthetic === true;
     const expr = `
       (function() {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(rawSelector)} + (${JSON.stringify(isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '') };
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        el.click();
-        return { success: true };
+        ${IN_PAGE_FINDER_JS}
+        const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
+        const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
+        let el = __nomsodFindElement(primarySpec);
+        let healedRef = false;
+        if (!el && fallbackSpec) {
+          el = __nomsodFindElement(fallbackSpec);
+          if (el) healedRef = true;
+        }
+        if (!el) {
+          return {
+            success: false,
+            error: 'Element not found: ' + ${JSON.stringify(spec.rawLabel)} + (${JSON.stringify(spec.isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '')
+          };
+        }
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const rect = el.getBoundingClientRect();
+        const hasBox = rect.width > 0 && rect.height > 0;
+        if (${synthetic ? "true" : "false"} || !hasBox) {
+          if (typeof el.click === 'function') {
+            el.click();
+          } else {
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+          }
+          return { success: true, syntheticUsed: true, healedRef };
+        }
+        return {
+          success: true,
+          syntheticUsed: false,
+          healedRef,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2
+        };
       })()
     `;
 
     const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, params.timeoutMs || 30000);
     const val = res?.result?.value;
     if (!val || !val.success) {
-      throw new Error(val?.error || `Failed to click selector: ${selector}`);
+      throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
     }
 
-    return { ok: true, selector };
+    if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
+      await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
+      return {
+        ok: true,
+        selector: spec.cssSelector ?? spec.rawLabel,
+        x: Math.round(val.x),
+        y: Math.round(val.y),
+        trusted: true,
+        ...(val.healedRef ? { healedRef: true } : {})
+      };
+    }
+
+    return {
+      ok: true,
+      selector: spec.cssSelector ?? spec.rawLabel,
+      trusted: false,
+      ...(val.healedRef ? { healedRef: true } : {})
+    };
   }
 
   public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
     await this.ensureBrowser();
-    const { selector: rawSelector, text, clearFirst = true } = params;
-    const selector = resolveBrowserSelector(rawSelector);
-    const isRef = selector !== rawSelector;
-    const expr = `
+    const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
+    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+
+    // Probe target element to decide between CDP Input.insertText (best for contenteditable / forced insertText)
+    // and React-safe native prototype setter (best for controlled <input> / <textarea>).
+    const probeExpr = `
       (function() {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(rawSelector)} + (${JSON.stringify(isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '') };
-        el.scrollIntoView({ block: 'center', inline: 'center' });
+        ${IN_PAGE_FINDER_JS}
+        const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
+        const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
+        let el = __nomsodFindElement(primarySpec);
+        if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+        if (!el) {
+          return {
+            found: false,
+            error: 'Element not found: ' + ${JSON.stringify(spec.rawLabel)} + (${JSON.stringify(spec.isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '')
+          };
+        }
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const rect = el.getBoundingClientRect();
+        const isCE = Boolean(el.isContentEditable);
+        const requestedMode = ${JSON.stringify(inputMode)};
+        const useInsertText = requestedMode === 'insertText' || (requestedMode === 'auto' && isCE);
+        if (!useInsertText) {
+          return { found: true, useInsertText: false };
+        }
         el.focus();
-
-        const text = ${JSON.stringify(text)};
-        const clearFirst = ${clearFirst ? "true" : "false"};
-        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-        const InputCtor = win.HTMLInputElement || HTMLInputElement;
-        const TextAreaCtor = win.HTMLTextAreaElement || HTMLTextAreaElement;
-        const InputEventCtor = win.InputEvent || (typeof InputEvent === 'function' ? InputEvent : null);
-        const EventCtor = win.Event || Event;
-
-        const dispatchInputEvents = (inputType, data) => {
-          const inputEvt = InputEventCtor
-            ? new InputEventCtor('input', {
-                bubbles: true,
-                cancelable: false,
-                composed: true,
-                inputType,
-                data
-              })
-            : new EventCtor('input', { bubbles: true, composed: true });
-          el.dispatchEvent(inputEvt);
-          el.dispatchEvent(new EventCtor('change', { bubbles: true, composed: true }));
+        if (${clearFirst ? "true" : "false"}) {
+          if (isCE) {
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(range);
+              sel.deleteFromDocument();
+            } else {
+              el.textContent = '';
+            }
+          } else if (typeof el.select === 'function') {
+            el.select();
+            try { document.execCommand('delete', false); } catch { el.value = ''; }
+          }
+        } else if (isCE) {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+        return {
+          found: true,
+          useInsertText: true,
+          hasBox: rect.width > 0 && rect.height > 0,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2
         };
+      })()
+    `;
 
-        if (el instanceof InputCtor || el instanceof TextAreaCtor) {
-          const prevValue = el.value;
-          const nextValue = clearFirst ? text : prevValue + text;
+    const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true });
+    const probe = probeRes?.result?.value;
+    if (!probe || !probe.found) {
+      throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
+    }
 
-          // Use native prototype setter so React 16/17/18 controlled inputs do not swallow the change
-          const proto = el instanceof TextAreaCtor ? TextAreaCtor.prototype : InputCtor.prototype;
-          const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-          if (descriptor && typeof descriptor.set === 'function') {
-            descriptor.set.call(el, nextValue);
-          } else {
-            el.value = nextValue;
+    let finalLength = text.length;
+    let resolvedMode: "insertText" | "dom" = "dom";
+
+    if (probe.useInsertText) {
+      resolvedMode = "insertText";
+      if (text.length > 0) {
+        await this.send("Input.insertText", { text });
+      }
+      const lenRes = await this.send("Runtime.evaluate", {
+        expression: `(() => {
+          const el = document.activeElement;
+          if (!el) return ${text.length};
+          return el.isContentEditable ? (el.textContent || '').length : String(el.value ?? '').length;
+        })()`,
+        returnByValue: true
+      });
+      if (typeof lenRes?.result?.value === "number") {
+        finalLength = lenRes.result.value;
+      }
+    } else {
+      const expr = `
+        (function() {
+          ${IN_PAGE_FINDER_JS}
+          const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
+          const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
+          let el = __nomsodFindElement(primarySpec);
+          if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+          if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(spec.rawLabel)} };
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          el.focus();
+
+          const text = ${JSON.stringify(text)};
+          const clearFirst = ${clearFirst ? "true" : "false"};
+          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          const InputCtor = win.HTMLInputElement || HTMLInputElement;
+          const TextAreaCtor = win.HTMLTextAreaElement || HTMLTextAreaElement;
+          const InputEventCtor = win.InputEvent || (typeof InputEvent === 'function' ? InputEvent : null);
+          const EventCtor = win.Event || Event;
+
+          const dispatchInputEvents = (inputType, data) => {
+            const inputEvt = InputEventCtor
+              ? new InputEventCtor('input', {
+                  bubbles: true,
+                  cancelable: false,
+                  composed: true,
+                  inputType,
+                  data
+                })
+              : new EventCtor('input', { bubbles: true, composed: true });
+            el.dispatchEvent(inputEvt);
+            el.dispatchEvent(new EventCtor('change', { bubbles: true, composed: true }));
+          };
+
+          if (el instanceof InputCtor || el instanceof TextAreaCtor) {
+            const prevValue = el.value;
+            const nextValue = clearFirst ? text : prevValue + text;
+            const proto = el instanceof TextAreaCtor ? TextAreaCtor.prototype : InputCtor.prototype;
+            const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (descriptor && typeof descriptor.set === 'function') {
+              descriptor.set.call(el, nextValue);
+            } else {
+              el.value = nextValue;
+            }
+            const tracker = el._valueTracker;
+            if (tracker && typeof tracker.setValue === 'function') {
+              tracker.setValue(prevValue);
+            }
+            const inputType = nextValue.length === 0 ? 'deleteContentBackward' : 'insertText';
+            dispatchInputEvents(inputType, nextValue.length === 0 ? null : text);
+            return { success: true, length: el.value.length };
           }
 
-          // Reset React internal _valueTracker so React sees prevValue !== nextValue on input event
+          if (el.isContentEditable) {
+            if (clearFirst) el.textContent = '';
+            el.textContent = (el.textContent || '') + text;
+            const inputType = text.length === 0 ? 'deleteContentBackward' : 'insertText';
+            const inputEvt = InputEventCtor
+              ? new InputEventCtor('input', {
+                  bubbles: true,
+                  cancelable: false,
+                  composed: true,
+                  inputType,
+                  data: text.length === 0 ? null : text
+                })
+              : new EventCtor('input', { bubbles: true, composed: true });
+            el.dispatchEvent(inputEvt);
+            return { success: true, length: (el.textContent || '').length };
+          }
+
+          const prevValue = typeof el.value === 'string' ? el.value : '';
+          const nextValue = clearFirst ? text : prevValue + text;
+          el.value = nextValue;
           const tracker = el._valueTracker;
           if (tracker && typeof tracker.setValue === 'function') {
             tracker.setValue(prevValue);
           }
-
           const inputType = nextValue.length === 0 ? 'deleteContentBackward' : 'insertText';
           dispatchInputEvents(inputType, nextValue.length === 0 ? null : text);
-          return { success: true, length: el.value.length };
-        }
+          return { success: true, length: String(el.value ?? '').length };
+        })()
+      `;
 
-        if (el.isContentEditable) {
-          if (clearFirst) {
-            el.textContent = '';
-          }
-          el.textContent = (el.textContent || '') + text;
-          const inputType = text.length === 0 ? 'deleteContentBackward' : 'insertText';
-          const inputEvt = InputEventCtor
-            ? new InputEventCtor('input', {
-                bubbles: true,
-                cancelable: false,
-                composed: true,
-                inputType,
-                data: text.length === 0 ? null : text
-              })
-            : new EventCtor('input', { bubbles: true, composed: true });
-          el.dispatchEvent(inputEvt);
-          return { success: true, length: (el.textContent || '').length };
-        }
-
-        const prevValue = typeof el.value === 'string' ? el.value : '';
-        const nextValue = clearFirst ? text : prevValue + text;
-        el.value = nextValue;
-        const tracker = el._valueTracker;
-        if (tracker && typeof tracker.setValue === 'function') {
-          tracker.setValue(prevValue);
-        }
-        const inputType = nextValue.length === 0 ? 'deleteContentBackward' : 'insertText';
-        dispatchInputEvents(inputType, nextValue.length === 0 ? null : text);
-        return { success: true, length: String(el.value ?? '').length };
-      })()
-    `;
-
-    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
-    const val = res?.result?.value;
-    if (!val || !val.success) {
-      throw new Error(val?.error || `Failed to type into selector: ${selector}`);
+      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+      const val = res?.result?.value;
+      if (!val || !val.success) {
+        throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
+      }
+      finalLength = typeof val.length === "number" ? val.length : text.length;
     }
 
-    return { ok: true, selector, textLength: typeof val.length === "number" ? val.length : text.length };
+    if (pressEnter) {
+      await this.keypress({ key: "Enter" });
+    }
+
+    return {
+      ok: true,
+      selector: spec.cssSelector ?? spec.rawLabel,
+      textLength: finalLength,
+      inputMode: resolvedMode,
+      ...(pressEnter ? { pressedEnter: true } : {})
+    };
   }
 
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
     await this.ensureBrowser();
-    const maxDepth = params.maxDepth || 4;
+    const maxDepth = params.maxDepth || 6;
     const textOnly = params.textOnly === true;
+    const mode: BrowserSnapshotMode = params.mode ?? "compact";
+    const includeConsole = params.includeConsole === true;
+    const diff = params.diff === true;
+    const query = typeof params.query === "string" && params.query.trim() ? params.query.trim() : "";
     const selector = typeof params.selector === "string" && params.selector.trim()
       ? resolveBrowserSelector(params.selector.trim())
       : null;
-    const defaultMaxChars = textOnly ? 32_000 : 4_000;
+    const defaultMaxChars = textOnly ? 32_000 : mode === "full" ? 4_000 : 8_000;
     const maxChars = typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
       ? Math.min(Math.max(Math.trunc(params.maxChars), 200), 100_000)
       : defaultMaxChars;
 
     const expr = `
       (function() {
+        ${IN_PAGE_FINDER_JS}
         const selector = ${JSON.stringify(selector)};
         const textOnly = ${textOnly ? "true" : "false"};
+        const mode = ${JSON.stringify(mode)};
         const maxChars = ${maxChars};
-        const root = selector ? document.querySelector(selector) : document.body;
+        const root = selector ? __nomsodDeepQuery(document, selector) : document.body;
         if (!root) {
           return {
             title: document.title,
             url: location.href,
             selectorMatched: false,
             htmlSnippet: '',
+            lines: [],
+            refs: [],
             textContent: textOnly ? '' : undefined,
             truncated: false,
             totalChars: 0
@@ -983,78 +1253,223 @@ export class BrowserManager {
             url: location.href,
             selectorMatched: true,
             htmlSnippet: '',
+            lines: [],
+            refs: [],
             textContent: raw.slice(0, maxChars),
             truncated: raw.length > maxChars,
             totalChars: raw.length
           };
         }
-        function clearOldRefs() {
-          document.querySelectorAll('[data-nomsod-ref]').forEach(el => el.removeAttribute('data-nomsod-ref'));
-        }
-        clearOldRefs();
-        let refCounter = 0;
-        const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
-        const interactiveRoles = new Set(['button', 'textbox', 'combobox', 'menuitem', 'checkbox', 'radio', 'switch', 'tab', 'link']);
-        function getTree(node, depth) {
-          if (depth > ${maxDepth}) return '';
-          if (!node) return '';
-          if (node.nodeType === Node.TEXT_NODE) {
-            const t = node.textContent ? node.textContent.trim() : '';
-            return t ? t : '';
-          }
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const tag = node.tagName.toLowerCase();
-            if (['script', 'style', 'noscript', 'svg', 'path'].includes(tag)) return '';
-            let attrs = '';
-            const role = node.getAttribute('role') || '';
-            const tabindex = node.getAttribute('tabindex');
-            const isInteractive = interactiveTags.has(tag) ||
-              interactiveRoles.has(role) ||
-              node.isContentEditable ||
-              (tabindex !== null && tabindex !== '-1');
-            if (isInteractive) {
-              const refId = 'e' + (++refCounter);
-              node.setAttribute('data-nomsod-ref', refId);
-              attrs += ' ref="@' + refId + '"';
-            }
-            if (node.id) attrs += ' id="' + node.id + '"';
-            if (node.className && typeof node.className === 'string') attrs += ' class="' + node.className.trim() + '"';
-            if (role) attrs += ' role="' + role + '"';
-            if (node.getAttribute('aria-label')) attrs += ' aria-label="' + node.getAttribute('aria-label') + '"';
-            if (tag === 'a' && node.href) attrs += ' href="' + node.href + '"';
-            if (tag === 'button') attrs += ' button';
-            // Do not reveal typed input values, passwords, or account identifiers in snapshots.
-            if (tag === 'input' && node.type) attrs += ' type="' + node.type + '"';
 
-            const children = Array.from(node.childNodes)
-              .map(c => getTree(c, depth + 1))
-              .filter(Boolean)
-              .join(' ');
-            return '<' + tag + attrs + '>' + (children ? ' ' + children : '') + '</' + tag + '>';
-          }
-          return '';
+        // Only clear refs within root so scoped snapshots preserve external @eN refs.
+        let refCounter = 0;
+        if (!selector) {
+          document.querySelectorAll('[data-nomsod-ref]').forEach(el => el.removeAttribute('data-nomsod-ref'));
+        } else {
+          root.querySelectorAll('[data-nomsod-ref]').forEach(el => el.removeAttribute('data-nomsod-ref'));
+          document.querySelectorAll('[data-nomsod-ref]').forEach(el => {
+            const m = /^e(\\d+)$/.exec(el.getAttribute('data-nomsod-ref') || '');
+            if (m) refCounter = Math.max(refCounter, Number(m[1]));
+          });
         }
-        const html = getTree(root, 0);
+
+        const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
+        const interactiveRoles = new Set(['button', 'textbox', 'combobox', 'menuitem', 'checkbox', 'radio', 'switch', 'tab', 'link', 'searchbox', 'option']);
+        const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'path', 'template', 'head', 'meta', 'link']);
+        const refs = [];
+
+        const isInteractiveEl = (node) => {
+          const tag = node.tagName.toLowerCase();
+          const role = (node.getAttribute('role') || '').toLowerCase();
+          const tabindex = node.getAttribute('tabindex');
+          return interactiveTags.has(tag) ||
+            interactiveRoles.has(role) ||
+            node.isContentEditable ||
+            (tabindex !== null && tabindex !== '-1');
+        };
+
+        if (mode === 'full') {
+          function getTree(node, depth) {
+            if (depth > ${maxDepth}) return '';
+            if (!node) return '';
+            if (node.nodeType === Node.TEXT_NODE) {
+              const t = node.textContent ? node.textContent.trim() : '';
+              return t ? t : '';
+            }
+            if (node.nodeType === Node.ELEMENT_NODE) {
+              const tag = node.tagName.toLowerCase();
+              if (skipTags.has(tag)) return '';
+              let attrs = '';
+              const role = node.getAttribute('role') || '';
+              if (isInteractiveEl(node)) {
+                const refId = 'e' + (++refCounter);
+                node.setAttribute('data-nomsod-ref', refId);
+                attrs += ' ref="@' + refId + '"';
+                const label = __nomsodAccessibleLabel(node) || (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+                refs.push({ refId, role: __nomsodImplicitRole(node) || tag, tag, name: label, placeholder: node.getAttribute('placeholder') || '' });
+              }
+              if (node.id) attrs += ' id="' + node.id + '"';
+              if (node.className && typeof node.className === 'string') attrs += ' class="' + node.className.trim() + '"';
+              if (role) attrs += ' role="' + role + '"';
+              if (node.getAttribute('aria-label')) attrs += ' aria-label="' + node.getAttribute('aria-label') + '"';
+              if (tag === 'a' && node.href) attrs += ' href="' + node.href + '"';
+              if (tag === 'button') attrs += ' button';
+              // Do not reveal typed input values, passwords, or account identifiers in snapshots.
+              if (tag === 'input' && node.type) attrs += ' type="' + node.type + '"';
+              const childSources = node.shadowRoot ? Array.from(node.shadowRoot.childNodes) : Array.from(node.childNodes);
+              const children = childSources.map(c => getTree(c, depth + 1)).filter(Boolean).join(' ');
+              return '<' + tag + attrs + '>' + (children ? ' ' + children : '') + '</' + tag + '>';
+            }
+            return '';
+          }
+          const html = getTree(root, 0);
+          return {
+            title: document.title,
+            url: location.href,
+            selectorMatched: true,
+            htmlSnippet: html,
+            lines: [html],
+            refs,
+            truncated: html.length > maxChars,
+            totalChars: html.length
+          };
+        }
+
+        // Compact / Interactive mode: pruned, zero class-bloat, shadow-DOM aware, no password/input value leaks.
+        const lines = [];
+        const walkCompact = (node, depth) => {
+          if (!node || depth > ${maxDepth} + 8 || lines.length >= 600) return;
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const tag = node.tagName.toLowerCase();
+          if (skipTags.has(tag)) return;
+          const style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden') return;
+
+          const interactive = isInteractiveEl(node);
+          const role = __nomsodImplicitRole(node) || tag;
+          const label = __nomsodAccessibleLabel(node);
+          const placeholder = (node.getAttribute('placeholder') || node.getAttribute('data-placeholder') || '').trim();
+          const directText = Array.from(node.childNodes)
+            .filter(c => c.nodeType === Node.TEXT_NODE)
+            .map(c => (c.textContent || '').replace(/\\s+/g, ' ').trim())
+            .filter(Boolean)
+            .join(' ')
+            .slice(0, 140);
+
+          if (interactive) {
+            const refId = 'e' + (++refCounter);
+            node.setAttribute('data-nomsod-ref', refId);
+            const ownText = (node.tagName.toLowerCase() === 'input' || node.tagName.toLowerCase() === 'textarea')
+              ? ''
+              : (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+            const displayName = label || ownText;
+            refs.push({ refId, role, tag, name: displayName, placeholder });
+            const meta = ['@' + refId, role];
+            if (tag === 'input' && node.type) meta.push('type=' + node.type);
+            if (node.id) meta.push('#' + node.id);
+            if (placeholder) meta.push('placeholder="' + placeholder.slice(0, 60) + '"');
+            if (node.disabled) meta.push('disabled');
+            if (node.getAttribute('aria-checked') === 'true' || node.checked === true) meta.push('checked');
+            const suffix = displayName ? ' ' + displayName : '';
+            lines.push('[' + meta.join(' ') + ']' + suffix);
+            if (mode === 'interactive') {
+              // Still traverse shadowRoot if host is interactive
+              if (node.shadowRoot) {
+                for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, depth + 1);
+              }
+              return;
+            }
+          } else if (mode === 'compact') {
+            if (/^h[1-6]$/.test(tag)) {
+              const headingText = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+              if (headingText) lines.push('[' + tag + '] ' + headingText);
+              return;
+            }
+            if (directText) {
+              const prefix = node.id ? '[' + tag + ' #' + node.id + '] ' : '';
+              lines.push(prefix + directText);
+            }
+          }
+
+          if (node.shadowRoot) {
+            for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, depth + 1);
+          }
+          for (const c of Array.from(node.children)) walkCompact(c, depth + 1);
+        };
+
+        walkCompact(root, 0);
         return {
           title: document.title,
           url: location.href,
           selectorMatched: true,
-          htmlSnippet: html.slice(0, maxChars),
-          truncated: html.length > maxChars,
-          totalChars: html.length
+          htmlSnippet: '',
+          lines,
+          refs,
+          truncated: false,
+          totalChars: 0
         };
       })()
     `;
 
     const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
     const val = res?.result?.value || {};
+    const currentUrl = typeof val.url === "string" ? val.url : "";
+
+    if (!selector) {
+      this.refMetadata.clear();
+    }
+    if (Array.isArray(val.refs)) {
+      for (const r of val.refs as RefSnapshotMeta[]) {
+        if (r && r.refId) this.refMetadata.set(r.refId, r);
+      }
+    }
+
+    let finalSnippet = "";
+    let totalChars = 0;
+    let truncated = false;
+    let diffStats: BrowserSnapshotResult["diffStats"];
+
+    if (textOnly) {
+      finalSnippet = "";
+      totalChars = typeof val.totalChars === "number" ? val.totalChars : 0;
+      truncated = Boolean(val.truncated);
+    } else if (mode === "full") {
+      const rawHtml = typeof val.htmlSnippet === "string" ? val.htmlSnippet : "";
+      totalChars = rawHtml.length;
+      truncated = rawHtml.length > maxChars;
+      finalSnippet = rawHtml.slice(0, maxChars);
+    } else {
+      let lines: string[] = Array.isArray(val.lines) ? val.lines : [];
+      const baseLinesForHistory = [...lines];
+
+      if (query) {
+        lines = filterSnapshotLinesByQuery(lines, query);
+      }
+      if (diff && this.lastSnapshotUrl === currentUrl && this.lastSnapshotLines.length > 0) {
+        const diffRes = computeSnapshotDiff(this.lastSnapshotLines, lines);
+        lines = diffRes.lines;
+        diffStats = diffRes.stats;
+      }
+      if (!selector && !query) {
+        this.lastSnapshotUrl = currentUrl;
+        this.lastSnapshotLines = baseLinesForHistory;
+      }
+      const joined = lines.join("\n");
+      totalChars = joined.length;
+      truncated = joined.length > maxChars;
+      finalSnippet = joined.slice(0, maxChars);
+    }
 
     const result: BrowserSnapshotResult = {
-      url: val.url || "",
+      url: currentUrl,
       title: val.title || "",
-      htmlSnippet: val.htmlSnippet || "",
-      consoleLogs: [...this.consoleLogs],
-      hasErrors: this.hasErrors
+      mode,
+      htmlSnippet: finalSnippet,
+      hasErrors: this.hasErrors,
+      consoleCount: this.consoleLogs.length,
+      ...(Array.isArray(val.refs) ? { refCount: val.refs.length } : {}),
+      ...(includeConsole ? { consoleLogs: [...this.consoleLogs] } : {}),
+      ...(diffStats ? { diffStats } : {})
     };
     if (textOnly) {
       result.textContent = typeof val.textContent === "string" ? val.textContent : "";
@@ -1062,12 +1477,8 @@ export class BrowserManager {
     if (selector !== null) {
       result.selectorMatched = Boolean(val.selectorMatched);
     }
-    if (typeof val.truncated === "boolean") {
-      result.truncated = val.truncated;
-    }
-    if (typeof val.totalChars === "number") {
-      result.totalChars = val.totalChars;
-    }
+    result.truncated = truncated;
+    result.totalChars = totalChars;
     return result;
   }
 
@@ -1124,36 +1535,50 @@ export class BrowserManager {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       throw new Error("CDP port must be an integer between 1024 and 65535");
     }
-    if (this.browser) await this.close();
+    while (this.launchPromise) {
+      await this.launchPromise.catch(() => {});
+    }
+    let connectResult!: {
+      ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string;
+    };
+    const task = (async () => {
+      if (this.browser) await this.close();
+      try {
+        const available = await this.targets(port);
+        const target = params.urlContains
+          ? available.find(t => t.url.includes(params.urlContains!))
+          : available[0];
+        if (!target) {
+          throw new Error(
+            available.length === 0
+              ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
+              : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
+          );
+        }
+        this.clearIdleTimer();
+        this.attachedPort = port;
+        await this.connectTarget(target, port);
+        connectResult = {
+          ok: true, mode: "attached", port, targetId: target.id,
+          url: this.safeUrl(target.url), title: target.title
+        };
+      } catch (err) {
+        this.closeCurrentWs("Browser connect failed");
+        this.browserWsUrl = null;
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+        this.attachedPort = null;
+        throw err;
+      }
+    })();
+    this.launchPromise = task;
     try {
-      const available = await this.targets(port);
-      const target = params.urlContains
-        ? available.find(t => t.url.includes(params.urlContains!))
-        : available[0];
-      if (!target) {
-        throw new Error(
-          available.length === 0
-            ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
-            : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
-        );
+      await task;
+      return connectResult;
+    } finally {
+      if (this.launchPromise === task) {
+        this.launchPromise = null;
       }
-      this.clearIdleTimer();
-      this.attachedPort = port;
-      await this.connectTarget(target, port);
-      return {
-        ok: true, mode: "attached", port, targetId: target.id,
-        url: this.safeUrl(target.url), title: target.title
-      };
-    } catch (err) {
-      if (this.ws) {
-        try { this.ws.close(); } catch {}
-        this.ws = null;
-      }
-      this.browserWsUrl = null;
-      this.activeSessionId = null;
-      this.activeTargetId = null;
-      this.attachedPort = null;
-      throw err;
     }
   }
 
@@ -1181,18 +1606,33 @@ export class BrowserManager {
     return { ok: true, targetId, url: this.safeUrl(target.url) };
   }
 
-  public async hover(rawSelector: string): Promise<{ ok: boolean; selector: string }> {
+  public async hover(
+    rawSelectorOrParams: string | { selector?: string; target?: BrowserSemanticTarget }
+  ): Promise<{ ok: boolean; selector: string }> {
     await this.ensureBrowser();
-    const selector = resolveBrowserSelector(rawSelector);
-    const expression = "(() => { const e=document.querySelector(" + JSON.stringify(selector) +
-      "); if(!e) return null; e.scrollIntoView({block:'center'});" +
-      "const r=e.getBoundingClientRect(); if(!r.width||!r.height) return null;" +
-      "return {x:r.left+r.width/2,y:r.top+r.height/2}; })()";
+    const params = typeof rawSelectorOrParams === "string"
+      ? { selector: rawSelectorOrParams }
+      : rawSelectorOrParams;
+    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+    const expression = `
+      (function() {
+        ${IN_PAGE_FINDER_JS}
+        const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
+        const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
+        let e = __nomsodFindElement(primarySpec);
+        if (!e && fallbackSpec) e = __nomsodFindElement(fallbackSpec);
+        if (!e) return null;
+        e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const r = e.getBoundingClientRect();
+        if (!r.width || !r.height) return null;
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()
+    `;
     const result = await this.send("Runtime.evaluate", { expression, returnByValue: true });
     const point = result?.result?.value;
-    if (!point) throw new Error("Hover target missing or hidden: " + rawSelector);
-    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
-    return { ok: true, selector: rawSelector };
+    if (!point) throw new Error("Hover target missing or hidden: " + spec.rawLabel);
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(point.x), y: Math.round(point.y) });
+    return { ok: true, selector: spec.rawLabel };
   }
 
   public async keypress(params: { key: string; modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift"> }): Promise<{
@@ -1230,25 +1670,174 @@ export class BrowserManager {
     return { ok: true, width, height, mobile };
   }
 
-  public async waitFor(params: { selector: string; timeoutMs?: number; visible?: boolean }): Promise<{
-    ok: boolean; selector: string; elapsedMs: number;
-  }> {
+  public async waitFor(params: BrowserWaitParams): Promise<BrowserWaitResult> {
     await this.ensureBrowser();
     const timeout = Math.min(Math.max(params.timeoutMs || 10000, 200), 30000);
     const started = Date.now();
-    const resolvedSelector = resolveBrowserSelector(params.selector);
-    const expression = "(() => {const el=document.querySelector(" + JSON.stringify(resolvedSelector) +
-      "); if(!el) return false; if(!" + Boolean(params.visible) + ")return true;" +
-      "const r=el.getBoundingClientRect(); const s=getComputedStyle(el);" +
-      "return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; })()";
-    while (Date.now() - started < timeout) {
-      const result = await this.send("Runtime.evaluate", { expression, returnByValue: true }, 5000);
-      if (result?.result?.value === true) {
-        return { ok: true, selector: params.selector, elapsedMs: Date.now() - started };
-      }
-      await new Promise(resolve => setTimeout(resolve, 200));
+
+    const hasSelectorOrTarget = Boolean(
+      (params.selector && params.selector.trim()) ||
+      (params.target && (params.target.selector || params.target.text || params.target.role || params.target.label || params.target.placeholder))
+    );
+    const hasText = typeof params.text === "string" && params.text.length > 0;
+    const hasTextGone = typeof params.textGone === "string" && params.textGone.length > 0;
+    const hasUrlContains = typeof params.urlContains === "string" && params.urlContains.length > 0;
+    const hasNetworkIdle = typeof params.networkIdleMs === "number" && params.networkIdleMs > 0;
+
+    if (!hasSelectorOrTarget && !hasText && !hasTextGone && !hasUrlContains && !hasNetworkIdle) {
+      throw new Error("waitFor requires at least one condition: selector, target, text, textGone, urlContains, or networkIdleMs");
     }
-    throw new Error("Timed out waiting for element: " + params.selector);
+
+    const spec = hasSelectorOrTarget
+      ? normalizeTargetSpec(params.selector, params.target, resolveBrowserSelector)
+      : null;
+
+    const conditionParts: string[] = [];
+    if (spec) conditionParts.push(params.hidden ? `hidden(${spec.rawLabel})` : `element(${spec.rawLabel})`);
+    if (hasText) conditionParts.push(`text(${params.text})`);
+    if (hasTextGone) conditionParts.push(`textGone(${params.textGone})`);
+    if (hasUrlContains) conditionParts.push(`urlContains(${params.urlContains})`);
+    if (hasNetworkIdle) conditionParts.push(`networkIdle(${params.networkIdleMs}ms)`);
+    const conditionLabel = conditionParts.join(" && ");
+
+    const expression = `
+      (function() {
+        ${IN_PAGE_FINDER_JS}
+        const spec = ${JSON.stringify(spec ? { cssSelector: spec.cssSelector, semantic: spec.semantic } : null)};
+        const requireVisible = ${Boolean(params.visible) ? "true" : "false"};
+        const requireHidden = ${Boolean(params.hidden) ? "true" : "false"};
+        const wantText = ${JSON.stringify(hasText ? params.text : null)};
+        const goneText = ${JSON.stringify(hasTextGone ? params.textGone : null)};
+        const urlNeedle = ${JSON.stringify(hasUrlContains ? params.urlContains : null)};
+
+        if (urlNeedle && !location.href.includes(urlNeedle)) return false;
+
+        if (spec) {
+          const el = __nomsodFindElement(spec);
+          if (requireHidden) {
+            if (el && __nomsodIsVisible(el)) return false;
+          } else {
+            if (!el) return false;
+            if (requireVisible && !__nomsodIsVisible(el)) return false;
+          }
+        }
+
+        if (wantText || goneText) {
+          const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+          if (wantText && !bodyText.includes(wantText)) return false;
+          if (goneText && bodyText.includes(goneText)) return false;
+        }
+
+        return true;
+      })()
+    `;
+
+    const needsDomCheck = hasSelectorOrTarget || hasText || hasTextGone || hasUrlContains;
+    while (Date.now() - started < timeout) {
+      let domOk = true;
+      if (needsDomCheck) {
+        const result = await this.send("Runtime.evaluate", { expression, returnByValue: true }, 5000);
+        domOk = result?.result?.value === true;
+      }
+      const networkOk = !hasNetworkIdle || (
+        this.inflightRequests.size === 0 &&
+        Date.now() - this.lastNetworkActivityAt >= (params.networkIdleMs ?? 500)
+      );
+      if (domOk && networkOk) {
+        return {
+          ok: true,
+          ...(spec ? { selector: spec.rawLabel } : {}),
+          condition: conditionLabel,
+          elapsedMs: Date.now() - started
+        };
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error("Timed out waiting for: " + conditionLabel);
+  }
+
+  public async scroll(params: BrowserScrollParams = {}): Promise<BrowserScrollResult> {
+    await this.ensureBrowser();
+    const amount = typeof params.amount === "number" && Number.isFinite(params.amount)
+      ? Math.min(Math.max(Math.trunc(params.amount), 10), 10_000)
+      : 500;
+    let deltaX = typeof params.deltaX === "number" && Number.isFinite(params.deltaX) ? params.deltaX : 0;
+    let deltaY = typeof params.deltaY === "number" && Number.isFinite(params.deltaY) ? params.deltaY : 0;
+    if (deltaX === 0 && deltaY === 0) {
+      const dir = params.direction ?? "down";
+      if (dir === "down") deltaY = amount;
+      else if (dir === "up") deltaY = -amount;
+      else if (dir === "right") deltaX = amount;
+      else if (dir === "left") deltaX = -amount;
+    }
+
+    const hasTarget = Boolean(
+      (params.selector && params.selector.trim()) ||
+      (params.target && (params.target.selector || params.target.text || params.target.role || params.target.label || params.target.placeholder))
+    );
+    if (hasTarget) {
+      const { spec } = this.buildTargetSpecWithHealing(params.selector, params.target);
+      const expr = `
+        (function() {
+          ${IN_PAGE_FINDER_JS}
+          const el = __nomsodFindElement(${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })});
+          if (!el) return { ok: false, error: 'Scroll target not found: ' + ${JSON.stringify(spec.rawLabel)} };
+          el.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' });
+          return { ok: true };
+        })()
+      `;
+      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+      if (!res?.result?.value?.ok) {
+        throw new Error(res?.result?.value?.error || `Failed to scroll target: ${spec.rawLabel}`);
+      }
+      return { ok: true, deltaX, deltaY };
+    }
+
+    await this.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: 200,
+      y: 200,
+      deltaX,
+      deltaY
+    });
+    return { ok: true, deltaX, deltaY };
+  }
+
+  public async selectOption(params: BrowserSelectParams): Promise<BrowserSelectResult> {
+    await this.ensureBrowser();
+    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+    const expr = `
+      (function() {
+        ${IN_PAGE_FINDER_JS}
+        const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
+        const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
+        let el = __nomsodFindElement(primarySpec);
+        if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+        if (!el || el.tagName.toLowerCase() !== 'select') {
+          return { ok: false, error: 'Select element not found: ' + ${JSON.stringify(spec.rawLabel)} };
+        }
+        const wantVal = ${JSON.stringify(params.value ?? null)};
+        const wantLabel = ${JSON.stringify(params.label ?? null)};
+        const options = Array.from(el.options || []);
+        const match = options.find(opt =>
+          (wantVal !== null && opt.value === wantVal) ||
+          (wantLabel !== null && (opt.textContent || '').trim() === wantLabel)
+        );
+        if (!match) {
+          return { ok: false, error: 'Option not found in select: ' + ${JSON.stringify(params.value ?? params.label ?? "")} };
+        }
+        el.value = match.value;
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+        return { ok: true, value: match.value, label: (match.textContent || '').trim() };
+      })()
+    `;
+    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+    const val = res?.result?.value;
+    if (!val || !val.ok) {
+      throw new Error(val?.error || `Failed to select option in ${spec.rawLabel}`);
+    }
+    return { ok: true, selector: spec.rawLabel, value: val.value, label: val.label };
   }
 
   public async consoleMessages(params: { errorsOnly?: boolean; limit?: number } = {}): Promise<{
@@ -1347,12 +1936,6 @@ export class BrowserManager {
   }
 
   public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {
-    const rawSelector = params.selector?.trim();
-    if (!rawSelector) {
-      throw new Error("selector is required");
-    }
-    const selector = resolveBrowserSelector(rawSelector);
-    const isRef = selector !== rawSelector;
     const files = Array.isArray(params.files) ? params.files : [];
     if (files.length === 0 || files.length > 20) {
       throw new Error("files must contain between 1 and 20 file paths");
@@ -1380,23 +1963,200 @@ export class BrowserManager {
     }
 
     await this.ensureBrowser();
-    const doc = await this.send("DOM.getDocument", { depth: 0 });
-    const rootNodeId = doc?.root?.nodeId;
-    if (typeof rootNodeId !== "number") {
-      throw new Error("Failed to read browser DOM document");
+
+    // Atomic file-chooser interception mode for SPA proxy upload buttons (always disarmed in finally)
+    if (params.triggerSelector || params.triggerTarget) {
+      const timeoutMs = Math.min(Math.max(params.timeoutMs || 10_000, 500), 30_000);
+      const triggerSpec = normalizeTargetSpec(params.triggerSelector, params.triggerTarget, resolveBrowserSelector);
+      await this.send("Page.setInterceptFileChooserDialog", { enabled: true });
+      let unsub: (() => void) = () => {};
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const chooserPromise = new Promise<{ backendNodeId?: number }>((resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Timed out waiting for file chooser dialog after clicking ${triggerSpec.rawLabel}`));
+          }, timeoutMs);
+          unsub = this.on("Page.fileChooserOpened", (evt: any) => {
+            if (timer) clearTimeout(timer);
+            resolve({ backendNodeId: evt?.backendNodeId });
+          });
+        });
+
+        await this.click({
+          selector: params.triggerSelector,
+          target: params.triggerTarget,
+          timeoutMs
+        });
+
+        const chooser = await chooserPromise;
+        if (typeof chooser.backendNodeId !== "number") {
+          throw new Error("File chooser opened without a backendNodeId");
+        }
+        await this.send("DOM.setFileInputFiles", {
+          backendNodeId: chooser.backendNodeId,
+          files
+        });
+        return {
+          ok: true,
+          selector: triggerSpec.rawLabel,
+          fileCount: files.length,
+          viaFileChooser: true
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+        unsub();
+        await this.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+      }
     }
-    const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector });
-    const nodeId = queried?.nodeId;
-    if (typeof nodeId !== "number" || nodeId === 0) {
+
+    const { spec } = this.buildTargetSpecWithHealing(params.selector, params.target);
+    let nodeId: number | undefined;
+    if (spec.cssSelector) {
+      const doc = await this.send("DOM.getDocument", { depth: 0 });
+      const rootNodeId = doc?.root?.nodeId;
+      if (typeof rootNodeId !== "number") {
+        throw new Error("Failed to read browser DOM document");
+      }
+      try {
+        const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector: spec.cssSelector });
+        if (typeof queried?.nodeId === "number" && queried.nodeId !== 0) {
+          nodeId = queried.nodeId;
+        }
+      } catch {}
+    }
+
+    // Fallback via Runtime.evaluate + DOM.requestNode (supports Shadow DOM and semantic targets)
+    if (!nodeId) {
+      const evalRes = await this.send("Runtime.evaluate", {
+        expression: `(() => {
+          ${IN_PAGE_FINDER_JS}
+          return __nomsodFindElement(${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })});
+        })()`,
+        returnByValue: false
+      });
+      const objectId = evalRes?.result?.objectId;
+      if (typeof objectId === "string" && objectId) {
+        const req = await this.send("DOM.requestNode", { objectId });
+        if (typeof req?.nodeId === "number" && req.nodeId !== 0) {
+          nodeId = req.nodeId;
+        }
+      }
+    }
+
+    if (!nodeId) {
       throw new Error(
-        `File input not found for selector: ${rawSelector}${isRef ? " (ref may be stale after page update; call browser_snapshot again)" : ""}`
+        `File input not found for selector: ${spec.rawLabel}${spec.isRef ? " (ref may be stale after page update; call browser_snapshot again)" : ""}`
       );
     }
     await this.send("DOM.setFileInputFiles", { nodeId, files });
     return {
       ok: true,
-      selector,
+      selector: spec.cssSelector ?? spec.rawLabel,
       fileCount: files.length
+    };
+  }
+
+  public async runSteps(params: BrowserRunStepsParams): Promise<BrowserRunStepsResult> {
+    if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > 32) {
+      throw new Error("steps must contain between 1 and 32 browser steps");
+    }
+    await this.ensureBrowser();
+    const started = Date.now();
+    const stopOnError = params.stopOnError !== false;
+    const outcomes: BrowserStepOutcome[] = [];
+    let allOk = true;
+
+    for (let i = 0; i < params.steps.length; i++) {
+      const step = params.steps[i];
+      const stepStart = Date.now();
+      try {
+        let result: unknown;
+        switch (step.action) {
+          case "navigate":
+            result = await this.navigate({ url: step.url, timeoutMs: step.timeoutMs });
+            break;
+          case "click":
+            result = await this.click(step);
+            break;
+          case "clickAt":
+            result = await this.click({
+              x: step.x,
+              y: step.y,
+              button: step.button,
+              clickCount: step.clickCount
+            });
+            break;
+          case "type":
+            result = await this.type(step);
+            break;
+          case "keypress":
+            result = await this.keypress({ key: step.key, modifiers: step.modifiers });
+            break;
+          case "hover":
+            result = await this.hover({ selector: step.selector, target: step.target });
+            break;
+          case "scroll":
+            result = await this.scroll(step);
+            break;
+          case "select":
+            result = await this.selectOption(step);
+            break;
+          case "wait":
+            if (typeof step.sleepMs === "number" && step.sleepMs > 0) {
+              const clamped = Math.min(Math.max(Math.trunc(step.sleepMs), 10), 15_000);
+              await new Promise(resolve => setTimeout(resolve, clamped));
+              result = { ok: true, condition: `sleep(${clamped}ms)`, elapsedMs: clamped };
+            } else {
+              result = await this.waitFor(step);
+            }
+            break;
+          case "upload":
+            result = await this.uploadFiles(step);
+            break;
+          default:
+            throw new Error(`Unsupported browser step action: ${String((step as any)?.action)}`);
+        }
+        outcomes.push({
+          index: i,
+          action: step.action,
+          ok: true,
+          elapsedMs: Date.now() - stepStart,
+          result
+        });
+      } catch (err: any) {
+        allOk = false;
+        outcomes.push({
+          index: i,
+          action: step.action,
+          ok: false,
+          elapsedMs: Date.now() - stepStart,
+          error: String(err?.message || err || "Step failed")
+        });
+        if (stopOnError) break;
+      }
+    }
+
+    let snapshot: BrowserSnapshotResult | undefined;
+    const observe = params.observe ?? "none";
+    if (observe !== "none") {
+      try {
+        snapshot = await this.snapshot({
+          mode: observe === "interactive" ? "interactive" : "compact",
+          diff: observe === "diff",
+          maxChars: params.observeMaxChars
+        });
+      } catch {
+        // Best-effort observation after steps; do not hide step outcomes
+      }
+    }
+
+    return {
+      ok: allOk,
+      totalSteps: params.steps.length,
+      completedSteps: outcomes.filter(o => o.ok).length,
+      elapsedMs: Date.now() - started,
+      steps: outcomes,
+      ...(snapshot ? { snapshot } : {})
     };
   }
 
@@ -1425,6 +2185,11 @@ export class BrowserManager {
     this.eventListeners.clear();
     this.consoleLogs = [];
     this.networkRequests = [];
+    this.inflightRequests.clear();
+    this.lastNetworkActivityAt = Date.now();
+    this.refMetadata.clear();
+    this.lastSnapshotUrl = null;
+    this.lastSnapshotLines = [];
     this.hasErrors = false;
     this.activeDialog = null;
     return { ok: true, message: wasAttached ? "Detached from Chrome; user browser remains running" : "Headless browser closed" };

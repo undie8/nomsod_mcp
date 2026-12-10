@@ -33,6 +33,12 @@ import type {
   UpstreamMcpRecord,
   UpstreamMcpSaveParams
 } from "../shared/upstream-mcp-types.js";
+import type {
+  RelayListItem,
+  RelaySaveParams,
+  RelaySendParams,
+  RelaySendResult
+} from "../shared/relay-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -84,6 +90,12 @@ export interface ComputerHub {
     timeoutMs?: number;
   }): Promise<unknown>;
   upstreamMcpStop?(params: { mcpId: string; deviceId?: string }): Promise<unknown>;
+  listRelays?(): Promise<{ relays: RelayListItem[] }>;
+  saveRelay?(params: RelaySaveParams): Promise<unknown>;
+  setRelayEnabled?(params: { id: string; enabled: boolean }): Promise<unknown>;
+  deleteRelay?(params: { id: string }): Promise<unknown>;
+  testRelay?(params: { id: string; accountEmail?: string }): Promise<unknown>;
+  sendRelayMessage?(params: RelaySendParams): Promise<RelaySendResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -309,6 +321,45 @@ export class RemoteComputerHub implements ComputerHub {
 
   async upstreamMcpStop(params: { mcpId: string; deviceId?: string }): Promise<unknown> {
     return this.call("/upstream-mcps/stop", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async listRelays(): Promise<{ relays: RelayListItem[] }> {
+    return this.call("/relays");
+  }
+
+  async saveRelay(params: RelaySaveParams): Promise<unknown> {
+    return this.call("/relays/save", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async setRelayEnabled(params: { id: string; enabled: boolean }): Promise<unknown> {
+    return this.call("/relays/toggle", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteRelay(params: { id: string }): Promise<unknown> {
+    return this.call("/relays/delete", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async testRelay(params: { id: string; accountEmail?: string }): Promise<unknown> {
+    return this.call("/relays/test", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async sendRelayMessage(params: RelaySendParams): Promise<RelaySendResult> {
+    return this.call("/relays/send", {
       method: "POST",
       body: JSON.stringify(params)
     });

@@ -276,7 +276,18 @@ if (-not $DryRun) {
       }
     }
     $lines.Add($Key + "=" + $Value)
-    [IO.File]::WriteAllLines($envFile, $lines, (New-Object Text.UTF8Encoding($false)))
+    $tmpEnvFile = Join-Path $Root (".env." + $PID + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+      [IO.File]::WriteAllLines($tmpEnvFile, $lines, (New-Object Text.UTF8Encoding($false)))
+      if (Test-Path $envFile) {
+        [IO.File]::Replace($tmpEnvFile, $envFile, $null)
+      } else {
+        [IO.File]::Move($tmpEnvFile, $envFile)
+      }
+    } catch {
+      Remove-Item $tmpEnvFile -Force -ErrorAction SilentlyContinue
+      throw
+    }
   }
 
   Set-DotEnvValue "NOMSOD_GATEWAY_EXECUTABLE" $gatewayNode

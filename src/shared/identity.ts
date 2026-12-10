@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,9 +40,25 @@ export async function loadIdentity(): Promise<StoredIdentity> {
 
 export async function saveIdentity(identity: StoredIdentity): Promise<void> {
   const file = identityPath();
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, JSON.stringify(identity, null, 2), { encoding: "utf8", mode: 0o600 });
-  try { await fs.chmod(file, 0o600); } catch {}
+  const dir = path.dirname(file);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpFile = path.join(
+    dir,
+    `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+  );
+  try {
+    await fs.writeFile(tmpFile, JSON.stringify(identity, null, 2), {
+      encoding: "utf8",
+      mode: 0o600
+    });
+    if (process.platform !== "win32") {
+      try { await fs.chmod(tmpFile, 0o600); } catch {}
+    }
+    await fs.rename(tmpFile, file);
+  } catch (err) {
+    await fs.unlink(tmpFile).catch(() => undefined);
+    throw err;
+  }
 }
 
 export function buildDescriptor(deviceId: string, version: string): DeviceDescriptor {

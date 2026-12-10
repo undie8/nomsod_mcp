@@ -8,10 +8,13 @@ const INTERACTIVE_INPUT_TOOLS = new Set([
   "browser_type",
   "desktop_type",
   "desktop_set_value",
+  "desktop_action",
+  "desktop_run_steps",
+  "desktop_run_script",
   "send_command_input",
   "browser_dialog"
 ]);
-const INTERACTIVE_INPUT_KEYS = new Set(["text", "value", "input", "promptText"]);
+const INTERACTIVE_INPUT_KEYS = new Set(["text", "value", "input", "promptText", "script"]);
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file before rotating to .1
 const MAX_STRING_CHARS = 400;
 const MAX_SCRUB_INPUT_CHARS = 2048;
@@ -47,10 +50,13 @@ function scrubSensitiveString(text: string): string {
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
     .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
     .replace(
-      /\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|owner[_-]?key|private[_-]?key|jwt|otp|pin)\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-      "$1$2[REDACTED]"
+      /(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|owner[_-]?key|private[_-]?key|jwt)|(?:[A-Za-z0-9_.-]*[_.-])?(?:otp|pin))\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1$2$3[REDACTED]"
     )
-    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, "[REDACTED]");
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(?:nma|nmr|ndt|ngs)_[A-Za-z0-9_-]{10,}|(?:nma2|nmr2|ndt2|nac2|ndsh1)\.[A-Za-z0-9._-]{10,})(?![A-Za-z0-9_-])/g,
+      "[REDACTED]"
+    );
 }
 
 export function redactAuditValue(value: unknown, depth = 0, toolName?: string): unknown {
@@ -79,7 +85,7 @@ export function redactAuditValue(value: unknown, depth = 0, toolName?: string): 
       const [key, raw] = entries[i]!;
       if (SENSITIVE_KEY_RE.test(key)) {
         out[key] = "[REDACTED]";
-      } else if (maskInteractive && depth === 0 && INTERACTIVE_INPUT_KEYS.has(key)) {
+      } else if (maskInteractive && INTERACTIVE_INPUT_KEYS.has(key)) {
         out[key] = "[REDACTED_INPUT]";
       } else if (OPAQUE_BINARY_KEY_RE.test(key) && typeof raw === "string") {
         out[key] = `[BASE64 ${raw.length} chars]`;

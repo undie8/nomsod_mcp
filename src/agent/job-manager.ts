@@ -258,9 +258,14 @@ export class JobManager {
     } catch {}
     return new Promise((resolve) => {
       let settled = false;
+      let cancelGraceTimer: NodeJS.Timeout | undefined;
       const finish = (exitCode: number, fallbackStderr?: string) => {
         if (settled) return;
         settled = true;
+        if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
+        job.waiters.delete(onJobNotify);
+        child.off("close", onClose);
+        child.off("error", onError);
         const { fullStdout, fullStderr } = drainFullOutput();
         resolve({
           exitCode,
@@ -271,13 +276,28 @@ export class JobManager {
         });
       };
 
-      child.once("close", (code) => {
+      const onClose = (code: number | null) => {
         finish(typeof code === "number" ? code : job.status === "completed" ? 0 : 1);
-      });
+      };
 
-      child.once("error", (err) => {
+      const onError = (err: Error) => {
         finish(1, err.message);
-      });
+      };
+
+      const onJobNotify = () => {
+        if (settled || job.status === "running" || cancelGraceTimer) return;
+        const graceMs = process.platform === "win32" ? 500 : 2_500;
+        cancelGraceTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          finish(typeof job.exitCode === "number" ? job.exitCode : 1, job.stderrTail);
+        }, graceMs);
+        cancelGraceTimer.unref();
+      };
+
+      job.waiters.add(onJobNotify);
+      child.once("close", onClose);
+      child.once("error", onError);
     });
   }
 
@@ -400,25 +420,42 @@ export class JobManager {
     const proc = job.process;
     try {
       if (process.platform === "win32") {
-        await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, timeout: 5_000 });
+        try {
+          await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, timeout: 5_000 });
+        } finally {
+          const stdioTimer = setTimeout(() => {
+            try { proc?.stdout?.destroy(); } catch {}
+            try { proc?.stderr?.destroy(); } catch {}
+          }, 250);
+          stdioTimer.unref();
+        }
       } else {
         try {
           process.kill(-pid, "SIGTERM");
         } catch {
-          process.kill(pid, "SIGTERM");
+          try { process.kill(pid, "SIGTERM"); } catch {}
         }
         const killTimer = setTimeout(() => {
-          if (proc && (proc.exitCode !== null || proc.signalCode !== null)) return;
+          let groupAlive = false;
           try {
-            process.kill(-pid, "SIGKILL");
-          } catch {
-            if (!proc || (proc.exitCode === null && proc.signalCode === null)) {
-              try { process.kill(pid, "SIGKILL"); } catch {}
+            process.kill(-pid, 0);
+            groupAlive = true;
+          } catch (err: any) {
+            groupAlive = err?.code !== "ESRCH";
+          }
+          if (groupAlive) {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch (err: any) {
+              if (err?.code !== "ESRCH" && (!proc || (proc.exitCode === null && proc.signalCode === null))) {
+                try { process.kill(pid, "SIGKILL"); } catch {}
+              }
             }
           }
+          try { proc?.stdout?.destroy(); } catch {}
+          try { proc?.stderr?.destroy(); } catch {}
         }, 2_000);
         killTimer.unref();
-        proc?.once("exit", () => clearTimeout(killTimer));
       }
     } catch (err: any) {
       // Ignore if process already exited

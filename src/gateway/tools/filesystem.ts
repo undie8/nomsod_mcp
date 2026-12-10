@@ -534,7 +534,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       },
       destructiveAnnotations
     ),
-    async ({ sourceDeviceId, sourcePath, targetDeviceId, targetPath, overwrite }) => {
+    async ({ sourceDeviceId, sourcePath, targetDeviceId, targetPath, overwrite }, extra) => {
+      const abortSignal =
+        extra?.mcpReq?.signal ?? (extra as { signal?: AbortSignal } | undefined)?.signal;
       const tempId = randomBytes(12).toString("hex");
       const maxTransferBytes = 100 * 1024 * 1024;
       const maxChunks = 256;
@@ -548,6 +550,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
 
       try {
         while (true) {
+          if (abortSignal?.aborted) {
+            throw new Error("transfer_file cancelled by client");
+          }
           const readRes = (await hub.request(
             sourceDeviceId,
             "fs.read_chunk",
@@ -579,6 +584,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
             throw new Error(`Transfer cumulative bytes exceeded 100 MB limit (${cumulativeBytes} bytes) for "${sourcePath}"`);
           }
 
+          if (abortSignal?.aborted) {
+            throw new Error("transfer_file cancelled by client");
+          }
           writeAttempted = true;
           const writeRes = await hub.request(
             targetDeviceId,

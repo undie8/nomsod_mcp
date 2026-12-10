@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { resolveUpstreamFileBase64Fields, type RemoteFileChunkResponse } from "../../supervisor/upstream-mcp-store.js";
 import { textResult, type ToolRegistrationContext } from "../tool-security.js";
 
 export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void {
@@ -416,32 +415,17 @@ export function registerCommandsRuntimeTools(ctx: ToolRegistrationContext): void
         },
         destructiveAnnotations
       ),
-      async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) => {
-        const resolvedArgs =
-          fileBase64Fields && fileBase64Fields.length > 0
-            ? await resolveUpstreamFileBase64Fields({
-                baseArgs: toolArgs,
-                fields: fileBase64Fields,
-                defaultDeviceId: deviceId,
-                readRemoteChunk: async (devId, filePath, offset, length) =>
-                  (await hub.request(
-                    devId,
-                    "fs.read_chunk",
-                    { path: filePath, offset, length },
-                    60_000
-                  )) as RemoteFileChunkResponse
-              })
-            : toolArgs;
-        return textResult(
+      async ({ mcpId, toolName, arguments: toolArgs, fileBase64Fields, deviceId, timeoutMs }) =>
+        textResult(
           await hub.upstreamMcpCallTool!({
             mcpId,
             toolName,
-            arguments: resolvedArgs,
+            arguments: toolArgs,
+            fileBase64Fields,
             deviceId,
             timeoutMs
           })
-        );
-      }
+        )
     );
   }
 

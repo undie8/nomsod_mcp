@@ -12,10 +12,22 @@ if (-not $Root) {
   $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 }
 
-$mutex = New-Object Threading.Mutex($false, "Local\NomsodMcpUpdater")
+$mutex = $null
+try {
+  $mutex = New-Object Threading.Mutex($false, "Global\NomsodMcpUpdater")
+} catch {
+  if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.Exception.InnerException -is [System.UnauthorizedAccessException]) {
+    $mutex = New-Object Threading.Mutex($false, "Local\NomsodMcpUpdater")
+  } else {
+    throw
+  }
+}
 $hasLock = $false
 $updaterLockFile = Join-Path $Root "data\updater.lock"
 $wroteLockFile = $false
+$backupRoot = $null
+$backedUpDirs = @()
+$backedUpFiles = @()
 
 function Write-UpdaterLog {
   param(
@@ -45,6 +57,67 @@ function Write-UpdaterLog {
 try {
   $hasLock = $mutex.WaitOne(0)
   if (-not $hasLock) { exit 0 }
+
+  $lockDir = Split-Path -Parent $updaterLockFile
+  if (-not (Test-Path $lockDir)) { [IO.Directory]::CreateDirectory($lockDir) | Out-Null }
+
+  $lockPayload = @{ pid = $PID; startedAtUtc = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+  $lockBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($lockPayload)
+
+  for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttempt++) {
+    try {
+      $lockStream = [IO.File]::Open(
+        $updaterLockFile,
+        [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write,
+        [IO.FileShare]::None
+      )
+      try {
+        $lockStream.Write($lockBytes, 0, $lockBytes.Length)
+        $lockStream.Flush()
+      } finally {
+        $lockStream.Dispose()
+      }
+      $wroteLockFile = $true
+      break
+    } catch [System.IO.IOException] {
+      if ($lockAttempt -ge 1) {
+        Write-UpdaterLog "INFO another updater instance acquired updater.lock concurrently; exiting."
+        exit 0
+      }
+      $lockIsLive = $false
+      $lockPid = 0
+      try {
+        $existingLock = ([IO.File]::ReadAllText($updaterLockFile)).Trim() | ConvertFrom-Json
+        $lockPid = if ($null -ne $existingLock -and $existingLock.PSObject.Properties['pid']) { [int]$existingLock.pid } else { 0 }
+        if ($lockPid -gt 0 -and $lockPid -ne $PID) {
+          $liveProc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+          if ($null -ne $liveProc) {
+            try {
+              if (-not $liveProc.HasExited) {
+                $lockIsLive = $true
+              }
+            } catch {
+              # Cross-session or higher-privilege process (e.g. SYSTEM) — treat as live
+              $lockIsLive = $true
+            }
+          }
+        }
+      } catch {
+        # Stale or unreadable lock file; reclaim below
+      }
+      if ($lockIsLive) {
+        Write-UpdaterLog ("INFO another updater instance is active (pid={0}); exiting." -f $lockPid)
+        exit 0
+      }
+      try {
+        Remove-Item $updaterLockFile -Force -ErrorAction Stop
+      } catch {
+        Write-UpdaterLog "INFO updater.lock could not be reclaimed; exiting."
+        exit 0
+      }
+    }
+  }
 
   $versionFile = Join-Path $Root "VERSION"
   $hadVersionFile = Test-Path $versionFile
@@ -78,6 +151,21 @@ try {
 
   if (-not $manifest.version -or -not $manifest.url -or -not $manifest.sha256) {
     throw "Invalid Nomsod MCP update manifest."
+  }
+
+  if (([string]$manifest.version) -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid manifest version: $($manifest.version)"
+  }
+  if (([string]$manifest.sha256) -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Invalid manifest sha256."
+  }
+  try {
+    $parsedManifestUri = [uri]$manifest.url
+  } catch {
+    throw "Invalid manifest release url: $($manifest.url)"
+  }
+  if ($parsedManifestUri.Scheme -ne 'https' -or $parsedManifestUri.AbsolutePath.IndexOf("/releases/$($manifest.version)/", [StringComparison]::Ordinal) -lt 0) {
+    throw "Invalid manifest release url: $($manifest.url)"
   }
 
   try {
@@ -144,15 +232,6 @@ try {
     exit 0
   }
   Remove-Item $blockedMarker -Force -ErrorAction SilentlyContinue
-
-  # Create cross-session updater.lock only when an actual update or repair is starting
-  try {
-    $lockDir = Split-Path -Parent $updaterLockFile
-    if (-not (Test-Path $lockDir)) { New-Item -ItemType Directory -Force -Path $lockDir | Out-Null }
-    $lockPayload = @{ pid = $PID; startedAtUtc = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText($updaterLockFile, $lockPayload, (New-Object Text.UTF8Encoding($false)))
-    $wroteLockFile = $true
-  } catch {}
 
   if (-not $Force -and $latestVersion -eq $currentVersion -and $driftReasons.Count -gt 0) {
     $repairEntry = "{0}|{1}:{2}" -f [DateTime]::UtcNow.ToString("o"), $manifest.version, ($driftReasons -join ",")
@@ -241,20 +320,48 @@ try {
     & schtasks.exe /End /TN $controlTask 1>$null 2>$null
     Get-Process -Name "Nomsod MCP Control" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-    Get-ChildItem $releaseRoot -Force | ForEach-Object {
-      $target = Join-Path $Root $_.Name
-      if ($_.PSIsContainer) {
-        if ($_.Name -in @("data", ".runtime", "build", "node_modules")) { return }
-        Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+    $backupRoot = Join-Path $updateRoot ("backup-" + [guid]::NewGuid().ToString("N"))
+    $backupFilesRoot = Join-Path $backupRoot "_files"
+    $backedUpDirs = @()
+    $backedUpFiles = @()
+    $releaseEntries = @(Get-ChildItem $releaseRoot -Force)
+    foreach ($entry in $releaseEntries) {
+      $existingPath = Join-Path $Root $entry.Name
+      if ($entry.PSIsContainer) {
+        if ($entry.Name -in @("data", ".runtime", "build", "node_modules")) { continue }
+        if (Test-Path $existingPath -PathType Container) {
+          $backupDir = Join-Path $backupRoot $entry.Name
+          New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+          & robocopy.exe $existingPath $backupDir /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) {
+            throw "Failed to back up directory $($entry.Name) before update (robocopy exit $LASTEXITCODE)."
+          }
+          $global:LASTEXITCODE = 0
+          $backedUpDirs += $entry.Name
+        }
+      } else {
+        if ($entry.Name -eq ".env") { continue }
+        if (Test-Path $existingPath -PathType Leaf) {
+          New-Item -ItemType Directory -Force -Path $backupFilesRoot | Out-Null
+          Copy-Item -LiteralPath $existingPath -Destination (Join-Path $backupFilesRoot $entry.Name) -Force
+          $backedUpFiles += $entry.Name
+        }
+      }
+    }
+
+    foreach ($entry in $releaseEntries) {
+      $target = Join-Path $Root $entry.Name
+      if ($entry.PSIsContainer) {
+        if ($entry.Name -in @("data", ".runtime", "build", "node_modules")) { continue }
         New-Item -ItemType Directory -Force -Path $target | Out-Null
-        & robocopy.exe $_.FullName $target /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+        & robocopy.exe $entry.FullName $target /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
         if ($LASTEXITCODE -ge 8) {
-          throw "Failed to copy directory $($_.Name) into $target (robocopy exit $LASTEXITCODE)."
+          throw "Failed to copy directory $($entry.Name) into $target (robocopy exit $LASTEXITCODE)."
         }
         $global:LASTEXITCODE = 0
       } else {
-        if ($_.Name -eq ".env") { return }
-        Copy-Item $_.FullName -Destination $target -Force
+        if ($entry.Name -eq ".env") { continue }
+        Copy-Item -LiteralPath $entry.FullName -Destination $target -Force
       }
     }
 
@@ -399,6 +506,31 @@ try {
   }
 } catch {
   if ($updateStarted -and -not $updateCommitted) {
+    if ($backupRoot -and $backedUpDirs.Count -gt 0) {
+      foreach ($dirName in $backedUpDirs) {
+        try {
+          $backupDir = Join-Path $backupRoot $dirName
+          $targetDir = Join-Path $Root $dirName
+          if (Test-Path $backupDir) {
+            New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+            & robocopy.exe $backupDir $targetDir /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+            $global:LASTEXITCODE = 0
+          }
+        } catch {}
+      }
+    }
+    if ($backupRoot -and $backedUpFiles.Count -gt 0) {
+      $backupFilesRoot = Join-Path $backupRoot "_files"
+      foreach ($fileName in $backedUpFiles) {
+        try {
+          $backupFile = Join-Path $backupFilesRoot $fileName
+          $targetFile = Join-Path $Root $fileName
+          if (Test-Path $backupFile -PathType Leaf) {
+            Copy-Item -LiteralPath $backupFile -Destination $targetFile -Force
+          }
+        } catch {}
+      }
+    }
     try {
       if ($hadVersionFile) {
         [IO.File]::WriteAllText($versionFile, $current + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
@@ -415,11 +547,16 @@ try {
   Write-UpdaterLog ("ERROR {0}" -f $_.Exception.Message) -Incident
   throw
 } finally {
+  if ($backupRoot -and (Test-Path $backupRoot)) {
+    try { Remove-Item $backupRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  }
   if ($wroteLockFile) {
     try { Remove-Item $updaterLockFile -Force -ErrorAction SilentlyContinue } catch {}
   }
   if ($hasLock) {
     try { $mutex.ReleaseMutex() } catch {}
   }
-  $mutex.Dispose()
+  if ($null -ne $mutex) {
+    $mutex.Dispose()
+  }
 }

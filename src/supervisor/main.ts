@@ -33,6 +33,8 @@ import {
 } from "./upstream-mcp-store.js";
 import { isUpstreamToolAllowed, type UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
+import { ClusterRelayStore } from "./relay-store.js";
+import type { RelayEventType, RelayMessageLevel } from "../shared/relay-types.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   HEALTH_NONCE_RE,
@@ -136,11 +138,18 @@ function startMacHousekeeping(): void {
     launchDetached("/bin/sh", [updaterRunner, root]);
   };
 
+  let agentCheckInFlight = false;
   const checkAgent = async () => {
-    const healthy = await isHealthy(`http://127.0.0.1:${agentHealthPort}/health`);
-    if (healthy || !domain) return;
-    console.warn("[supervisor] agent health check failed; requesting launchd restart");
-    launchDetached("/bin/launchctl", ["kickstart", "-k", `${domain}/com.nomsod.mcp.agent`]);
+    if (agentCheckInFlight) return;
+    agentCheckInFlight = true;
+    try {
+      const healthy = await isHealthy(`http://127.0.0.1:${agentHealthPort}/health`);
+      if (healthy || !domain) return;
+      console.warn("[supervisor] agent health check failed; requesting launchd restart");
+      launchDetached("/bin/launchctl", ["kickstart", "-k", `${domain}/com.nomsod.mcp.agent`]);
+    } finally {
+      agentCheckInFlight = false;
+    }
   };
 
   const tunnelLabel = "com.nomsod.mcp.cloudflared";
@@ -150,27 +159,34 @@ function startMacHousekeeping(): void {
     execFile("/bin/launchctl", args, { timeout: 10_000 }, (error, stdout) => resolve(error ? "" : String(stdout)));
   });
 
+  let tunnelCheckInFlight = false;
   const checkTunnel = async () => {
-    if (!domain || !process.env.NOMSOD_TUNNEL_ID || !existsSync(tunnelPlist)) return;
-    await refreshTunnelReady();
-    const printed = await launchctl(["print", `${domain}/${tunnelLabel}`]);
-    const decision = decideTunnelAction(tunnelState, {
-      now: Date.now(),
-      processRunning: /\bstate = running\b/.test(printed),
-      ready: localTunnelReady,
-      originHealthy: true,
-      drainRecommended: clusterMonitor.current().drainRecommended
-    });
-    tunnelState = decision.state;
-    if (decision.action === "none") return;
-    console.warn(`[supervisor] tunnel watchdog: ${decision.action} (${decision.reason})`);
-    if (decision.action === "drain") {
-      await launchctl(["bootout", `${domain}/${tunnelLabel}`]);
-    } else if (decision.action === "restart") {
-      await launchctl(["kickstart", "-k", `${domain}/${tunnelLabel}`]);
-    } else {
-      await launchctl(["bootstrap", domain, tunnelPlist]);
-      await launchctl(["kickstart", `${domain}/${tunnelLabel}`]);
+    if (tunnelCheckInFlight) return;
+    tunnelCheckInFlight = true;
+    try {
+      if (!domain || !process.env.NOMSOD_TUNNEL_ID || !existsSync(tunnelPlist)) return;
+      await refreshTunnelReady();
+      const printed = await launchctl(["print", `${domain}/${tunnelLabel}`]);
+      const decision = decideTunnelAction(tunnelState, {
+        now: Date.now(),
+        processRunning: /\bstate = running\b/.test(printed),
+        ready: localTunnelReady,
+        originHealthy: true,
+        drainRecommended: clusterMonitor.current().drainRecommended
+      });
+      tunnelState = decision.state;
+      if (decision.action === "none") return;
+      console.warn(`[supervisor] tunnel watchdog: ${decision.action} (${decision.reason})`);
+      if (decision.action === "drain") {
+        await launchctl(["bootout", `${domain}/${tunnelLabel}`]);
+      } else if (decision.action === "restart") {
+        await launchctl(["kickstart", "-k", `${domain}/${tunnelLabel}`]);
+      } else {
+        await launchctl(["bootstrap", domain, tunnelPlist]);
+        await launchctl(["kickstart", `${domain}/${tunnelLabel}`]);
+      }
+    } finally {
+      tunnelCheckInFlight = false;
     }
   };
 
@@ -351,6 +367,16 @@ const upstreamMcpStore = new ClusterUpstreamMcpStore({
   syncIntervalMs: envOptionalInt("NOMSOD_UPSTREAM_MCP_SYNC_MS") ?? 30_000
 });
 await upstreamMcpStore.initialize();
+const relayStore = new ClusterRelayStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  publicBaseUrl: publicBase,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_RELAY_SYNC_MS") ?? 30_000
+});
+await relayStore.initialize();
 const clusterSecretsStore = new ClusterSecretsStore({
   rootDir: root,
   nodeName,
@@ -479,7 +505,9 @@ const dashboard = new ClusterDashboard({
   sessionStore,
   memoryStore,
   sshMeshStore,
-  upstreamMcpStore
+  upstreamMcpStore,
+  relayStore,
+  clusterSecretsStore
 });
 const runtimeManager = new RuntimeManager(
   root,
@@ -704,46 +732,60 @@ const controlServer = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/sessions/checkpoint") {
       const body = await readJsonBody(req, 2 * 1024 * 1024);
-      sendJson(
-        res,
-        200,
-        await sessionStore.saveSessionCheckpoint({
-          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
-          title: typeof body.title === "string" ? body.title : undefined,
-          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
-          addTags: Array.isArray(body.addTags) ? body.addTags.map(String) : undefined,
-          relatedRepos: Array.isArray(body.relatedRepos) ? body.relatedRepos.map(String) : undefined,
-          devices: Array.isArray(body.devices) ? body.devices.map(String) : undefined,
-          summary: typeof body.summary === "string" ? body.summary : undefined,
-          currentState: typeof body.currentState === "string" ? body.currentState : undefined,
-          decisions: Array.isArray(body.decisions) ? body.decisions.map(String) : undefined,
-          appendDecisions: Array.isArray(body.appendDecisions) ? body.appendDecisions.map(String) : undefined,
-          nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
-          appendNextSteps: Array.isArray(body.appendNextSteps) ? body.appendNextSteps.map(String) : undefined,
-          checkpointNote: typeof body.checkpointNote === "string" ? body.checkpointNote : undefined,
-          reopen: body.reopen === true,
-          accountEmail: typeof body.accountEmail === "string" ? body.accountEmail : undefined,
-          chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
-          chatTitle: typeof body.chatTitle === "string" ? body.chatTitle : undefined,
-          conversationUrl: typeof body.conversationUrl === "string" ? body.conversationUrl : undefined,
-          relatedMemoryIds: Array.isArray(body.relatedMemoryIds) ? body.relatedMemoryIds.map(String) : undefined,
-          expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
-        })
-      );
+      const checkpointNote = typeof body.checkpointNote === "string" ? body.checkpointNote : undefined;
+      const saved = await sessionStore.saveSessionCheckpoint({
+        sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        addTags: Array.isArray(body.addTags) ? body.addTags.map(String) : undefined,
+        relatedRepos: Array.isArray(body.relatedRepos) ? body.relatedRepos.map(String) : undefined,
+        devices: Array.isArray(body.devices) ? body.devices.map(String) : undefined,
+        summary: typeof body.summary === "string" ? body.summary : undefined,
+        currentState: typeof body.currentState === "string" ? body.currentState : undefined,
+        decisions: Array.isArray(body.decisions) ? body.decisions.map(String) : undefined,
+        appendDecisions: Array.isArray(body.appendDecisions) ? body.appendDecisions.map(String) : undefined,
+        nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
+        appendNextSteps: Array.isArray(body.appendNextSteps) ? body.appendNextSteps.map(String) : undefined,
+        checkpointNote,
+        reopen: body.reopen === true,
+        accountEmail: typeof body.accountEmail === "string" ? body.accountEmail : undefined,
+        chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
+        chatTitle: typeof body.chatTitle === "string" ? body.chatTitle : undefined,
+        conversationUrl: typeof body.conversationUrl === "string" ? body.conversationUrl : undefined,
+        relatedMemoryIds: Array.isArray(body.relatedMemoryIds) ? body.relatedMemoryIds.map(String) : undefined,
+        expectedSha256: typeof body.expectedSha256 === "string" ? body.expectedSha256 : undefined
+      });
+      sendJson(res, 200, saved);
+      void (async () => {
+        try {
+          const detail = await sessionStore.getSession({ sessionId: saved.sessionId, mode: "compact" });
+          if (detail.session) {
+            const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
+            await relayStore.notifySessionEvent("session.checkpoint", detail.session, checkpointNote, fallbackEnv);
+          }
+        } catch {}
+      })();
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/sessions/close") {
       const body = await readJsonBody(req, 512 * 1024);
-      sendJson(
-        res,
-        200,
-        await sessionStore.closeSession({
-          sessionId: String(body.sessionId || ""),
-          summary: typeof body.summary === "string" ? body.summary : undefined,
-          finalNote: typeof body.finalNote === "string" ? body.finalNote : undefined
-        })
-      );
+      const finalNote = typeof body.finalNote === "string" ? body.finalNote : undefined;
+      const closed = await sessionStore.closeSession({
+        sessionId: String(body.sessionId || ""),
+        summary: typeof body.summary === "string" ? body.summary : undefined,
+        finalNote
+      });
+      sendJson(res, 200, closed);
+      void (async () => {
+        try {
+          const detail = await sessionStore.getSession({ sessionId: closed.sessionId, mode: "compact" });
+          if (detail.session) {
+            const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
+            await relayStore.notifySessionEvent("session.close", detail.session, finalNote, fallbackEnv);
+          }
+        } catch {}
+      })();
       return;
     }
 
@@ -1104,6 +1146,100 @@ const controlServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/relays") {
+      sendJson(res, 200, {
+        status: relayStore.status(),
+        relays: await relayStore.list()
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/relays/save") {
+      const body = await readJsonBody(req, 128 * 1024);
+      sendJson(
+        res,
+        200,
+        await relayStore.save({
+          id: String(body.id || ""),
+          name: typeof body.name === "string" ? body.name : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
+          provider: body.provider === "telegram" ? "telegram" : body.provider === "webhook" ? "webhook" : ("" as any),
+          enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+          events: Array.isArray(body.events) ? (body.events.map(String) as RelayEventType[]) : undefined,
+          config:
+            body.config && typeof body.config === "object" && !Array.isArray(body.config)
+              ? (body.config as Record<string, string>)
+              : undefined,
+          headers:
+            body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
+              ? (body.headers as Record<string, string>)
+              : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/relays/toggle") {
+      const body = await readJsonBody(req, 32 * 1024);
+      sendJson(res, 200, await relayStore.setEnabled(String(body.id || ""), body.enabled !== false));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/relays/delete") {
+      const body = await readJsonBody(req, 32 * 1024);
+      sendJson(res, 200, await relayStore.delete(String(body.id || "")));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/relays/test") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
+      sendJson(
+        res,
+        200,
+        await relayStore.testRelay(
+          String(body.id || ""),
+          fallbackEnv,
+          typeof body.accountEmail === "string" ? body.accountEmail : undefined
+        )
+      );
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/relays/send") {
+      const body = await readJsonBody(req, 128 * 1024);
+      const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
+      const levelRaw = typeof body.level === "string" ? body.level : undefined;
+      const level: RelayMessageLevel | undefined =
+        levelRaw === "info" || levelRaw === "success" || levelRaw === "warn" || levelRaw === "error"
+          ? levelRaw
+          : undefined;
+      sendJson(
+        res,
+        200,
+        await relayStore.sendMessage(
+          {
+            relayId: typeof body.relayId === "string" ? body.relayId : undefined,
+            event: typeof body.event === "string" ? (body.event as RelayEventType) : "manual",
+            title: typeof body.title === "string" ? body.title : undefined,
+            summary: typeof body.summary === "string" ? body.summary : undefined,
+            text: typeof body.text === "string" ? body.text : undefined,
+            level,
+            sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+            accountEmail: typeof body.accountEmail === "string" ? body.accountEmail : undefined,
+            chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
+            chatTitle: typeof body.chatTitle === "string" ? body.chatTitle : undefined,
+            conversationUrl: typeof body.conversationUrl === "string" ? body.conversationUrl : undefined,
+            devices: Array.isArray(body.devices) ? body.devices.map(String) : undefined,
+            timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined
+          },
+          fallbackEnv
+        )
+      );
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/cluster/health") {
       const devices = hub.listDevices();
       const onlineDevices = devices.filter(d => d.online);
@@ -1182,6 +1318,7 @@ const controlServer = http.createServer(async (req, res) => {
         sessions: sessionStore.status(),
         memories: memoryStore.status(),
         sshMesh: sshMeshStore.status(),
+        relays: relayStore.status(),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -1201,6 +1338,10 @@ function exitOnServerError(name: string) {
     process.exit(1);
   };
 }
+
+controlServer.keepAliveTimeout = 65_000;
+controlServer.headersTimeout = 70_000;
+controlServer.requestTimeout = 330_000;
 
 controlServer.on("error", exitOnServerError("control"));
 controlServer.listen(controlPort, "127.0.0.1", () => {
@@ -1402,6 +1543,8 @@ function createPeerServer(): http.Server {
 
       if (await upstreamMcpStore.servePeerHttp(req, res, url)) return;
 
+      if (await relayStore.servePeerHttp(req, res, url)) return;
+
       if (await clusterSecretsStore.servePeerHttp(req, res, url)) return;
 
       if (await enrollment.servePeerHttp(req, res, url)) return;
@@ -1452,6 +1595,7 @@ sessionStore.start();
 memoryStore.start();
 sshMeshStore.start();
 upstreamMcpStore.start();
+relayStore.start();
 clusterSecretsStore.start();
 
 publicServer.keepAliveTimeout = 65_000;
@@ -1482,7 +1626,7 @@ async function shutdown(): Promise<void> {
   clearInterval(tunnelReadyTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), clusterSecretsStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
   await runtimeManager.shutdown();
   hub.close();
 
