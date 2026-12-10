@@ -255,4 +255,67 @@ describe("Browser Engine v2 — Real CDP Integration", () => {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   }, 45_000);
+
+  it("traverses deeply nested wrapper divs & focusable container divs in default snapshot and opens new tabs via CDP Target.createTarget", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      if (req.url === "/tab2") {
+        res.end(`<!doctype html><html><head><title>Second Tab Page</title></head><body><h1>Tab Two Loaded</h1><a href="/done">Continue</a></body></html>`);
+        return;
+      }
+      // Build 22 nested wrapper divs + an unlabeled tabindex="0" wrapper around links (like Google Search)
+      const openDivs = "<div>".repeat(20) + '<div tabindex="0"><div>';
+      const closeDivs = "</div></div>" + "</div>".repeat(20);
+      res.end(`<!doctype html>
+<html>
+<head><title>Deep DOM Page</title></head>
+<body>
+  ${openDivs}
+    <a id="deep-link" href="/tab2">Deep Result Link</a>
+    <button id="deep-btn">Deep Action</button>
+  ${closeDivs}
+</body>
+</html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing server port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      await browserManager.navigate({ url: `${baseUrl}/`, timeoutMs: 15_000 });
+
+      // Default maxDepth (6) must still find elements nested 22+ divs deep and inside tabindex="0" wrapper divs
+      const compactSnap = await browserManager.snapshot({ mode: "compact" });
+      expect(compactSnap.htmlSnippet).toContain("Deep Result Link");
+      expect(compactSnap.htmlSnippet).toContain("Deep Action");
+
+      const interactiveSnap = await browserManager.snapshot({ mode: "interactive" });
+      expect(interactiveSnap.htmlSnippet).toContain("Deep Result Link");
+      expect(interactiveSnap.htmlSnippet).toContain("Deep Action");
+      expect(interactiveSnap.htmlSnippet).not.toMatch(/\[@e\d+\s+div\]/);
+
+      // Open a new tab via CDP Target.createTarget without disturbing Tab 1
+      const tab2 = await browserManager.newTab({ url: `${baseUrl}/tab2`, timeoutMs: 15_000 });
+      expect(tab2.ok).toBe(true);
+      expect(tab2.selected).toBe(true);
+      expect(tab2.title).toBe("Second Tab Page");
+      expect(tab2.url).toContain("/tab2");
+
+      const tabs = await browserManager.listTabs();
+      expect(tabs.tabs.length).toBeGreaterThanOrEqual(2);
+      expect(tabs.tabs.some(t => t.id === tab2.targetId && t.selected)).toBe(true);
+
+      // Open a background tab (select: false) without switching away from Tab 2
+      const bgTab = await browserManager.newTab({ url: `${baseUrl}/`, select: false });
+      expect(bgTab.ok).toBe(true);
+      expect(bgTab.selected).toBe(false);
+      const tabsAfterBg = await browserManager.listTabs();
+      expect(tabsAfterBg.tabs.some(t => t.id === tab2.targetId && t.selected)).toBe(true);
+      expect(tabsAfterBg.tabs.some(t => t.id === bgTab.targetId && !t.selected)).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 45_000);
 });

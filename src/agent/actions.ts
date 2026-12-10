@@ -1521,6 +1521,12 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       return browserManager.listTabs();
     case "browser.select_tab":
       return browserManager.selectTab(requiredString(params, "targetId"));
+    case "browser.new_tab":
+      return browserManager.newTab({
+        url: typeof params.url === "string" ? params.url : undefined,
+        select: typeof params.select === "boolean" ? params.select : undefined,
+        timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined
+      });
     case "browser.hover":
       return browserManager.hover({
         selector: typeof params.selector === "string" ? params.selector : undefined,

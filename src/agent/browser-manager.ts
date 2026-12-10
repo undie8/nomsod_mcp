@@ -12,6 +12,8 @@ import type {
   BrowserDialogResult,
   BrowserNavigateParams,
   BrowserNavigateResult,
+  BrowserNewTabParams,
+  BrowserNewTabResult,
   BrowserRunStepsParams,
   BrowserRunStepsResult,
   BrowserScreenshotParams,
@@ -1274,6 +1276,8 @@ export class BrowserManager {
         }
 
         const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
+        const leafInteractiveTags = new Set(['a', 'button', 'input', 'select', 'textarea']);
+        const genericWrapperTags = new Set(['div', 'span', 'section', 'main', 'article', 'aside', 'header', 'footer', 'nav']);
         const interactiveRoles = new Set(['button', 'textbox', 'combobox', 'menuitem', 'checkbox', 'radio', 'switch', 'tab', 'link', 'searchbox', 'option']);
         const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'path', 'template', 'head', 'meta', 'link']);
         const refs = [];
@@ -1282,10 +1286,18 @@ export class BrowserManager {
           const tag = node.tagName.toLowerCase();
           const role = (node.getAttribute('role') || '').toLowerCase();
           const tabindex = node.getAttribute('tabindex');
-          return interactiveTags.has(tag) ||
-            interactiveRoles.has(role) ||
-            node.isContentEditable ||
-            (tabindex !== null && tabindex !== '-1');
+          if (interactiveTags.has(tag) || interactiveRoles.has(role) || node.isContentEditable) {
+            return true;
+          }
+          if (tabindex !== null && tabindex !== '-1') {
+            if (!genericWrapperTags.has(tag)) return true;
+            if (__nomsodAccessibleLabel(node)) return true;
+            const hasDirectText = Array.from(node.childNodes).some(
+              c => c.nodeType === Node.TEXT_NODE && (c.textContent || '').trim().length > 0
+            );
+            return hasDirectText;
+          }
+          return false;
         };
 
         if (mode === 'full') {
@@ -1335,10 +1347,11 @@ export class BrowserManager {
           };
         }
 
-        // Compact / Interactive mode: pruned, zero class-bloat, shadow-DOM aware, no password/input value leaks.
+        // Compact / Interactive mode: pruned, semantic-depth aware (transparent wrappers do not consume maxDepth),
+        // zero class-bloat, shadow-DOM aware, no password/input value leaks.
         const lines = [];
-        const walkCompact = (node, depth) => {
-          if (!node || depth > ${maxDepth} + 8 || lines.length >= 600) return;
+        const walkCompact = (node, semanticDepth, rawDepth) => {
+          if (!node || semanticDepth > ${maxDepth} + 8 || rawDepth > 64 || lines.length >= 600) return;
           if (node.nodeType !== Node.ELEMENT_NODE) return;
           const tag = node.tagName.toLowerCase();
           if (skipTags.has(tag)) return;
@@ -1356,10 +1369,11 @@ export class BrowserManager {
             .join(' ')
             .slice(0, 140);
 
+          let emitted = false;
           if (interactive) {
             const refId = 'e' + (++refCounter);
             node.setAttribute('data-nomsod-ref', refId);
-            const ownText = (node.tagName.toLowerCase() === 'input' || node.tagName.toLowerCase() === 'textarea')
+            const ownText = (tag === 'input' || tag === 'textarea')
               ? ''
               : (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
             const displayName = label || ownText;
@@ -1372,10 +1386,11 @@ export class BrowserManager {
             if (node.getAttribute('aria-checked') === 'true' || node.checked === true) meta.push('checked');
             const suffix = displayName ? ' ' + displayName : '';
             lines.push('[' + meta.join(' ') + ']' + suffix);
-            if (mode === 'interactive') {
+            emitted = true;
+            if (mode === 'interactive' && leafInteractiveTags.has(tag)) {
               // Still traverse shadowRoot if host is interactive
               if (node.shadowRoot) {
-                for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, depth + 1);
+                for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, semanticDepth + 1, rawDepth + 1);
               }
               return;
             }
@@ -1388,16 +1403,18 @@ export class BrowserManager {
             if (directText) {
               const prefix = node.id ? '[' + tag + ' #' + node.id + '] ' : '';
               lines.push(prefix + directText);
+              emitted = true;
             }
           }
 
+          const nextSemanticDepth = emitted ? semanticDepth + 1 : semanticDepth;
           if (node.shadowRoot) {
-            for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, depth + 1);
+            for (const c of Array.from(node.shadowRoot.children)) walkCompact(c, nextSemanticDepth, rawDepth + 1);
           }
-          for (const c of Array.from(node.children)) walkCompact(c, depth + 1);
+          for (const c of Array.from(node.children)) walkCompact(c, nextSemanticDepth, rawDepth + 1);
         };
 
-        walkCompact(root, 0);
+        walkCompact(root, 0, 0);
         return {
           title: document.title,
           url: location.href,
@@ -1606,6 +1623,136 @@ export class BrowserManager {
     return { ok: true, targetId, url: this.safeUrl(target.url) };
   }
 
+  private async createTargetViaBrowserWs(wsUrl: string, url: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.terminate(); } catch {}
+        reject(new Error("Timeout creating Chrome tab via CDP Target.createTarget"));
+      }, 10_000);
+      const finish = (err?: Error, targetId?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { ws.close(); } catch {}
+        if (err) reject(err);
+        else resolve(targetId!);
+      };
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url } }), (err) => {
+          if (err) finish(err);
+        });
+      });
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.id === 1) {
+            if (msg.error) finish(new Error(`CDP Error [Target.createTarget]: ${msg.error.message}`));
+            else if (typeof msg.result?.targetId === "string") finish(undefined, msg.result.targetId);
+            else finish(new Error("Target.createTarget returned no targetId"));
+          }
+        } catch {}
+      });
+      ws.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+  }
+
+  public async newTab(params: BrowserNewTabParams = {}): Promise<BrowserNewTabResult> {
+    if (this.attachedPort === null && !this.browser) {
+      await this.ensureBrowser();
+    }
+    const port = this.attachedPort ?? this.browser!.port;
+    const targetUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
+    const shouldSelect = params.select !== false;
+    // When selecting and navigating to a real URL, open about:blank first, attach diagnostics, then navigate cleanly.
+    const createUrl = shouldSelect && targetUrl !== "about:blank" ? "about:blank" : targetUrl;
+
+    let targetId: string | null = null;
+    if (this.browserWsUrl && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const created = await this.sendRaw("Target.createTarget", { url: createUrl }, 10_000);
+      if (typeof created?.targetId === "string" && created.targetId) {
+        targetId = created.targetId;
+      }
+    } else {
+      try {
+        const created = await this.send("Target.createTarget", { url: createUrl }, 10_000);
+        if (typeof created?.targetId === "string" && created.targetId) {
+          targetId = created.targetId;
+        }
+      } catch {
+        // Page-level CDP session rejected Target.createTarget; fall back to browser-level WebSocket.
+      }
+      if (!targetId) {
+        let bws = await this.discoverBrowserWsUrl(port);
+        if (!bws) {
+          try {
+            const verRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
+              signal: AbortSignal.timeout(5000)
+            });
+            if (verRes.ok) {
+              const ver = (await verRes.json()) as { webSocketDebuggerUrl?: string };
+              if (typeof ver?.webSocketDebuggerUrl === "string") bws = ver.webSocketDebuggerUrl;
+            }
+          } catch {}
+        }
+        if (!bws) {
+          throw new Error(`Unable to open new tab via CDP Target.createTarget on port ${port}`);
+        }
+        targetId = await this.createTargetViaBrowserWs(bws, createUrl);
+      }
+    }
+
+    if (!targetId) {
+      throw new Error("Target.createTarget did not return a targetId");
+    }
+
+    if (!shouldSelect) {
+      return {
+        ok: true,
+        targetId,
+        url: this.safeUrl(targetUrl),
+        title: "",
+        selected: false
+      };
+    }
+
+    if (this.browserWsUrl) {
+      await this.connectTarget(
+        { id: targetId, type: "page", title: "", url: createUrl, viaBrowserSession: true },
+        port
+      );
+    } else {
+      const available = await this.targets(port);
+      const createdTarget = available.find(t => t.id === targetId);
+      if (!createdTarget) {
+        throw new Error(`Created tab ${targetId} was not found in Chrome targets`);
+      }
+      await this.connectTarget(createdTarget, port);
+    }
+
+    if (targetUrl !== "about:blank") {
+      const nav = await this.navigate({ url: targetUrl, timeoutMs: params.timeoutMs });
+      return {
+        ok: true,
+        targetId,
+        url: nav.url,
+        title: nav.title,
+        selected: true
+      };
+    }
+
+    return {
+      ok: true,
+      targetId,
+      url: "about:blank",
+      title: "",
+      selected: true
+    };
+  }
+
   public async hover(
     rawSelectorOrParams: string | { selector?: string; target?: BrowserSemanticTarget }
   ): Promise<{ ok: boolean; selector: string }> {
@@ -1793,12 +1940,9 @@ export class BrowserManager {
       return { ok: true, deltaX, deltaY };
     }
 
-    await this.send("Input.dispatchMouseEvent", {
-      type: "mouseWheel",
-      x: 200,
-      y: 200,
-      deltaX,
-      deltaY
+    await this.send("Runtime.evaluate", {
+      expression: `window.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' })`,
+      returnByValue: true
     });
     return { ok: true, deltaX, deltaY };
   }

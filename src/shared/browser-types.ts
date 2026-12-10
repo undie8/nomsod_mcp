@@ -19,6 +19,20 @@ export interface BrowserNavigateResult {
   title: string;
 }
 
+export interface BrowserNewTabParams {
+  url?: string;
+  select?: boolean;
+  timeoutMs?: number;
+}
+
+export interface BrowserNewTabResult {
+  ok: boolean;
+  targetId: string;
+  url: string;
+  title: string;
+  selected: boolean;
+}
+
 export interface BrowserClickParams {
   selector?: string;
   target?: BrowserSemanticTarget;

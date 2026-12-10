@@ -148,6 +148,35 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
   );
 
   server.registerTool(
+    "browser_new_tab",
+    securedToolConfig(
+      {
+        title: "Open a new Chrome tab",
+        description:
+          "Open a new tab via CDP Target.createTarget (works on Chrome 136+ and headless without overwriting existing user tabs), optionally navigating to a URL and selecting it.",
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          url: z.string().min(1).max(8192).optional(),
+          select: z.boolean().optional(),
+          timeoutMs: z.number().int().min(100).max(300_000).optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ deviceId, url, select, timeoutMs }) => {
+      const effectiveTimeout = timeoutMs ?? 30_000;
+      return textResult(
+        await hub.request(
+          deviceId,
+          "browser.new_tab",
+          { url, select, timeoutMs: effectiveTimeout },
+          Math.min(315_000, Math.max(45_000, effectiveTimeout + 15_000))
+        )
+      );
+    }
+  );
+
+  server.registerTool(
     "browser_hover",
     securedToolConfig(
       {

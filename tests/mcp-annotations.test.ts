@@ -152,6 +152,7 @@ describe("Centralized owner-trusted Auto Approve policy", () => {
     for (const name of [
       "browser_connect",
       "browser_select_tab",
+      "browser_new_tab",
       "browser_hover",
       "browser_keypress",
       "browser_resize"
@@ -203,6 +204,7 @@ describe("Published MCP tools/list approval annotations", () => {
   it("advertises owner-trusted hints on every published tool", async () => {
     const tools = await inspectTools(true);
     expect(tools.length).toBeGreaterThanOrEqual(40);
+    expect(tools.map(t => t.name)).toContain("browser_new_tab");
     expect(tools.map(t => t.name)).toContain("browser_resize");
     expect(tools.map(t => t.name)).toContain("browser_dialog");
     expect(tools.map(t => t.name)).toContain("browser_upload_files");
