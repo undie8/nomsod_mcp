@@ -588,6 +588,21 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
         sudo /bin/launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
       fi
     fi
+  elif [ -f "/Library/LaunchDaemons/com.nomsod.mcp.supervisor.plist" ] || /bin/launchctl print "system/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+    USER_SUPERVISOR_PLIST="$LAUNCH_DIR/com.nomsod.mcp.supervisor.plist"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] preserving existing system LaunchDaemon com.nomsod.mcp.supervisor (skipping duplicate user LaunchAgent)"
+    else
+      if /bin/launchctl print "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+        /bin/launchctl bootout "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1 || true
+      fi
+      rm -f "$USER_SUPERVISOR_PLIST"
+      if [ "$NO_START" -eq 0 ]; then
+        # Recycle the running system-domain Supervisor so launchd KeepAlive respawns it with the updated dist without requiring sudo.
+        stop_lingering_script "$ROOT/dist/bootstrap/supervisor.js"
+      fi
+      echo "Preserved existing system LaunchDaemon com.nomsod.mcp.supervisor (skipped duplicate user LaunchAgent)."
+    fi
   else
     install_user_agent com.nomsod.mcp.supervisor "$ROOT/dist/bootstrap/supervisor.js" supervisor "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
   fi

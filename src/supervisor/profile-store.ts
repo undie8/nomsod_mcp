@@ -579,7 +579,28 @@ export class ClusterProfileStore {
         };
         this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, clampedMtime);
         changed = true;
-      } else if (existing.deleted || existing.sha256 !== file.sha256) {
+      } else if (existing.deleted) {
+        if (file.mtimeMs <= existing.updatedAtMs) {
+          const abs = this.resolveSafePath(relPath);
+          try {
+            await assertNoSymlinkInside(abs, this.profileDir);
+            await safeUnlink(abs);
+            await pruneEmptyDirs(path.dirname(abs), this.profileDir);
+          } catch {}
+          this.fileHashCache.delete(relPath);
+          continue;
+        }
+        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
+        this.manifest.entries[relPath] = {
+          relativePath: relPath,
+          sha256: file.sha256,
+          bytes: file.bytes,
+          updatedAtMs,
+          originNode: this.nodeName
+        };
+        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
+        changed = true;
+      } else if (existing.sha256 !== file.sha256) {
         const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
         this.manifest.entries[relPath] = {
           relativePath: relPath,

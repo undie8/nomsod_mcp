@@ -293,7 +293,7 @@ describe("Round 14 Slice C — Agent, Worker, Browser, CUA & Updater", () => {
     expect(order).toEqual(["first:release", "connect:targets"]);
 
     const browserSrc = await fs.readFile(path.resolve("src/agent/browser-manager.ts"), "utf8");
-    expect(browserSrc).toContain("while (this.launchPromise)");
+    expect(browserSrc).toContain("while (this.launchPromise || this.closePromise)");
   });
 
   it("8. computes alreadyExited from exitCode/signalCode (not child.killed) and uses taskkill /t /f on Windows in CuaDriverManager.close()", async () => {

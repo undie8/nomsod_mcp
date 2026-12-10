@@ -172,6 +172,7 @@ export class BrowserManager {
   private activeTargetId: string | null = null;
   private browserWsUrl: string | null = null;
   private launchPromise: Promise<void> | null = null;
+  private closePromise: Promise<BrowserCloseResult> | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
   private inflightRequests = new Map<string, number>();
@@ -717,17 +718,22 @@ export class BrowserManager {
   }
 
   private async ensureBrowser(): Promise<void> {
-    if (this.hasReadyPageSession()) {
+    if (!this.closePromise && this.hasReadyPageSession()) {
       this.touchHeadlessActivity();
       return;
     }
-    while (this.launchPromise) {
-      try {
-        await this.launchPromise;
-      } catch {
-        // Previous launch/connect failed; re-check state and retry cleanly
+    while (this.launchPromise || this.closePromise) {
+      if (this.closePromise) {
+        await this.closePromise.catch(() => {});
       }
-      if (this.hasReadyPageSession()) {
+      if (this.launchPromise) {
+        try {
+          await this.launchPromise;
+        } catch {
+          // Previous launch/connect failed; re-check state and retry cleanly
+        }
+      }
+      if (!this.closePromise && this.hasReadyPageSession()) {
         this.touchHeadlessActivity();
         return;
       }
@@ -1281,6 +1287,8 @@ export class BrowserManager {
           el.getAttribute('name'),
           el.id,
           el.getAttribute('aria-label'),
+          typeof __nomsodAccessibleLabel === 'function' ? __nomsodAccessibleLabel(el) : '',
+          el.getAttribute('title'),
           el.getAttribute('placeholder'),
           el.getAttribute('data-placeholder'),
           el.getAttribute('autocomplete')
@@ -1830,8 +1838,13 @@ export class BrowserManager {
       throw new Error("CDP port must be an integer between 1024 and 65535");
     }
     const entryGen = this.closeGeneration;
-    while (this.launchPromise) {
-      await this.launchPromise.catch(() => {});
+    while (this.launchPromise || this.closePromise) {
+      if (this.closePromise) {
+        await this.closePromise.catch(() => {});
+      }
+      if (this.launchPromise) {
+        await this.launchPromise.catch(() => {});
+      }
     }
     if (this.closeGeneration !== entryGen) {
       throw new Error("Browser session closed during connect");
@@ -2787,8 +2800,13 @@ export class BrowserManager {
     }
 
     const entryGen = this.closeGeneration;
-    while (this.launchPromise) {
-      await this.launchPromise.catch(() => {});
+    while (this.launchPromise || this.closePromise) {
+      if (this.closePromise) {
+        await this.closePromise.catch(() => {});
+      }
+      if (this.launchPromise) {
+        await this.launchPromise.catch(() => {});
+      }
     }
     if (this.closeGeneration !== entryGen) {
       throw new Error("Browser session closed during launch");
@@ -2802,6 +2820,7 @@ export class BrowserManager {
       const gen = this.closeGeneration;
       let lock: ProfileLockHandle | null = null;
       let launched: LaunchedBrowser | null = null;
+      let handedOff = false;
 
       const assertStillCurrent = () => {
         if (this.closeGeneration !== gen) {
@@ -2827,6 +2846,7 @@ export class BrowserManager {
         this.headlessMode = options.headless;
         this.activeProfileName = lock?.profileName ?? null;
         this.activeProfileLock = lock;
+        handedOff = true;
         if (lock) {
           await lock.update({ browserPid: launched.pid, port: launched.port, headless: options.headless });
           assertStillCurrent();
@@ -2884,11 +2904,13 @@ export class BrowserManager {
         assertStillCurrent();
         result = { url: info.safeUrl, title: info.title };
       } catch (err) {
-        if (launched && this.browser !== launched) {
-          await launched.close().catch(() => {});
-        }
-        if (lock && this.activeProfileLock !== lock) {
-          await lock.release().catch(() => {});
+        if (!handedOff) {
+          if (launched && this.browser !== launched) {
+            await launched.close().catch(() => {});
+          }
+          if (lock && this.activeProfileLock !== lock) {
+            await lock.release().catch(() => {});
+          }
         }
         if (this.closeGeneration === gen) {
           await this.close().catch(() => {});
@@ -3233,54 +3255,76 @@ export class BrowserManager {
   }
 
   public async close(): Promise<BrowserCloseResult> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    const task = this.closeInternal();
+    this.closePromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this.closePromise === task) {
+        this.closePromise = null;
+      }
+    }
+  }
+
+  private async closeInternal(): Promise<BrowserCloseResult> {
     this.closeGeneration += 1;
+    const myCloseGen = this.closeGeneration;
     this.clearIdleTimer();
     const wasAttached = this.attachedPort !== null;
     const browserToClose = this.browser;
     this.browser = null;
+    const lockToRelease = this.activeProfileLock;
+    this.activeProfileLock = null;
 
-    if (browserToClose) {
-      const gracefulClose = async () => {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          await this.sendRaw("Browser.close", {}, 3000);
-        }
-      };
-      try {
-        await browserToClose.close({ gracefulClose });
-      } catch {}
+    try {
+      if (browserToClose) {
+        const gracefulClose = async () => {
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            await this.sendRaw("Browser.close", {}, 3000);
+          }
+        };
+        try {
+          await browserToClose.close({ gracefulClose });
+        } catch {}
+      }
+    } finally {
+      if (lockToRelease) {
+        try {
+          await lockToRelease.release();
+        } catch {}
+      }
     }
 
-    for (const [id, pending] of this.pendingRequests.entries()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error("Browser session closed"));
-      this.pendingRequests.delete(id);
-    }
-    this.closeCurrentWs();
+    if (this.closeGeneration === myCloseGen) {
+      for (const [id, pending] of this.pendingRequests.entries()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error("Browser session closed"));
+        this.pendingRequests.delete(id);
+      }
+      this.closeCurrentWs();
 
-    if (this.activeProfileLock) {
-      try {
-        await this.activeProfileLock.release();
-      } catch {}
-      this.activeProfileLock = null;
-    }
-    this.activeProfileName = null;
-    this.headlessMode = true;
-    this.takeoverState = null;
+      this.activeProfileName = null;
+      this.headlessMode = true;
+      this.takeoverState = null;
 
-    this.attachedPort = null;
-    this.activeTargetId = null;
-    this.browserWsUrl = null;
-    this.activeSessionId = null;
-    this.eventListeners.clear();
-    this.consoleLogs = [];
-    this.networkRequests = [];
-    this.inflightRequests.clear();
-    this.lastNetworkActivityAt = Date.now();
-    this.refMetadata.clear();
-    this.lastSnapshotUrl = null;
-    this.lastSnapshotLines = [];
-    this.hasErrors = false;
-    this.activeDialog = null;
+      this.attachedPort = null;
+      this.activeTargetId = null;
+      this.browserWsUrl = null;
+      this.activeSessionId = null;
+      this.eventListeners.clear();
+      this.consoleLogs = [];
+      this.networkRequests = [];
+      this.inflightRequests.clear();
+      this.lastNetworkActivityAt = Date.now();
+      this.refMetadata.clear();
+      this.lastSnapshotUrl = null;
+      this.lastSnapshotLines = [];
+      this.hasErrors = false;
+      this.activeDialog = null;
+    }
     return { ok: true, message: wasAttached ? "Detached from Chrome; user browser remains running" : "Headless browser closed" };
   }
 }

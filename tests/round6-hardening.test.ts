@@ -340,7 +340,7 @@ describe("Round 6 hardening regressions", () => {
     expect(winBootstrap).toContain("$global:LASTEXITCODE = 0");
 
     const browserMgrSrc = await fs.readFile(path.join(root, "src", "agent", "browser-manager.ts"), "utf8");
-    expect(browserMgrSrc).toContain("private async ensureBrowser(): Promise<void> {\n    if (this.hasReadyPageSession()) {");
+    expect(browserMgrSrc).toContain("private async ensureBrowser(): Promise<void> {\n    if (!this.closePromise && this.hasReadyPageSession()) {");
 
     const uninstallPs1 = await fs.readFile(path.join(root, "scripts", "windows", "uninstall.ps1"), "utf8");
     expect(uninstallPs1).toContain("NomsodMCP-BootCloudflared");
