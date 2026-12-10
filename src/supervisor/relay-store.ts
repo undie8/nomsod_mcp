@@ -33,6 +33,7 @@ import {
   atomicWriteUtf8,
   createPeerRequestAuth,
   decodeStrictUtf8Buffer,
+  getBlockedNomsodInternalPorts,
   httpRequestBuffer,
   isConfirmedMissing,
   isRemoteManifestEntryNewer,
@@ -134,34 +135,7 @@ function isRfc1918Ip(host: string): boolean {
 }
 
 export function getBlockedNomsodPorts(): Set<number> {
-  const ports = new Set<number>([
-    3219, 3220, 3221, 3222, 3223, 3224, 3225, 3232,
-    34100, 34101, 34102, 34103, 34104, 34105, 34106, 34122
-  ]);
-  for (const key of [
-    "NOMSOD_GATEWAY_PORT",
-    "NOMSOD_INTERNAL_PORT",
-    "NOMSOD_CONTROL_PORT",
-    "NOMSOD_PEER_PORT",
-    "NOMSOD_AGENT_PORT",
-    "NOMSOD_RUNTIME_PORT_A",
-    "NOMSOD_RUNTIME_PORT_B",
-    "NOMSOD_CLOUDFLARED_METRICS_PORT",
-    "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
-  ]) {
-    const val = Number(process.env[key]);
-    if (Number.isInteger(val) && val > 0 && val <= 65535) {
-      ports.add(val);
-      if (key === "NOMSOD_GATEWAY_PORT") {
-        for (const offset of [1, 2, 3, 5]) {
-          if (val + offset <= 65535) {
-            ports.add(val + offset);
-          }
-        }
-      }
-    }
-  }
-  return ports;
+  return getBlockedNomsodInternalPorts();
 }
 
 function extractMappedIpv4(host: string): string | null {
@@ -283,7 +257,7 @@ export async function assertSafeRelayUrlResolved(
   };
 }
 
-async function sendPinnedRelayHttp(
+export async function sendPinnedRelayHttp(
   rawUrl: string,
   method: string,
   headers: Record<string, string>,
@@ -295,10 +269,15 @@ async function sendPinnedRelayHttp(
   const isHttps = parsed.protocol === "https:";
   const mod = isHttps ? https : http;
   const payload = Buffer.from(body, "utf8");
-  const reqHeaders: Record<string, string | number> = {
-    ...headers,
-    "content-length": payload.byteLength
-  };
+  const reqHeaders: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length" || lower === "transfer-encoding" || lower === "host") {
+      continue;
+    }
+    reqHeaders[k] = v;
+  }
+  reqHeaders["content-length"] = payload.byteLength;
   const clampedTimeout = Math.max(1_000, Math.min(60_000, timeoutMs));
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -350,12 +329,13 @@ async function sendPinnedRelayHttp(
             total += remaining;
           }
           truncated = true;
-          res.destroy();
           finish(null, {
             status,
             ok: status >= 200 && status < 300,
             bodyText: Buffer.concat(chunks, total).toString("utf8")
           });
+          res.destroy();
+          req.destroy();
           return;
         }
         chunks.push(buf);
@@ -367,6 +347,16 @@ async function sendPinnedRelayHttp(
           ok: status >= 200 && status < 300,
           bodyText: Buffer.concat(chunks, total).toString("utf8")
         });
+      });
+      res.on("aborted", () => {
+        if (!truncated) {
+          finish(new Error("Relay HTTP response aborted mid-stream."));
+        }
+      });
+      res.on("close", () => {
+        if (!truncated && !res.complete) {
+          finish(new Error("Relay HTTP response closed prematurely before completion."));
+        }
       });
       res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
     });
@@ -1377,25 +1367,30 @@ export class ClusterRelayStore {
     }
     let peersReached = 0;
     let applied = 0;
+    let lastError: string | null = null;
     try {
       const peers = await this.resolvePeers();
       for (const peer of peers) {
         if (this.stopped) break;
         try {
-          const peerApplied = await this.pullFromPeer(peer);
-          peersReached += 1;
-          applied += peerApplied;
+          const res = await this.pullFromPeer(peer);
+          if (res.reached) {
+            peersReached += 1;
+          }
+          applied += res.applied;
         } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastError = msg;
           this.log(
             "warn",
-            `relay sync with ${peer} failed: ${err instanceof Error ? err.message : String(err)}`
+            `relay sync with ${peer} failed: ${msg}`
           );
         }
       }
       this.lastSyncAt = new Date(this.now()).toISOString();
       this.lastSyncPeersReached = peersReached;
       this.lastSyncApplied = applied;
-      this.lastSyncError = null;
+      this.lastSyncError = lastError;
       return { peersReached, applied };
     } catch (err) {
       this.lastSyncError = err instanceof Error ? err.message : String(err);
@@ -1403,12 +1398,12 @@ export class ClusterRelayStore {
     }
   }
 
-  private async pullFromPeer(peerBase: string): Promise<number> {
+  private async pullFromPeer(peerBase: string): Promise<{ reached: boolean; applied: number }> {
     const cleanBase = peerBase.replace(/\/+$/, "");
     const target = "/internal/relays/manifest";
     const { headers, reqNonce } = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", cleanBase, target);
     const resp = await httpRequestBuffer(`${cleanBase}${target}`, "GET", MAX_MANIFEST_BYTES, 5_000, headers);
-    if (!resp || resp.status !== 200) return 0;
+    if (!resp || resp.status !== 200) return { reached: false, applied: 0 };
     const sig = String(resp.headers["x-nomsod-peer-sig"] || "");
     if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, reqNonce, resp.status, resp.body, sig)) {
       throw new Error("Invalid peer signature on relay manifest");
@@ -1416,7 +1411,7 @@ export class ClusterRelayStore {
     const rawManifest = decodeStrictUtf8Buffer(resp.body);
     const remote = JSON.parse(rawManifest) as RelayManifest;
     if (!remote || remote.version !== 1 || !remote.entries || typeof remote.entries !== "object") {
-      return 0;
+      return { reached: false, applied: 0 };
     }
 
     let applied = 0;
@@ -1547,7 +1542,7 @@ export class ClusterRelayStore {
         await this.reconcileLocalFilesLocked();
       });
     }
-    return applied;
+    return { reached: true, applied };
   }
 
   async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {

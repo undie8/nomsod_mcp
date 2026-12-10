@@ -160,7 +160,7 @@ export class BrowserManager {
   private nextId = 1;
   private pendingRequests = new Map<
     number,
-    { resolve: (val: any) => void; reject: (err: any) => void; timer: NodeJS.Timeout; method: string }
+    { resolve: (val: any) => void; reject: (err: any) => void; timer: NodeJS.Timeout; method: string; sessionId?: string }
   >();
   private eventListeners = new Map<string, Set<(params: any) => void>>();
   private consoleLogs: BrowserConsoleLog[] = [];
@@ -453,17 +453,56 @@ export class BrowserManager {
 
   private assertNavigableUrl(raw: string): void {
     const trimmed = String(raw || "").trim();
-    if (/^(?:javascript|file):/i.test(trimmed)) {
-      throw new Error(`Blocked navigation to disallowed URL scheme: ${trimmed.split(":", 1)[0]}:`);
+    if (!trimmed) {
+      throw new Error("Blocked navigation to empty URL");
     }
+    if (trimmed.toLowerCase() === "about:blank") {
+      return;
+    }
+    let parsed: URL;
     try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "javascript:" || parsed.protocol === "file:") {
-        throw new Error(`Blocked navigation to disallowed URL scheme: ${parsed.protocol}`);
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("Blocked navigation")) throw err;
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Blocked navigation to invalid URL: ${this.safeUrl(trimmed)}`);
     }
+    const protocol = parsed.protocol.toLowerCase();
+    if (protocol === "http:" || protocol === "https:") {
+      return;
+    }
+    if (protocol === "data:") {
+      if (!this.attachedPort) return;
+      throw new Error("Blocked navigation to disallowed URL scheme: data: (not allowed when attached to user Chrome)");
+    }
+    if (protocol === "file:") {
+      if (process.env.NOMSOD_BROWSER_ALLOW_FILE_URL === "true") return;
+      throw new Error("Blocked navigation to disallowed URL scheme: file:");
+    }
+    throw new Error(`Blocked navigation to disallowed URL scheme: ${protocol}`);
+  }
+
+  private assertLoopbackWsUrl(wsUrl: string, port: number): URL {
+    let endpoint: URL;
+    try {
+      endpoint = new URL(wsUrl);
+    } catch {
+      throw new Error("Only loopback Chrome DevTools endpoints are allowed");
+    }
+    if (
+      endpoint.protocol !== "ws:" ||
+      !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
+      Number(endpoint.port) !== port
+    ) {
+      throw new Error("Only loopback Chrome DevTools endpoints are allowed");
+    }
+    return endpoint;
+  }
+
+  private requireActivePort(context: string): number {
+    const port = this.attachedPort ?? this.browser?.port ?? null;
+    if (port === null) {
+      throw new Error(`Browser session is closed (${context})`);
+    }
+    return port;
   }
 
   private assertNoActiveDialog(): void {
@@ -611,12 +650,7 @@ export class BrowserManager {
   private async connectTarget(target: BrowserTargetInfo, port: number): Promise<void> {
     const gen = this.closeGeneration;
     if (target.viaBrowserSession && this.browserWsUrl) {
-      const endpoint = new URL(this.browserWsUrl);
-      if (endpoint.protocol !== "ws:" ||
-          !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
-          Number(endpoint.port) !== port) {
-        throw new Error("Only loopback Chrome DevTools endpoints are allowed");
-      }
+      const endpoint = this.assertLoopbackWsUrl(this.browserWsUrl, port);
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         this.closeCurrentWs();
         await this.connectWs(endpoint.toString());
@@ -649,12 +683,7 @@ export class BrowserManager {
     }
 
     if (!target.webSocketDebuggerUrl) throw new Error("Selected Chrome tab does not expose a CDP endpoint");
-    const endpoint = new URL(target.webSocketDebuggerUrl);
-    if (endpoint.protocol !== "ws:" ||
-        !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
-        Number(endpoint.port) !== port) {
-      throw new Error("Only loopback Chrome DevTools endpoints are allowed");
-    }
+    const endpoint = this.assertLoopbackWsUrl(target.webSocketDebuggerUrl, port);
     this.browserWsUrl = null;
     this.activeSessionId = null;
     this.closeCurrentWs();
@@ -786,6 +815,7 @@ export class BrowserManager {
       });
 
       ws.on("message", (raw) => {
+        if (this.ws !== ws) return;
         this.handleMessage(raw.toString());
       });
 
@@ -832,6 +862,29 @@ export class BrowserManager {
     }
 
     if (msg.method) {
+      if (msg.method === "Target.detachedFromTarget") {
+        const detachedSessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : null;
+        const detachedTargetId = typeof msg.params?.targetId === "string" ? msg.params.targetId : null;
+        const matchesSession = Boolean(detachedSessionId && detachedSessionId === this.activeSessionId);
+        const matchesTarget = Boolean(detachedTargetId && detachedTargetId === this.activeTargetId);
+        if (matchesSession || matchesTarget) {
+          const matchedSessionId = this.activeSessionId ?? detachedSessionId;
+          this.activeSessionId = null;
+          this.activeTargetId = null;
+          this.activeDialog = null;
+          this.inflightRequests.clear();
+          for (const [id, pending] of this.pendingRequests.entries()) {
+            const belongsToDetachedSession = matchedSessionId
+              ? pending.sessionId === matchedSessionId || (detachedSessionId !== null && pending.sessionId === detachedSessionId)
+              : this.browserWsUrl === null;
+            if (belongsToDetachedSession) {
+              clearTimeout(pending.timer);
+              this.pendingRequests.delete(id);
+              pending.reject(new Error(`CDP target detached while waiting for ${pending.method}`));
+            }
+          }
+        }
+      }
       if (this.activeSessionId && msg.sessionId && msg.sessionId !== this.activeSessionId) {
         return;
       }
@@ -871,7 +924,7 @@ export class BrowserManager {
         reject(new Error(`CDP command timeout: ${method} (id: ${id})`));
       }, timeoutMs);
 
-      this.pendingRequests.set(id, { resolve, reject, timer, method });
+      this.pendingRequests.set(id, { resolve, reject, timer, method, sessionId });
       this.ws!.send(payload, (err) => {
         if (err) {
           clearTimeout(timer);
@@ -897,15 +950,21 @@ export class BrowserManager {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
       const timeoutMs = params.timeoutMs || 30000;
+      const deadline = Date.now() + timeoutMs;
       const activeWs = this.ws;
       const safeTargetUrl = this.safeUrl(params.url);
 
       const readPageInfo = async (): Promise<BrowserNavigateResult> => {
         try {
-          const evalRes = await this.send("Runtime.evaluate", {
-            expression: "({ title: document.title, url: location.href })",
-            returnByValue: true
-          });
+          const remainingMs = Math.min(5_000, Math.max(500, deadline - Date.now()));
+          const evalRes = await this.send(
+            "Runtime.evaluate",
+            {
+              expression: "({ title: document.title, url: location.href })",
+              returnByValue: true
+            },
+            remainingMs
+          );
           const val = evalRes?.result?.value || {};
           return {
             ok: true,
@@ -1779,37 +1838,51 @@ export class BrowserManager {
     mode: "attached" | "headless";
     tabs: Array<{ id: string; title: string; url: string; selected: boolean }>;
   }> {
-    if (this.attachedPort === null && !this.browser) await this.ensureBrowser();
-    const port = this.attachedPort ?? this.browser!.port;
-    const tabs = await this.targets(port);
-    return {
-      mode: this.attachedPort !== null ? "attached" : "headless",
-      tabs: tabs.map(t => ({
-        id: t.id, title: t.title, url: this.safeUrl(t.url), selected: t.id === this.activeTargetId
-      }))
-    };
+    return this.withActiveOperation(async () => {
+      const gen = this.closeGeneration;
+      if (this.attachedPort === null && !this.browser) await this.ensureBrowser();
+      if (this.closeGeneration !== gen) {
+        throw new Error("Browser session closed during listTabs");
+      }
+      const port = this.requireActivePort("listTabs");
+      const tabs = await this.targets(port);
+      if (this.closeGeneration !== gen) {
+        this.closeCurrentWs("Browser session closed during listTabs");
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+        throw new Error("Browser session closed during listTabs");
+      }
+      return {
+        mode: this.attachedPort !== null ? "attached" : "headless",
+        tabs: tabs.map(t => ({
+          id: t.id, title: t.title, url: this.safeUrl(t.url), selected: t.id === this.activeTargetId
+        }))
+      };
+    });
   }
 
   public async selectTab(targetId: string): Promise<{ ok: boolean; targetId: string; url: string }> {
-    const gen = this.closeGeneration;
-    if (this.attachedPort === null && !this.browser) throw new Error("Connect to Chrome or navigate first");
-    const port = this.attachedPort ?? this.browser!.port;
-    const target = (await this.targets(port)).find(t => t.id === targetId);
-    if (this.closeGeneration !== gen) {
-      this.closeCurrentWs("Browser session closed during selectTab");
-      this.activeSessionId = null;
-      this.activeTargetId = null;
-      throw new Error("Browser session closed during tab selection");
-    }
-    if (!target) throw new Error("Requested tab not found");
-    await this.connectTarget(target, port);
-    if (this.closeGeneration !== gen) {
-      this.closeCurrentWs("Browser session closed during selectTab");
-      this.activeSessionId = null;
-      this.activeTargetId = null;
-      throw new Error("Browser session closed during tab selection");
-    }
-    return { ok: true, targetId, url: this.safeUrl(target.url) };
+    return this.withActiveOperation(async () => {
+      const gen = this.closeGeneration;
+      if (this.attachedPort === null && !this.browser) throw new Error("Connect to Chrome or navigate first");
+      const port = this.requireActivePort("selectTab");
+      const target = (await this.targets(port)).find(t => t.id === targetId);
+      if (this.closeGeneration !== gen) {
+        this.closeCurrentWs("Browser session closed during selectTab");
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+        throw new Error("Browser session closed during tab selection");
+      }
+      if (!target) throw new Error("Requested tab not found");
+      await this.connectTarget(target, port);
+      if (this.closeGeneration !== gen) {
+        this.closeCurrentWs("Browser session closed during selectTab");
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+        throw new Error("Browser session closed during tab selection");
+      }
+      return { ok: true, targetId, url: this.safeUrl(target.url) };
+    });
   }
 
   private async createTargetViaBrowserWs(wsUrl: string, url: string): Promise<string> {
@@ -1846,104 +1919,127 @@ export class BrowserManager {
         } catch {}
       });
       ws.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+      ws.on("close", () => finish(new Error("Browser WebSocket closed before Target.createTarget completed")));
     });
   }
 
   public async newTab(params: BrowserNewTabParams = {}): Promise<BrowserNewTabResult> {
-    return this.withActiveOperation(async () => {
-    if (this.attachedPort === null && !this.browser) {
-      await this.ensureBrowser();
-    }
-    const port = this.attachedPort ?? this.browser!.port;
     const targetUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
-    if (targetUrl !== "about:blank") {
-      this.assertNavigableUrl(targetUrl);
-    }
-    const shouldSelect = params.select !== false;
-    // When selecting and navigating to a real URL, open about:blank first, attach diagnostics, then navigate cleanly.
-    const createUrl = shouldSelect && targetUrl !== "about:blank" ? "about:blank" : targetUrl;
+    this.assertNavigableUrl(targetUrl);
+    return this.withActiveOperation(async () => {
+      const gen = this.closeGeneration;
+      const abortIfClosed = () => {
+        if (this.closeGeneration !== gen) {
+          this.closeCurrentWs("Browser session closed during newTab");
+          this.activeSessionId = null;
+          this.activeTargetId = null;
+          throw new Error("Browser session closed during newTab");
+        }
+      };
 
-    let targetId: string | null = null;
-    if (this.browserWsUrl && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      const created = await this.sendRaw("Target.createTarget", { url: createUrl }, 10_000);
-      if (typeof created?.targetId === "string" && created.targetId) {
-        targetId = created.targetId;
+      if (this.attachedPort === null && !this.browser) {
+        await this.ensureBrowser();
+        abortIfClosed();
       }
-    } else {
-      try {
-        const created = await this.send("Target.createTarget", { url: createUrl }, 10_000);
+      const port = this.requireActivePort("newTab");
+      const shouldSelect = params.select !== false;
+      // When selecting and navigating to a real URL, open about:blank first, attach diagnostics, then navigate cleanly.
+      const createUrl = shouldSelect && targetUrl !== "about:blank" ? "about:blank" : targetUrl;
+
+      let targetId: string | null = null;
+      if (this.browserWsUrl && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        const created = await this.sendRaw("Target.createTarget", { url: createUrl }, 10_000);
+        abortIfClosed();
         if (typeof created?.targetId === "string" && created.targetId) {
           targetId = created.targetId;
         }
-      } catch {
-        // Page-level CDP session rejected Target.createTarget; fall back to browser-level WebSocket.
-      }
-      if (!targetId) {
-        let bws = await this.discoverBrowserWsUrl(port);
-        if (!bws) {
-          try {
-            const verRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
-              signal: AbortSignal.timeout(5000)
-            });
-            if (verRes.ok) {
-              const ver = (await verRes.json()) as { webSocketDebuggerUrl?: string };
-              if (typeof ver?.webSocketDebuggerUrl === "string") bws = ver.webSocketDebuggerUrl;
+      } else {
+        try {
+          const created = await this.send("Target.createTarget", { url: createUrl }, 10_000);
+          if (typeof created?.targetId === "string" && created.targetId) {
+            targetId = created.targetId;
+          }
+        } catch {
+          // Page-level CDP session rejected Target.createTarget; fall back to browser-level WebSocket.
+        }
+        abortIfClosed();
+        if (!targetId) {
+          let bws = await this.discoverBrowserWsUrl(port);
+          abortIfClosed();
+          if (!bws) {
+            let rawBws: string | null = null;
+            try {
+              const verRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
+                signal: AbortSignal.timeout(5000)
+              });
+              if (verRes.ok) {
+                const ver = (await verRes.json()) as { webSocketDebuggerUrl?: string };
+                if (typeof ver?.webSocketDebuggerUrl === "string") rawBws = ver.webSocketDebuggerUrl;
+              }
+            } catch {}
+            abortIfClosed();
+            if (rawBws) {
+              bws = this.assertLoopbackWsUrl(rawBws, port).toString();
             }
-          } catch {}
+          }
+          if (!bws) {
+            throw new Error(`Unable to open new tab via CDP Target.createTarget on port ${port}`);
+          }
+          targetId = await this.createTargetViaBrowserWs(bws, createUrl);
+          abortIfClosed();
         }
-        if (!bws) {
-          throw new Error(`Unable to open new tab via CDP Target.createTarget on port ${port}`);
-        }
-        targetId = await this.createTargetViaBrowserWs(bws, createUrl);
       }
-    }
 
-    if (!targetId) {
-      throw new Error("Target.createTarget did not return a targetId");
-    }
+      if (!targetId) {
+        throw new Error("Target.createTarget did not return a targetId");
+      }
 
-    if (!shouldSelect) {
+      if (!shouldSelect) {
+        return {
+          ok: true,
+          targetId,
+          url: this.safeUrl(targetUrl),
+          title: "",
+          selected: false
+        };
+      }
+
+      if (this.browserWsUrl) {
+        await this.connectTarget(
+          { id: targetId, type: "page", title: "", url: createUrl, viaBrowserSession: true },
+          port
+        );
+        abortIfClosed();
+      } else {
+        const available = await this.targets(port);
+        abortIfClosed();
+        const createdTarget = available.find(t => t.id === targetId);
+        if (!createdTarget) {
+          throw new Error(`Created tab ${targetId} was not found in Chrome targets`);
+        }
+        await this.connectTarget(createdTarget, port);
+        abortIfClosed();
+      }
+
+      if (targetUrl !== "about:blank") {
+        const nav = await this.navigate({ url: targetUrl, timeoutMs: params.timeoutMs });
+        abortIfClosed();
+        return {
+          ok: true,
+          targetId,
+          url: nav.url,
+          title: nav.title,
+          selected: true
+        };
+      }
+
       return {
         ok: true,
         targetId,
-        url: this.safeUrl(targetUrl),
+        url: "about:blank",
         title: "",
-        selected: false
-      };
-    }
-
-    if (this.browserWsUrl) {
-      await this.connectTarget(
-        { id: targetId, type: "page", title: "", url: createUrl, viaBrowserSession: true },
-        port
-      );
-    } else {
-      const available = await this.targets(port);
-      const createdTarget = available.find(t => t.id === targetId);
-      if (!createdTarget) {
-        throw new Error(`Created tab ${targetId} was not found in Chrome targets`);
-      }
-      await this.connectTarget(createdTarget, port);
-    }
-
-    if (targetUrl !== "about:blank") {
-      const nav = await this.navigate({ url: targetUrl, timeoutMs: params.timeoutMs });
-      return {
-        ok: true,
-        targetId,
-        url: nav.url,
-        title: nav.title,
         selected: true
       };
-    }
-
-    return {
-      ok: true,
-      targetId,
-      url: "about:blank",
-      title: "",
-      selected: true
-    };
     });
   }
 
@@ -2873,7 +2969,7 @@ export class BrowserManager {
           `;
 
           let lastSafeUrl = startUrl;
-          const port = this.attachedPort ?? this.browser!.port;
+          const port = this.requireActivePort("takeover wait");
 
           while (Date.now() - started < timeoutMs) {
             if (!this.hasReadyPageSession()) {

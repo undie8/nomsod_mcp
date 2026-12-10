@@ -129,8 +129,9 @@ export class EnrollmentService {
   private loadRedeemedInvites(now: number): Promise<void> {
     if (!this.redeemedLoadPromise) {
       this.redeemedLoadPromise = (async () => {
+        const file = this.redeemedFilePath();
         try {
-          const raw = await fs.readFile(this.redeemedFilePath(), "utf8");
+          const raw = await fs.readFile(file, "utf8");
           const parsed = JSON.parse(raw) as Record<string, unknown>;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             for (const [id, exp] of Object.entries(parsed)) {
@@ -141,6 +142,20 @@ export class EnrollmentService {
           }
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return;
+          }
+          if (err instanceof SyntaxError) {
+            const quarantinePath = `${file}.corrupt-${Date.now()}`;
+            console.warn(
+              `[enrollment] Corrupt redeemed-invites.json (${err.message}); quarantining to ${path.basename(quarantinePath)} and starting with empty redeemed set.`
+            );
+            try {
+              await fs.rename(file, quarantinePath);
+            } catch (renameErr) {
+              console.warn(
+                `[enrollment] Failed to quarantine corrupt redeemed-invites.json: ${renameErr instanceof Error ? renameErr.message : String(renameErr)}`
+              );
+            }
             return;
           }
           this.redeemedLoadPromise = undefined;

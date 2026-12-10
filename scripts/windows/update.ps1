@@ -429,7 +429,7 @@ try {
       param([int]$TimeoutSeconds = 10)
 
       $gwHost = "127.0.0.1"
-      $gwPort = "34100"
+      $gwPort = "3219"
       $envPath = Join-Path $Root ".env"
       if (Test-Path $envPath) {
         try {

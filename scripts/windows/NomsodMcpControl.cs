@@ -444,6 +444,95 @@ namespace NomsodMcpControl
             }
         }
 
+        private const string PinHashPrefix = "pbkdf2-sha256";
+        private const int PinHashIterations = 100000;
+        private const int PinSaltBytes = 16;
+        private const int PinDerivedKeyBytes = 32;
+
+        private static bool FixedTimeEquals(byte[] left, byte[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < left.Length; i++)
+            {
+                diff |= left[i] ^ right[i];
+            }
+            return diff == 0;
+        }
+
+        private static string HashPinPbkdf2(string pin)
+        {
+            byte[] salt = new byte[PinSaltBytes];
+            using (var rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(salt);
+            }
+            byte[] derived;
+            using (var pbkdf2 = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(pin ?? ""), salt, PinHashIterations, HashAlgorithmName.SHA256))
+            {
+                derived = pbkdf2.GetBytes(PinDerivedKeyBytes);
+            }
+            return PinHashPrefix + "$" + PinHashIterations + "$" + Convert.ToBase64String(salt) + "$" + Convert.ToBase64String(derived);
+        }
+
+        private static bool IsLegacySha256Hex(string value)
+        {
+            if (String.IsNullOrEmpty(value) || value.Length != 64) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        private static bool VerifyPinHash(string entered, string storedHash, out bool needsMigration)
+        {
+            needsMigration = false;
+            if (String.IsNullOrWhiteSpace(storedHash)) return false;
+            string trimmed = storedHash.Trim();
+
+            if (trimmed.StartsWith(PinHashPrefix + "$", StringComparison.Ordinal))
+            {
+                string[] parts = trimmed.Split('$');
+                if (parts.Length != 4) return false;
+                int iterations;
+                if (!Int32.TryParse(parts[1], out iterations) || iterations < 10000 || iterations > 5000000) return false;
+                byte[] salt;
+                byte[] expected;
+                try
+                {
+                    salt = Convert.FromBase64String(parts[2]);
+                    expected = Convert.FromBase64String(parts[3]);
+                }
+                catch
+                {
+                    return false;
+                }
+                if (salt.Length < 8 || expected.Length == 0) return false;
+                byte[] actual;
+                using (var pbkdf2 = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(entered ?? ""), salt, iterations, HashAlgorithmName.SHA256))
+                {
+                    actual = pbkdf2.GetBytes(expected.Length);
+                }
+                return FixedTimeEquals(actual, expected);
+            }
+
+            if (IsLegacySha256Hex(trimmed))
+            {
+                byte[] expected = Encoding.ASCII.GetBytes(trimmed.ToLowerInvariant());
+                byte[] actual = Encoding.ASCII.GetBytes(Sha256(entered).ToLowerInvariant());
+                if (FixedTimeEquals(actual, expected))
+                {
+                    needsMigration = true;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private bool VerifyOrSetPin()
         {
             string pinPath = Path.Combine(root, "data", "control.pin");
@@ -498,12 +587,21 @@ namespace NomsodMcpControl
                     return false;
                 }
 
-                string enteredHash = Sha256(entered);
                 if (hasPin)
                 {
                     string storedHash = SafeReadAllText(pinPath).Trim();
-                    if (String.Equals(enteredHash, storedHash, StringComparison.OrdinalIgnoreCase))
+                    bool needsMigration;
+                    if (VerifyPinHash(entered, storedHash, out needsMigration))
                     {
+                        if (needsMigration)
+                        {
+                            try
+                            {
+                                string upgradedHash = HashPinPbkdf2(entered);
+                                File.WriteAllText(pinPath, upgradedHash + Environment.NewLine, Encoding.UTF8);
+                            }
+                            catch { }
+                        }
                         return true;
                     }
                     MessageBox.Show("Incorrect security PIN/password.", "Nomsod MCP", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -514,7 +612,8 @@ namespace NomsodMcpControl
                     try
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(pinPath));
-                        File.WriteAllText(pinPath, enteredHash + Environment.NewLine, Encoding.UTF8);
+                        string newHash = HashPinPbkdf2(entered);
+                        File.WriteAllText(pinPath, newHash + Environment.NewLine, Encoding.UTF8);
                         MessageBox.Show("Security PIN saved successfully.", "Nomsod MCP", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return true;
                     }
@@ -1467,7 +1566,28 @@ namespace NomsodMcpControl
             if (idx < 0) return "";
             int open = json.IndexOf('{', idx);
             if (open < 0) return "";
-            int close = json.IndexOf('}', open);
+            int close = -1;
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = open; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inString)
+                {
+                    if (escaped) { escaped = false; continue; }
+                    if (c == '\\') { escaped = true; continue; }
+                    if (c == '"') { inString = false; }
+                    continue;
+                }
+                if (c == '"') { inString = true; continue; }
+                if (c == '{') { depth++; continue; }
+                if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0) { close = i; break; }
+                }
+            }
             if (close <= open) return "";
             string obj = json.Substring(open, close - open + 1);
             string action = JsonString(obj, "action");

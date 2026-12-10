@@ -595,3 +595,35 @@ export function normalizeOptionalHttpsUrl(raw?: string): string | undefined {
   }
 }
 
+/** Shared Nomsod internal-port SSRF guard across relay & upstream MCP HTTP clients. */
+export function getBlockedNomsodInternalPorts(): Set<number> {
+  const ports = new Set<number>([
+    3219, 3220, 3221, 3222, 3223, 3224, 3225, 3232,
+    34100, 34101, 34102, 34103, 34104, 34105, 34106, 34122
+  ]);
+  for (const key of [
+    "NOMSOD_GATEWAY_PORT",
+    "NOMSOD_INTERNAL_PORT",
+    "NOMSOD_CONTROL_PORT",
+    "NOMSOD_PEER_PORT",
+    "NOMSOD_AGENT_PORT",
+    "NOMSOD_RUNTIME_PORT_A",
+    "NOMSOD_RUNTIME_PORT_B",
+    "NOMSOD_CLOUDFLARED_METRICS_PORT",
+    "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
+  ]) {
+    const val = Number(process.env[key]);
+    if (Number.isInteger(val) && val > 0 && val <= 65535) {
+      ports.add(val);
+      if (key === "NOMSOD_GATEWAY_PORT") {
+        for (const offset of [1, 2, 3, 5]) {
+          if (val + offset <= 65535) {
+            ports.add(val + offset);
+          }
+        }
+      }
+    }
+  }
+  return ports;
+}
+

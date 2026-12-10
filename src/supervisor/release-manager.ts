@@ -1,7 +1,23 @@
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+
+const MAX_PROCESS_OUTPUT_BYTES = 256 * 1024;
+
+function appendRollingTail(current: string, chunk: string, maxBytes: number): string {
+  const combined = current + chunk;
+  if (Buffer.byteLength(combined, "utf8") <= maxBytes) {
+    return combined;
+  }
+  const buf = Buffer.from(combined, "utf8");
+  const tail = buf.subarray(buf.byteLength - maxBytes);
+  let offset = 0;
+  while (offset < tail.length && (tail[offset] & 0xc0) === 0x80) {
+    offset += 1;
+  }
+  return tail.subarray(offset).toString("utf8");
+}
 
 export interface RuntimeRelease {
   id: string;
@@ -34,6 +50,7 @@ export class ReleaseManager {
   readonly statePath: string;
   readonly entryRelativePath: string;
   readonly builtEntryRelativePath: string;
+  private readonly activeProcesses = new Set<ChildProcess>();
 
   constructor(
     readonly root: string,
@@ -58,6 +75,25 @@ export class ReleaseManager {
     await fs.mkdir(this.releasesDir, { recursive: true });
   }
 
+  cancelActiveProcesses(): void {
+    for (const child of [...this.activeProcesses]) {
+      this.activeProcesses.delete(child);
+      if (child.exitCode === null && child.signalCode === null && !child.killed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+          }
+        }, 1_000);
+        killTimer.unref();
+      }
+    }
+  }
+
   private async runProcess(
     executable: string,
     args: string[],
@@ -71,6 +107,7 @@ export class ReleaseManager {
         env: process.env,
         stdio: ["ignore", "pipe", "pipe"]
       });
+      this.activeProcesses.add(child);
 
       let stdout = "";
       let stderr = "";
@@ -81,20 +118,26 @@ export class ReleaseManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this.activeProcesses.delete(child);
         resolve({ ok, stdout, stderr, timedOut });
       };
 
       const timer = setTimeout(() => {
         timedOut = true;
-        stderr += `\nCommand timed out after ${timeoutMs}ms`;
+        stderr = appendRollingTail(stderr, `\nCommand timed out after ${timeoutMs}ms`, MAX_PROCESS_OUTPUT_BYTES);
         try { child.kill("SIGKILL"); } catch {}
         finish(false);
       }, timeoutMs);
+      timer.unref();
 
-      child.stdout?.on("data", chunk => { stdout += chunk.toString("utf8"); });
-      child.stderr?.on("data", chunk => { stderr += chunk.toString("utf8"); });
+      child.stdout?.on("data", chunk => {
+        stdout = appendRollingTail(stdout, chunk.toString("utf8"), MAX_PROCESS_OUTPUT_BYTES);
+      });
+      child.stderr?.on("data", chunk => {
+        stderr = appendRollingTail(stderr, chunk.toString("utf8"), MAX_PROCESS_OUTPUT_BYTES);
+      });
       child.on("error", error => {
-        stderr += error.message;
+        stderr = appendRollingTail(stderr, error.message, MAX_PROCESS_OUTPUT_BYTES);
         finish(false);
       });
       child.on("close", code => finish(code === 0));

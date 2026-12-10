@@ -27,6 +27,7 @@ import {
   decodeStrictUtf8Buffer,
   httpRequestBuffer,
   isConfirmedMissing,
+  isRemoteManifestEntryNewer,
   isValidRemoteTimestamp,
   isWindowsReservedSegment,
   nullProtoRecord,
@@ -239,20 +240,7 @@ function isRemoteEntryNewer(
   local: ProfileManifestEntry | undefined,
   remote: ProfileManifestEntry
 ): boolean {
-  if (!local) return true;
-  if (local.sha256 === remote.sha256 && Boolean(local.deleted) === Boolean(remote.deleted)) {
-    return false;
-  }
-  if (remote.updatedAtMs !== local.updatedAtMs) {
-    return remote.updatedAtMs > local.updatedAtMs;
-  }
-  if (remote.originNode !== local.originNode) {
-    return remote.originNode > local.originNode;
-  }
-  if (remote.sha256 !== local.sha256) {
-    return remote.sha256 > local.sha256;
-  }
-  return Boolean(remote.deleted) && !local.deleted;
+  return isRemoteManifestEntryNewer(local, remote);
 }
 
 export class ClusterProfileStore {

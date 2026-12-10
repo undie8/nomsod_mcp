@@ -778,6 +778,7 @@ export class RuntimeManager {
         };
 
         upstreamRes.on("end", clearSseTimer);
+        upstreamRes.on("aborted", clearSseTimer);
         upstreamRes.on("close", clearSseTimer);
         upstreamRes.on("error", clearSseTimer);
         res.on("finish", clearSseTimer);
@@ -788,9 +789,20 @@ export class RuntimeManager {
         finish();
         if (!res.destroyed) res.destroy(err);
       });
+      upstreamRes.on("aborted", () => {
+        finish();
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy(new Error("Upstream runtime response aborted mid-stream."));
+        }
+      });
       upstreamRes.pipe(res);
       upstreamRes.on("end", finish);
-      upstreamRes.on("close", finish);
+      upstreamRes.on("close", () => {
+        finish();
+        if (!upstreamRes.complete && !res.writableEnded && !res.destroyed) {
+          res.destroy(new Error("Upstream runtime response closed prematurely."));
+        }
+      });
     });
 
     upstream.on("error", error => {
@@ -822,6 +834,7 @@ export class RuntimeManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.cancelPendingRestart();
+    this.releaseManager.cancelActiveProcesses?.();
 
     const targets = Array.from(
       new Set<ManagedRuntime>(

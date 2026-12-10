@@ -341,10 +341,14 @@ export class ClusterSecretsStore {
           const raw = await readBoundedUtf8File(this.recordPath(key), this.storeDir, MAX_FILE_BYTES);
           const parsed = JSON.parse(raw);
           if (!isValidEnvelope(parsed, key)) continue;
-          this.envelopes.set(key, parsed);
           const sha = sha256Utf8(raw);
           const existing = this.manifest.entries[key];
-          if (!existing || existing.sha256 !== sha || existing.deleted) {
+          if (existing?.deleted && existing.updatedAtMs >= parsed.updatedAtMs) {
+            await safeUnlink(this.recordPath(key)).catch(() => undefined);
+            continue;
+          }
+          this.envelopes.set(key, parsed);
+          if (!existing || existing.deleted) {
             this.manifest.entries[key] = {
               key,
               sha256: sha,
@@ -353,6 +357,20 @@ export class ClusterSecretsStore {
               originNode: parsed.originNode
             };
             this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, parsed.updatedAtMs);
+            manifestChanged = true;
+          } else if (existing.sha256 !== sha) {
+            const nextUpdatedAtMs =
+              existing.updatedAtMs <= parsed.updatedAtMs
+                ? Math.max(parsed.updatedAtMs, existing.updatedAtMs + 1)
+                : parsed.updatedAtMs;
+            this.manifest.entries[key] = {
+              key,
+              sha256: sha,
+              bytes: Buffer.byteLength(raw, "utf8"),
+              updatedAtMs: nextUpdatedAtMs,
+              originNode: parsed.originNode
+            };
+            this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, nextUpdatedAtMs);
             manifestChanged = true;
           }
         } catch (err) {

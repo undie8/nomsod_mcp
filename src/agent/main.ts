@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import dns from "node:dns";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { URL } from "node:url";
@@ -57,9 +57,28 @@ function loadOrCreateAgentControlKey(baseDir: string): string {
 
   const generated = "nsc_" + crypto.randomBytes(32).toString("base64url");
   mkdirSync(path.dirname(keyPath), { recursive: true });
-  writeFileSync(keyPath, generated + "\n", { encoding: "utf8", mode: 0o600 });
-  try { chmodSync(keyPath, 0o600); } catch {}
-  return generated;
+  const tmpPath = `${keyPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmpPath, generated + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    try { chmodSync(tmpPath, 0o600); } catch {}
+    try {
+      linkSync(tmpPath, keyPath);
+      return generated;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        try {
+          const winner = readFileSync(keyPath, "utf8").trim();
+          if (winner) return winner;
+        } catch {}
+        // Pre-existing 0-byte/whitespace truncated file: self-heal atomically via rename.
+        renameSync(tmpPath, keyPath);
+        return generated;
+      }
+      throw err;
+    }
+  } finally {
+    try { unlinkSync(tmpPath); } catch {}
+  }
 }
 
 function safeEqualControlKey(a: string, b: string): boolean {

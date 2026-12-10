@@ -272,6 +272,8 @@ done
 ENVFILE="$INSTALL_ROOT/.env"
 if [ ! -f "$ENVFILE" ]; then
   mkdir -p "$INSTALL_ROOT/data"
+  OLD_UMASK=$(umask)
+  umask 077
   {
     printf '%s\n' "NOMSOD_CLUSTER_ID=$CLUSTER_ID"
     if [ "$ROLE" = "supervisor" ] || [ "$ROLE" = "both" ]; then
@@ -317,6 +319,7 @@ if [ ! -f "$ENVFILE" ]; then
     fi
     printf '%s\n' "NOMSOD_LOG_DIR=$INSTALL_ROOT/data/logs"
   } > "$ENVFILE"
+  umask "$OLD_UMASK"
   chmod 600 "$ENVFILE"
 fi
 

@@ -29,8 +29,10 @@ import {
   clipTextSafe,
   createPeerRequestAuth,
   decodeStrictUtf8Buffer,
+  getBlockedNomsodInternalPorts,
   httpRequestBuffer,
   isConfirmedMissing,
+  isRemoteManifestEntryNewer,
   isValidRemoteTimestamp,
   isWindowsReservedSegment,
   nullProtoRecord,
@@ -86,14 +88,7 @@ function isRemoteNewer(
   local: UpstreamMcpManifestEntry | undefined,
   remote: UpstreamMcpManifestEntry
 ): boolean {
-  if (!local) return true;
-  if (local.sha256 === remote.sha256 && Boolean(local.deleted) === Boolean(remote.deleted)) {
-    return false;
-  }
-  if (remote.updatedAtMs !== local.updatedAtMs) return remote.updatedAtMs > local.updatedAtMs;
-  if (remote.originNode !== local.originNode) return remote.originNode > local.originNode;
-  if (remote.sha256 !== local.sha256) return remote.sha256 > local.sha256;
-  return Boolean(remote.deleted) && !local.deleted;
+  return isRemoteManifestEntryNewer(local, remote);
 }
 
 function sanitizeStringMap(raw: Record<string, string> | undefined, maxEntries = 30): Record<string, string> | undefined {
@@ -170,7 +165,7 @@ function parseStreamableHttpRpcText(status: number, contentType: string, raw: st
   throw new Error(`Unexpected upstream MCP HTTP response: ${raw.slice(0, 200)}`);
 }
 
-async function postPinnedUpstreamHttp(
+export async function postPinnedUpstreamHttp(
   rawUrl: string,
   headers: Record<string, string>,
   body: string,
@@ -181,10 +176,15 @@ async function postPinnedUpstreamHttp(
   const isHttps = parsed.protocol === "https:";
   const mod = isHttps ? https : http;
   const payload = Buffer.from(body, "utf8");
-  const reqHeaders: Record<string, string | number> = {
-    ...headers,
-    "content-length": payload.byteLength
-  };
+  const reqHeaders: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length" || lower === "transfer-encoding" || lower === "host") {
+      continue;
+    }
+    reqHeaders[k] = v;
+  }
+  reqHeaders["content-length"] = payload.byteLength;
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (err: Error | null, value?: { status: number; contentType: string; sessionId?: string; raw: string }) => {
@@ -221,8 +221,9 @@ async function postPinnedUpstreamHttp(
       }
       const contentLength = Number(res.headers["content-length"] || "");
       if (Number.isFinite(contentLength) && contentLength > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
-        res.destroy();
         finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+        res.destroy();
+        req.destroy();
         return;
       }
       const chunks: Buffer[] = [];
@@ -231,8 +232,9 @@ async function postPinnedUpstreamHttp(
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
         if (total > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
-          res.destroy();
           finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+          res.destroy();
+          req.destroy();
           return;
         }
         chunks.push(buf);
@@ -246,6 +248,14 @@ async function postPinnedUpstreamHttp(
           sessionId: Array.isArray(sidHeader) ? sidHeader[0] : sidHeader,
           raw: Buffer.concat(chunks, total).toString("utf8")
         });
+      });
+      res.on("aborted", () => {
+        finish(new Error("Upstream MCP HTTP response aborted mid-stream."));
+      });
+      res.on("close", () => {
+        if (!res.complete) {
+          finish(new Error("Upstream MCP HTTP response closed prematurely before completion."));
+        }
       });
       res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
     });
@@ -280,31 +290,16 @@ function isTailscaleCgnatIp(host: string): boolean {
   return second >= 64 && second <= 127;
 }
 
+function isRfc1918Ip(host: string): boolean {
+  if (host.startsWith("10.") || host.startsWith("192.168.")) return true;
+  const m = host.match(/^172\.(\d+)\.\d+\.\d+$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 16 && second <= 31;
+}
+
 export function getBlockedLoopbackPorts(): Set<number> {
-  const ports = new Set<number>([3219, 3220, 3221, 3222, 3224, 3232, 34100, 34102, 34103, 34106]);
-  for (const key of [
-    "NOMSOD_GATEWAY_PORT",
-    "NOMSOD_CONTROL_PORT",
-    "NOMSOD_PEER_PORT",
-    "NOMSOD_AGENT_PORT",
-    "NOMSOD_RUNTIME_PORT_A",
-    "NOMSOD_RUNTIME_PORT_B",
-    "NOMSOD_CLOUDFLARED_METRICS_PORT",
-    "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
-  ]) {
-    const val = Number(process.env[key]);
-    if (Number.isInteger(val) && val > 0 && val <= 65535) {
-      ports.add(val);
-      if (key === "NOMSOD_GATEWAY_PORT") {
-        for (const offset of [1, 2, 3, 5]) {
-          if (val + offset <= 65535) {
-            ports.add(val + offset);
-          }
-        }
-      }
-    }
-  }
-  return ports;
+  return getBlockedNomsodInternalPorts();
 }
 
 function extractMappedIpv4(host: string): string | null {
@@ -347,9 +342,13 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
     host === "::1" ||
     host.startsWith("127.")
   ) {
-    if (getBlockedLoopbackPorts().has(port)) {
+    if (getBlockedNomsodInternalPorts().has(port)) {
       throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
     }
+    return;
+  }
+  if (isRfc1918Ip(host) && getBlockedNomsodInternalPorts().has(port)) {
+    throw new Error(`Refusing to call internal Nomsod port (${port}) on private host via HTTP upstream MCP`);
   }
 }
 
