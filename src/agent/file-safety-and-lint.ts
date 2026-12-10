@@ -1,15 +1,20 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-function getWindowsSystemPrefixes(): string[] {
-  const sysRoot = (process.env.SystemRoot || process.env.WINDIR || "C:/Windows")
+function getWindowsSysRoot(): string {
+  return (process.env.SystemRoot || process.env.WINDIR || "C:/Windows")
     .replace(/\\/g, "/")
     .replace(/\/+$/, "")
     .toLowerCase();
+}
+
+function getWindowsSystemPrefixes(): string[] {
+  const sysRoot = getWindowsSysRoot();
   return [
     `${sysRoot}/system32/config/`,
     `${sysRoot}/system32/drivers/etc/`,
@@ -18,6 +23,29 @@ function getWindowsSystemPrefixes(): string[] {
     `${sysRoot}/syswow64/config/`,
     `${sysRoot}/syswow64/drivers/etc/`
   ];
+}
+
+function isLocalLoopbackHost(host: string): boolean {
+  const rawLower = host.toLowerCase();
+  const lower = rawLower === "." ? "." : rawLower.replace(/\.+$/, "");
+  if (
+    lower === "localhost" ||
+    lower === "." ||
+    lower === "::1" ||
+    lower === "[::1]" ||
+    lower === "0:0:0:0:0:0:0:1" ||
+    lower === "0--1.ipv6-literal.net"
+  ) {
+    return true;
+  }
+  if (lower.startsWith("127.")) {
+    return true;
+  }
+  const localHostname = os.hostname().trim().toLowerCase();
+  if (localHostname && lower === localHostname) {
+    return true;
+  }
+  return false;
 }
 
 const SENSITIVE_SYSTEM_PATH_PREFIXES = [
@@ -102,7 +130,21 @@ function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: s
     }
   }
   const normalized = slashed.replace(/^\/\/[?.]\//, "");
-  const lower = normalized.toLowerCase();
+  let lower = normalized.toLowerCase();
+  let isLocalAdminShare = false;
+
+  const uncMatch = normalized.match(/^(?:\/\/|unc\/)([^/]+)\/([^/]+)(?:\/(.*))?$/i);
+  if (uncMatch && isLocalLoopbackHost(uncMatch[1])) {
+    const share = uncMatch[2].toLowerCase();
+    const rawRest = uncMatch[3] || "";
+    const normRest = path.posix.normalize(`/${rawRest}`).replace(/^\/+/, "");
+    if (share === "admin$") {
+      isLocalAdminShare = true;
+      lower = normRest ? `${getWindowsSysRoot()}/${normRest.toLowerCase()}` : getWindowsSysRoot();
+    } else if (/^[a-z]\$$/.test(share)) {
+      lower = `${share[0]}:/${normRest.toLowerCase()}`;
+    }
+  }
 
   if (SENSITIVE_SYSTEM_EXACT_PATHS.has(lower)) {
     throw new Error(
@@ -117,6 +159,11 @@ function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: s
       );
     }
   }
+  if (isLocalAdminShare) {
+    throw new Error(
+      `Refusing write to sensitive Windows admin$ system share: ${originalTarget}. Use an explicit shell command if system modification is truly intended.`
+    );
+  }
 }
 
 /**
@@ -125,7 +172,7 @@ function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: s
  * legitimate binary or backup extensions.
  */
 export function assertSafeSystemWritePath(targetPath: string): void {
-  if (/^(\\\\[?.]\\|\/\/[?.]\/)/.test(targetPath)) {
+  if (/^(\\\\|\/\/)/.test(targetPath)) {
     checkSingleSystemPathCandidate(targetPath, targetPath);
   } else if (targetPath.startsWith("/")) {
     checkSingleSystemPathCandidate(path.posix.normalize(targetPath), targetPath);
@@ -170,7 +217,7 @@ function checkSingleTextWriteCandidate(candidatePath: string, originalTarget: st
  * and opaque binary / SQLite WAL sidecar files (including via symlinks).
  */
 export function assertSafeTextWriteTarget(targetPath: string): void {
-  if (/^(\\\\[?.]\\|\/\/[?.]\/)/.test(targetPath)) {
+  if (/^(\\\\|\/\/)/.test(targetPath)) {
     checkSingleTextWriteCandidate(targetPath, targetPath);
   } else if (targetPath.startsWith("/")) {
     checkSingleTextWriteCandidate(path.posix.normalize(targetPath), targetPath);

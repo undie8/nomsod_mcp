@@ -244,6 +244,7 @@ write_plist() {
   PLIST=$5
   EXECUTABLE=$6
   ASSOCIATED_BUNDLE_ID=$7
+  RUN_USER=${8:-}
 
   NODE_X=$(xml_escape "$EXECUTABLE")
   SCRIPT_X=$(xml_escape "$SCRIPT")
@@ -252,6 +253,13 @@ write_plist() {
   ERR_X=$(xml_escape "$ERR")
   LABEL_X=$(xml_escape "$LABEL")
   ASSOCIATED_X=$(xml_escape "$ASSOCIATED_BUNDLE_ID")
+
+  USER_XML=""
+  if [ -n "$RUN_USER" ]; then
+    RUN_USER_X=$(xml_escape "$RUN_USER")
+    USER_XML="  <key>UserName</key>
+  <string>$RUN_USER_X</string>"
+  fi
 
   ABANDON_PG_XML=""
   if [ "$LABEL" = "com.nomsod.mcp.supervisor" ]; then
@@ -266,6 +274,7 @@ write_plist() {
 <dict>
   <key>Label</key>
   <string>$LABEL_X</string>
+${USER_XML}
   <key>AssociatedBundleIdentifiers</key>
   <array>
     <string>$ASSOCIATED_X</string>
@@ -556,7 +565,15 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
   if [ "$SYSTEM_SUPERVISOR" -eq 1 ]; then
     LABEL=com.nomsod.mcp.supervisor
     TEMP="$SERVICE_DIR/$LABEL.plist"
-    write_plist "$LABEL" "$ROOT/dist/bootstrap/supervisor.js" "$LOG_DIR/launchd-supervisor.out.log" "$LOG_DIR/launchd-supervisor.err.log" "$TEMP" "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor"
+    TARGET_USER="${SUDO_USER:-}"
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+      TARGET_USER=$(/usr/bin/stat -f '%Su' "$ROOT" 2>/dev/null || id -un)
+    fi
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+      echo "Refusing to install system LaunchDaemon $LABEL without a non-root UserName." >&2
+      exit 2
+    fi
+    write_plist "$LABEL" "$ROOT/dist/bootstrap/supervisor.js" "$LOG_DIR/launchd-supervisor.out.log" "$LOG_DIR/launchd-supervisor.err.log" "$TEMP" "$SUPERVISOR_NODE" "net.nomsod.mcp.supervisor" "$TARGET_USER"
     validate_plist "$TEMP"
 
     if [ "$DRY_RUN" -eq 1 ]; then

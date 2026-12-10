@@ -2,14 +2,34 @@
 set -eu
 
 BASE_URL="__BASE_URL__"
+EXPECTED_BUNDLE_SHA256="__BUNDLE_SHA256__"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/nomsod-public-bootstrap.XXXXXX")
 ZIP="$WORK/bundle.zip"
 BUNDLE="$WORK/bundle"
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
+case "$EXPECTED_BUNDLE_SHA256" in
+  ''|*[!0-9a-fA-F]*)
+    echo "Bootstrap script is missing a valid expected bundle SHA-256." >&2
+    exit 2
+    ;;
+esac
+if [ "${#EXPECTED_BUNDLE_SHA256}" -ne 64 ]; then
+  echo "Bootstrap script is missing a valid expected bundle SHA-256." >&2
+  exit 2
+fi
+
 mkdir -p "$BUNDLE"
 echo "Downloading Nomsod MCP bootstrap..."
 /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 -H 'Cache-Control: no-store' "$BASE_URL/bundle.zip" -o "$ZIP"
+
+ACTUAL_BUNDLE_SHA256=$(/usr/bin/shasum -a 256 "$ZIP" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+EXPECTED_LOWER=$(printf '%s' "$EXPECTED_BUNDLE_SHA256" | tr '[:upper:]' '[:lower:]')
+if [ "$ACTUAL_BUNDLE_SHA256" != "$EXPECTED_LOWER" ]; then
+  echo "Bootstrap bundle SHA-256 mismatch (expected $EXPECTED_LOWER, got $ACTUAL_BUNDLE_SHA256)." >&2
+  exit 2
+fi
+
 /usr/bin/ditto -x -k "$ZIP" "$BUNDLE"
 
 BOOTSTRAP="$BUNDLE/distribution/install/macos.sh"

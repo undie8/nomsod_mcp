@@ -175,14 +175,26 @@ const CONSENT_CSP =
 const AUTH_RATE_LIMIT_MAX_FAILURES = 6;
 const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 
-function extractClientIp(req: IncomingMessage): string {
+export function extractClientIp(req: IncomingMessage, env: NodeJS.ProcessEnv = process.env): string {
   const remote = req.socket?.remoteAddress || "unknown";
   const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
   if (isLoopback) {
-    const cf = req.headers["cf-connecting-ip"];
-    if (typeof cf === "string" && cf.trim()) return cf.trim();
-    const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
+    const trustCfRaw = (env.NOMSOD_TRUST_CF_HEADERS || "").trim().toLowerCase();
+    const trustCf = trustCfRaw !== "false" && trustCfRaw !== "0" && trustCfRaw !== "no" && trustCfRaw !== "off";
+    if (trustCf) {
+      const cf = req.headers["cf-connecting-ip"];
+      if (typeof cf === "string" && cf.trim()) return cf.trim();
+    }
+    const trustProxyRaw = (env.NOMSOD_TRUST_PROXY_HEADERS || "").trim().toLowerCase();
+    const trustProxy =
+      trustProxyRaw !== "false" && trustProxyRaw !== "0" && trustProxyRaw !== "no" && trustProxyRaw !== "off";
+    if (trustProxy) {
+      const xff = req.headers["x-forwarded-for"];
+      if (typeof xff === "string" && xff.trim()) {
+        const parts = xff.split(",").map(p => p.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
+      }
+    }
   }
   return remote;
 }

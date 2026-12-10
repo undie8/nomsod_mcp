@@ -64,8 +64,8 @@ echo "=== System Supervisor ==="
   echo "Not loaded in system domain"
 
 GATEWAY_HOST=$(health_host)
-GATEWAY_PORT=$(env_value NOMSOD_GATEWAY_PORT 34100)
-AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 34122)
+GATEWAY_PORT=$(env_value NOMSOD_GATEWAY_PORT 3219)
+AGENT_PORT=$(env_value NOMSOD_AGENT_GUARDIAN_HEALTH_PORT 3232)
 
 echo ""
 echo "=== Health ==="

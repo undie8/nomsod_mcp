@@ -1,6 +1,7 @@
 import dns from "node:dns/promises";
 import { promises as fs } from "node:fs";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { URL } from "node:url";
@@ -132,7 +133,7 @@ function isRfc1918Ip(host: string): boolean {
   return second >= 16 && second <= 31;
 }
 
-function getBlockedNomsodPorts(): Set<number> {
+export function getBlockedNomsodPorts(): Set<number> {
   const ports = new Set<number>([
     3219, 3220, 3221, 3222, 3223, 3224, 3225, 3232,
     34100, 34101, 34102, 34103, 34104, 34105, 34106, 34122
@@ -151,6 +152,13 @@ function getBlockedNomsodPorts(): Set<number> {
     const val = Number(process.env[key]);
     if (Number.isInteger(val) && val > 0 && val <= 65535) {
       ports.add(val);
+      if (key === "NOMSOD_GATEWAY_PORT") {
+        for (const offset of [1, 2, 3, 5]) {
+          if (val + offset <= 65535) {
+            ports.add(val + offset);
+          }
+        }
+      }
     }
   }
   return ports;
@@ -236,19 +244,21 @@ export function validateTelegramApiBaseUrl(rawUrl: string): string {
   return cleaned;
 }
 
-async function assertSafeRelayUrlResolved(
+export type PinnedRelayAddress = { address: string; family: 4 | 6 };
+
+export async function assertSafeRelayUrlResolved(
   rawUrl: string,
   label: string,
   lookupHost?: RelayDnsLookup,
   skipLiveDns = false
-): Promise<void> {
+): Promise<PinnedRelayAddress | undefined> {
   const parsed = assertSafeRelayUrl(rawUrl, label);
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || net.isIP(host) !== 0) {
-    return;
+    return undefined;
   }
   if (skipLiveDns && !lookupHost) {
-    return;
+    return undefined;
   }
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
   let records: Array<{ address: string; family: number }>;
@@ -260,9 +270,115 @@ async function assertSafeRelayUrlResolved(
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Refusing to call ${label} host "${host}": DNS resolution failed (${msg})`);
   }
+  if (!records || records.length === 0) {
+    throw new Error(`Refusing to call ${label} host "${host}": DNS resolution returned no addresses`);
+  }
   for (const entry of records) {
     assertSafeRelayHostOrIp(entry.address, port, label);
   }
+  const first = records[0]!;
+  return {
+    address: first.address,
+    family: first.family === 6 ? 6 : 4
+  };
+}
+
+async function sendPinnedRelayHttp(
+  rawUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+  pinnedAddress?: PinnedRelayAddress
+): Promise<{ status: number; ok: boolean; bodyText: string }> {
+  const parsed = new URL(rawUrl);
+  const isHttps = parsed.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const payload = Buffer.from(body, "utf8");
+  const reqHeaders: Record<string, string | number> = {
+    ...headers,
+    "content-length": payload.byteLength
+  };
+  const clampedTimeout = Math.max(1_000, Math.min(60_000, timeoutMs));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (
+      err: Error | null,
+      value?: { status: number; ok: boolean; bodyText: string }
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const reqOptions: http.RequestOptions = {
+      method,
+      headers: reqHeaders,
+      ...(pinnedAddress
+        ? {
+            lookup: ((_hostname: string, options: any, cb: any) => {
+              const callback = typeof options === "function" ? options : cb;
+              if (options && typeof options === "object" && options.all) {
+                callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+              } else {
+                callback(null, pinnedAddress.address, pinnedAddress.family);
+              }
+            }) as any
+          }
+        : {})
+    };
+
+    const req = mod.request(parsed, reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        finish(new Error(`Relay HTTP request redirected (HTTP ${status}), redirects are not allowed.`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let truncated = false;
+      res.on("data", (chunk: Buffer | string) => {
+        if (truncated) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_RELAY_RESPONSE_BYTES - total;
+        if (buf.byteLength >= remaining) {
+          if (remaining > 0) {
+            chunks.push(buf.subarray(0, remaining));
+            total += remaining;
+          }
+          truncated = true;
+          res.destroy();
+          finish(null, {
+            status,
+            ok: status >= 200 && status < 300,
+            bodyText: Buffer.concat(chunks, total).toString("utf8")
+          });
+          return;
+        }
+        chunks.push(buf);
+        total += buf.byteLength;
+      });
+      res.on("end", () => {
+        finish(null, {
+          status,
+          ok: status >= 200 && status < 300,
+          bodyText: Buffer.concat(chunks, total).toString("utf8")
+        });
+      });
+      res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Relay HTTP request timed out after ${clampedTimeout}ms`));
+    }, clampedTimeout);
+    timer.unref();
+
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    req.end(payload);
+  });
 }
 
 function validateRelayConfig(
@@ -934,7 +1050,7 @@ export class ClusterRelayStore {
         const apiBase = cfg.apiBaseUrl?.trim()
           ? validateTelegramApiBaseUrl(cfg.apiBaseUrl)
           : "https://api.telegram.org";
-        await assertSafeRelayUrlResolved(
+        const pinnedAddress = await assertSafeRelayUrlResolved(
           apiBase,
           "Telegram apiBaseUrl",
           this.lookupHost,
@@ -942,28 +1058,49 @@ export class ClusterRelayStore {
         );
         const text = formatTelegramHtmlMessage(effectivePayload, this.nodeName);
         const endpoint = `${apiBase}/bot${botToken}/sendMessage`;
-        const response = await this.fetchImpl(endpoint, {
-          method: "POST",
-          redirect: "error",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            chat_id: chatId,
-            text,
-            parse_mode: "HTML",
-            disable_web_page_preview: true
-          }),
-          signal: AbortSignal.timeout(Math.max(1_000, Math.min(60_000, timeoutMs)))
+        const reqBody = JSON.stringify({
+          chat_id: chatId,
+          text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true
         });
-        const bodyText = await readBoundedResponseText(response, MAX_RELAY_RESPONSE_BYTES);
+        const clampedTimeout = Math.max(1_000, Math.min(60_000, timeoutMs));
+        let status: number;
+        let ok: boolean;
+        let bodyText: string;
+        if (this.hasCustomFetch) {
+          const response = await this.fetchImpl(endpoint, {
+            method: "POST",
+            redirect: "error",
+            headers: { "content-type": "application/json" },
+            body: reqBody,
+            signal: AbortSignal.timeout(clampedTimeout)
+          });
+          status = response.status;
+          ok = response.ok;
+          bodyText = await readBoundedResponseText(response, MAX_RELAY_RESPONSE_BYTES);
+        } else {
+          const pinned = await sendPinnedRelayHttp(
+            endpoint,
+            "POST",
+            { "content-type": "application/json" },
+            reqBody,
+            clampedTimeout,
+            pinnedAddress
+          );
+          status = pinned.status;
+          ok = pinned.ok;
+          bodyText = pinned.bodyText;
+        }
         let parsed: any = null;
         try {
           parsed = JSON.parse(bodyText);
         } catch {
           // Non-JSON
         }
-        if (!response.ok || (parsed && parsed.ok === false)) {
-          const desc = parsed?.description || bodyText.slice(0, 240) || `HTTP ${response.status}`;
-          throw new Error(`Telegram API error (${response.status}): ${desc}`);
+        if (!ok || (parsed && parsed.ok === false)) {
+          const desc = parsed?.description || bodyText.slice(0, 240) || `HTTP ${status}`;
+          throw new Error(`Telegram API error (${status}): ${desc}`);
         }
         const messageId =
           parsed?.result?.message_id !== undefined ? String(parsed.result.message_id) : undefined;
@@ -973,7 +1110,7 @@ export class ClusterRelayStore {
           name: record.name,
           provider: record.provider,
           ok: true,
-          statusCode: response.status,
+          statusCode: status,
           ...(messageId ? { messageId } : {}),
           deliveredAtMs: atMs
         };
@@ -981,40 +1118,65 @@ export class ClusterRelayStore {
 
       // Webhook provider
       const url = sanitizeHttpUrl(cfg.url || "", "webhook");
-      await assertSafeRelayUrlResolved(
+      const pinnedAddress = await assertSafeRelayUrlResolved(
         url,
         "webhook",
         this.lookupHost,
         this.hasCustomFetch
       );
       const method = (cfg.method || "POST").toUpperCase();
-      const response = await this.fetchImpl(url, {
-        method,
-        redirect: "error",
-        headers: {
-          "content-type": "application/json",
-          ...hdrs
-        },
-        body: JSON.stringify({
-          source: "nomsod-mcp",
-          nodeName: this.nodeName,
-          sentAt: new Date(atMs).toISOString(),
-          ...effectivePayload
-        }),
-        signal: AbortSignal.timeout(Math.max(1_000, Math.min(60_000, timeoutMs)))
+      const reqHeaders = {
+        "content-type": "application/json",
+        ...hdrs
+      };
+      const reqBody = JSON.stringify({
+        source: "nomsod-mcp",
+        nodeName: this.nodeName,
+        sentAt: new Date(atMs).toISOString(),
+        ...effectivePayload
       });
-      if (!response.ok) {
-        const bodyText = await readBoundedResponseText(response, MAX_RELAY_RESPONSE_BYTES).catch(() => "");
-        throw new Error(`Webhook HTTP ${response.status}: ${bodyText.slice(0, 200)}`);
+      const clampedTimeout = Math.max(1_000, Math.min(60_000, timeoutMs));
+      let status: number;
+      let ok: boolean;
+      let bodyText = "";
+      if (this.hasCustomFetch) {
+        const response = await this.fetchImpl(url, {
+          method,
+          redirect: "error",
+          headers: reqHeaders,
+          body: reqBody,
+          signal: AbortSignal.timeout(clampedTimeout)
+        });
+        status = response.status;
+        ok = response.ok;
+        if (!ok) {
+          bodyText = await readBoundedResponseText(response, MAX_RELAY_RESPONSE_BYTES).catch(() => "");
+        } else {
+          await response.body?.cancel().catch(() => {});
+        }
+      } else {
+        const pinned = await sendPinnedRelayHttp(
+          url,
+          method,
+          reqHeaders,
+          reqBody,
+          clampedTimeout,
+          pinnedAddress
+        );
+        status = pinned.status;
+        ok = pinned.ok;
+        bodyText = pinned.bodyText;
       }
-      await response.body?.cancel().catch(() => {});
+      if (!ok) {
+        throw new Error(`Webhook HTTP ${status}: ${bodyText.slice(0, 200)}`);
+      }
       this.recordDeliveryOutcome(record.id, true, atMs);
       return {
         relayId: record.id,
         name: record.name,
         provider: record.provider,
         ok: true,
-        statusCode: response.status,
+        statusCode: status,
         deliveredAtMs: atMs
       };
     } catch (err) {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, promises as fs, type Stats } from "node:fs";
+import { constants as fsConstants, createReadStream, createWriteStream, promises as fs, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -804,7 +804,10 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           throw new Error("append=true requires an explicit path");
         }
         const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
-        await fs.mkdir(uploadDir, { recursive: true });
+        await fs.mkdir(uploadDir, { recursive: true, mode: 0o700 });
+        if (process.platform !== "win32") {
+          await fs.chmod(uploadDir, 0o700).catch(() => undefined);
+        }
         ttlMinutes =
           typeof params.ttlMinutes === "number" && Number.isFinite(params.ttlMinutes)
             ? Math.min(Math.max(Math.trunc(params.ttlMinutes), 1), 1440)
@@ -862,7 +865,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             ? path.basename(preferredName).replace(/[^A-Za-z0-9._-]/g, "_")
             : "upload.bin";
         const safeFilename = rawFilename.length > 0 ? rawFilename.slice(-80) : "upload.bin";
-        const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const suffix = `${Date.now()}-${randomBytes(8).toString("hex")}`;
         target = path.join(uploadDir, `${suffix}-${safeFilename}`);
       } else {
         throw new Error("path is required unless temp=true");
@@ -1031,7 +1034,26 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         if (existingSize + chunk.length > maxBytes) {
           throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
         }
-        await fs.appendFile(target, chunk);
+        if (process.platform !== "win32") {
+          const flags =
+            fsConstants.O_WRONLY |
+            fsConstants.O_APPEND |
+            fsConstants.O_CREAT |
+            (fsConstants.O_NOFOLLOW ?? 0);
+          const fh = await fs.open(target, flags, 0o600);
+          try {
+            let offset = 0;
+            while (offset < chunk.length) {
+              const { bytesWritten } = await fh.write(chunk, offset, chunk.length - offset);
+              if (bytesWritten <= 0) break;
+              offset += bytesWritten;
+            }
+          } finally {
+            await fh.close();
+          }
+        } else {
+          await fs.appendFile(target, chunk);
+        }
         const totalBytes = existingSize + chunk.length;
         const actualSha256 = await new Promise<string>((resolve, reject) => {
           const hash = createHash("sha256");
@@ -1268,7 +1290,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
 
     case "fs.mkdir": {
       const target = requiredString(params, "path");
+      assertSafeSystemWritePath(target);
       const resolvedPath = path.resolve(target);
+      assertSafeSystemWritePath(resolvedPath);
       const recursive = typeof params.recursive === "boolean" ? params.recursive : true;
 
       let existedBefore = false;

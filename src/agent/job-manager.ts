@@ -85,18 +85,24 @@ export class JobManager {
     const shell = invocation.executable;
     const spawnArgs = invocation.args;
 
-    const child = spawn(shell, spawnArgs, {
-      cwd,
-      detached: !isWin,
-      windowsHide: true,
-      windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildScrubbedShellEnv(process.env, {
-        NO_COLOR: "1",
-        LANG: "en_US.UTF-8",
-        LC_ALL: "en_US.UTF-8"
-      })
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(shell, spawnArgs, {
+        cwd,
+        detached: !isWin,
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildScrubbedShellEnv(process.env, {
+          NO_COLOR: "1",
+          LANG: "en_US.UTF-8",
+          LC_ALL: "en_US.UTF-8"
+        })
+      });
+    } catch (err) {
+      await invocation.cleanup().catch(() => undefined);
+      throw err;
+    }
 
     // Guard against unhandled EPIPE / ERR_STREAM_DESTROYED if child exits while stdin is open
     child.stdin?.on("error", () => {});

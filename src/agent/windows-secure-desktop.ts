@@ -1,6 +1,7 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { loadOrCreateBootBridgeKey } from "./windows-autologon.js";
 
 export type SecureDesktopCommand =
   | "screenshot"
@@ -45,6 +46,28 @@ async function renameWithRetry(src: string, dest: string, maxAttempts = 6): Prom
   }
 }
 
+export function computeSecureDesktopBridgeHmac(
+  key: string,
+  fields: {
+    nonce: string;
+    command: string;
+    args: string[];
+    requestedAtMs: number;
+    expiresAtMs: number;
+  }
+): string {
+  const argsB64 = fields.args.map(a => Buffer.from(a, "utf8").toString("base64")).join(",");
+  const canonical = [
+    "secure-desktop-v1",
+    fields.nonce,
+    fields.command,
+    String(fields.requestedAtMs),
+    String(fields.expiresAtMs),
+    argsB64
+  ].join("\n");
+  return createHmac("sha256", key).update(canonical, "utf8").digest("hex");
+}
+
 /**
  * Dispatches a desktop / screenshot command to the SYSTEM-level `NomsodMCP-BootAgent`
  * bridge (`scripts/windows/boot-runner.ps1`), which spawns `NomsodDesktopWin.exe`
@@ -67,6 +90,7 @@ export async function dispatchSecureDesktopBridge(
   const run = async (): Promise<Record<string, unknown>> => {
     const dataDir = path.join(rootDir, "data");
     await fs.mkdir(dataDir, { recursive: true });
+    const bridgeKey = await loadOrCreateBootBridgeKey(rootDir);
     const reqPath = path.join(dataDir, "secure-desktop-request.json");
     const resPath = path.join(dataDir, "secure-desktop-response.json");
     const tmpPath = path.join(
@@ -75,13 +99,23 @@ export async function dispatchSecureDesktopBridge(
     );
     const nonce = randomBytes(16).toString("hex");
     const now = Date.now();
+    const expiresAtMs = now + timeoutMs;
+    const stringArgs = args.map(a => String(a));
+    const hmac = computeSecureDesktopBridgeHmac(bridgeKey, {
+      nonce,
+      command,
+      args: stringArgs,
+      requestedAtMs: now,
+      expiresAtMs
+    });
 
     const payload = {
       nonce,
       command,
-      args: args.map(a => String(a)),
+      args: stringArgs,
       requestedAtMs: now,
-      expiresAtMs: now + timeoutMs
+      expiresAtMs,
+      hmac
     };
     const serialized = JSON.stringify(payload) + "\n";
     if (Buffer.byteLength(serialized, "utf8") > 256 * 1024) {

@@ -1120,6 +1120,11 @@ namespace NomsodMcpControl
         private void ShowJobsMonitorForm()
         {
             int agentPort = ParseInt(GetEnv("NOMSOD_AGENT_GUARDIAN_HEALTH_PORT", "3232"), 3232);
+            Func<string> getControlKey = delegate {
+                string key = SafeReadAllText(Path.Combine(root, "data", "control.key")).Trim();
+                if (String.IsNullOrWhiteSpace(key)) key = GetEnv("NOMSOD_CONTROL_KEY", "").Trim();
+                return key;
+            };
 
             using (var form = new Form())
             {
@@ -1222,7 +1227,7 @@ namespace NomsodMcpControl
                 Action loadJobs = delegate {
                     try
                     {
-                        string json = HttpGet("http://127.0.0.1:" + agentPort + "/jobs", 1500);
+                        string json = HttpGet("http://127.0.0.1:" + agentPort + "/jobs", 1500, getControlKey());
                         var items = ParseJobs(json);
                         string actText = ParseLastAction(json);
                         if (!String.IsNullOrEmpty(actText))
@@ -1332,7 +1337,7 @@ namespace NomsodMcpControl
                     try
                     {
                         string body = "{\"jobId\":\"" + jobId + "\"}";
-                        HttpPostJson("http://127.0.0.1:" + agentPort + "/jobs/cancel", body, "", 2000);
+                        HttpPostJson("http://127.0.0.1:" + agentPort + "/jobs/cancel", body, getControlKey(), 2000);
                         loadJobs();
                         MessageBox.Show("Cancel requested for job " + jobId, "Nomsod MCP", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }

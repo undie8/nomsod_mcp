@@ -160,13 +160,33 @@ export class BrowserManager {
   private launchPromise: Promise<void> | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
-  private inflightRequests = new Set<string>();
+  private inflightRequests = new Map<string, number>();
   private lastNetworkActivityAt = Date.now();
   private refMetadata = new Map<string, RefSnapshotMeta>();
   private lastSnapshotUrl: string | null = null;
   private lastSnapshotLines: string[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
   private activeOperations = 0;
+
+  private pruneStaleInflightRequests(now = Date.now(), ttlMs = 30_000): void {
+    const cutoff = now - ttlMs;
+    for (const [requestId, startedAt] of this.inflightRequests.entries()) {
+      if (startedAt <= cutoff) {
+        this.inflightRequests.delete(requestId);
+      }
+    }
+  }
+
+  private async withActiveOperation<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeOperations++;
+    this.clearIdleTimer();
+    try {
+      return await fn();
+    } finally {
+      this.activeOperations = Math.max(0, this.activeOperations - 1);
+      this.scheduleHeadlessIdleClose();
+    }
+  }
 
   private getHeadlessIdleMs(): number {
     const raw = process.env.NOMSOD_BROWSER_IDLE_MS;
@@ -245,6 +265,8 @@ export class BrowserManager {
         const listText = typeof listed.windows?.text === "string" ? listed.windows.text : "";
         const candidates: Array<{ proc: string; pid: number; title: string; windowId: number; dedicated: boolean }> = [];
         const fallbackCandidates: Array<{ proc: string; pid: number; title: string; windowId: number; dedicated: boolean }> = [];
+        const remoteDebugPromptRe = /allow remote debugging|อนุญาตการแก้ไขข้อบกพร่องจากระยะไกล/i;
+        const denyBtnRe = /\[\d+\]\s+Button\s+"[^"]*(?:cancel|don't allow|ไม่ยอมรับ|ยกเลิก)[^"]*"/i;
         const lineRe = /^-\s+(.+?)\s+\(pid\s+(\d+)\)\s+"([^"]*)"\s+\[window_id:\s*(-?\d+)\]/gm;
         let m: RegExpExecArray | null;
         while ((m = lineRe.exec(listText)) !== null) {
@@ -257,7 +279,7 @@ export class BrowserManager {
             Number.isFinite(windowId) &&
             /chrome|chromium|msedge|brave/i.test(proc)
           ) {
-            if (/allow remote debugging|remote debugging|อนุญาตการแก้ไขข้อบกพร่อง|แก้ไขข้อบกพร่องจากระยะไกล/i.test(title)) {
+            if (remoteDebugPromptRe.test(title)) {
               candidates.push({ proc, pid, title, windowId, dedicated: true });
             } else if (fallbackCandidates.length < 3) {
               fallbackCandidates.push({ proc, pid, title, windowId, dedicated: false });
@@ -279,15 +301,12 @@ export class BrowserManager {
             });
             if (signal.aborted) return clickedAny;
             const treeText = typeof st.text === "string" ? st.text : "";
-            if (
-              !win.dedicated &&
-              !/allow remote debugging|remote debugging|อนุญาตการแก้ไขข้อบกพร่อง|แก้ไขข้อบกพร่องจากระยะไกล/i.test(treeText)
-            ) {
+            if (!win.dedicated && !remoteDebugPromptRe.test(treeText)) {
               continue;
             }
             const snapMatch = /snapshot_id=([A-Za-z0-9_-]+)/.exec(treeText);
             const btnMatch = /\[(\d+)\]\s+Button\s+"(?:Allow|อนุญาต)"/i.exec(treeText);
-            if (!snapMatch || !btnMatch) continue;
+            if (!snapMatch || !btnMatch || !denyBtnRe.test(treeText)) continue;
             const elementToken = `${snapMatch[1]}:${btnMatch[1]}`;
             const clickRes = await cuaManager.click({
               pid: win.pid,
@@ -451,6 +470,11 @@ export class BrowserManager {
     this.on("Page.javascriptDialogClosed", () => {
       this.activeDialog = null;
     });
+    this.on("Page.frameNavigated", (params: any) => {
+      if (!params?.frame?.parentId) {
+        this.inflightRequests.clear();
+      }
+    });
     this.on("Runtime.consoleAPICalled", (params: any) => {
       const type: BrowserConsoleLog["type"] =
         params.type === "error" ? "error" : params.type === "warning" ? "warn" : "log";
@@ -471,7 +495,7 @@ export class BrowserManager {
     this.on("Network.requestWillBeSent", (params: any) => {
       const requestId = String(params.requestId || "");
       if (!requestId) return;
-      this.inflightRequests.add(requestId);
+      this.inflightRequests.set(requestId, Date.now());
       this.lastNetworkActivityAt = Date.now();
       this.rememberRequest(requestId, {
         url: this.safeUrl(params.request?.url || ""),
@@ -523,6 +547,7 @@ export class BrowserManager {
   }
 
   private async connectTarget(target: BrowserTargetInfo, port: number): Promise<void> {
+    const gen = this.closeGeneration;
     if (target.viaBrowserSession && this.browserWsUrl) {
       const endpoint = new URL(this.browserWsUrl);
       if (endpoint.protocol !== "ws:" ||
@@ -539,7 +564,15 @@ export class BrowserManager {
         } catch {}
         this.activeSessionId = null;
       }
+      if (this.closeGeneration !== gen) {
+        this.closeCurrentWs("Browser session closed during target attach");
+        throw new Error("Browser session closed while attaching target");
+      }
       const attached = await this.sendRaw("Target.attachToTarget", { targetId: target.id, flatten: true }, 10000);
+      if (this.closeGeneration !== gen) {
+        this.closeCurrentWs("Browser session closed during target attach");
+        throw new Error("Browser session closed while attaching target");
+      }
       if (!attached?.sessionId || typeof attached.sessionId !== "string") {
         throw new Error("Failed to attach CDP session to selected Chrome tab");
       }
@@ -564,6 +597,10 @@ export class BrowserManager {
     this.activeSessionId = null;
     this.closeCurrentWs();
     await this.connectWs(endpoint.toString());
+    if (this.closeGeneration !== gen) {
+      this.closeCurrentWs("Browser session closed during target attach");
+      throw new Error("Browser session closed while attaching target");
+    }
     this.activeTargetId = target.id;
     this.registerDiagnostics();
     await this.send("Page.enable");
@@ -648,6 +685,7 @@ export class BrowserManager {
   private closeGeneration = 0;
 
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
+    const gen = this.closeGeneration;
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
       let settled = false;
@@ -662,6 +700,14 @@ export class BrowserManager {
         clearTimeout(timer);
         if (settled) {
           try { ws.terminate(); } catch {}
+          return;
+        }
+        if (this.closeGeneration !== gen) {
+          settled = true;
+          try { ws.close(); } catch {
+            try { ws.terminate(); } catch {}
+          }
+          reject(new Error("Browser session closed while connecting WebSocket"));
           return;
         }
         settled = true;
@@ -681,6 +727,12 @@ export class BrowserManager {
       });
 
       ws.on("close", () => {
+        if (!settled) {
+          clearTimeout(timer);
+          settled = true;
+          reject(new Error("CDP WebSocket closed before connection opened"));
+          return;
+        }
         if (this.ws !== ws) return;
         for (const [, pending] of this.pendingRequests.entries()) {
           clearTimeout(pending.timer);
@@ -732,14 +784,7 @@ export class BrowserManager {
   }
 
   private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<any> {
-    this.activeOperations++;
-    this.clearIdleTimer();
-    try {
-      return await this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined);
-    } finally {
-      this.activeOperations = Math.max(0, this.activeOperations - 1);
-      this.scheduleHeadlessIdleClose();
-    }
+    return this.withActiveOperation(() => this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined));
   }
 
   private async sendRaw(
@@ -785,10 +830,8 @@ export class BrowserManager {
   }
 
   public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
-    await this.ensureBrowser();
-    this.activeOperations++;
-    this.clearIdleTimer();
-    try {
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
       const timeoutMs = params.timeoutMs || 30000;
       const activeWs = this.ws;
 
@@ -871,10 +914,7 @@ export class BrowserManager {
           }
         }
       });
-    } finally {
-      this.activeOperations = Math.max(0, this.activeOperations - 1);
-      this.scheduleHeadlessIdleClose();
-    }
+    });
   }
 
   private buildTargetSpecWithHealing(selector?: string, target?: BrowserSemanticTarget) {
@@ -936,24 +976,25 @@ export class BrowserManager {
   }
 
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
-    await this.ensureBrowser();
-    const button = params.button ?? "left";
-    const clickCount = params.clickCount ?? 1;
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
+      const button = params.button ?? "left";
+      const clickCount = params.clickCount ?? 1;
 
-    if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
-      await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
-      return {
-        ok: true,
-        selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
-        x: Math.round(params.x),
-        y: Math.round(params.y),
-        trusted: true
-      };
-    }
+      if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
+        await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
+        return {
+          ok: true,
+          selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
+          x: Math.round(params.x),
+          y: Math.round(params.y),
+          trusted: true
+        };
+      }
 
-    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
-    const synthetic = params.synthetic === true;
-    const expr = `
+      const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+      const synthetic = params.synthetic === true;
+      const expr = `
       (function() {
         ${IN_PAGE_FINDER_JS}
         const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
@@ -991,40 +1032,42 @@ export class BrowserManager {
       })()
     `;
 
-    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, params.timeoutMs || 30000);
-    const val = res?.result?.value;
-    if (!val || !val.success) {
-      throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
-    }
+      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, params.timeoutMs || 30000);
+      const val = res?.result?.value;
+      if (!val || !val.success) {
+        throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
+      }
 
-    if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
-      await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
+      if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
+        await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
+        return {
+          ok: true,
+          selector: spec.cssSelector ?? spec.rawLabel,
+          x: Math.round(val.x),
+          y: Math.round(val.y),
+          trusted: true,
+          ...(val.healedRef ? { healedRef: true } : {})
+        };
+      }
+
       return {
         ok: true,
         selector: spec.cssSelector ?? spec.rawLabel,
-        x: Math.round(val.x),
-        y: Math.round(val.y),
-        trusted: true,
+        trusted: false,
         ...(val.healedRef ? { healedRef: true } : {})
       };
-    }
-
-    return {
-      ok: true,
-      selector: spec.cssSelector ?? spec.rawLabel,
-      trusted: false,
-      ...(val.healedRef ? { healedRef: true } : {})
-    };
+    });
   }
 
   public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
-    await this.ensureBrowser();
-    const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
-    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
+      const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
+      const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
 
-    // Probe target element to decide between CDP Input.insertText (best for contenteditable / forced insertText)
-    // and React-safe native prototype setter (best for controlled <input> / <textarea>).
-    const probeExpr = `
+      // Probe target element to decide between CDP Input.insertText (best for contenteditable / forced insertText)
+      // and React-safe native prototype setter (best for controlled <input> / <textarea>).
+      const probeExpr = `
       (function() {
         ${IN_PAGE_FINDER_JS}
         const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
@@ -1082,33 +1125,33 @@ export class BrowserManager {
       })()
     `;
 
-    const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true });
-    const probe = probeRes?.result?.value;
-    if (!probe || !probe.found) {
-      throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
-    }
-
-    let finalLength = text.length;
-    let resolvedMode: "insertText" | "dom" = "dom";
-
-    if (probe.useInsertText) {
-      resolvedMode = "insertText";
-      if (text.length > 0) {
-        await this.send("Input.insertText", { text });
+      const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true });
+      const probe = probeRes?.result?.value;
+      if (!probe || !probe.found) {
+        throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
       }
-      const lenRes = await this.send("Runtime.evaluate", {
-        expression: `(() => {
+
+      let finalLength = text.length;
+      let resolvedMode: "insertText" | "dom" = "dom";
+
+      if (probe.useInsertText) {
+        resolvedMode = "insertText";
+        if (text.length > 0) {
+          await this.send("Input.insertText", { text });
+        }
+        const lenRes = await this.send("Runtime.evaluate", {
+          expression: `(() => {
           const el = document.activeElement;
           if (!el) return ${text.length};
           return el.isContentEditable ? (el.textContent || '').length : String(el.value ?? '').length;
         })()`,
-        returnByValue: true
-      });
-      if (typeof lenRes?.result?.value === "number") {
-        finalLength = lenRes.result.value;
-      }
-    } else {
-      const expr = `
+          returnByValue: true
+        });
+        if (typeof lenRes?.result?.value === "number") {
+          finalLength = lenRes.result.value;
+        }
+      } else {
+        const expr = `
         (function() {
           ${IN_PAGE_FINDER_JS}
           const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
@@ -1190,25 +1233,26 @@ export class BrowserManager {
         })()
       `;
 
-      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
-      const val = res?.result?.value;
-      if (!val || !val.success) {
-        throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
+        const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+        const val = res?.result?.value;
+        if (!val || !val.success) {
+          throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
+        }
+        finalLength = typeof val.length === "number" ? val.length : text.length;
       }
-      finalLength = typeof val.length === "number" ? val.length : text.length;
-    }
 
-    if (pressEnter) {
-      await this.keypress({ key: "Enter" });
-    }
+      if (pressEnter) {
+        await this.keypress({ key: "Enter" });
+      }
 
-    return {
-      ok: true,
-      selector: spec.cssSelector ?? spec.rawLabel,
-      textLength: finalLength,
-      inputMode: resolvedMode,
-      ...(pressEnter ? { pressedEnter: true } : {})
-    };
+      return {
+        ok: true,
+        selector: spec.cssSelector ?? spec.rawLabel,
+        textLength: finalLength,
+        inputMode: resolvedMode,
+        ...(pressEnter ? { pressedEnter: true } : {})
+      };
+    });
   }
 
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
@@ -1500,47 +1544,49 @@ export class BrowserManager {
   }
 
   public async screenshot(params: BrowserScreenshotParams = {}): Promise<BrowserScreenshotResult> {
-    await this.ensureBrowser();
-    const fullPage = params.fullPage || false;
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
+      const fullPage = params.fullPage || false;
 
-    // Avoid changing a user-owned Chrome window when capturing a full-page screenshot.
-    let appliedDeviceOverride = false;
-    if (fullPage && this.attachedPort === null) {
-      try {
-        const metrics = await this.send("Page.getLayoutMetrics");
-        const contentSize = metrics?.contentSize || metrics?.cssContentSize;
-        if (contentSize && contentSize.width > 0 && contentSize.height > 0) {
-          await this.send("Emulation.setDeviceMetricsOverride", {
-            mobile: false,
-            width: Math.ceil(contentSize.width),
-            height: Math.ceil(contentSize.height),
-            deviceScaleFactor: 1
-          });
-          appliedDeviceOverride = true;
-        }
-      } catch {}
-    }
-
-    let res: any;
-    try {
-      res = await this.send("Page.captureScreenshot", {
-        format: "png",
-        captureBeyondViewport: fullPage
-      });
-    } finally {
-      if (appliedDeviceOverride) {
-        await this.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      // Avoid changing a user-owned Chrome window when capturing a full-page screenshot.
+      let appliedDeviceOverride = false;
+      if (fullPage && this.attachedPort === null) {
+        try {
+          const metrics = await this.send("Page.getLayoutMetrics");
+          const contentSize = metrics?.contentSize || metrics?.cssContentSize;
+          if (contentSize && contentSize.width > 0 && contentSize.height > 0) {
+            await this.send("Emulation.setDeviceMetricsOverride", {
+              mobile: false,
+              width: Math.ceil(contentSize.width),
+              height: Math.ceil(contentSize.height),
+              deviceScaleFactor: 1
+            });
+            appliedDeviceOverride = true;
+          }
+        } catch {}
       }
-    }
 
-    const base64 = res.data;
-    const bytes = Math.round((base64.length * 3) / 4);
+      let res: any;
+      try {
+        res = await this.send("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: fullPage
+        });
+      } finally {
+        if (appliedDeviceOverride) {
+          await this.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+        }
+      }
 
-    return {
-      base64,
-      mimeType: "image/png",
-      bytes
-    };
+      const base64 = res.data;
+      const bytes = Math.round((base64.length * 3) / 4);
+
+      return {
+        base64,
+        mimeType: "image/png",
+        bytes
+      };
+    });
   }
 
 
@@ -1552,16 +1598,24 @@ export class BrowserManager {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       throw new Error("CDP port must be an integer between 1024 and 65535");
     }
+    const entryGen = this.closeGeneration;
     while (this.launchPromise) {
       await this.launchPromise.catch(() => {});
+    }
+    if (this.closeGeneration !== entryGen) {
+      throw new Error("Browser session closed during connect");
     }
     let connectResult!: {
       ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string;
     };
     const task = (async () => {
       if (this.browser) await this.close();
+      const gen = this.closeGeneration;
       try {
         const available = await this.targets(port);
+        if (this.closeGeneration !== gen) {
+          throw new Error("Browser session closed during connect");
+        }
         const target = params.urlContains
           ? available.find(t => t.url.includes(params.urlContains!))
           : available[0];
@@ -1575,6 +1629,9 @@ export class BrowserManager {
         this.clearIdleTimer();
         this.attachedPort = port;
         await this.connectTarget(target, port);
+        if (this.closeGeneration !== gen) {
+          throw new Error("Browser session closed during connect");
+        }
         connectResult = {
           ok: true, mode: "attached", port, targetId: target.id,
           url: this.safeUrl(target.url), title: target.title
@@ -1615,11 +1672,24 @@ export class BrowserManager {
   }
 
   public async selectTab(targetId: string): Promise<{ ok: boolean; targetId: string; url: string }> {
+    const gen = this.closeGeneration;
     if (this.attachedPort === null && !this.browser) throw new Error("Connect to Chrome or navigate first");
     const port = this.attachedPort ?? this.browser!.port;
     const target = (await this.targets(port)).find(t => t.id === targetId);
+    if (this.closeGeneration !== gen) {
+      this.closeCurrentWs("Browser session closed during selectTab");
+      this.activeSessionId = null;
+      this.activeTargetId = null;
+      throw new Error("Browser session closed during tab selection");
+    }
     if (!target) throw new Error("Requested tab not found");
     await this.connectTarget(target, port);
+    if (this.closeGeneration !== gen) {
+      this.closeCurrentWs("Browser session closed during selectTab");
+      this.activeSessionId = null;
+      this.activeTargetId = null;
+      throw new Error("Browser session closed during tab selection");
+    }
     return { ok: true, targetId, url: this.safeUrl(target.url) };
   }
 
@@ -1818,36 +1888,37 @@ export class BrowserManager {
   }
 
   public async waitFor(params: BrowserWaitParams): Promise<BrowserWaitResult> {
-    await this.ensureBrowser();
-    const timeout = Math.min(Math.max(params.timeoutMs || 10000, 200), 30000);
-    const started = Date.now();
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
+      const timeout = Math.min(Math.max(params.timeoutMs || 10000, 200), 30000);
+      const started = Date.now();
 
-    const hasSelectorOrTarget = Boolean(
-      (params.selector && params.selector.trim()) ||
-      (params.target && (params.target.selector || params.target.text || params.target.role || params.target.label || params.target.placeholder))
-    );
-    const hasText = typeof params.text === "string" && params.text.length > 0;
-    const hasTextGone = typeof params.textGone === "string" && params.textGone.length > 0;
-    const hasUrlContains = typeof params.urlContains === "string" && params.urlContains.length > 0;
-    const hasNetworkIdle = typeof params.networkIdleMs === "number" && params.networkIdleMs > 0;
+      const hasSelectorOrTarget = Boolean(
+        (params.selector && params.selector.trim()) ||
+        (params.target && (params.target.selector || params.target.text || params.target.role || params.target.label || params.target.placeholder))
+      );
+      const hasText = typeof params.text === "string" && params.text.length > 0;
+      const hasTextGone = typeof params.textGone === "string" && params.textGone.length > 0;
+      const hasUrlContains = typeof params.urlContains === "string" && params.urlContains.length > 0;
+      const hasNetworkIdle = typeof params.networkIdleMs === "number" && params.networkIdleMs > 0;
 
-    if (!hasSelectorOrTarget && !hasText && !hasTextGone && !hasUrlContains && !hasNetworkIdle) {
-      throw new Error("waitFor requires at least one condition: selector, target, text, textGone, urlContains, or networkIdleMs");
-    }
+      if (!hasSelectorOrTarget && !hasText && !hasTextGone && !hasUrlContains && !hasNetworkIdle) {
+        throw new Error("waitFor requires at least one condition: selector, target, text, textGone, urlContains, or networkIdleMs");
+      }
 
-    const spec = hasSelectorOrTarget
-      ? normalizeTargetSpec(params.selector, params.target, resolveBrowserSelector)
-      : null;
+      const spec = hasSelectorOrTarget
+        ? normalizeTargetSpec(params.selector, params.target, resolveBrowserSelector)
+        : null;
 
-    const conditionParts: string[] = [];
-    if (spec) conditionParts.push(params.hidden ? `hidden(${spec.rawLabel})` : `element(${spec.rawLabel})`);
-    if (hasText) conditionParts.push(`text(${params.text})`);
-    if (hasTextGone) conditionParts.push(`textGone(${params.textGone})`);
-    if (hasUrlContains) conditionParts.push(`urlContains(${params.urlContains})`);
-    if (hasNetworkIdle) conditionParts.push(`networkIdle(${params.networkIdleMs}ms)`);
-    const conditionLabel = conditionParts.join(" && ");
+      const conditionParts: string[] = [];
+      if (spec) conditionParts.push(params.hidden ? `hidden(${spec.rawLabel})` : `element(${spec.rawLabel})`);
+      if (hasText) conditionParts.push(`text(${params.text})`);
+      if (hasTextGone) conditionParts.push(`textGone(${params.textGone})`);
+      if (hasUrlContains) conditionParts.push(`urlContains(${params.urlContains})`);
+      if (hasNetworkIdle) conditionParts.push(`networkIdle(${params.networkIdleMs}ms)`);
+      const conditionLabel = conditionParts.join(" && ");
 
-    const expression = `
+      const expression = `
       (function() {
         ${IN_PAGE_FINDER_JS}
         const spec = ${JSON.stringify(spec ? { cssSelector: spec.cssSelector, semantic: spec.semantic } : null)};
@@ -1879,28 +1950,32 @@ export class BrowserManager {
       })()
     `;
 
-    const needsDomCheck = hasSelectorOrTarget || hasText || hasTextGone || hasUrlContains;
-    while (Date.now() - started < timeout) {
-      let domOk = true;
-      if (needsDomCheck) {
-        const result = await this.send("Runtime.evaluate", { expression, returnByValue: true }, 5000);
-        domOk = result?.result?.value === true;
+      const needsDomCheck = hasSelectorOrTarget || hasText || hasTextGone || hasUrlContains;
+      while (Date.now() - started < timeout) {
+        let domOk = true;
+        if (needsDomCheck) {
+          const result = await this.send("Runtime.evaluate", { expression, returnByValue: true }, 5000);
+          domOk = result?.result?.value === true;
+        }
+        if (hasNetworkIdle) {
+          this.pruneStaleInflightRequests();
+        }
+        const networkOk = !hasNetworkIdle || (
+          this.inflightRequests.size === 0 &&
+          Date.now() - this.lastNetworkActivityAt >= (params.networkIdleMs ?? 500)
+        );
+        if (domOk && networkOk) {
+          return {
+            ok: true,
+            ...(spec ? { selector: spec.rawLabel } : {}),
+            condition: conditionLabel,
+            elapsedMs: Date.now() - started
+          };
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
       }
-      const networkOk = !hasNetworkIdle || (
-        this.inflightRequests.size === 0 &&
-        Date.now() - this.lastNetworkActivityAt >= (params.networkIdleMs ?? 500)
-      );
-      if (domOk && networkOk) {
-        return {
-          ok: true,
-          ...(spec ? { selector: spec.rawLabel } : {}),
-          condition: conditionLabel,
-          elapsedMs: Date.now() - started
-        };
-      }
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    throw new Error("Timed out waiting for: " + conditionLabel);
+      throw new Error("Timed out waiting for: " + conditionLabel);
+    });
   }
 
   public async scroll(params: BrowserScrollParams = {}): Promise<BrowserScrollResult> {
@@ -2080,228 +2155,260 @@ export class BrowserManager {
   }
 
   public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {
-    const files = Array.isArray(params.files) ? params.files : [];
-    if (files.length === 0 || files.length > 20) {
-      throw new Error("files must contain between 1 and 20 file paths");
-    }
-    const normalizeForSymlinkCheck = (p: string): string => {
-      const normalized = path.normalize(p);
-      if (process.platform === "darwin" && (normalized.startsWith("/private/var/") || normalized.startsWith("/private/tmp/"))) {
-        return normalized.slice("/private".length);
+    return this.withActiveOperation(async () => {
+      const files = Array.isArray(params.files) ? params.files : [];
+      if (files.length === 0 || files.length > 20) {
+        throw new Error("files must contain between 1 and 20 file paths");
       }
-      return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-    };
-    for (const filePath of files) {
-      if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
-        throw new Error("Each upload path must be an absolute local file path");
+      const normalizeForSymlinkCheck = (p: string): string => {
+        const normalized = path.normalize(p);
+        if (process.platform === "darwin" && (normalized.startsWith("/private/var/") || normalized.startsWith("/private/tmp/"))) {
+          return normalized.slice("/private".length);
+        }
+        return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+      };
+      for (const filePath of files) {
+        if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
+          throw new Error("Each upload path must be an absolute local file path");
+        }
+        const stat = await fs.lstat(filePath);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          throw new Error("Upload paths must be regular files (symlinks and directories are rejected)");
+        }
+        const resolvedPath = path.resolve(filePath);
+        const realPath = await fs.realpath(resolvedPath);
+        if (normalizeForSymlinkCheck(realPath) !== normalizeForSymlinkCheck(resolvedPath)) {
+          throw new Error("Upload paths must not traverse symlinks");
+        }
       }
-      const stat = await fs.lstat(filePath);
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        throw new Error("Upload paths must be regular files (symlinks and directories are rejected)");
-      }
-      const resolvedPath = path.resolve(filePath);
-      const realPath = await fs.realpath(resolvedPath);
-      if (normalizeForSymlinkCheck(realPath) !== normalizeForSymlinkCheck(resolvedPath)) {
-        throw new Error("Upload paths must not traverse symlinks");
-      }
-    }
 
-    await this.ensureBrowser();
+      await this.ensureBrowser();
 
-    // Atomic file-chooser interception mode for SPA proxy upload buttons (always disarmed in finally)
-    if (params.triggerSelector || params.triggerTarget) {
-      const timeoutMs = Math.min(Math.max(params.timeoutMs || 10_000, 500), 30_000);
-      const triggerSpec = normalizeTargetSpec(params.triggerSelector, params.triggerTarget, resolveBrowserSelector);
-      await this.send("Page.setInterceptFileChooserDialog", { enabled: true });
-      let unsub: (() => void) = () => {};
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        const chooserPromise = new Promise<{ backendNodeId?: number }>((resolve, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error(`Timed out waiting for file chooser dialog after clicking ${triggerSpec.rawLabel}`));
-          }, timeoutMs);
-          unsub = this.on("Page.fileChooserOpened", (evt: any) => {
-            if (timer) clearTimeout(timer);
-            resolve({ backendNodeId: evt?.backendNodeId });
+      // Atomic file-chooser interception mode for SPA proxy upload buttons (always disarmed in finally)
+      if (params.triggerSelector || params.triggerTarget) {
+        const timeoutMs = Math.min(Math.max(params.timeoutMs || 10_000, 500), 30_000);
+        const triggerSpec = normalizeTargetSpec(params.triggerSelector, params.triggerTarget, resolveBrowserSelector);
+        await this.send("Page.setInterceptFileChooserDialog", { enabled: true });
+        const activeWs = this.ws;
+        let unsub: (() => void) = () => {};
+        let timer: NodeJS.Timeout | undefined;
+        let onWsClose: (() => void) | undefined;
+        let settled = false;
+        try {
+          const chooserPromise = new Promise<{ backendNodeId?: number }>((resolve, reject) => {
+            timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              reject(new Error(`Timed out waiting for file chooser dialog after clicking ${triggerSpec.rawLabel}`));
+            }, timeoutMs);
+            onWsClose = () => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              reject(new Error(`CDP connection closed while waiting for file chooser dialog after clicking ${triggerSpec.rawLabel}`));
+            };
+            activeWs?.once("close", onWsClose);
+            unsub = this.on("Page.fileChooserOpened", (evt: any) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              resolve({ backendNodeId: evt?.backendNodeId });
+            });
           });
-        });
+          // Prevent unhandledRejection if click() throws or outlasts chooserPromise's timeout/close.
+          chooserPromise.catch(() => {});
 
-        await this.click({
-          selector: params.triggerSelector,
-          target: params.triggerTarget,
-          timeoutMs
-        });
+          await this.click({
+            selector: params.triggerSelector,
+            target: params.triggerTarget,
+            timeoutMs
+          });
 
-        const chooser = await chooserPromise;
-        if (typeof chooser.backendNodeId !== "number") {
-          throw new Error("File chooser opened without a backendNodeId");
+          const chooser = await chooserPromise;
+          if (typeof chooser.backendNodeId !== "number") {
+            throw new Error("File chooser opened without a backendNodeId");
+          }
+          await this.send("DOM.setFileInputFiles", {
+            backendNodeId: chooser.backendNodeId,
+            files
+          });
+          return {
+            ok: true,
+            selector: triggerSpec.rawLabel,
+            fileCount: files.length,
+            viaFileChooser: true
+          };
+        } finally {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          unsub();
+          if (onWsClose) activeWs?.off("close", onWsClose);
+          await this.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
         }
-        await this.send("DOM.setFileInputFiles", {
-          backendNodeId: chooser.backendNodeId,
-          files
-        });
-        return {
-          ok: true,
-          selector: triggerSpec.rawLabel,
-          fileCount: files.length,
-          viaFileChooser: true
-        };
-      } finally {
-        if (timer) clearTimeout(timer);
-        unsub();
-        await this.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
       }
-    }
 
-    const { spec } = this.buildTargetSpecWithHealing(params.selector, params.target);
-    let nodeId: number | undefined;
-    if (spec.cssSelector) {
-      const doc = await this.send("DOM.getDocument", { depth: 0 });
-      const rootNodeId = doc?.root?.nodeId;
-      if (typeof rootNodeId !== "number") {
-        throw new Error("Failed to read browser DOM document");
-      }
-      try {
-        const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector: spec.cssSelector });
-        if (typeof queried?.nodeId === "number" && queried.nodeId !== 0) {
-          nodeId = queried.nodeId;
+      const { spec } = this.buildTargetSpecWithHealing(params.selector, params.target);
+      let nodeId: number | undefined;
+      let documentRequested = false;
+      if (spec.cssSelector) {
+        const doc = await this.send("DOM.getDocument", { depth: 0 });
+        documentRequested = true;
+        const rootNodeId = doc?.root?.nodeId;
+        if (typeof rootNodeId !== "number") {
+          throw new Error("Failed to read browser DOM document");
         }
-      } catch {}
-    }
+        try {
+          const queried = await this.send("DOM.querySelector", { nodeId: rootNodeId, selector: spec.cssSelector });
+          if (typeof queried?.nodeId === "number" && queried.nodeId !== 0) {
+            nodeId = queried.nodeId;
+          }
+        } catch {}
+      }
 
-    // Fallback via Runtime.evaluate + DOM.requestNode (supports Shadow DOM and semantic targets)
-    if (!nodeId) {
-      const evalRes = await this.send("Runtime.evaluate", {
-        expression: `(() => {
+      // Fallback via Runtime.evaluate + DOM.requestNode (supports Shadow DOM and semantic targets)
+      if (!nodeId) {
+        if (!documentRequested) {
+          await this.send("DOM.getDocument", { depth: 0 });
+          documentRequested = true;
+        }
+        const evalRes = await this.send("Runtime.evaluate", {
+          expression: `(() => {
           ${IN_PAGE_FINDER_JS}
           return __nomsodFindElement(${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })});
         })()`,
-        returnByValue: false
-      });
-      const objectId = evalRes?.result?.objectId;
-      if (typeof objectId === "string" && objectId) {
-        const req = await this.send("DOM.requestNode", { objectId });
-        if (typeof req?.nodeId === "number" && req.nodeId !== 0) {
-          nodeId = req.nodeId;
+          returnByValue: false
+        });
+        const objectId = evalRes?.result?.objectId;
+        if (typeof objectId === "string" && objectId) {
+          try {
+            const req = await this.send("DOM.requestNode", { objectId });
+            if (typeof req?.nodeId === "number" && req.nodeId !== 0) {
+              nodeId = req.nodeId;
+            }
+          } finally {
+            await this.send("Runtime.releaseObject", { objectId }).catch(() => {});
+          }
         }
       }
-    }
 
-    if (!nodeId) {
-      throw new Error(
-        `File input not found for selector: ${spec.rawLabel}${spec.isRef ? " (ref may be stale after page update; call browser_snapshot again)" : ""}`
-      );
-    }
-    await this.send("DOM.setFileInputFiles", { nodeId, files });
-    return {
-      ok: true,
-      selector: spec.cssSelector ?? spec.rawLabel,
-      fileCount: files.length
-    };
+      if (!nodeId) {
+        throw new Error(
+          `File input not found for selector: ${spec.rawLabel}${spec.isRef ? " (ref may be stale after page update; call browser_snapshot again)" : ""}`
+        );
+      }
+      await this.send("DOM.setFileInputFiles", { nodeId, files });
+      return {
+        ok: true,
+        selector: spec.cssSelector ?? spec.rawLabel,
+        fileCount: files.length
+      };
+    });
   }
 
   public async runSteps(params: BrowserRunStepsParams): Promise<BrowserRunStepsResult> {
-    if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > 32) {
-      throw new Error("steps must contain between 1 and 32 browser steps");
-    }
-    await this.ensureBrowser();
-    const started = Date.now();
-    const stopOnError = params.stopOnError !== false;
-    const outcomes: BrowserStepOutcome[] = [];
-    let allOk = true;
+    return this.withActiveOperation(async () => {
+      if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > 32) {
+        throw new Error("steps must contain between 1 and 32 browser steps");
+      }
+      await this.ensureBrowser();
+      const started = Date.now();
+      const stopOnError = params.stopOnError !== false;
+      const outcomes: BrowserStepOutcome[] = [];
+      let allOk = true;
 
-    for (let i = 0; i < params.steps.length; i++) {
-      const step = params.steps[i];
-      const stepStart = Date.now();
-      try {
-        let result: unknown;
-        switch (step.action) {
-          case "navigate":
-            result = await this.navigate({ url: step.url, timeoutMs: step.timeoutMs });
-            break;
-          case "click":
-            result = await this.click(step);
-            break;
-          case "clickAt":
-            result = await this.click({
-              x: step.x,
-              y: step.y,
-              button: step.button,
-              clickCount: step.clickCount
-            });
-            break;
-          case "type":
-            result = await this.type(step);
-            break;
-          case "keypress":
-            result = await this.keypress({ key: step.key, modifiers: step.modifiers });
-            break;
-          case "hover":
-            result = await this.hover({ selector: step.selector, target: step.target });
-            break;
-          case "scroll":
-            result = await this.scroll(step);
-            break;
-          case "select":
-            result = await this.selectOption(step);
-            break;
-          case "wait":
-            if (typeof step.sleepMs === "number" && step.sleepMs > 0) {
-              const clamped = Math.min(Math.max(Math.trunc(step.sleepMs), 10), 15_000);
-              await new Promise(resolve => setTimeout(resolve, clamped));
-              result = { ok: true, condition: `sleep(${clamped}ms)`, elapsedMs: clamped };
-            } else {
-              result = await this.waitFor(step);
-            }
-            break;
-          case "upload":
-            result = await this.uploadFiles(step);
-            break;
-          default:
-            throw new Error(`Unsupported browser step action: ${String((step as any)?.action)}`);
+      for (let i = 0; i < params.steps.length; i++) {
+        const step = params.steps[i];
+        const stepStart = Date.now();
+        try {
+          let result: unknown;
+          switch (step.action) {
+            case "navigate":
+              result = await this.navigate({ url: step.url, timeoutMs: step.timeoutMs });
+              break;
+            case "click":
+              result = await this.click(step);
+              break;
+            case "clickAt":
+              result = await this.click({
+                x: step.x,
+                y: step.y,
+                button: step.button,
+                clickCount: step.clickCount
+              });
+              break;
+            case "type":
+              result = await this.type(step);
+              break;
+            case "keypress":
+              result = await this.keypress({ key: step.key, modifiers: step.modifiers });
+              break;
+            case "hover":
+              result = await this.hover({ selector: step.selector, target: step.target });
+              break;
+            case "scroll":
+              result = await this.scroll(step);
+              break;
+            case "select":
+              result = await this.selectOption(step);
+              break;
+            case "wait":
+              if (typeof step.sleepMs === "number" && step.sleepMs > 0) {
+                const clamped = Math.min(Math.max(Math.trunc(step.sleepMs), 10), 15_000);
+                await new Promise(resolve => setTimeout(resolve, clamped));
+                result = { ok: true, condition: `sleep(${clamped}ms)`, elapsedMs: clamped };
+              } else {
+                result = await this.waitFor(step);
+              }
+              break;
+            case "upload":
+              result = await this.uploadFiles(step);
+              break;
+            default:
+              throw new Error(`Unsupported browser step action: ${String((step as any)?.action)}`);
+          }
+          outcomes.push({
+            index: i,
+            action: step.action,
+            ok: true,
+            elapsedMs: Date.now() - stepStart,
+            result
+          });
+        } catch (err: any) {
+          allOk = false;
+          outcomes.push({
+            index: i,
+            action: step.action,
+            ok: false,
+            elapsedMs: Date.now() - stepStart,
+            error: String(err?.message || err || "Step failed")
+          });
+          if (stopOnError) break;
         }
-        outcomes.push({
-          index: i,
-          action: step.action,
-          ok: true,
-          elapsedMs: Date.now() - stepStart,
-          result
-        });
-      } catch (err: any) {
-        allOk = false;
-        outcomes.push({
-          index: i,
-          action: step.action,
-          ok: false,
-          elapsedMs: Date.now() - stepStart,
-          error: String(err?.message || err || "Step failed")
-        });
-        if (stopOnError) break;
       }
-    }
 
-    let snapshot: BrowserSnapshotResult | undefined;
-    const observe = params.observe ?? "none";
-    if (observe !== "none") {
-      try {
-        snapshot = await this.snapshot({
-          mode: observe === "interactive" ? "interactive" : "compact",
-          diff: observe === "diff",
-          maxChars: params.observeMaxChars
-        });
-      } catch {
-        // Best-effort observation after steps; do not hide step outcomes
+      let snapshot: BrowserSnapshotResult | undefined;
+      const observe = params.observe ?? "none";
+      if (observe !== "none") {
+        try {
+          snapshot = await this.snapshot({
+            mode: observe === "interactive" ? "interactive" : "compact",
+            diff: observe === "diff",
+            maxChars: params.observeMaxChars
+          });
+        } catch {
+          // Best-effort observation after steps; do not hide step outcomes
+        }
       }
-    }
 
-    return {
-      ok: allOk,
-      totalSteps: params.steps.length,
-      completedSteps: outcomes.filter(o => o.ok).length,
-      elapsedMs: Date.now() - started,
-      steps: outcomes,
-      ...(snapshot ? { snapshot } : {})
-    };
+      return {
+        ok: allOk,
+        totalSteps: params.steps.length,
+        completedSteps: outcomes.filter(o => o.ok).length,
+        elapsedMs: Date.now() - started,
+        steps: outcomes,
+        ...(snapshot ? { snapshot } : {})
+      };
+    });
   }
 
   public async close(): Promise<BrowserCloseResult> {

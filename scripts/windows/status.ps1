@@ -46,8 +46,8 @@ foreach ($task in @("NomsodMCP-Supervisor", "NomsodMCP-Agent", "NomsodMCP-Contro
 }
 
 $gatewayHost = Format-HealthHost (Get-EnvValue "NOMSOD_GATEWAY_HOST" "127.0.0.1")
-$gatewayPort = [int](Get-EnvValue "NOMSOD_GATEWAY_PORT" "34100")
-$agentPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "34122")
+$gatewayPort = [int](Get-EnvValue "NOMSOD_GATEWAY_PORT" "3219")
+$agentPort = [int](Get-EnvValue "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT" "3232")
 
 Write-Host ""
 Write-Host "=== Health ==="

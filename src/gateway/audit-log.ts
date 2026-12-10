@@ -6,6 +6,7 @@ const SENSITIVE_KEY_RE =
 const OPAQUE_BINARY_KEY_RE = /^(contentBase64|dataBase64|base64)$/i;
 const INTERACTIVE_INPUT_TOOLS = new Set([
   "browser_type",
+  "browser_run_steps",
   "desktop_type",
   "desktop_set_value",
   "desktop_action",

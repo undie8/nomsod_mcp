@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -143,6 +143,55 @@ async function renameWithRetry(src: string, dest: string, attempts = 5): Promise
   }
 }
 
+export async function loadOrCreateBootBridgeKey(rootDir: string): Promise<string> {
+  const dataDir = path.join(rootDir, "data");
+  await fs.mkdir(dataDir, { recursive: true });
+  const keyPath = path.join(dataDir, "boot-bridge.key");
+  try {
+    const existing = (await fs.readFile(keyPath, "utf8")).trim();
+    if (/^[0-9a-f]{64}$/i.test(existing)) {
+      return existing.toLowerCase();
+    }
+  } catch {}
+
+  const generated = randomBytes(32).toString("hex");
+  try {
+    await fs.writeFile(keyPath, generated + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return generated;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      const existing = (await fs.readFile(keyPath, "utf8")).trim();
+      if (/^[0-9a-f]{64}$/i.test(existing)) {
+        return existing.toLowerCase();
+      }
+    }
+    throw err;
+  }
+}
+
+export function computeAutoLogonBridgeHmac(
+  key: string,
+  fields: {
+    nonce: string;
+    action: string;
+    requestedAtMs: number;
+    expiresAtMs: number;
+    rebootDelaySeconds: number;
+    lockAfterLogon: boolean;
+  }
+): string {
+  const canonical = [
+    "autologon-v1",
+    fields.nonce,
+    fields.action,
+    String(fields.requestedAtMs),
+    String(fields.expiresAtMs),
+    String(fields.rebootDelaySeconds),
+    fields.lockAfterLogon ? "true" : "false"
+  ].join("\n");
+  return createHmac("sha256", key).update(canonical, "utf8").digest("hex");
+}
+
 export async function dispatchViaBootAgentBridge(
   rootDir: string,
   action: WindowsAutoLogonAction,
@@ -153,19 +202,31 @@ export async function dispatchViaBootAgentBridge(
   const run = async (): Promise<Record<string, unknown>> => {
     const dataDir = path.join(rootDir, "data");
     await fs.mkdir(dataDir, { recursive: true });
+    const bridgeKey = await loadOrCreateBootBridgeKey(rootDir);
     const reqPath = path.join(dataDir, "autologon-request.json");
     const resPath = path.join(dataDir, "autologon-response.json");
     const tmpPath = path.join(dataDir, `.autologon-req.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
     const nonce = randomBytes(16).toString("hex");
 
     const now = Date.now();
-    const payload = {
+    const mappedAction = mapScriptAction(action);
+    const expiresAtMs = now + timeoutMs;
+    const hmac = computeAutoLogonBridgeHmac(bridgeKey, {
       nonce,
-      action: mapScriptAction(action),
+      action: mappedAction,
       requestedAtMs: now,
-      expiresAtMs: now + timeoutMs,
+      expiresAtMs,
       rebootDelaySeconds,
       lockAfterLogon
+    });
+    const payload = {
+      nonce,
+      action: mappedAction,
+      requestedAtMs: now,
+      expiresAtMs,
+      rebootDelaySeconds,
+      lockAfterLogon,
+      hmac
     };
 
     try {

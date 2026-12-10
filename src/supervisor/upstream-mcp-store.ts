@@ -320,7 +320,7 @@ function extractMappedIpv4(host: string): string | null {
 }
 
 function assertSafeHostOrIp(rawHost: string, port: number): void {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const mappedIpv4 = extractMappedIpv4(host);
   if (mappedIpv4) {
     assertSafeHostOrIp(mappedIpv4, port);
@@ -330,8 +330,9 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
     host === "0.0.0.0" ||
     host.startsWith("0.") ||
     host === "::" ||
-    host === "metadata.google.internal" ||
     host === "metadata" ||
+    host.startsWith("metadata.") ||
+    host === "metadata.google.internal" ||
     host === "169.254.169.254" ||
     host.startsWith("169.254.") ||
     /^fe[89ab][0-9a-f]:/i.test(host) ||
@@ -340,7 +341,12 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
   ) {
     throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
   }
-  if (host === "localhost" || host === "::1" || host.startsWith("127.")) {
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host.startsWith("127.")
+  ) {
     if (getBlockedLoopbackPorts().has(port)) {
       throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
     }
@@ -368,8 +374,8 @@ export async function assertSafeHttpUpstreamUrlResolved(
   assertSafeHttpUpstreamUrl(rawUrl);
   if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return undefined;
   const parsed = new URL(rawUrl);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || net.isIP(host) !== 0) {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || net.isIP(host) !== 0) {
     return undefined;
   }
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
@@ -1437,9 +1443,44 @@ const BLOCKED_LOCAL_UPSTREAM_BASENAMES = new Set([
   ".netrc"
 ]);
 
-function isBlockedLocalUpstreamPath(filePath: string): boolean {
+function hasUnsafeNtfsPathSyntax(filePath: string): boolean {
+  const slashNormalized = filePath.replace(/\\/g, "/");
+  // Strip optional leading Windows drive letter (including extended-length //?/C: prefix)
+  const withoutDrive = slashNormalized.replace(/^(?:\/\/[?.]\/)?[A-Za-z]:/, "");
+  if (withoutDrive.includes(":")) {
+    return true;
+  }
+  const segments = withoutDrive.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") continue;
+    if (seg.endsWith(".") || seg.endsWith(" ")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizePathForBlockCheck(filePath: string): string {
+  const slashNormalized = path.resolve(filePath).replace(/\\/g, "/");
+  const driveMatch = slashNormalized.match(/^((?:\/\/[?.]\/)?[A-Za-z]:)(.*)$/);
+  const prefix = driveMatch ? driveMatch[1]! : "";
+  const rest = driveMatch ? driveMatch[2]! : slashNormalized;
+  const cleanedRest = rest
+    .split("/")
+    .map(seg => {
+      if (!seg || seg === "." || seg === "..") return seg;
+      return seg.replace(/:.*$/, "").replace(/[. ]+$/, "");
+    })
+    .join("/");
+  return `${prefix}${cleanedRest}`.toLowerCase();
+}
+
+export function isBlockedLocalUpstreamPath(filePath: string): boolean {
   const normalized = path.resolve(filePath).replace(/\\/g, "/");
-  const lower = normalized.toLowerCase();
+  if (hasUnsafeNtfsPathSyntax(filePath) || hasUnsafeNtfsPathSyntax(normalized)) {
+    return true;
+  }
+  const lower = normalizePathForBlockCheck(filePath);
   const base = path.posix.basename(lower);
   if (BLOCKED_LOCAL_UPSTREAM_BASENAMES.has(base) || base.startsWith(".env.")) {
     return true;
@@ -1574,7 +1615,17 @@ export async function resolveUpstreamFileBase64Fields(
       }
       fileBuffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
     } else {
+      if (hasUnsafeNtfsPathSyntax(entry.path as string) || hasUnsafeNtfsPathSyntax(rawPath)) {
+        throw new Error(
+          `Invalid local file path in fileBase64Fields (NTFS alternate data streams and trailing dots/spaces are not allowed): ${rawPath}`
+        );
+      }
       const resolvedPath = path.resolve(rawPath);
+      if (hasUnsafeNtfsPathSyntax(resolvedPath)) {
+        throw new Error(
+          `Invalid local file path in fileBase64Fields (NTFS alternate data streams and trailing dots/spaces are not allowed): ${resolvedPath}`
+        );
+      }
       if (isBlockedLocalUpstreamPath(resolvedPath)) {
         throw new Error(`Reading sensitive Nomsod runtime file via local fileBase64Fields is not allowed: ${resolvedPath}`);
       }

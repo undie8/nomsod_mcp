@@ -339,6 +339,7 @@ export class ClusterMemoryStore {
     this.pruneTombstonesLocked();
     this.manifest.nodeName = this.nodeName;
     this.manifest.updatedAtMs = this.now();
+    await assertNoSymlinkInside(this.manifestPath, this.memoriesDir);
     await atomicWriteUtf8(this.manifestPath, JSON.stringify(this.manifest, null, 2));
   }
 
@@ -952,6 +953,7 @@ export class ClusterMemoryStore {
       }
 
       const filePath = this.memoryFilePath(memoryId);
+      await assertNoSymlinkInside(filePath, this.memoriesDir);
       await atomicWriteUtf8(filePath, serialized);
       const sha = sha256Utf8(serialized);
       const writtenStat = await fs.lstat(filePath).catch(() => null);
@@ -1003,6 +1005,7 @@ export class ClusterMemoryStore {
       }
 
       const filePath = this.memoryFilePath(validId);
+      await assertNoSymlinkInside(filePath, this.memoriesDir);
       await safeUnlink(filePath);
       this.recordCache.delete(validId);
       this.manifest.entries[validId] = {
@@ -1305,42 +1308,50 @@ export class ClusterMemoryStore {
 
     for (const item of remainingForSingle) {
       if (this.stopped || totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
-      const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
-      const itemUrl = new URL(itemTarget, peerBase);
-      const { headers: itemHeaders, reqNonce: itemNonce } = createPeerRequestAuth(
-        this.clusterId,
-        this.clusterKey,
-        "GET",
-        peerBase,
-        itemTarget
-      );
-      const itemRes = await httpRequestBuffer(
-        itemUrl.toString(),
-        "GET",
-        this.maxFileBytes,
-        10_000,
-        itemHeaders
-      );
-      if (!itemRes || itemRes.status !== 200) {
+      try {
+        const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
+        const itemUrl = new URL(itemTarget, peerBase);
+        const { headers: itemHeaders, reqNonce: itemNonce } = createPeerRequestAuth(
+          this.clusterId,
+          this.clusterKey,
+          "GET",
+          peerBase,
+          itemTarget
+        );
+        const itemRes = await httpRequestBuffer(
+          itemUrl.toString(),
+          "GET",
+          this.maxFileBytes,
+          10_000,
+          itemHeaders
+        );
+        if (!itemRes || itemRes.status !== 200) {
+          continue;
+        }
+        const itemSig = verifyPeerResponseSig(
+          this.clusterId,
+          this.clusterKey,
+          itemNonce,
+          itemRes.status,
+          itemRes.body,
+          String(itemRes.headers["x-nomsod-res-sig"] || "")
+        );
+        if (!itemSig) continue;
+
+        const raw = decodeStrictUtf8Buffer(itemRes.body);
+        const sha = sha256Utf8(raw);
+        if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
+        if (!this.parseMemoryJson(raw, item.id)) continue;
+
+        totalFetchedBytes += itemRes.body.length;
+        fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
+      } catch (err) {
+        this.log(
+          "warn",
+          `memory sync fetch "${item.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
+        );
         continue;
       }
-      const itemSig = verifyPeerResponseSig(
-        this.clusterId,
-        this.clusterKey,
-        itemNonce,
-        itemRes.status,
-        itemRes.body,
-        String(itemRes.headers["x-nomsod-res-sig"] || "")
-      );
-      if (!itemSig) continue;
-
-      const raw = decodeStrictUtf8Buffer(itemRes.body);
-      const sha = sha256Utf8(raw);
-      if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
-      if (!this.parseMemoryJson(raw, item.id)) continue;
-
-      totalFetchedBytes += itemRes.body.length;
-      fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
     }
 
     if (fetchedPayloads.length > 0 || toDelete.length > 0) {
@@ -1349,78 +1360,97 @@ export class ClusterMemoryStore {
         let activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
         let tombstoneCount = Object.values(this.manifest.entries).filter(e => Boolean(e.deleted)).length;
         const maxTombstones = Math.max(this.maxMemories * 2, 500);
-        // Apply deletions first so activeCount frees capacity before additions.
-        for (const d of toDelete) {
-          const local = Object.hasOwn(this.manifest.entries, d.id)
-            ? this.manifest.entries[d.id]
-            : undefined;
-          if (!isRemoteManifestEntryNewer(local, d.entry)) continue;
-          if ((!local || local.deleted) && d.entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
-            continue;
+        try {
+          // Apply deletions first so activeCount frees capacity before additions.
+          for (const d of toDelete) {
+            try {
+              const local = Object.hasOwn(this.manifest.entries, d.id)
+                ? this.manifest.entries[d.id]
+                : undefined;
+              if (!isRemoteManifestEntryNewer(local, d.entry)) continue;
+              if ((!local || local.deleted) && d.entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
+                continue;
+              }
+              const isNewTombstone = !local || !local.deleted;
+              if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
+              const targetPath = this.memoryFilePath(d.id);
+              await assertNoSymlinkInside(targetPath, this.memoriesDir);
+              await safeUnlink(targetPath);
+              this.recordCache.delete(d.id);
+              if (local && !local.deleted) {
+                activeCount = Math.max(0, activeCount - 1);
+              }
+              if (isNewTombstone) {
+                tombstoneCount += 1;
+              }
+              this.manifest.entries[d.id] = {
+                memoryId: d.id,
+                sha256: "",
+                bytes: 0,
+                updatedAtMs: d.entry.updatedAtMs,
+                originNode: d.entry.originNode,
+                deleted: true
+              };
+              applied += 1;
+              dirty = true;
+            } catch (err) {
+              this.log(
+                "warn",
+                `memory sync delete "${d.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
+              );
+              continue;
+            }
           }
-          const isNewTombstone = !local || !local.deleted;
-          if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
-          const targetPath = this.memoryFilePath(d.id);
-          await assertNoSymlinkInside(targetPath, this.memoriesDir);
-          await safeUnlink(targetPath);
-          this.recordCache.delete(d.id);
-          if (local && !local.deleted) {
-            activeCount = Math.max(0, activeCount - 1);
+          for (const p of fetchedPayloads) {
+            try {
+              const local = Object.hasOwn(this.manifest.entries, p.id)
+                ? this.manifest.entries[p.id]
+                : undefined;
+              if (!isRemoteManifestEntryNewer(local, p.entry)) continue;
+              const isNewActive = !local || Boolean(local.deleted);
+              if (isNewActive && activeCount >= this.maxMemories) {
+                this.log("warn", `Skipping synced memory "${p.id}": active limit (${this.maxMemories}) reached.`);
+                continue;
+              }
+              const targetPath = this.memoryFilePath(p.id);
+              await assertNoSymlinkInside(targetPath, this.memoriesDir);
+              await atomicWriteUtf8(targetPath, p.raw);
+              const parsedRec = this.parseMemoryJson(p.raw, p.id);
+              const syncedStat = await fs.lstat(targetPath).catch(() => null);
+              if (parsedRec) {
+                this.setCachedRecord(
+                  parsedRec,
+                  p.sha,
+                  syncedStat?.mtimeMs ?? p.entry.updatedAtMs,
+                  syncedStat?.size ?? Buffer.byteLength(p.raw, "utf8")
+                );
+              } else {
+                this.recordCache.delete(p.id);
+              }
+              this.manifest.entries[p.id] = {
+                memoryId: p.id,
+                sha256: p.sha,
+                bytes: Buffer.byteLength(p.raw, "utf8"),
+                updatedAtMs: p.entry.updatedAtMs,
+                originNode: p.entry.originNode
+              };
+              if (isNewActive) {
+                activeCount += 1;
+              }
+              applied += 1;
+              dirty = true;
+            } catch (err) {
+              this.log(
+                "warn",
+                `memory sync apply "${p.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
+              );
+              continue;
+            }
           }
-          if (isNewTombstone) {
-            tombstoneCount += 1;
+        } finally {
+          if (dirty) {
+            await this.saveManifestLocked();
           }
-          this.manifest.entries[d.id] = {
-            memoryId: d.id,
-            sha256: "",
-            bytes: 0,
-            updatedAtMs: d.entry.updatedAtMs,
-            originNode: d.entry.originNode,
-            deleted: true
-          };
-          applied += 1;
-          dirty = true;
-        }
-        for (const p of fetchedPayloads) {
-          const local = Object.hasOwn(this.manifest.entries, p.id)
-            ? this.manifest.entries[p.id]
-            : undefined;
-          if (!isRemoteManifestEntryNewer(local, p.entry)) continue;
-          const isNewActive = !local || Boolean(local.deleted);
-          if (isNewActive && activeCount >= this.maxMemories) {
-            this.log("warn", `Skipping synced memory "${p.id}": active limit (${this.maxMemories}) reached.`);
-            continue;
-          }
-          const targetPath = this.memoryFilePath(p.id);
-          await assertNoSymlinkInside(targetPath, this.memoriesDir);
-          await atomicWriteUtf8(targetPath, p.raw);
-          const parsedRec = this.parseMemoryJson(p.raw, p.id);
-          const syncedStat = await fs.lstat(targetPath).catch(() => null);
-          if (parsedRec) {
-            this.setCachedRecord(
-              parsedRec,
-              p.sha,
-              syncedStat?.mtimeMs ?? p.entry.updatedAtMs,
-              syncedStat?.size ?? Buffer.byteLength(p.raw, "utf8")
-            );
-          } else {
-            this.recordCache.delete(p.id);
-          }
-          this.manifest.entries[p.id] = {
-            memoryId: p.id,
-            sha256: p.sha,
-            bytes: Buffer.byteLength(p.raw, "utf8"),
-            updatedAtMs: p.entry.updatedAtMs,
-            originNode: p.entry.originNode
-          };
-          if (isNewActive) {
-            activeCount += 1;
-          }
-          applied += 1;
-          dirty = true;
-        }
-        if (dirty) {
-          await this.saveManifestLocked();
         }
       });
     }

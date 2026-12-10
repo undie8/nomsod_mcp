@@ -6,7 +6,17 @@ $ErrorActionPreference = "Stop"
 
 $SelfUrl = "__SELF_URL__"
 $BaseUrl = "__BASE_URL__"
-$LogPath = Join-Path $env:PUBLIC "Nomsod-MCP-Install.log"
+$ExpectedBundleSha256 = "__BUNDLE_SHA256__"
+$LogBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+  $env:LOCALAPPDATA
+} elseif (-not [string]::IsNullOrWhiteSpace($env:TEMP)) {
+  $env:TEMP
+} else {
+  [IO.Path]::GetTempPath()
+}
+$LogDir = Join-Path $LogBase "Nomsod MCP\logs"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$LogPath = Join-Path $LogDir "Nomsod-MCP-Install.log"
 $Stage = "startup"
 
 function Test-IsAdministrator {
@@ -23,7 +33,18 @@ function Write-Stage([string]$Name) {
 if (-not (Test-IsAdministrator)) {
   Write-Host "[Nomsod] Administrator permission is required. Opening the installer as administrator..."
   $elevatedScript = Join-Path $env:TEMP ("nomsod-bootstrap-" + [guid]::NewGuid().ToString("N") + ".ps1")
-  Invoke-WebRequest -UseBasicParsing -Headers @{ "Cache-Control" = "no-store" } -Uri $SelfUrl -OutFile $elevatedScript
+  if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) {
+    Copy-Item -LiteralPath $PSCommandPath -Destination $elevatedScript -Force
+  } elseif ($MyInvocation.MyCommand.ScriptBlock -and $MyInvocation.MyCommand.ScriptBlock.ToString().Contains($ExpectedBundleSha256)) {
+    [IO.File]::WriteAllText($elevatedScript, $MyInvocation.MyCommand.ScriptBlock.ToString(), (New-Object Text.UTF8Encoding($false)))
+  } else {
+    Invoke-WebRequest -UseBasicParsing -Headers @{ "Cache-Control" = "no-store" } -Uri $SelfUrl -OutFile $elevatedScript
+    $downloadedScriptText = [IO.File]::ReadAllText($elevatedScript, [Text.Encoding]::UTF8)
+    if ($ExpectedBundleSha256 -notmatch '^[0-9a-fA-F]{64}$' -or -not $downloadedScriptText.Contains($ExpectedBundleSha256)) {
+      Remove-Item $elevatedScript -Force -ErrorAction SilentlyContinue
+      throw "Downloaded elevated bootstrap script failed integrity check."
+    }
+  }
 
   try {
     $argLine = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $elevatedScript + '" -ElevatedInstall'
@@ -66,6 +87,15 @@ try {
   Write-Stage "Downloading bootstrap bundle"
   New-Item -ItemType Directory -Force -Path $work,$bundle | Out-Null
   Invoke-WebRequest -UseBasicParsing -Headers @{ "Cache-Control" = "no-store" } -Uri ($BaseUrl + "/bundle.zip") -OutFile $zip
+
+  Write-Stage "Verifying bootstrap bundle integrity"
+  if ($ExpectedBundleSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Bootstrap script is missing a valid expected bundle SHA-256."
+  }
+  $actualBundleSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+  if ($actualBundleSha256 -ne $ExpectedBundleSha256.ToLowerInvariant()) {
+    throw "Bootstrap bundle SHA-256 mismatch (expected $ExpectedBundleSha256, got $actualBundleSha256)."
+  }
 
   Write-Stage "Extracting bootstrap bundle"
   Expand-Archive -LiteralPath $zip -DestinationPath $bundle -Force

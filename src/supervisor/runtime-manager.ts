@@ -17,6 +17,7 @@ export class RuntimeManager {
   private readonly draining = new Map<string, ManagedRuntime>();
   private readonly candidates = new Set<ManagedRuntime>();
   private reloadPromise?: Promise<any>;
+  private activeOp: "reload" | "rollback" | null = null;
   private restartPromise?: Promise<void>;
   private restartAbort?: () => void;
   private lastGoodRelease?: RuntimeRelease;
@@ -413,8 +414,18 @@ export class RuntimeManager {
         active: this.summary(this.active)
       };
     }
-    if (this.reloadPromise) return this.reloadPromise;
+    if (this.reloadPromise) {
+      if (this.activeOp === "reload") return this.reloadPromise;
+      return {
+        ok: false,
+        switched: false,
+        stage: "operation-in-progress",
+        error: `Cannot start reload while ${this.activeOp ?? "another operation"} is already in progress.`,
+        active: this.summary(this.active)
+      };
+    }
 
+    this.activeOp = "reload";
     this.reloadPromise = (async () => {
       this.cancelPendingRestart();
       if (this.restartPromise) {
@@ -530,6 +541,7 @@ export class RuntimeManager {
       return await this.reloadPromise;
     } finally {
       this.reloadPromise = undefined;
+      this.activeOp = null;
       if (!this.active && !this.shuttingDown) {
         void this.recoverIfStranded();
       }
@@ -545,8 +557,18 @@ export class RuntimeManager {
         active: this.summary(this.active)
       };
     }
-    if (this.reloadPromise) return this.reloadPromise;
+    if (this.reloadPromise) {
+      if (this.activeOp === "rollback") return this.reloadPromise;
+      return {
+        ok: false,
+        switched: false,
+        stage: "operation-in-progress",
+        error: `Cannot start rollback while ${this.activeOp ?? "another operation"} is already in progress.`,
+        active: this.summary(this.active)
+      };
+    }
 
+    this.activeOp = "rollback";
     this.reloadPromise = (async () => {
       this.cancelPendingRestart();
       if (this.restartPromise) {
@@ -655,6 +677,7 @@ export class RuntimeManager {
       return await this.reloadPromise;
     } finally {
       this.reloadPromise = undefined;
+      this.activeOp = null;
       if (!this.active && !this.shuttingDown) {
         void this.recoverIfStranded();
       }

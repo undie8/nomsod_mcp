@@ -87,6 +87,41 @@ $ownerMeta = [ordered]@{
 }
 [IO.File]::WriteAllText((Join-Path $dataDir "boot-owner.json"), ($ownerMeta | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
 
+# Initialize per-install HMAC secret key for BootAgent file bridges with restricted ACLs
+$bridgeKeyPath = Join-Path $dataDir "boot-bridge.key"
+$needBridgeKey = $true
+if (Test-Path -LiteralPath $bridgeKeyPath -PathType Leaf) {
+  try {
+    $existingKey = ([IO.File]::ReadAllText($bridgeKeyPath, [Text.Encoding]::UTF8)).Trim()
+    if ($existingKey -match '^[0-9a-fA-F]{64}$') { $needBridgeKey = $false }
+  } catch {}
+}
+if ($needBridgeKey) {
+  $keyBytes = New-Object byte[] 32
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($keyBytes)
+  } finally {
+    $rng.Dispose()
+  }
+  $keyHex = ([BitConverter]::ToString($keyBytes) -replace '-', '').ToLowerInvariant()
+  [IO.File]::WriteAllText($bridgeKeyPath, $keyHex + "`n", $utf8NoBom)
+}
+try {
+  $acl = New-Object System.Security.AccessControl.FileSecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+  $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  if ($identity.User) {
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($identity.User, [System.Security.AccessControl.FileSystemRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))
+  }
+  Set-Acl -LiteralPath $bridgeKeyPath -AclObject $acl
+} catch {
+  Write-Warning ("Could not restrict ACLs on boot-bridge.key: " + $_.Exception.Message)
+}
+
 function Register-BootTask([string]$TaskName, [string]$RunnerRole, [string]$Description) {
   $arg = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$bootRunner`" -Root `"$Root`" -Role $RunnerRole"
   $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg -WorkingDirectory $Root

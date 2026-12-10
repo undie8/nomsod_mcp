@@ -166,6 +166,57 @@ function Check-AutoDisarm([bool]$userLoggedIn) {
   }
 }
 
+function Get-BootBridgeKey {
+  $keyPath = Join-Path $dataDir "boot-bridge.key"
+  if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf)) {
+    return $null
+  }
+  try {
+    $key = ([IO.File]::ReadAllText($keyPath, [Text.Encoding]::UTF8)).Trim()
+    if ($key -match '^[0-9a-fA-F]{64}$') {
+      return $key.ToLowerInvariant()
+    }
+  } catch {}
+  return $null
+}
+
+function Test-BridgeHmac([string]$Canonical, [string]$ProvidedHmac) {
+  if ([string]::IsNullOrWhiteSpace($ProvidedHmac) -or ($ProvidedHmac -notmatch '^[0-9a-fA-F]{64}$')) {
+    return $false
+  }
+  $key = Get-BootBridgeKey
+  if (-not $key) {
+    return $false
+  }
+  $hmacObj = New-Object System.Security.Cryptography.HMACSHA256 (,[Text.Encoding]::UTF8.GetBytes($key))
+  try {
+    $computedBytes = $hmacObj.ComputeHash([Text.Encoding]::UTF8.GetBytes($Canonical))
+    $expectedHex = ([BitConverter]::ToString($computedBytes) -replace '-', '').ToLowerInvariant()
+  } finally {
+    $hmacObj.Dispose()
+  }
+  $providedLower = $ProvidedHmac.Trim().ToLowerInvariant()
+  $a = [Text.Encoding]::ASCII.GetBytes($expectedHex)
+  $b = [Text.Encoding]::ASCII.GetBytes($providedLower)
+  if ($a.Length -ne $b.Length) {
+    return $false
+  }
+  $diff = 0
+  for ($i = 0; $i -lt $a.Length; $i++) {
+    $diff = $diff -bor ($a[$i] -bxor $b[$i])
+  }
+  return ($diff -eq 0)
+}
+
+function Test-ValidCloudflaredExe([string]$ExePath) {
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return $false }
+  if ($ExePath -notmatch '^[A-Za-z]:[\\/]') { return $false }
+  if (-not [IO.Path]::IsPathRooted($ExePath)) { return $false }
+  if ([IO.Path]::GetFileName($ExePath) -ine "cloudflared.exe") { return $false }
+  if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+  return $true
+}
+
 function Process-AutoLogonBridgeRequest {
   $reqPath = Join-Path $dataDir "autologon-request.json"
   $resPath = Join-Path $dataDir "autologon-response.json"
@@ -191,7 +242,11 @@ function Process-AutoLogonBridgeRequest {
     if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
       throw "Stale auto-logon request expired (ageMs=$ageMs)."
     }
-    if ($null -ne $req.PSObject.Properties['expiresAtMs'] -and $null -ne $req.expiresAtMs -and $nowUnixMs -gt [int64]$req.expiresAtMs) {
+    if ($null -eq $req.PSObject.Properties['expiresAtMs'] -or $null -eq $req.expiresAtMs) {
+      throw "Auto-logon request missing expiresAtMs."
+    }
+    $expiresAtMs = [int64]$req.expiresAtMs
+    if ($nowUnixMs -gt $expiresAtMs) {
       throw "Auto-logon request past expiresAtMs."
     }
     $act = [string]$req.action
@@ -200,6 +255,13 @@ function Process-AutoLogonBridgeRequest {
     }
     $delay = if ($null -ne $req.rebootDelaySeconds) { [int]$req.rebootDelaySeconds } else { 3 }
     $lockAfter = ($req.lockAfterLogon -eq $true)
+    $providedHmac = if ($null -ne $req.PSObject.Properties['hmac']) { [string]$req.hmac } else { "" }
+    $lockStr = if ($lockAfter) { "true" } else { "false" }
+    $canonical = "autologon-v1`n$nonce`n$act`n$reqAt`n$expiresAtMs`n$delay`n$lockStr"
+    if (-not (Test-BridgeHmac -Canonical $canonical -ProvidedHmac $providedHmac)) {
+      Write-BootLog "REJECTED unauthorized auto-logon bridge request (invalid HMAC)"
+      throw "Unauthorized auto-logon bridge request (invalid HMAC)."
+    }
     Write-BootLog "processing bridged auto-logon action=$act lockAfter=$lockAfter"
     $payload = Invoke-AutoLogonScript -action $act -rebootDelay $delay -lockAfter $lockAfter
     $envelope = [ordered]@{
@@ -274,7 +336,11 @@ function Process-SecureDesktopBridgeRequest {
     if ($ageMs -lt -60000 -or $ageMs -gt 30000) {
       throw "Stale secure desktop request expired (ageMs=$ageMs)."
     }
-    if ($null -ne $req.PSObject.Properties['expiresAtMs'] -and $null -ne $req.expiresAtMs -and $nowUnixMs -gt [int64]$req.expiresAtMs) {
+    if ($null -eq $req.PSObject.Properties['expiresAtMs'] -or $null -eq $req.expiresAtMs) {
+      throw "Secure desktop request missing expiresAtMs."
+    }
+    $expiresAtMs = [int64]$req.expiresAtMs
+    if ($nowUnixMs -gt $expiresAtMs) {
       throw "Secure desktop request past expiresAtMs."
     }
     $cmd = ([string]$req.command).Trim().ToLowerInvariant()
@@ -282,11 +348,6 @@ function Process-SecureDesktopBridgeRequest {
     if ($cmd -notin $allowedCmds) {
       throw "Unsupported secure desktop command: $cmd"
     }
-    $desktopExe = Resolve-DesktopWinExecutable
-    if (-not $desktopExe) {
-      throw "NomsodDesktopWin.exe not found under $Root."
-    }
-
     $reqArgs = @()
     if ($null -ne $req.args) {
       foreach ($a in @($req.args)) {
@@ -295,6 +356,17 @@ function Process-SecureDesktopBridgeRequest {
     }
     if ($reqArgs.Count -gt 8) {
       throw "Too many secure desktop arguments."
+    }
+    $providedHmac = if ($null -ne $req.PSObject.Properties['hmac']) { [string]$req.hmac } else { "" }
+    $argsB64 = (@($reqArgs) | ForEach-Object { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_)) }) -join ","
+    $canonical = "secure-desktop-v1`n$nonce`n$cmd`n$reqAt`n$expiresAtMs`n$argsB64"
+    if (-not (Test-BridgeHmac -Canonical $canonical -ProvidedHmac $providedHmac)) {
+      Write-BootLog "REJECTED unauthorized secure desktop bridge request (invalid HMAC)"
+      throw "Unauthorized secure desktop bridge request (invalid HMAC)."
+    }
+    $desktopExe = Resolve-DesktopWinExecutable
+    if (-not $desktopExe) {
+      throw "NomsodDesktopWin.exe not found under $Root."
     }
 
     $shotsDir = Join-Path $dataDir "secure-shots"
@@ -525,7 +597,12 @@ try {
         $tunnelId = $envMap["NOMSOD_TUNNEL_ID"]
         $cfExe = if ($envMap["NOMSOD_CLOUDFLARED_EXE"]) { $envMap["NOMSOD_CLOUDFLARED_EXE"] } else { Join-Path $Root ".runtime\cloudflared\cloudflared.exe" }
         $credFile = if ($envMap["NOMSOD_TUNNEL_CREDENTIALS"]) { $envMap["NOMSOD_TUNNEL_CREDENTIALS"] } else { Join-Path $Root "data\cloudflared\$tunnelId.json" }
-        if (-not $tunnelId -or -not (Test-Path $cfExe) -or -not (Test-Path $credFile)) {
+        if (-not (Test-ValidCloudflaredExe $cfExe)) {
+          Write-BootLog "WARN: rejecting invalid NOMSOD_CLOUDFLARED_EXE path: $cfExe"
+          Start-Sleep -Seconds 30
+          continue
+        }
+        if (-not $tunnelId -or -not (Test-Path $credFile)) {
           Start-Sleep -Seconds 30
           continue
         }

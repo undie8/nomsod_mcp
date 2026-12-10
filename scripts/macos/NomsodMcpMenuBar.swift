@@ -217,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isRefreshingStatus else { return }
         isRefreshingStatus = true
 
-        let port = Int(env["NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"] ?? "34122") ?? 34122
+        let port = Int(env["NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"] ?? "3232") ?? 3232
         let gatewayPort = Int(env["NOMSOD_GATEWAY_PORT"] ?? "3219") ?? 3219
         let controlPort = Int(env["NOMSOD_CONTROL_PORT"] ?? "") ?? (gatewayPort + 2)
         let keyFromFile = (try? String(contentsOfFile: repoRoot + "/data/control.key", encoding: .utf8))?

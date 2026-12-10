@@ -1,5 +1,6 @@
+import crypto from "node:crypto";
 import dns from "node:dns";
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { URL } from "node:url";
@@ -42,6 +43,73 @@ function readInstallRole(baseDir: string): string | undefined {
   }
 }
 
+function loadOrCreateAgentControlKey(baseDir: string): string {
+  const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
+  if (configured) return configured;
+
+  const keyPath = process.env.NOMSOD_CONTROL_KEY_PATH || path.resolve(baseDir, "data", "control.key");
+  try {
+    if (existsSync(keyPath)) {
+      const existing = readFileSync(keyPath, "utf8").trim();
+      if (existing) return existing;
+    }
+  } catch {}
+
+  const generated = "nsc_" + crypto.randomBytes(32).toString("base64url");
+  mkdirSync(path.dirname(keyPath), { recursive: true });
+  writeFileSync(keyPath, generated + "\n", { encoding: "utf8", mode: 0o600 });
+  try { chmodSync(keyPath, 0o600); } catch {}
+  return generated;
+}
+
+function safeEqualControlKey(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAuthorizedControlRequest(req: http.IncomingMessage, baseDir: string): boolean {
+  const headerVal = req.headers["x-nomsod-control-key"];
+  const provided = typeof headerVal === "string" ? headerVal.trim() : "";
+  if (!provided) return false;
+
+  const envKey = (process.env.NOMSOD_CONTROL_KEY || "").trim();
+  if (envKey && safeEqualControlKey(provided, envKey)) return true;
+
+  const keyPath = process.env.NOMSOD_CONTROL_KEY_PATH || path.resolve(baseDir, "data", "control.key");
+  try {
+    if (existsSync(keyPath)) {
+      const fileKey = readFileSync(keyPath, "utf8").trim();
+      if (fileKey && safeEqualControlKey(provided, fileKey)) return true;
+    }
+  } catch {}
+
+  return safeEqualControlKey(provided, agentControlKey);
+}
+
+function extractSafeActionDetail(params: Record<string, unknown>): string {
+  return typeof params.path === "string"
+    ? params.path
+    : typeof params.command === "string"
+      ? params.command
+      : typeof params.query === "string"
+        ? params.query
+        : typeof params.url === "string"
+          ? params.url
+          : typeof params.selector === "string"
+            ? params.selector
+            : typeof params.text === "string"
+              ? "[redacted]"
+              : typeof params.key === "string"
+                ? params.key
+                : typeof params.title === "string"
+                  ? params.title
+                  : "";
+}
+
+const agentControlKey = loadOrCreateAgentControlKey(root);
 const installRole = readInstallRole(root);
 const gatewayUrls = new Set<string>(
   resolveInitialGatewayUrls(localGatewayUrl, configuredGatewayUrls, installRole)
@@ -315,43 +383,11 @@ async function handleRequest(request: AgentRequest): Promise<unknown> {
 
   try {
     const result = await workerManager.execute(request.method, request.params, workerTimeoutMs);
-    const detail = typeof params.path === "string"
-      ? params.path
-      : typeof params.command === "string"
-        ? params.command
-        : typeof params.query === "string"
-          ? params.query
-          : typeof params.url === "string"
-            ? params.url
-            : typeof params.selector === "string"
-              ? params.selector
-              : typeof params.text === "string"
-                ? params.text
-                : typeof params.key === "string"
-                  ? params.key
-                  : typeof params.title === "string"
-                    ? params.title
-                    : "";
+    const detail = extractSafeActionDetail(params);
     jobManager.recordAction(request.method, detail, Date.now() - start, "completed");
     return result;
   } catch (error) {
-    const detail = typeof params.path === "string"
-      ? params.path
-      : typeof params.command === "string"
-        ? params.command
-        : typeof params.query === "string"
-          ? params.query
-          : typeof params.url === "string"
-            ? params.url
-            : typeof params.selector === "string"
-              ? params.selector
-              : typeof params.text === "string"
-                ? params.text
-                : typeof params.key === "string"
-                  ? params.key
-                  : typeof params.title === "string"
-                    ? params.title
-                    : "";
+    const detail = extractSafeActionDetail(params);
     jobManager.recordAction(request.method, detail, Date.now() - start, "failed");
     throw error;
   }
@@ -393,6 +429,14 @@ async function startHealthServer(): Promise<void> {
     }
 
     if (req.method === "GET" && url.pathname === "/jobs") {
+      if (!isAuthorizedControlRequest(req, root)) {
+        res.writeHead(401, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store"
+        });
+        res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
       res.writeHead(200, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store"
@@ -406,6 +450,14 @@ async function startHealthServer(): Promise<void> {
     }
 
     if (req.method === "POST" && url.pathname === "/jobs/cancel") {
+      if (!isAuthorizedControlRequest(req, root)) {
+        res.writeHead(401, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store"
+        });
+        res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+        return;
+      }
       if (req.headers.origin) {
         res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: "forbidden_origin" }));

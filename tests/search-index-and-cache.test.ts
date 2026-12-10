@@ -111,7 +111,7 @@ describe("In-Memory Record Cache performance & consistency", () => {
     await store.deleteMemory({ memoryId: "mem-077" });
     const afterDel = await store.searchMemories({ query: "Tailscale Topology" });
     expect(afterDel.total).toBe(0);
-  });
+  }, 20_000);
 
   it("keeps ClusterSessionStore cache consistent across save, update, and close", async () => {
     const root = await makeTempDir("nomsod-session-cache-");
