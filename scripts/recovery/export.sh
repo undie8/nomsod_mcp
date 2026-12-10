@@ -160,12 +160,16 @@ REC_CREATED_AT="$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" \
 ' "$RECOVERY"
 chmod 600 "$RECOVERY"
 
-mkdir -p "$(dirname "$DEST")"
+DEST_DIR="$(dirname "$DEST")"
+mkdir -p "$DEST_DIR"
+DEST="$(cd "$DEST_DIR" && pwd)/$(basename "$DEST")"
 rm -f "$DEST"
 (
+  umask 077
   cd "$WORK"
   /usr/bin/zip -qry "$DEST" "Nomsod-Recovery-Kit"
 )
+chmod 600 "$DEST"
 
 echo "Nomsod MCP recovery kit created."
 echo "Store this ZIP outside Nomsod computers and protect it as a sensitive credential backup."

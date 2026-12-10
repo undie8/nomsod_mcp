@@ -719,14 +719,29 @@ export class ClusterRelayStore {
         const raw = await readBoundedUtf8File(filePath, this.storeDir, MAX_RECORD_BYTES);
         const parsed = JSON.parse(raw) as RelayRecord;
         if (!parsed || parsed.version !== 1 || parsed.id !== id) continue;
+        const existing = Object.hasOwn(this.manifest.entries, id)
+          ? this.manifest.entries[id]
+          : undefined;
+        if (existing?.deleted) {
+          let recordUpdatedAtMs =
+            typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
+              ? parsed.updatedAtMs
+              : undefined;
+          if (recordUpdatedAtMs === undefined) {
+            const st = await fs.lstat(filePath).catch(() => null);
+            recordUpdatedAtMs = st ? Math.round(st.mtimeMs) : 0;
+          }
+          if (recordUpdatedAtMs <= existing.updatedAtMs) {
+            await safeUnlink(filePath).catch(() => undefined);
+            this.runtimeDelivery.delete(id);
+            continue;
+          }
+        }
         diskIds.add(id);
         total += 1;
         if (parsed.enabled) enabled += 1;
         const sha = sha256Utf8(raw);
         const bytes = Buffer.byteLength(raw, "utf8");
-        const existing = Object.hasOwn(this.manifest.entries, id)
-          ? this.manifest.entries[id]
-          : undefined;
         if (!existing || existing.deleted || existing.sha256 !== sha) {
           const updatedAtMs = existing
             ? Math.max(nowMs, existing.updatedAtMs + 1)

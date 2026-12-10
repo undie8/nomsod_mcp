@@ -167,6 +167,11 @@ function proxyPeerMedia(
         });
         upstreamRes.on("aborted", () => res.destroy());
         upstreamRes.on("error", () => res.destroy());
+        upstreamRes.on("close", () => {
+          if (!upstreamRes.complete && !res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        });
         upstreamRes.pipe(res);
         finish(true);
       }

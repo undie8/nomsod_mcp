@@ -155,17 +155,29 @@ export async function loadOrCreateBootBridgeKey(rootDir: string): Promise<string
   } catch {}
 
   const generated = randomBytes(32).toString("hex");
+  const tmpPath = `${keyPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
-    await fs.writeFile(keyPath, generated + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-    return generated;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
-      const existing = (await fs.readFile(keyPath, "utf8")).trim();
-      if (/^[0-9a-f]{64}$/i.test(existing)) {
-        return existing.toLowerCase();
+    await fs.writeFile(tmpPath, generated + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await fs.chmod(tmpPath, 0o600).catch(() => undefined);
+    try {
+      await fs.link(tmpPath, keyPath);
+      return generated;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        try {
+          const winner = (await fs.readFile(keyPath, "utf8")).trim();
+          if (/^[0-9a-f]{64}$/i.test(winner)) {
+            return winner.toLowerCase();
+          }
+        } catch {}
+        // Pre-existing 0-byte/corrupt file: self-heal atomically via rename.
+        await renameWithRetry(tmpPath, keyPath);
+        return generated;
       }
+      throw err;
     }
-    throw err;
+  } finally {
+    await fs.unlink(tmpPath).catch(() => undefined);
   }
 }
 

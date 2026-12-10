@@ -678,18 +678,33 @@ export class ClusterUpstreamMcpStore {
       if (entry.name.startsWith(".") || !entry.name.endsWith(".json") || !entry.isFile()) continue;
       const id = entry.name.slice(0, -5);
       if (!ID_RE.test(id) || isWindowsReservedSegment(id)) continue;
-      present.add(id);
       try {
         const abs = path.join(this.storeDir, entry.name);
         const raw = await readBoundedUtf8File(abs, this.storeDir, MAX_FILE_BYTES);
         const parsed = JSON.parse(raw);
         if (!isValidRecord(parsed, id)) continue;
         if (!isSafeUpstreamRecordForIngest(parsed)) continue;
-        this.cache.set(id, parsed);
-        const sha = sha256Utf8(raw);
         const existing = Object.hasOwn(this.manifest.entries, id)
           ? this.manifest.entries[id]
           : undefined;
+        if (existing?.deleted) {
+          let recordUpdatedAtMs =
+            typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
+              ? parsed.updatedAtMs
+              : undefined;
+          if (recordUpdatedAtMs === undefined) {
+            const st = await fs.lstat(abs).catch(() => null);
+            recordUpdatedAtMs = st ? Math.round(st.mtimeMs) : 0;
+          }
+          if (recordUpdatedAtMs <= existing.updatedAtMs) {
+            await safeUnlink(abs).catch(() => undefined);
+            this.cache.delete(id);
+            continue;
+          }
+        }
+        present.add(id);
+        this.cache.set(id, parsed);
+        const sha = sha256Utf8(raw);
         if (!existing) {
           const seededUpdatedAtMs =
             typeof parsed.updatedAtMs === "number" &&

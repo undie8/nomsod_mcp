@@ -979,7 +979,21 @@ export async function executeAction(method: string, rawParams: unknown): Promise
             throw new Error(`Binary write SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}. Verify expectedSha256 matches the exact decoded binary bytes.`);
           }
 
-          const backup = destExists ? await captureFileBackup(target, "fs.write") : null;
+          let targetExistsNow = false;
+          try {
+            const targetStat = await fs.lstat(target);
+            if (targetStat.isSymbolicLink() || targetStat.isDirectory()) {
+              throw new Error(`Refusing to write to directory or symlink: ${target}`);
+            }
+            targetExistsNow = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+          if (targetExistsNow && !overwrite) {
+            throw new Error(`Target file already exists: ${target}. Pass overwrite=true to replace it.`);
+          }
+
+          const backup = targetExistsNow && overwrite ? await captureFileBackup(target, "fs.write") : null;
           await renameWithRetry(tmpSibling, target);
           if (isTemp) {
             const metaPath = `${target}.meta.json`;

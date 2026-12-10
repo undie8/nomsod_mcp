@@ -449,25 +449,38 @@ export class ClusterMemoryStore {
           }
           const cached = this.recordCache.get(validId);
           if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-            return { validId, stat, cached, raw: null as string | null, rec: null as MemoryRecord | null };
+            return { validId, fullPath, stat, cached, raw: null as string | null, rec: null as MemoryRecord | null };
           }
           const raw = await this.tryReadBounded(fullPath, this.maxFileBytes);
           if (!raw) return null;
           const rec = this.parseMemoryJson(raw, validId);
           if (!rec) return null;
-          return { validId, stat, cached: null, raw, rec };
+          return { validId, fullPath, stat, cached: null, raw, rec };
         })
       );
 
       for (const item of inspected) {
         if (!item) continue;
-        const { validId, stat } = item;
-        foundOnDisk.add(validId);
+        const { validId, fullPath, stat } = item;
+        const existing = Object.hasOwn(this.manifest.entries, validId)
+          ? this.manifest.entries[validId]
+          : undefined;
 
         if (item.cached) {
-          const existing = Object.hasOwn(this.manifest.entries, validId)
-            ? this.manifest.entries[validId]
-            : undefined;
+          if (existing?.deleted) {
+            const recordUpdatedAtMs =
+              typeof item.cached.record.updatedAtMs === "number" &&
+              Number.isFinite(item.cached.record.updatedAtMs) &&
+              item.cached.record.updatedAtMs > 0
+                ? item.cached.record.updatedAtMs
+                : Math.round(stat.mtimeMs);
+            if (recordUpdatedAtMs <= existing.updatedAtMs) {
+              await safeUnlink(fullPath).catch(() => undefined);
+              this.recordCache.delete(validId);
+              continue;
+            }
+          }
+          foundOnDisk.add(validId);
           if (!existing || existing.deleted || existing.sha256 !== item.cached.sha256) {
             this.manifest.entries[validId] = {
               memoryId: validId,
@@ -483,12 +496,23 @@ export class ClusterMemoryStore {
 
         const raw = item.raw!;
         const rec = item.rec!;
+        if (existing?.deleted) {
+          const recordUpdatedAtMs =
+            typeof rec.updatedAtMs === "number" &&
+            Number.isFinite(rec.updatedAtMs) &&
+            rec.updatedAtMs > 0
+              ? rec.updatedAtMs
+              : Math.round(stat.mtimeMs);
+          if (recordUpdatedAtMs <= existing.updatedAtMs) {
+            await safeUnlink(fullPath).catch(() => undefined);
+            this.recordCache.delete(validId);
+            continue;
+          }
+        }
+        foundOnDisk.add(validId);
         const sha = sha256Utf8(raw);
         const bytes = Buffer.byteLength(raw, "utf8");
         this.setCachedRecord(rec, sha, stat.mtimeMs, stat.size);
-        const existing = Object.hasOwn(this.manifest.entries, validId)
-          ? this.manifest.entries[validId]
-          : undefined;
         if (!existing || existing.deleted || existing.sha256 !== sha) {
           this.manifest.entries[validId] = {
             memoryId: validId,

@@ -9,7 +9,7 @@ const SENSITIVE_FIELD_RE =
 const SECRET_VALUE_RE =
   /(?:^|\b)(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._~+/-]{10,}|Basic\s+[A-Za-z0-9+/=]{10,})/i;
 const SENSITIVE_QUERY_PARAM_RE =
-  /^(?:token|code|key|api_?key|sig|signature|auth|secret|password|passwd|session|sid|access_token|refresh_token|id_token|state|nonce|jwt)$/i;
+  /(?:^|[_-])(?:token|code|key|sig|signature|auth|secret|pass(?:word|wd|code|phrase)?|pwd|session|sid|state|nonce|jwt|csrf|xsrf|otp|totp|2fa|mfa|pin|cvv|cvc|bearer|credential|cookie)(?:$|[_-])|(?:api|x[_-]?api|access|refresh|id|auth|client|csrf|xsrf|oauth|private|secret)[_-]?(?:key|token|secret|code)|session[_-]?id/i;
 
 export interface RecordedStepMeta {
   step: BrowserStep;
@@ -21,6 +21,7 @@ export interface RecordCaptureContext {
   refMeta?: RefSnapshotMeta;
   isSensitive?: boolean;
   fieldHint?: string;
+  fieldHints?: string[];
 }
 
 function sanitizeLabel(raw: string, maxLen = 120): string {
@@ -49,8 +50,13 @@ export function sanitizeRecordedUrl(rawUrl: string): { url: string; redacted: bo
       parsed.password = "";
       redacted = true;
     }
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+    if (parsed.hash) {
+      parsed.hash = "";
+      redacted = true;
+    }
+    for (const key of Array.from(new Set(parsed.searchParams.keys()))) {
+      const values = parsed.searchParams.getAll(key);
+      if (SENSITIVE_QUERY_PARAM_RE.test(key) || values.some(v => looksLikeSecretValue(v))) {
         parsed.searchParams.set(key, "REDACTED");
         redacted = true;
       }
@@ -220,17 +226,22 @@ export class BrowserRecorder {
       case "type": {
         const durable = resolveDurableTarget(rawStep.selector, rawStep.target, ctx.refMeta);
         if (!durable.selector && !durable.target) return;
-        const fieldHint =
-          ctx.fieldHint ||
-          ctx.refMeta?.name ||
-          ctx.refMeta?.placeholder ||
-          durable.target?.label ||
-          durable.target?.placeholder ||
-          durable.selector;
+        const candidates = [
+          ...(Array.isArray(ctx.fieldHints) ? ctx.fieldHints : []),
+          ctx.fieldHint,
+          ctx.refMeta?.name,
+          ctx.refMeta?.placeholder,
+          durable.target?.label,
+          durable.target?.placeholder,
+          durable.target?.text,
+          durable.selector
+        ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+        const sensitiveHint = candidates.find(isSensitiveFieldHint);
+        const fieldHint = sensitiveHint || candidates[0];
         const mustRedact =
           this.redactAllInputs ||
           ctx.isSensitive === true ||
-          isSensitiveFieldHint(fieldHint) ||
+          candidates.some(isSensitiveFieldHint) ||
           looksLikeSecretValue(rawStep.text);
         const text = mustRedact ? `{{SECRET:${sanitizeFieldToken(fieldHint)}}}` : rawStep.text;
         redacted = mustRedact;
@@ -245,6 +256,18 @@ export class BrowserRecorder {
         break;
       }
       case "keypress": {
+        if (this.redactAllInputs) {
+          const isControlOrNavKey =
+            /^(?:Enter|Escape|Tab|Backspace|Delete|Arrow(?:Left|Up|Right|Down)|Home|End|PageUp|PageDown|F\d{1,2})$/i.test(
+              rawStep.key
+            );
+          const hasShortcutModifier = Boolean(
+            rawStep.modifiers?.some(m => m === "Control" || m === "Meta" || m === "Alt")
+          );
+          if (!isControlOrNavKey && !hasShortcutModifier) {
+            return;
+          }
+        }
         step = {
           action: "keypress",
           key: rawStep.key,

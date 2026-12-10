@@ -655,7 +655,6 @@ export class ClusterSessionStore {
       if (entry.isSymbolicLink() || !entry.isFile()) continue;
       const sessionId = entry.name.slice(0, -5);
       if (!SESSION_ID_RE.test(sessionId) || isWindowsReservedSegment(sessionId)) continue;
-      presentIds.add(sessionId);
       try {
         const abs = path.join(this.sessionsDir, entry.name);
         const stat = await fs.lstat(abs);
@@ -663,8 +662,24 @@ export class ClusterSessionStore {
           this.recordCache.delete(sessionId);
           continue;
         }
+        const existing = Object.hasOwn(this.manifest.entries, sessionId)
+          ? this.manifest.entries[sessionId]
+          : undefined;
         const cached = this.recordCache.get(sessionId);
         if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+          if (existing?.deleted) {
+            const recordUpdatedAtMs =
+              typeof cached.record.updatedAtMs === "number" && Number.isFinite(cached.record.updatedAtMs)
+                ? cached.record.updatedAtMs
+                : Math.round(stat.mtimeMs);
+            if (recordUpdatedAtMs <= existing.updatedAtMs) {
+              await safeUnlink(abs).catch(() => undefined);
+              this.recordCache.delete(sessionId);
+              this.statusCache.delete(sessionId);
+              continue;
+            }
+          }
+          presentIds.add(sessionId);
           onDisk.set(sessionId, {
             sha256: cached.sha256,
             bytes: stat.size,
@@ -682,27 +697,44 @@ export class ClusterSessionStore {
         }
         const content = decodeStrictUtf8Buffer(buf);
         const sha = sha256Utf8(content);
+        let parsedRecord: SessionRecord | null = null;
         let parsedStatus: "active" | "done" | undefined;
         let parsedUpdatedAtMs: number | undefined;
         let parsedOriginNode: string | undefined;
         try {
           const parsed = JSON.parse(content);
           if (isValidSessionRecord(parsed, sessionId)) {
+            parsedRecord = parsed;
             parsedStatus = parsed.status;
             parsedUpdatedAtMs = parsed.updatedAtMs;
             parsedOriginNode = parsed.originNode;
-            this.putRecordCache(sessionId, {
-              record: parsed,
-              sha256: sha,
-              mtimeMs: stat.mtimeMs,
-              size: stat.size
-            });
-          } else {
-            this.recordCache.delete(sessionId);
           }
         } catch {
+          // Invalid JSON handled below
+        }
+        if (existing?.deleted) {
+          const recordUpdatedAtMs =
+            typeof parsedUpdatedAtMs === "number" && Number.isFinite(parsedUpdatedAtMs)
+              ? parsedUpdatedAtMs
+              : Math.round(stat.mtimeMs);
+          if (recordUpdatedAtMs <= existing.updatedAtMs) {
+            await safeUnlink(abs).catch(() => undefined);
+            this.recordCache.delete(sessionId);
+            this.statusCache.delete(sessionId);
+            continue;
+          }
+        }
+        if (parsedRecord) {
+          this.putRecordCache(sessionId, {
+            record: parsedRecord,
+            sha256: sha,
+            mtimeMs: stat.mtimeMs,
+            size: stat.size
+          });
+        } else {
           this.recordCache.delete(sessionId);
         }
+        presentIds.add(sessionId);
         onDisk.set(sessionId, {
           sha256: sha,
           bytes: Buffer.byteLength(content, "utf8"),
@@ -712,7 +744,7 @@ export class ClusterSessionStore {
           parsedOriginNode
         });
       } catch {
-        // Transient read error: presentIds prevents false tombstone
+        // Transient read error: isConfirmedMissing prevents false tombstone
       }
     }
 

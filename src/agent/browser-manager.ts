@@ -28,6 +28,7 @@ import type {
   BrowserSnapshotMode,
   BrowserSnapshotParams,
   BrowserSnapshotResult,
+  BrowserStep,
   BrowserStepOutcome,
   BrowserTakeoverParams,
   BrowserTakeoverResult,
@@ -47,7 +48,7 @@ import {
   resolveProfileDir,
   type ProfileLockHandle
 } from "./browser-profiles.js";
-import { BrowserRecorder } from "./browser-recorder.js";
+import { BrowserRecorder, type RecordCaptureContext } from "./browser-recorder.js";
 import {
   computeSnapshotDiff,
   filterSnapshotLinesByQuery,
@@ -192,6 +193,21 @@ export class BrowserManager {
     startUrl: string;
   } | null = null;
   private recorder = new BrowserRecorder();
+  private recordSuppressDepth = 0;
+
+  private recordStep(rawStep: BrowserStep, ctx?: RecordCaptureContext): void {
+    if (this.recordSuppressDepth > 0) return;
+    this.recorder.recordStep(rawStep, ctx);
+  }
+
+  private async withRecordingSuppressed<T>(fn: () => Promise<T>): Promise<T> {
+    this.recordSuppressDepth++;
+    try {
+      return await fn();
+    } finally {
+      this.recordSuppressDepth = Math.max(0, this.recordSuppressDepth - 1);
+    }
+  }
 
   private pruneStaleInflightRequests(now = Date.now(), ttlMs = 30_000): void {
     const cutoff = now - ttlMs;
@@ -747,6 +763,29 @@ export class BrowserManager {
       await this.connectTarget(target, this.attachedPort);
       return;
     }
+    if (this.browser && this.browser.process.exitCode === null) {
+      const reattachGen = this.closeGeneration;
+      try {
+        const available = await this.targets(this.browser.port);
+        if (this.closeGeneration !== reattachGen) {
+          throw new Error("Browser session closed during reattach");
+        }
+        const survivor = available.find(t => t.id === this.activeTargetId) || available[0];
+        if (survivor && this.browser) {
+          await this.connectTarget(survivor, this.browser.port);
+          if (this.closeGeneration !== reattachGen) {
+            throw new Error("Browser session closed during reattach");
+          }
+          this.touchHeadlessActivity();
+          return;
+        }
+      } catch (err) {
+        if (this.closeGeneration !== reattachGen) {
+          throw err;
+        }
+        // Surviving managed browser could not be reattached; fall back to close & relaunch.
+      }
+    }
     if (this.browser) await this.close();
     const launchGen = this.closeGeneration;
     const launched = await launchBrowser({ headless: true });
@@ -769,7 +808,9 @@ export class BrowserManager {
       }
       this.scheduleHeadlessIdleClose();
     } catch (err) {
-      await this.close().catch(() => {});
+      if (this.closeGeneration === launchGen) {
+        await this.close().catch(() => {});
+      }
       throw err;
     }
   }
@@ -1039,7 +1080,7 @@ export class BrowserManager {
         }
       });
 
-      this.recorder.recordStep({ action: "navigate", url: params.url });
+      this.recordStep({ action: "navigate", url: params.url });
       return navResult;
     });
   }
@@ -1123,7 +1164,7 @@ export class BrowserManager {
 
       if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
         await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
-        this.recorder.recordStep({ action: "clickAt", x: params.x, y: params.y, button, clickCount });
+        this.recordStep({ action: "clickAt", x: params.x, y: params.y, button, clickCount });
         return {
           ok: true,
           selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
@@ -1181,7 +1222,7 @@ export class BrowserManager {
 
       if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
         await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
-        this.recorder.recordStep(
+        this.recordStep(
           { action: "click", selector: params.selector, target: params.target, button, clickCount },
           { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
         );
@@ -1195,7 +1236,7 @@ export class BrowserManager {
         };
       }
 
-      this.recorder.recordStep(
+      this.recordStep(
         { action: "click", selector: params.selector, target: params.target, button, clickCount },
         { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
       );
@@ -1236,11 +1277,19 @@ export class BrowserManager {
         const inputTypeAttr = (el.getAttribute('type') || '').toLowerCase();
         const autoCompleteAttr = (el.getAttribute('autocomplete') || '').toLowerCase();
         const isSensitive = inputTypeAttr === 'password' || /one-time-code|current-password|new-password|cc-/i.test(autoCompleteAttr);
-        const fieldHint = (el.getAttribute('name') || el.id || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 80);
+        const fieldHints = [
+          el.getAttribute('name'),
+          el.id,
+          el.getAttribute('aria-label'),
+          el.getAttribute('placeholder'),
+          el.getAttribute('data-placeholder'),
+          el.getAttribute('autocomplete')
+        ].filter(v => typeof v === 'string' && v.trim().length > 0).map(v => v.trim().slice(0, 80));
+        const fieldHint = fieldHints[0] || '';
         const requestedMode = ${JSON.stringify(inputMode)};
         const useInsertText = requestedMode === 'insertText' || (requestedMode === 'auto' && isCE);
         if (!useInsertText) {
-          return { found: true, useInsertText: false, isSensitive, fieldHint };
+          return { found: true, useInsertText: false, isSensitive, fieldHint, fieldHints };
         }
         el.focus();
         if (${clearFirst ? "true" : "false"}) {
@@ -1274,6 +1323,7 @@ export class BrowserManager {
           useInsertText: true,
           isSensitive,
           fieldHint,
+          fieldHints,
           hasBox: rect.width > 0 && rect.height > 0,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2
@@ -1398,10 +1448,10 @@ export class BrowserManager {
       }
 
       if (pressEnter) {
-        await this.keypress({ key: "Enter" });
+        await this.withRecordingSuppressed(() => this.keypress({ key: "Enter" }));
       }
 
-      this.recorder.recordStep(
+      this.recordStep(
         {
           action: "type",
           selector: params.selector,
@@ -1414,7 +1464,10 @@ export class BrowserManager {
         {
           refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined,
           isSensitive: Boolean(probe.isSensitive),
-          fieldHint: typeof probe.fieldHint === "string" ? probe.fieldHint : undefined
+          fieldHint: typeof probe.fieldHint === "string" ? probe.fieldHint : undefined,
+          fieldHints: Array.isArray(probe.fieldHints)
+            ? probe.fieldHints.filter((v: unknown): v is string => typeof v === "string" && v.trim().length > 0)
+            : undefined
         }
       );
 
@@ -2071,7 +2124,7 @@ export class BrowserManager {
     const point = result?.result?.value;
     if (!point) throw new Error("Hover target missing or hidden: " + spec.rawLabel);
     await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(point.x), y: Math.round(point.y) });
-    this.recorder.recordStep(
+    this.recordStep(
       { action: "hover", selector: params.selector, target: params.target },
       { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
     );
@@ -2098,7 +2151,7 @@ export class BrowserManager {
     const args = { key: key === "Space" ? " " : key, modifiers, windowsVirtualKeyCode };
     await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...args });
     await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...args });
-    this.recorder.recordStep({ action: "keypress", key, modifiers: params.modifiers });
+    this.recordStep({ action: "keypress", key, modifiers: params.modifiers });
     return { ok: true, key };
     });
   }
@@ -2197,7 +2250,7 @@ export class BrowserManager {
           Date.now() - this.lastNetworkActivityAt >= (params.networkIdleMs ?? 500)
         );
         if (domOk && networkOk) {
-          this.recorder.recordStep(
+          this.recordStep(
             {
               action: "wait",
               selector: params.selector,
@@ -2260,7 +2313,7 @@ export class BrowserManager {
       if (!res?.result?.value?.ok) {
         throw new Error(res?.result?.value?.error || `Failed to scroll target: ${spec.rawLabel}`);
       }
-      this.recorder.recordStep(
+      this.recordStep(
         { action: "scroll", selector: params.selector, target: params.target, direction: params.direction, amount, deltaX, deltaY },
         { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
       );
@@ -2271,7 +2324,7 @@ export class BrowserManager {
       expression: `window.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' })`,
       returnByValue: true
     });
-    this.recorder.recordStep({ action: "scroll", direction: params.direction ?? "down", amount, deltaX, deltaY });
+    this.recordStep({ action: "scroll", direction: params.direction ?? "down", amount, deltaX, deltaY });
     return { ok: true, deltaX, deltaY };
     });
   }
@@ -2324,7 +2377,7 @@ export class BrowserManager {
     if (!val || !val.ok) {
       throw new Error(val?.error || `Failed to select option in ${spec.rawLabel}`);
     }
-    this.recorder.recordStep(
+    this.recordStep(
       { action: "select", selector: params.selector, target: params.target, value: val.value, label: val.label },
       { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
     );
@@ -2491,11 +2544,13 @@ export class BrowserManager {
           // Prevent unhandledRejection if click() throws or outlasts chooserPromise's timeout/close.
           chooserPromise.catch(() => {});
 
-          await this.click({
-            selector: params.triggerSelector,
-            target: params.triggerTarget,
-            timeoutMs
-          });
+          await this.withRecordingSuppressed(() =>
+            this.click({
+              selector: params.triggerSelector,
+              target: params.triggerTarget,
+              timeoutMs
+            })
+          );
 
           const chooser = await chooserPromise;
           if (typeof chooser.backendNodeId !== "number") {
@@ -2505,7 +2560,7 @@ export class BrowserManager {
             backendNodeId: chooser.backendNodeId,
             files
           });
-          this.recorder.recordStep(
+          this.recordStep(
             { action: "upload", triggerSelector: params.triggerSelector, triggerTarget: params.triggerTarget, files },
             { refMeta: triggerSpec.refId ? this.refMetadata.get(triggerSpec.refId) : undefined }
           );
@@ -2574,7 +2629,7 @@ export class BrowserManager {
         );
       }
       await this.send("DOM.setFileInputFiles", { nodeId, files });
-      this.recorder.recordStep(
+      this.recordStep(
         { action: "upload", selector: params.selector, target: params.target, files },
         { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
       );
@@ -2706,6 +2761,19 @@ export class BrowserManager {
     }
   }
 
+  private resolveNavigableCarryoverUrl(rawUrl?: string | null): string {
+    const candidate = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!candidate || candidate.toLowerCase() === "about:blank") {
+      return "about:blank";
+    }
+    try {
+      this.assertNavigableUrl(candidate);
+      return candidate;
+    } catch {
+      return "about:blank";
+    }
+  }
+
   private async launchAndConnectManagedBrowser(options: {
     headless: boolean;
     profileName?: string | null;
@@ -2718,73 +2786,125 @@ export class BrowserManager {
       this.assertNavigableUrl(options.url);
     }
 
-    let lock: ProfileLockHandle | null = null;
-    if (options.profileName) {
-      const resolved = resolveProfileDir(options.profileName);
-      lock = await acquireProfileLock(resolved.name, { headless: options.headless });
+    const entryGen = this.closeGeneration;
+    while (this.launchPromise) {
+      await this.launchPromise.catch(() => {});
+    }
+    if (this.closeGeneration !== entryGen) {
+      throw new Error("Browser session closed during launch");
     }
 
-    try {
-      const launched = await launchBrowser({
-        headless: options.headless,
-        browser: options.browser,
-        userDataDir: lock?.profileDir
-      });
-
-      this.browser = launched;
-      this.headlessMode = options.headless;
-      this.activeProfileName = lock?.profileName ?? null;
-      this.activeProfileLock = lock;
-      if (lock) {
-        await lock.update({ browserPid: launched.pid, port: launched.port, headless: options.headless });
+    let result!: { url: string; title: string };
+    const task = (async () => {
+      if (this.browser || this.attachedPort !== null) {
+        await this.close();
       }
+      const gen = this.closeGeneration;
+      let lock: ProfileLockHandle | null = null;
+      let launched: LaunchedBrowser | null = null;
 
-      const available = await this.targets(launched.port);
-      const target = available[0];
-      if (!target) {
-        throw new Error("No Chrome page found in launched browser");
-      }
-      await this.connectTarget(target, launched.port);
-
-      if (Array.isArray(options.cookiesToRestore) && options.cookiesToRestore.length > 0) {
-        const sanitizedCookies = options.cookiesToRestore
-          .filter(c => c && typeof c.name === "string" && typeof c.value === "string")
-          .map(c => ({
-            name: c.name,
-            value: c.value,
-            domain: c.domain,
-            path: c.path,
-            secure: c.secure,
-            httpOnly: c.httpOnly,
-            sameSite: c.sameSite,
-            expires: c.expires
-          }));
-        if (sanitizedCookies.length > 0) {
-          await this.send("Network.setCookies", { cookies: sanitizedCookies }).catch(() => {});
+      const assertStillCurrent = () => {
+        if (this.closeGeneration !== gen) {
+          throw new Error("Browser session closed during launch");
         }
-      }
+      };
 
-      if (options.url && options.url !== "about:blank") {
-        const nav = await this.navigate({ url: options.url });
+      try {
+        if (options.profileName) {
+          const resolved = resolveProfileDir(options.profileName);
+          lock = await acquireProfileLock(resolved.name, { headless: options.headless });
+          assertStillCurrent();
+        }
+
+        launched = await launchBrowser({
+          headless: options.headless,
+          browser: options.browser,
+          userDataDir: lock?.profileDir
+        });
+        assertStillCurrent();
+
+        this.browser = launched;
+        this.headlessMode = options.headless;
+        this.activeProfileName = lock?.profileName ?? null;
+        this.activeProfileLock = lock;
+        if (lock) {
+          await lock.update({ browserPid: launched.pid, port: launched.port, headless: options.headless });
+          assertStillCurrent();
+        }
+
+        const available = await this.targets(launched.port);
+        assertStillCurrent();
+        const target = available[0];
+        if (!target) {
+          throw new Error("No Chrome page found in launched browser");
+        }
+        await this.connectTarget(target, launched.port);
+        assertStillCurrent();
+
+        if (Array.isArray(options.cookiesToRestore) && options.cookiesToRestore.length > 0) {
+          const sanitizedCookies = options.cookiesToRestore
+            .filter(c => c && typeof c.name === "string" && typeof c.value === "string")
+            .map(c => ({
+              name: c.name,
+              value: c.value,
+              domain: c.domain,
+              path: c.path,
+              secure: c.secure,
+              httpOnly: c.httpOnly,
+              sameSite: c.sameSite,
+              expires: c.expires
+            }));
+          if (sanitizedCookies.length > 0) {
+            await this.send("Network.setCookies", { cookies: sanitizedCookies }).catch(() => {});
+            assertStillCurrent();
+          }
+        }
+
+        if (options.url && options.url !== "about:blank") {
+          if (!this.hasReadyPageSession()) {
+            throw new Error("Browser session closed during launch");
+          }
+          const nav = await this.navigate({ url: options.url });
+          assertStillCurrent();
+          if (!options.headless) {
+            await this.send("Page.bringToFront").catch(() => {});
+            assertStillCurrent();
+          }
+          this.scheduleHeadlessIdleClose();
+          result = { url: nav.url, title: nav.title };
+          return;
+        }
+
         if (!options.headless) {
           await this.send("Page.bringToFront").catch(() => {});
+          assertStillCurrent();
         }
         this.scheduleHeadlessIdleClose();
-        return { url: nav.url, title: nav.title };
+        const info = await this.readCurrentUrlAndTitle();
+        assertStillCurrent();
+        result = { url: info.safeUrl, title: info.title };
+      } catch (err) {
+        if (launched && this.browser !== launched) {
+          await launched.close().catch(() => {});
+        }
+        if (lock && this.activeProfileLock !== lock) {
+          await lock.release().catch(() => {});
+        }
+        if (this.closeGeneration === gen) {
+          await this.close().catch(() => {});
+        }
+        throw err;
       }
+    })();
 
-      if (!options.headless) {
-        await this.send("Page.bringToFront").catch(() => {});
+    this.launchPromise = task;
+    try {
+      await task;
+      return result;
+    } finally {
+      if (this.launchPromise === task) {
+        this.launchPromise = null;
       }
-      this.scheduleHeadlessIdleClose();
-      const info = await this.readCurrentUrlAndTitle();
-      return { url: info.safeUrl, title: info.title };
-    } catch (err) {
-      if (lock && this.activeProfileLock !== lock) {
-        await lock.release().catch(() => {});
-      }
-      await this.close().catch(() => {});
-      throw err;
     }
   }
 
@@ -2867,7 +2987,7 @@ export class BrowserManager {
           if (this.hasReadyPageSession()) {
             const info = await this.readCurrentUrlAndTitle();
             if (!params.url && info.rawUrl && info.rawUrl !== "about:blank") {
-              currentRawUrl = info.rawUrl;
+              currentRawUrl = this.resolveNavigableCarryoverUrl(info.rawUrl);
             }
             if (this.attachedPort === null && this.headlessMode) {
               try {
@@ -2930,6 +3050,17 @@ export class BrowserManager {
           if (!this.browser && this.attachedPort === null) {
             throw new Error("No active browser session for takeover wait. Call browser_takeover(action='start') first.");
           }
+          const gen = this.closeGeneration;
+          const isManaged = this.attachedPort === null;
+          const assertTakeoverSessionAlive = () => {
+            if (this.closeGeneration !== gen) {
+              throw new Error("Browser session was closed during takeover wait.");
+            }
+            if (isManaged && (!this.browser || this.browser.process.exitCode !== null)) {
+              throw new Error("Managed browser process exited during takeover wait.");
+            }
+          };
+          assertTakeoverSessionAlive();
           const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 500), 120_000);
           const started = Date.now();
           const hasSelectorOrTarget = Boolean(
@@ -2972,19 +3103,25 @@ export class BrowserManager {
           const port = this.requireActivePort("takeover wait");
 
           while (Date.now() - started < timeoutMs) {
+            assertTakeoverSessionAlive();
             if (!this.hasReadyPageSession()) {
               try {
                 const available = await this.targets(port);
+                assertTakeoverSessionAlive();
                 const survivor = available.find(t => t.id === this.activeTargetId) || available[0];
                 if (survivor) {
                   await this.connectTarget(survivor, port);
+                  assertTakeoverSessionAlive();
                 }
-              } catch {}
+              } catch (err) {
+                assertTakeoverSessionAlive();
+              }
             }
 
             if (this.hasReadyPageSession()) {
               try {
                 const res = await this.send("Runtime.evaluate", { expression: checkExpr, returnByValue: true }, 4000);
+                assertTakeoverSessionAlive();
                 const val = res?.result?.value;
                 if (val && typeof val === "object") {
                   lastSafeUrl = this.safeUrl(typeof val.url === "string" ? val.url : "");
@@ -3003,11 +3140,13 @@ export class BrowserManager {
                   }
                 }
               } catch {
+                assertTakeoverSessionAlive();
                 // Tab may be mid-navigation or OAuth popup closing; retry on next tick.
               }
             }
 
             await new Promise(resolve => setTimeout(resolve, 400));
+            assertTakeoverSessionAlive();
           }
 
           return {
@@ -3037,6 +3176,7 @@ export class BrowserManager {
 
           const info = await this.readCurrentUrlAndTitle();
           if (params.returnToHeadless === true && this.attachedPort === null && this.browser && !this.headlessMode) {
+            const reopenUrl = this.resolveNavigableCarryoverUrl(info.rawUrl);
             let cookiesToCarry: Array<Record<string, unknown>> = [];
             try {
               const ck = await this.send("Network.getAllCookies", {}, 5000);
@@ -3046,7 +3186,7 @@ export class BrowserManager {
             const reopened = await this.launchAndConnectManagedBrowser({
               headless: true,
               profileName: prevProfile,
-              url: info.rawUrl,
+              url: reopenUrl,
               cookiesToRestore: cookiesToCarry
             });
             return {

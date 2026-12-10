@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,12 +17,14 @@ export interface ProfileLockMetadata {
   port?: number;
   headless: boolean;
   startedAt: string;
+  lockToken?: string;
 }
 
 export interface ProfileLockHandle {
   profileName: string;
   profileDir: string;
   lockPath: string;
+  lockToken: string;
   update(patch: Partial<ProfileLockMetadata>): Promise<void>;
   release(): Promise<void>;
 }
@@ -97,6 +100,41 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+function normalizePathForComparison(p: string): string {
+  const normalized = path.normalize(p);
+  if (process.platform === "darwin" && (normalized.startsWith("/private/var/") || normalized.startsWith("/private/tmp/"))) {
+    return normalized.slice("/private".length);
+  }
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+async function assertNotSymlinkDir(targetPath: string, label: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(targetPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`${label} must be a regular directory (symlinks and junctions are rejected): ${targetPath}`);
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function assertDirResolvesInsideBase(baseDir: string, dir: string, profileName: string): Promise<void> {
+  const baseReal = await fsp.realpath(baseDir);
+  const dirReal = await fsp.realpath(dir);
+  const normBase = normalizePathForComparison(baseReal);
+  const normDir = normalizePathForComparison(dirReal);
+  const expectedPrefix = normBase.endsWith(path.sep) ? normBase : `${normBase}${path.sep}`;
+  const expectedBaseName = process.platform === "win32" ? profileName.toLowerCase() : profileName;
+  if (!normDir.startsWith(expectedPrefix) || path.basename(normDir) !== expectedBaseName) {
+    throw new Error(`Resolved profile path escapes browser profiles directory: ${profileName}`);
+  }
+}
+
 async function readLockFile(lockPath: string): Promise<ProfileLockMetadata | null> {
   try {
     const raw = await fsp.readFile(lockPath, "utf8");
@@ -107,7 +145,8 @@ async function readLockFile(lockPath: string): Promise<ProfileLockMetadata | nul
         browserPid: typeof parsed.browserPid === "number" ? parsed.browserPid : undefined,
         port: typeof parsed.port === "number" ? parsed.port : undefined,
         headless: parsed.headless !== false,
-        startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : ""
+        startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+        lockToken: typeof parsed.lockToken === "string" ? parsed.lockToken : undefined
       };
     }
     return null;
@@ -128,43 +167,36 @@ export async function acquireProfileLock(
   initial: { headless: boolean }
 ): Promise<ProfileLockHandle> {
   const { name, dir, baseDir } = resolveProfileDir(rawName);
+  await assertNotSymlinkDir(baseDir, "Browser profiles base directory");
   await fsp.mkdir(baseDir, { recursive: true, mode: 0o700 });
+  await assertNotSymlinkDir(baseDir, "Browser profiles base directory");
+
+  await assertNotSymlinkDir(dir, `Browser profile directory "${name}"`);
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  await assertNotSymlinkDir(dir, `Browser profile directory "${name}"`);
+  await assertDirResolvesInsideBase(baseDir, dir, name);
 
   const lockPath = path.join(dir, ".nomsod-lock.json");
+  const lockToken = crypto.randomUUID();
   let currentMeta: ProfileLockMetadata = {
     pid: process.pid,
     headless: initial.headless,
-    startedAt: new Date().toISOString()
+    startedAt: new Date().toISOString(),
+    lockToken
   };
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    const tmpPath = path.join(dir, `.nomsod-lock.${process.pid}.${crypto.randomUUID()}.tmp`);
     try {
-      const fh = await fsp.open(lockPath, "wx", 0o600);
+      const fh = await fsp.open(tmpPath, "wx", 0o600);
       try {
         await fh.writeFile(JSON.stringify(currentMeta, null, 2), "utf8");
       } finally {
         await fh.close();
       }
-      // Safe to remove any stale DevToolsActivePort now that we exclusively hold the profile lock.
-      await fsp.unlink(path.join(dir, "DevToolsActivePort")).catch(() => {});
-      let released = false;
-      return {
-        profileName: name,
-        profileDir: dir,
-        lockPath,
-        async update(patch) {
-          if (released) return;
-          currentMeta = { ...currentMeta, ...patch };
-          await fsp.writeFile(lockPath, JSON.stringify(currentMeta, null, 2), "utf8").catch(() => {});
-        },
-        async release() {
-          if (released) return;
-          released = true;
-          await fsp.unlink(lockPath).catch(() => {});
-        }
-      };
+      await fsp.link(tmpPath, lockPath);
     } catch (err) {
+      await fsp.unlink(tmpPath).catch(() => {});
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
       const existing = await readLockFile(lockPath);
       if (isLockLive(existing)) {
@@ -172,9 +204,62 @@ export async function acquireProfileLock(
           `Browser profile "${name}" is already in use by PID ${existing?.browserPid ?? existing?.pid}. Close it first before opening again.`
         );
       }
+      if (!existing) {
+        try {
+          const st = await fsp.stat(lockPath);
+          if (Date.now() - st.mtimeMs < 5000) {
+            throw new Error(
+              `Browser profile "${name}" lock is currently contended. Close the other session or retry shortly.`
+            );
+          }
+        } catch (statErr) {
+          if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw statErr;
+          }
+        }
+      }
       // Stale lock from a crashed process — remove and retry once.
       await fsp.unlink(lockPath).catch(() => {});
+      continue;
+    } finally {
+      await fsp.unlink(tmpPath).catch(() => {});
     }
+
+    // Safe to remove any stale DevToolsActivePort now that we exclusively hold the profile lock.
+    await fsp.unlink(path.join(dir, "DevToolsActivePort")).catch(() => {});
+    let released = false;
+    return {
+      profileName: name,
+      profileDir: dir,
+      lockPath,
+      lockToken,
+      async update(patch) {
+        if (released) return;
+        const onDisk = await readLockFile(lockPath);
+        if (onDisk?.lockToken !== lockToken) return;
+        currentMeta = { ...currentMeta, ...patch, lockToken };
+        const updateTmp = path.join(dir, `.nomsod-lock.${process.pid}.${crypto.randomUUID()}.tmp`);
+        try {
+          const fh = await fsp.open(updateTmp, "wx", 0o600);
+          try {
+            await fh.writeFile(JSON.stringify(currentMeta, null, 2), "utf8");
+          } finally {
+            await fh.close();
+          }
+          await fsp.rename(updateTmp, lockPath);
+        } catch {
+          await fsp.unlink(updateTmp).catch(() => {});
+        }
+      },
+      async release() {
+        if (released) return;
+        released = true;
+        const onDisk = await readLockFile(lockPath);
+        if (onDisk?.lockToken === lockToken) {
+          await fsp.unlink(lockPath).catch(() => {});
+        }
+      }
+    };
   }
 
   throw new Error(`Failed to acquire exclusive lock for browser profile "${name}".`);
@@ -217,19 +302,48 @@ export async function deleteBrowserProfile(
   rawName: string,
   activeProfile: string | null
 ): Promise<{ ok: boolean; name: string; deleted: boolean }> {
-  const { name, dir } = resolveProfileDir(rawName);
+  const { name, dir, baseDir } = resolveProfileDir(rawName);
   if (activeProfile === name) {
     throw new Error(`Browser profile "${name}" is currently active. Call browser_close first before deleting it.`);
   }
-  const lock = await readLockFile(path.join(dir, ".nomsod-lock.json"));
-  if (isLockLive(lock)) {
-    throw new Error(`Browser profile "${name}" is currently locked by PID ${lock?.browserPid ?? lock?.pid}.`);
-  }
-  try {
-    await fsp.access(dir);
-  } catch {
+  const baseExists = await assertNotSymlinkDir(baseDir, "Browser profiles base directory");
+  if (!baseExists) {
     return { ok: true, name, deleted: false };
   }
-  await fsp.rm(dir, { recursive: true, force: true });
+  const dirExists = await assertNotSymlinkDir(dir, `Browser profile directory "${name}"`);
+  if (!dirExists) {
+    return { ok: true, name, deleted: false };
+  }
+  await assertDirResolvesInsideBase(baseDir, dir, name);
+
+  const lock = await acquireProfileLock(name, { headless: true });
+  const stagedDir = path.join(baseDir, `.deleting-${name}-${crypto.randomUUID()}`);
+  try {
+    await assertNotSymlinkDir(dir, `Browser profile directory "${name}"`);
+    await assertDirResolvesInsideBase(baseDir, dir, name);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await fsp.rename(dir, stagedDir);
+        break;
+      } catch (renameErr) {
+        const code = (renameErr as NodeJS.ErrnoException)?.code;
+        if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+          continue;
+        }
+        throw renameErr;
+      }
+    }
+  } catch (err) {
+    await lock.release().catch(() => {});
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { ok: true, name, deleted: false };
+    }
+    throw err;
+  }
+
+  // Lock file moved into stagedDir; mark handle released and remove staged directory.
+  await lock.release().catch(() => {});
+  await fsp.rm(stagedDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   return { ok: true, name, deleted: true };
 }
