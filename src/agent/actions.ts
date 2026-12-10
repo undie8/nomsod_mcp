@@ -1685,6 +1685,62 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       return browserManager.runSteps({ steps, stopOnError, observe, observeMaxChars });
     }
 
+    case "browser.profile": {
+      const action =
+        params.action === "open" || params.action === "list" || params.action === "status" || params.action === "delete"
+          ? params.action
+          : "status";
+      const browser =
+        params.browser === "chrome" || params.browser === "edge" || params.browser === "chromium" || params.browser === "any"
+          ? params.browser
+          : undefined;
+      return browserManager.profile({
+        action,
+        profile: typeof params.profile === "string" ? params.profile : undefined,
+        headless: typeof params.headless === "boolean" ? params.headless : undefined,
+        browser,
+        url: typeof params.url === "string" ? params.url : undefined
+      });
+    }
+
+    case "browser.takeover": {
+      const action =
+        params.action === "start" || params.action === "wait" || params.action === "finish"
+          ? params.action
+          : "start";
+      return browserManager.takeover({
+        action,
+        reason: typeof params.reason === "string" ? params.reason : undefined,
+        url: typeof params.url === "string" ? params.url : undefined,
+        urlContains: typeof params.urlContains === "string" ? params.urlContains : undefined,
+        urlNotContains: typeof params.urlNotContains === "string" ? params.urlNotContains : undefined,
+        text: typeof params.text === "string" ? params.text : undefined,
+        textGone: typeof params.textGone === "string" ? params.textGone : undefined,
+        selector: typeof params.selector === "string" ? params.selector : undefined,
+        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined,
+        timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+        returnToHeadless: params.returnToHeadless === true
+      });
+    }
+
+    case "browser.record": {
+      const action =
+        params.action === "start" ||
+        params.action === "stop" ||
+        params.action === "status" ||
+        params.action === "export" ||
+        params.action === "clear"
+          ? params.action
+          : "status";
+      const format = params.format === "skill_md" ? "skill_md" : "steps_json";
+      return browserManager.record({
+        action,
+        format,
+        skillName: typeof params.skillName === "string" ? params.skillName : undefined,
+        redactAllInputs: params.redactAllInputs === true
+      });
+    }
+
     case "desktop.click": {
       const elementToken =
         typeof params.elementToken === "string" && params.elementToken

@@ -9,14 +9,34 @@ import {
   filterSnapshotLinesByQuery,
   normalizeTargetSpec
 } from "../src/agent/browser-dom-helpers.js";
+import { validateProfileName } from "../src/agent/browser-profiles.js";
+import { sanitizeRecordedUrl } from "../src/agent/browser-recorder.js";
 
 describe("Browser Engine v2 — Helpers", () => {
-  it("computes incremental [new] snapshot diffs accurately", () => {
+  it("computes incremental [new] snapshot diffs accurately and ignores shifted @eN indices", () => {
     const prev = ["[h1] Dashboard", "[@e1 button] Save"];
-    const next = ["[h1] Dashboard", "[@e1 button] Save", "[@e2 button] Confirm", "Saved successfully"];
+    const next = ["[h1] Dashboard", "[@e2 button] Save", "[@e3 button] Confirm", "Saved successfully"];
     const diff = computeSnapshotDiff(prev, next);
     expect(diff.stats).toEqual({ added: 2, unchanged: 2, total: 4 });
-    expect(diff.lines).toEqual(["[new] [@e2 button] Confirm", "[new] Saved successfully"]);
+    expect(diff.lines).toEqual(["[new] [@e3 button] Confirm", "[new] Saved successfully"]);
+  });
+
+  it("validates profile names and blocks Windows reserved names and path traversal", () => {
+    expect(validateProfileName("Work-Main_1")).toBe("work-main_1");
+    expect(() => validateProfileName("con")).toThrow(/reserved Windows/i);
+    expect(() => validateProfileName("NUL")).toThrow(/reserved Windows/i);
+    expect(() => validateProfileName("com1")).toThrow(/reserved Windows/i);
+    expect(() => validateProfileName("../escape")).toThrow(/Invalid browser profile name/i);
+    expect(() => validateProfileName("")).toThrow(/Invalid browser profile name/i);
+  });
+
+  it("redacts sensitive query parameters and credentials in recorded URLs", () => {
+    const clean = sanitizeRecordedUrl("https://user:pass@example.com/auth?code=abc123&token=xyz&tab=home");
+    expect(clean.redacted).toBe(true);
+    expect(clean.url).not.toContain("pass");
+    expect(clean.url).not.toContain("abc123");
+    expect(clean.url).not.toContain("xyz");
+    expect(clean.url).toContain("tab=home");
   });
 
   it("filters snapshot lines by query with 1 line of context", () => {
@@ -313,6 +333,209 @@ describe("Browser Engine v2 — Real CDP Integration", () => {
       const tabsAfterBg = await browserManager.listTabs();
       expect(tabsAfterBg.tabs.some(t => t.id === tab2.targetId && t.selected)).toBe(true);
       expect(tabsAfterBg.tabs.some(t => t.id === bgTab.targetId && !t.selected)).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 45_000);
+
+  it("blocks javascript:/file: URLs, strips query tokens from navigate/snapshot, fails fast on active dialogs, and updates controlled selects", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<head><title>Hardening Check</title></head>
+<body>
+  <textarea id="secret-area">PRIVATE_NOTE_TEXT</textarea>
+  <a id="token-link" href="/next?token=secret123#frag">Next</a>
+  <select id="ctrl-select"><option value="a">Alpha</option><option value="b">Beta</option></select>
+  <div id="tracker-log"></div>
+  <button id="dlg-btn" onclick="alert('Blocking Alert')">Open Alert</button>
+  <script>
+    const sel = document.getElementById('ctrl-select');
+    sel._valueTracker = {
+      last: 'a',
+      setValue(v) { this.last = v; document.getElementById('tracker-log').textContent = 'TRACKED:' + v + '->' + sel.value; }
+    };
+  </script>
+</body>
+</html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing server port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      await expect(browserManager.navigate({ url: "javascript:alert(1)" })).rejects.toThrow(/Blocked navigation/i);
+      await expect(browserManager.navigate({ url: "file:///C:/Windows/win.ini" })).rejects.toThrow(/Blocked navigation/i);
+
+      const nav = await browserManager.navigate({ url: `${baseUrl}/?access_token=topsecret999#hash`, timeoutMs: 15_000 });
+      expect(nav.url).toBe(`${baseUrl}/`);
+      expect(nav.url).not.toContain("topsecret999");
+
+      const fullSnap = await browserManager.snapshot({ mode: "full" });
+      expect(fullSnap.url).toBe(`${baseUrl}/`);
+      expect(fullSnap.htmlSnippet).not.toContain("PRIVATE_NOTE_TEXT");
+      expect(fullSnap.htmlSnippet).not.toContain("secret123");
+
+      const selRes = await browserManager.selectOption({ selector: "#ctrl-select", value: "b" });
+      expect(selRes.ok).toBe(true);
+      const trackerSnap = await browserManager.snapshot({ textOnly: true, selector: "#tracker-log" });
+      expect(trackerSnap.textContent).toBe("TRACKED:a->b");
+
+      // Trigger JS alert and verify snapshot/click fail fast instead of hanging 30s
+      await browserManager.click({ selector: "#dlg-btn" });
+      await new Promise(r => setTimeout(r, 150));
+      await expect(browserManager.snapshot({ mode: "compact" })).rejects.toThrow(/blocking the page/i);
+      const handled = await browserManager.dialog({ action: "accept" });
+      expect(handled.ok).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 45_000);
+
+  it("persists localStorage/cookies across close & reopen with browser_profile and supports list/status/delete", async () => {
+    const tmpProfiles = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-profiles-test-"));
+    const prevEnv = process.env.NOMSOD_BROWSER_PROFILES_DIR;
+    process.env.NOMSOD_BROWSER_PROFILES_DIR = tmpProfiles;
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<head><title>Profile Persistence</title></head>
+<body>
+  <button id="save-btn" onclick="localStorage.setItem('nomsod_key', 'PERSISTED_42'); document.getElementById('val').textContent = localStorage.getItem('nomsod_key');">Save</button>
+  <div id="val"></div>
+  <script>document.getElementById('val').textContent = localStorage.getItem('nomsod_key') || 'EMPTY';</script>
+</body>
+</html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing server port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const opened1 = await browserManager.profile({ action: "open", profile: "test-work", headless: true, url: `${baseUrl}/` });
+      expect(opened1.ok).toBe(true);
+      expect(opened1.profile).toBe("test-work");
+      await browserManager.click({ selector: "#save-btn" });
+      const snap1 = await browserManager.snapshot({ textOnly: true, selector: "#val" });
+      expect(snap1.textContent).toBe("PERSISTED_42");
+
+      const status = await browserManager.profile({ action: "status" });
+      expect(status.activeProfile).toBe("test-work");
+
+      // Close and reopen the same profile — localStorage must survive
+      await browserManager.close();
+      const opened2 = await browserManager.profile({ action: "open", profile: "test-work", headless: true, url: `${baseUrl}/` });
+      expect(opened2.ok).toBe(true);
+      const snap2 = await browserManager.snapshot({ textOnly: true, selector: "#val" });
+      expect(snap2.textContent).toBe("PERSISTED_42");
+
+      const listed = await browserManager.profile({ action: "list" }) as { profiles: Array<{ name: string; active: boolean }> };
+      expect(listed.profiles.some(p => p.name === "test-work" && p.active)).toBe(true);
+
+      await browserManager.close();
+      const deleted = await browserManager.profile({ action: "delete", profile: "test-work" });
+      expect(deleted.deleted).toBe(true);
+    } finally {
+      await browserManager.close();
+      if (prevEnv === undefined) delete process.env.NOMSOD_BROWSER_PROFILES_DIR;
+      else process.env.NOMSOD_BROWSER_PROFILES_DIR = prevEnv;
+      await fs.rm(tmpProfiles, { recursive: true, force: true });
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("records durable workflow steps with browser_record and redacts password, OTP, and raw @eN refs", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+<html>
+<head><title>Recorder Test</title></head>
+<body>
+  <input id="user-email" placeholder="Work Email" />
+  <input id="user-pass" type="password" name="password" placeholder="Password" />
+  <input id="otp-box" autocomplete="one-time-code" aria-label="Verification Code" />
+  <button id="login-btn">Sign In</button>
+</body>
+</html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing server port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      await browserManager.record({ action: "start" });
+      await browserManager.navigate({ url: `${baseUrl}/login?token=leak_me_123`, timeoutMs: 15_000 });
+      const snap = await browserManager.snapshot({ mode: "interactive" });
+      const btnMatch = /\[@(e\d+)[^\]]*\]\s*Sign In/.exec(snap.htmlSnippet);
+      expect(btnMatch).toBeTruthy();
+
+      await browserManager.type({ target: { placeholder: "Work Email" }, text: "alice@example.com" });
+      await browserManager.type({ selector: "#user-pass", text: "SuperSecretPassword!" });
+      await browserManager.type({ selector: "#otp-box", text: "847291" });
+      await browserManager.click({ selector: `@${btnMatch![1]}` });
+      await browserManager.record({ action: "stop" });
+
+      const exported = await browserManager.record({ action: "export", format: "steps_json" }) as {
+        steps: Array<Record<string, any>>;
+        redactedCount: number;
+      };
+      expect(exported.steps.length).toBe(5);
+      expect(exported.redactedCount).toBeGreaterThanOrEqual(3);
+      const serialized = JSON.stringify(exported.steps);
+      expect(serialized).not.toContain("leak_me_123");
+      expect(serialized).not.toContain("SuperSecretPassword!");
+      expect(serialized).not.toContain("847291");
+      expect(serialized).not.toMatch(/@e\d+/);
+      expect(serialized).toContain("{{SECRET:");
+      expect(serialized).toContain("alice@example.com");
+
+      const skill = await browserManager.record({ action: "export", format: "skill_md", skillName: "Login Flow" }) as {
+        skillName: string;
+        content: string;
+      };
+      expect(skill.skillName).toBe("login-flow");
+      expect(skill.content).toContain("name: login-flow");
+      expect(skill.content).not.toContain("SuperSecretPassword!");
+      await browserManager.record({ action: "clear" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 45_000);
+
+  it("handles bounded browser_takeover wait non-fatally and completes when condition matches", async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Takeover Page</title></head><body><h1 id="state">WAITING</h1></body></html>`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing server port");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      // Navigate in headless first, then test bounded takeover wait on active session
+      await browserManager.navigate({ url: `${baseUrl}/`, timeoutMs: 15_000 });
+      const waitingRes = await browserManager.takeover({ action: "wait", text: "NEVER_APPEARS", timeoutMs: 600 });
+      expect(waitingRes.ok).toBe(true);
+      expect(waitingRes.status).toBe("waiting");
+
+      const matchedRes = await browserManager.takeover({ action: "wait", text: "WAITING", timeoutMs: 3000 });
+      expect(matchedRes.ok).toBe(true);
+      expect(matchedRes.status).toBe("completed");
+
+      const finRes = await browserManager.takeover({ action: "finish" });
+      expect(finRes.ok).toBe(true);
+      expect(finRes.status).toBe("finished");
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));

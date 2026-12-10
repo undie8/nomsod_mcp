@@ -562,4 +562,82 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         await hub.request(deviceId, "browser.run_steps", params, 180_000)
       )
   );
+
+  server.registerTool(
+    "browser_profile",
+    securedToolConfig(
+      {
+        title: "Manage named persistent browser profiles",
+        description:
+          "Open, list, inspect, or delete named persistent Chrome profiles (keeping logins and cookies across sessions without touching the user's personal Chrome).",
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          action: z.enum(["open", "list", "status", "delete"]),
+          profile: z.string().min(1).max(48).optional(),
+          headless: z.boolean().optional(),
+          browser: z.enum(["chrome", "edge", "chromium", "any"]).optional(),
+          url: z.string().min(1).max(8192).optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ deviceId, ...params }) =>
+      textResult(await hub.request(deviceId, "browser.profile", params, 45_000))
+  );
+
+  server.registerTool(
+    "browser_takeover",
+    securedToolConfig(
+      {
+        title: "Human takeover for 2FA, CAPTCHA, or passkey steps",
+        description:
+          "Switch a managed browser into a visible headed window (preserving session cookies in memory), wait for a completion condition, or finish takeover and optionally return to headless mode.",
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          action: z.enum(["start", "wait", "finish"]),
+          reason: z.string().max(500).optional(),
+          url: z.string().min(1).max(8192).optional(),
+          urlContains: z.string().min(1).max(1024).optional(),
+          urlNotContains: z.string().min(1).max(1024).optional(),
+          selector: z.string().min(1).optional(),
+          target: semanticTargetSchema.optional(),
+          text: z.string().min(1).max(500).optional(),
+          textGone: z.string().min(1).max(500).optional(),
+          timeoutMs: z.number().int().min(0).max(120_000).optional(),
+          returnToHeadless: z.boolean().optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ deviceId, ...params }) =>
+      textResult(
+        await hub.request(
+          deviceId,
+          "browser.takeover",
+          params,
+          Math.min(155_000, Math.max(45_000, (params.timeoutMs ?? 0) + 35_000))
+        )
+      )
+  );
+
+  server.registerTool(
+    "browser_record",
+    securedToolConfig(
+      {
+        title: "Record browser workflow as reusable steps or SKILL.md",
+        description:
+          "Start, stop, inspect, clear, or export a recorded browser workflow as durable browser_run_steps JSON or a sanitized SKILL.md draft (automatically redacting passwords, OTPs, tokens, and local file paths).",
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          action: z.enum(["start", "stop", "status", "export", "clear"]),
+          format: z.enum(["steps_json", "skill_md"]).optional(),
+          skillName: z.string().min(1).max(64).optional(),
+          redactAllInputs: z.boolean().optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ deviceId, ...params }) =>
+      textResult(await hub.request(deviceId, "browser.record", params))
+  );
 }

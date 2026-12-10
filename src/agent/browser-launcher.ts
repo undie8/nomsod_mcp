@@ -14,6 +14,9 @@ export interface BrowserLauncherOptions {
   extraArgs?: string[];
   startupTimeoutMs?: number;
   headless?: boolean;
+  userDataDir?: string;
+  isEphemeral?: boolean;
+  diskCacheSizeBytes?: number;
 }
 
 export interface LaunchedBrowser {
@@ -22,7 +25,9 @@ export interface LaunchedBrowser {
   port: number;
   webSocketDebuggerUrl: string;
   userDataDir: string;
-  close(): Promise<void>;
+  isEphemeral: boolean;
+  headless: boolean;
+  close(options?: { gracefulClose?: () => Promise<void> }): Promise<void>;
 }
 
 function getCandidatePaths(browser: "chrome" | "edge" | "chromium" | "any"): string[] {
@@ -146,13 +151,61 @@ export async function locateBrowser(options: BrowserLauncherOptions = {}): Promi
   );
 }
 
+async function removeEphemeralDirSafely(userDataDir: string, isEphemeral: boolean): Promise<void> {
+  if (!isEphemeral) return;
+  const tmpRoot = path.resolve(os.tmpdir());
+  const resolved = path.resolve(userDataDir);
+  const prefix = tmpRoot.endsWith(path.sep) ? tmpRoot : `${tmpRoot}${path.sep}`;
+  if (!resolved.startsWith(prefix)) return;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await fsp.rm(resolved, { recursive: true, force: true });
+      return;
+    } catch {
+      if (attempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+      }
+    }
+  }
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (value: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off("exit", onExit);
+      resolve(value);
+    };
+    const onExit = () => done(true);
+    child.once("exit", onExit);
+    const timer = setTimeout(() => done(false), timeoutMs);
+    timer.unref();
+  });
+}
+
 export async function launchBrowser(options: BrowserLauncherOptions = {}): Promise<LaunchedBrowser> {
   const executablePath = await locateBrowser(options);
-  const userDataDir = path.join(os.tmpdir(), `nomsod-browser-profile-${crypto.randomUUID()}`);
-  await fsp.mkdir(userDataDir, { recursive: true });
+  const headless = options.headless !== false;
+  const isEphemeral = options.userDataDir ? options.isEphemeral === true : true;
+  const userDataDir = options.userDataDir
+    ? path.resolve(options.userDataDir)
+    : path.join(os.tmpdir(), `nomsod-browser-profile-${crypto.randomUUID()}`);
+  await fsp.mkdir(userDataDir, { recursive: true, mode: 0o700 });
+
+  const cacheBytes =
+    typeof options.diskCacheSizeBytes === "number" && options.diskCacheSizeBytes > 0
+      ? Math.trunc(options.diskCacheSizeBytes)
+      : isEphemeral
+        ? undefined
+        : 52_428_800;
 
   const args = [
-    options.headless !== false ? "--headless=new" : "",
+    headless ? "--headless=new" : "",
     "--remote-debugging-port=0",
     "--no-first-run",
     "--no-default-browser-check",
@@ -161,14 +214,22 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
     "--disable-default-apps",
     "--disable-extensions",
     "--disable-features=Translate",
+    !headless ? "--window-size=1280,900" : "",
+    cacheBytes ? `--disk-cache-size=${cacheBytes}` : "",
     `--user-data-dir=${userDataDir}`,
     ...(options.extraArgs || [])
   ].filter(Boolean);
 
   const child = spawn(executablePath, args, {
     detached: false,
-    stdio: ["ignore", "ignore", "ignore"],
-    windowsHide: true
+    stdio: ["ignore", "ignore", "pipe"],
+    windowsHide: headless
+  });
+
+  let stderrBuf = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    stderrBuf = (stderrBuf + text).slice(-4096);
   });
 
   let spawnError: Error | null = null;
@@ -176,12 +237,17 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
     spawnError = err;
   });
 
+  const formatStderrHint = () => {
+    const trimmed = stderrBuf.trim();
+    return trimmed ? ` | stderr: ${trimmed.slice(-500)}` : "";
+  };
+
   if (!child.pid) {
-    await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-    throw new Error(`Failed to spawn browser process from ${executablePath}${spawnError ? `: ${(spawnError as Error).message}` : ""}`);
+    await removeEphemeralDirSafely(userDataDir, isEphemeral);
+    throw new Error(`Failed to spawn browser process from ${executablePath}${spawnError ? `: ${(spawnError as Error).message}` : ""}${formatStderrHint()}`);
   }
 
-  const timeoutMs = options.startupTimeoutMs || 10000;
+  const timeoutMs = options.startupTimeoutMs || 12000;
   const startTime = Date.now();
   const activePortFile = path.join(userDataDir, "DevToolsActivePort");
 
@@ -190,12 +256,12 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
 
   while (Date.now() - startTime < timeoutMs) {
     if (spawnError) {
-      await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-      throw new Error(`Failed to spawn browser process from ${executablePath}: ${(spawnError as Error).message}`);
+      await removeEphemeralDirSafely(userDataDir, isEphemeral);
+      throw new Error(`Failed to spawn browser process from ${executablePath}: ${(spawnError as Error).message}${formatStderrHint()}`);
     }
     if (child.exitCode !== null) {
-      await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-      throw new Error(`Browser process exited prematurely with code ${child.exitCode}`);
+      await removeEphemeralDirSafely(userDataDir, isEphemeral);
+      throw new Error(`Browser process exited prematurely with code ${child.exitCode}${formatStderrHint()}`);
     }
 
     try {
@@ -218,20 +284,26 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
 
   if (!port) {
     await terminateProcess(child);
-    await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
-    throw new Error(`Timed out after ${timeoutMs}ms waiting for browser DevTools port.`);
+    await removeEphemeralDirSafely(userDataDir, isEphemeral);
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for browser DevTools port.${formatStderrHint()}`);
   }
 
   const webSocketDebuggerUrl = `ws://127.0.0.1:${port}${wsPath}`;
 
   let closed = false;
-  const close = async () => {
+  const close = async (closeOpts?: { gracefulClose?: () => Promise<void> }) => {
     if (closed) return;
     closed = true;
     try {
+      if (closeOpts?.gracefulClose && child.exitCode === null) {
+        try {
+          await closeOpts.gracefulClose();
+        } catch {}
+        await waitForChildExit(child, 4_000);
+      }
       await terminateProcess(child);
     } finally {
-      await fsp.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+      await removeEphemeralDirSafely(userDataDir, isEphemeral);
     }
   };
 
@@ -241,6 +313,8 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
     port,
     webSocketDebuggerUrl,
     userDataDir,
+    isEphemeral,
+    headless,
     close
   };
 }
@@ -256,23 +330,14 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
         child.kill("SIGKILL");
       } catch {}
     }
+    await waitForChildExit(child, 1_500);
   } else {
     try {
       child.kill("SIGTERM");
-      const exited = await new Promise<boolean>((resolve) => {
-        let settled = false;
-        const done = (value: boolean) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(value);
-        };
-        child.once("exit", () => done(true));
-        const timer = setTimeout(() => done(false), 2_000);
-        timer.unref();
-      });
+      const exited = await waitForChildExit(child, 2_500);
       if (!exited && child.exitCode === null) {
         child.kill("SIGKILL");
+        await waitForChildExit(child, 1_000);
       }
     } catch {
       try {

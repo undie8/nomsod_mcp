@@ -155,7 +155,10 @@ describe("Centralized owner-trusted Auto Approve policy", () => {
       "browser_new_tab",
       "browser_hover",
       "browser_keypress",
-      "browser_resize"
+      "browser_resize",
+      "browser_profile",
+      "browser_takeover",
+      "browser_record"
     ]) {
       const start = source.indexOf('"' + name + '"');
       expect(start).toBeGreaterThan(0);
@@ -209,6 +212,9 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("browser_dialog");
     expect(tools.map(t => t.name)).toContain("browser_upload_files");
     expect(tools.map(t => t.name)).toContain("browser_run_steps");
+    expect(tools.map(t => t.name)).toContain("browser_profile");
+    expect(tools.map(t => t.name)).toContain("browser_takeover");
+    expect(tools.map(t => t.name)).toContain("browser_record");
     expect(tools.map(t => t.name)).toContain("execute_command");
     expect(tools.map(t => t.name)).toContain("get_project_context");
     expect(tools.map(t => t.name)).toContain("get_global_context");
@@ -273,6 +279,12 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("browser_upload_files")?.destructiveHint).toBe(true);
     expect(byName.get("browser_run_steps")?.readOnlyHint).toBe(false);
     expect(byName.get("browser_run_steps")?.destructiveHint).toBe(true);
+    expect(byName.get("browser_profile")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_profile")?.destructiveHint).toBe(false);
+    expect(byName.get("browser_takeover")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_takeover")?.destructiveHint).toBe(false);
+    expect(byName.get("browser_record")?.readOnlyHint).toBe(false);
+    expect(byName.get("browser_record")?.destructiveHint).toBe(false);
     expect(byName.get("execute_command")?.readOnlyHint).toBe(false);
     expect(byName.get("execute_command")?.destructiveHint).toBe(true);
     expect(byName.get("list_computers")?.readOnlyHint).toBe(true);

@@ -316,3 +316,51 @@ export interface BrowserRunStepsResult {
   steps: BrowserStepOutcome[];
   snapshot?: BrowserSnapshotResult;
 }
+
+export interface BrowserProfileInfo {
+  name: string;
+  active: boolean;
+  locked: boolean;
+  headless?: boolean;
+  lastUsedAt?: string;
+}
+
+export interface BrowserProfileParams {
+  action: "open" | "list" | "status" | "delete";
+  profile?: string;
+  headless?: boolean;
+  browser?: "chrome" | "edge" | "chromium" | "any";
+  url?: string;
+}
+
+export interface BrowserTakeoverParams {
+  action: "start" | "wait" | "finish";
+  reason?: string;
+  url?: string;
+  urlContains?: string;
+  urlNotContains?: string;
+  selector?: string;
+  target?: BrowserSemanticTarget;
+  text?: string;
+  textGone?: string;
+  timeoutMs?: number;
+  returnToHeadless?: boolean;
+}
+
+export interface BrowserTakeoverResult {
+  ok: boolean;
+  status: "takeover_active" | "waiting" | "completed" | "finished";
+  profile: string | null;
+  headless: boolean;
+  url: string;
+  elapsedMs?: number;
+  condition?: string;
+  message?: string;
+}
+
+export interface BrowserRecordParams {
+  action: "start" | "stop" | "status" | "export" | "clear";
+  format?: "steps_json" | "skill_md";
+  skillName?: string;
+  redactAllInputs?: boolean;
+}

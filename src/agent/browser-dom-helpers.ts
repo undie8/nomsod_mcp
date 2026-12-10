@@ -213,11 +213,16 @@ const __nomsodFindElement = (spec) => {
 };
 `;
 
+function normalizeLineForDiff(line: string): string {
+  // Ignore shifted @eN ref numbers so inserting an element near the top doesn't mark the whole page [new].
+  return line.trim().replace(/^\[@e\d+\s+/, "[@ref ");
+}
+
 export function computeSnapshotDiff(
   previousLines: string[],
   currentLines: string[]
 ): { lines: string[]; stats: BrowserSnapshotDiffStats } {
-  const prevSet = new Set(previousLines.map(line => line.trim()));
+  const prevSet = new Set(previousLines.map(normalizeLineForDiff).filter(Boolean));
   let added = 0;
   let unchanged = 0;
   const out: string[] = [];
@@ -225,7 +230,7 @@ export function computeSnapshotDiff(
   for (const line of currentLines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    if (prevSet.has(trimmed)) {
+    if (prevSet.has(normalizeLineForDiff(trimmed))) {
       unchanged++;
     } else {
       added++;

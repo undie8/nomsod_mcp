@@ -14,6 +14,8 @@ import type {
   BrowserNavigateResult,
   BrowserNewTabParams,
   BrowserNewTabResult,
+  BrowserProfileParams,
+  BrowserRecordParams,
   BrowserRunStepsParams,
   BrowserRunStepsResult,
   BrowserScreenshotParams,
@@ -27,6 +29,8 @@ import type {
   BrowserSnapshotParams,
   BrowserSnapshotResult,
   BrowserStepOutcome,
+  BrowserTakeoverParams,
+  BrowserTakeoverResult,
   BrowserTypeParams,
   BrowserTypeResult,
   BrowserUploadFilesParams,
@@ -35,6 +39,15 @@ import type {
   BrowserWaitResult
 } from "../shared/browser-types.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
+import {
+  acquireProfileLock,
+  assertProfileEnvironmentAllowed,
+  deleteBrowserProfile,
+  listBrowserProfiles,
+  resolveProfileDir,
+  type ProfileLockHandle
+} from "./browser-profiles.js";
+import { BrowserRecorder } from "./browser-recorder.js";
 import {
   computeSnapshotDiff,
   filterSnapshotLinesByQuery,
@@ -167,6 +180,18 @@ export class BrowserManager {
   private lastSnapshotLines: string[] = [];
   private idleTimer: NodeJS.Timeout | null = null;
   private activeOperations = 0;
+  private activeProfileName: string | null = null;
+  private activeProfileLock: ProfileLockHandle | null = null;
+  private headlessMode = true;
+  private takeoverState: {
+    active: boolean;
+    startedAt: string;
+    reason?: string;
+    previousHeadless: boolean;
+    previousProfile: string | null;
+    startUrl: string;
+  } | null = null;
+  private recorder = new BrowserRecorder();
 
   private pruneStaleInflightRequests(now = Date.now(), ttlMs = 30_000): void {
     const cutoff = now - ttlMs;
@@ -205,12 +230,12 @@ export class BrowserManager {
 
   private scheduleHeadlessIdleClose(): void {
     this.clearIdleTimer();
-    if (this.attachedPort !== null || !this.browser || this.activeOperations > 0) return;
+    if (this.attachedPort !== null || !this.browser || !this.headlessMode || this.activeOperations > 0) return;
     const idleMs = this.getHeadlessIdleMs();
     if (idleMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (this.attachedPort === null && this.browser && this.activeOperations === 0) {
+      if (this.attachedPort === null && this.browser && this.headlessMode && this.activeOperations === 0) {
         void this.close().catch(() => {});
       }
     }, idleMs);
@@ -218,7 +243,7 @@ export class BrowserManager {
   }
 
   private touchHeadlessActivity(): void {
-    if (this.attachedPort === null && this.browser) {
+    if (this.attachedPort === null && this.browser && this.headlessMode) {
       this.scheduleHeadlessIdleClose();
     }
   }
@@ -426,10 +451,35 @@ export class BrowserManager {
     }
   }
 
+  private assertNavigableUrl(raw: string): void {
+    const trimmed = String(raw || "").trim();
+    if (/^(?:javascript|file):/i.test(trimmed)) {
+      throw new Error(`Blocked navigation to disallowed URL scheme: ${trimmed.split(":", 1)[0]}:`);
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "javascript:" || parsed.protocol === "file:") {
+        throw new Error(`Blocked navigation to disallowed URL scheme: ${parsed.protocol}`);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Blocked navigation")) throw err;
+    }
+  }
+
+  private assertNoActiveDialog(): void {
+    if (this.activeDialog) {
+      throw new Error(
+        `An active JavaScript ${this.activeDialog.type} dialog ("${this.activeDialog.message.slice(0, 120)}") is blocking the page. Handle it first with browser_dialog.`
+      );
+    }
+  }
+
   private safeDiagnosticText(raw: string): string {
     return String(raw || "").slice(0, 1500)
       .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, "$1[REDACTED]")
-      .replace(/((?:access_token|refresh_token|id_token|password|authorization|cookie)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+      .replace(/(Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]")
+      .replace(/((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|authorization|cookie)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[SECRET REDACTED]")
       .replace(/\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[JWT REDACTED]");
   }
 
@@ -469,6 +519,18 @@ export class BrowserManager {
     });
     this.on("Page.javascriptDialogClosed", () => {
       this.activeDialog = null;
+    });
+    this.on("Target.detachedFromTarget", (params: any) => {
+      if (params?.sessionId && params.sessionId === this.activeSessionId) {
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+      }
+    });
+    this.on("Target.targetDestroyed", (params: any) => {
+      if (params?.targetId && params.targetId === this.activeTargetId) {
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+      }
     });
     this.on("Page.frameNavigated", (params: any) => {
       if (!params?.frame?.parentId) {
@@ -526,7 +588,7 @@ export class BrowserManager {
       this.inflightRequests.delete(requestId);
       this.lastNetworkActivityAt = Date.now();
       this.rememberRequest(requestId, {
-        error: String(params.errorText || "Network loading failed").slice(0, 250)
+        error: this.safeDiagnosticText(params.errorText || "Network loading failed").slice(0, 250)
       });
     });
   }
@@ -664,6 +726,7 @@ export class BrowserManager {
       throw new Error("Browser session closed during launch");
     }
     this.browser = launched;
+    this.headlessMode = true;
     try {
       const available = await this.targets(this.browser.port);
       if (this.closeGeneration !== launchGen) {
@@ -830,10 +893,12 @@ export class BrowserManager {
   }
 
   public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
+    this.assertNavigableUrl(params.url);
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
       const timeoutMs = params.timeoutMs || 30000;
       const activeWs = this.ws;
+      const safeTargetUrl = this.safeUrl(params.url);
 
       const readPageInfo = async (): Promise<BrowserNavigateResult> => {
         try {
@@ -844,25 +909,25 @@ export class BrowserManager {
           const val = evalRes?.result?.value || {};
           return {
             ok: true,
-            url: val.url || params.url,
+            url: this.safeUrl(val.url || params.url),
             title: val.title || ""
           };
         } catch {
           return {
             ok: true,
-            url: params.url,
+            url: safeTargetUrl,
             title: ""
           };
         }
       };
 
-      return await new Promise<BrowserNavigateResult>(async (resolve, reject) => {
+      const navResult = await new Promise<BrowserNavigateResult>(async (resolve, reject) => {
         let settled = false;
         const onWsClose = () => {
           if (!settled) {
             settled = true;
             cleanup();
-            reject(new Error(`CDP connection closed while navigating to ${params.url}`));
+            reject(new Error(`CDP connection closed while navigating to ${safeTargetUrl}`));
           }
         };
 
@@ -870,7 +935,7 @@ export class BrowserManager {
           if (!settled) {
             settled = true;
             cleanup();
-            reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${params.url}`));
+            reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${safeTargetUrl}`));
           }
         }, timeoutMs);
 
@@ -896,7 +961,7 @@ export class BrowserManager {
             if (!settled) {
               settled = true;
               cleanup();
-              reject(new Error(`Navigation failed for ${params.url}: ${navRes.errorText}`));
+              reject(new Error(`Navigation failed for ${safeTargetUrl}: ${this.safeDiagnosticText(navRes.errorText)}`));
             }
             return;
           }
@@ -914,6 +979,9 @@ export class BrowserManager {
           }
         }
       });
+
+      this.recorder.recordStep({ action: "navigate", url: params.url });
+      return navResult;
     });
   }
 
@@ -964,7 +1032,7 @@ export class BrowserManager {
         buttons: buttonsMap[button],
         clickCount: c
       });
-      await this.send("Input.dispatchMouseEvent", {
+      const releasePromise = this.send("Input.dispatchMouseEvent", {
         type: "mouseReleased",
         x: rx,
         y: ry,
@@ -972,17 +1040,31 @@ export class BrowserManager {
         buttons: 0,
         clickCount: c
       });
+      // Clicking a button that synchronously calls alert()/confirm()/prompt() blocks
+      // CDP's mouseReleased ACK until the dialog is handled; unblock immediately when a dialog opens.
+      let unsubDialog: (() => void) | undefined;
+      const dialogOpened = new Promise<void>((resolve) => {
+        unsubDialog = this.on("Page.javascriptDialogOpening", () => resolve());
+      });
+      releasePromise.catch(() => {});
+      try {
+        await Promise.race([releasePromise, dialogOpened]);
+      } finally {
+        unsubDialog?.();
+      }
     }
   }
 
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
+      this.assertNoActiveDialog();
       const button = params.button ?? "left";
       const clickCount = params.clickCount ?? 1;
 
       if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
         await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
+        this.recorder.recordStep({ action: "clickAt", x: params.x, y: params.y, button, clickCount });
         return {
           ok: true,
           selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
@@ -1040,6 +1122,10 @@ export class BrowserManager {
 
       if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
         await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
+        this.recorder.recordStep(
+          { action: "click", selector: params.selector, target: params.target, button, clickCount },
+          { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+        );
         return {
           ok: true,
           selector: spec.cssSelector ?? spec.rawLabel,
@@ -1050,6 +1136,10 @@ export class BrowserManager {
         };
       }
 
+      this.recorder.recordStep(
+        { action: "click", selector: params.selector, target: params.target, button, clickCount },
+        { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+      );
       return {
         ok: true,
         selector: spec.cssSelector ?? spec.rawLabel,
@@ -1062,6 +1152,7 @@ export class BrowserManager {
   public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
+      this.assertNoActiveDialog();
       const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
       const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
 
@@ -1083,10 +1174,14 @@ export class BrowserManager {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const rect = el.getBoundingClientRect();
         const isCE = Boolean(el.isContentEditable);
+        const inputTypeAttr = (el.getAttribute('type') || '').toLowerCase();
+        const autoCompleteAttr = (el.getAttribute('autocomplete') || '').toLowerCase();
+        const isSensitive = inputTypeAttr === 'password' || /one-time-code|current-password|new-password|cc-/i.test(autoCompleteAttr);
+        const fieldHint = (el.getAttribute('name') || el.id || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 80);
         const requestedMode = ${JSON.stringify(inputMode)};
         const useInsertText = requestedMode === 'insertText' || (requestedMode === 'auto' && isCE);
         if (!useInsertText) {
-          return { found: true, useInsertText: false };
+          return { found: true, useInsertText: false, isSensitive, fieldHint };
         }
         el.focus();
         if (${clearFirst ? "true" : "false"}) {
@@ -1118,6 +1213,8 @@ export class BrowserManager {
         return {
           found: true,
           useInsertText: true,
+          isSensitive,
+          fieldHint,
           hasBox: rect.width > 0 && rect.height > 0,
           x: rect.left + rect.width / 2,
           y: rect.top + rect.height / 2
@@ -1245,6 +1342,23 @@ export class BrowserManager {
         await this.keypress({ key: "Enter" });
       }
 
+      this.recorder.recordStep(
+        {
+          action: "type",
+          selector: params.selector,
+          target: params.target,
+          text,
+          clearFirst,
+          pressEnter,
+          inputMode
+        },
+        {
+          refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined,
+          isSensitive: Boolean(probe.isSensitive),
+          fieldHint: typeof probe.fieldHint === "string" ? probe.fieldHint : undefined
+        }
+      );
+
       return {
         ok: true,
         selector: spec.cssSelector ?? spec.rawLabel,
@@ -1256,7 +1370,9 @@ export class BrowserManager {
   }
 
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
+    this.assertNoActiveDialog();
     const maxDepth = params.maxDepth || 6;
     const textOnly = params.textOnly === true;
     const mode: BrowserSnapshotMode = params.mode ?? "compact";
@@ -1368,10 +1484,11 @@ export class BrowserManager {
               if (node.className && typeof node.className === 'string') attrs += ' class="' + node.className.trim() + '"';
               if (role) attrs += ' role="' + role + '"';
               if (node.getAttribute('aria-label')) attrs += ' aria-label="' + node.getAttribute('aria-label') + '"';
-              if (tag === 'a' && node.href) attrs += ' href="' + node.href + '"';
+              if (tag === 'a' && node.href) attrs += ' href="' + String(node.href).split(/[?#]/, 1)[0] + '"';
               if (tag === 'button') attrs += ' button';
-              // Do not reveal typed input values, passwords, or account identifiers in snapshots.
+              // Do not reveal typed input values, textarea contents, passwords, or account identifiers in snapshots.
               if (tag === 'input' && node.type) attrs += ' type="' + node.type + '"';
+              if (tag === 'textarea') return '<textarea' + attrs + '></textarea>';
               const childSources = node.shadowRoot ? Array.from(node.shadowRoot.childNodes) : Array.from(node.childNodes);
               const children = childSources.map(c => getTree(c, depth + 1)).filter(Boolean).join(' ');
               return '<' + tag + attrs + '>' + (children ? ' ' + children : '') + '</' + tag + '>';
@@ -1474,7 +1591,7 @@ export class BrowserManager {
 
     const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
     const val = res?.result?.value || {};
-    const currentUrl = typeof val.url === "string" ? val.url : "";
+    const currentUrl = this.safeUrl(typeof val.url === "string" ? val.url : "");
 
     if (!selector) {
       this.refMetadata.clear();
@@ -1541,11 +1658,13 @@ export class BrowserManager {
     result.truncated = truncated;
     result.totalChars = totalChars;
     return result;
+    });
   }
 
   public async screenshot(params: BrowserScreenshotParams = {}): Promise<BrowserScreenshotResult> {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
+      this.assertNoActiveDialog();
       const fullPage = params.fullPage || false;
 
       // Avoid changing a user-owned Chrome window when capturing a full-page screenshot.
@@ -1731,11 +1850,15 @@ export class BrowserManager {
   }
 
   public async newTab(params: BrowserNewTabParams = {}): Promise<BrowserNewTabResult> {
+    return this.withActiveOperation(async () => {
     if (this.attachedPort === null && !this.browser) {
       await this.ensureBrowser();
     }
     const port = this.attachedPort ?? this.browser!.port;
     const targetUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
+    if (targetUrl !== "about:blank") {
+      this.assertNavigableUrl(targetUrl);
+    }
     const shouldSelect = params.select !== false;
     // When selecting and navigating to a real URL, open about:blank first, attach diagnostics, then navigate cleanly.
     const createUrl = shouldSelect && targetUrl !== "about:blank" ? "about:blank" : targetUrl;
@@ -1821,12 +1944,15 @@ export class BrowserManager {
       title: "",
       selected: true
     };
+    });
   }
 
   public async hover(
     rawSelectorOrParams: string | { selector?: string; target?: BrowserSemanticTarget }
   ): Promise<{ ok: boolean; selector: string }> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
+    this.assertNoActiveDialog();
     const params = typeof rawSelectorOrParams === "string"
       ? { selector: rawSelectorOrParams }
       : rawSelectorOrParams;
@@ -1849,12 +1975,18 @@ export class BrowserManager {
     const point = result?.result?.value;
     if (!point) throw new Error("Hover target missing or hidden: " + spec.rawLabel);
     await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(point.x), y: Math.round(point.y) });
+    this.recorder.recordStep(
+      { action: "hover", selector: params.selector, target: params.target },
+      { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+    );
     return { ok: true, selector: spec.rawLabel };
+    });
   }
 
   public async keypress(params: { key: string; modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift"> }): Promise<{
     ok: boolean; key: string;
   }> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
     const keyCodes: Record<string, number> = {
       Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46,
@@ -1870,12 +2002,15 @@ export class BrowserManager {
     const args = { key: key === "Space" ? " " : key, modifiers, windowsVirtualKeyCode };
     await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...args });
     await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...args });
+    this.recorder.recordStep({ action: "keypress", key, modifiers: params.modifiers });
     return { ok: true, key };
+    });
   }
 
   public async resize(params: { width: number; height: number; mobile?: boolean; deviceScaleFactor?: number }): Promise<{
     ok: boolean; width: number; height: number; mobile: boolean;
   }> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
     const { width, height, mobile = false, deviceScaleFactor = 1 } = params;
     if (!Number.isInteger(width) || width < 240 || width > 3840 ||
@@ -1885,6 +2020,7 @@ export class BrowserManager {
     }
     await this.send("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor });
     return { ok: true, width, height, mobile };
+    });
   }
 
   public async waitFor(params: BrowserWaitParams): Promise<BrowserWaitResult> {
@@ -1965,6 +2101,20 @@ export class BrowserManager {
           Date.now() - this.lastNetworkActivityAt >= (params.networkIdleMs ?? 500)
         );
         if (domOk && networkOk) {
+          this.recorder.recordStep(
+            {
+              action: "wait",
+              selector: params.selector,
+              target: params.target,
+              text: params.text,
+              textGone: params.textGone,
+              urlContains: params.urlContains,
+              visible: params.visible,
+              hidden: params.hidden,
+              networkIdleMs: params.networkIdleMs
+            },
+            { refMeta: spec?.refId ? this.refMetadata.get(spec.refId) : undefined }
+          );
           return {
             ok: true,
             ...(spec ? { selector: spec.rawLabel } : {}),
@@ -1979,7 +2129,9 @@ export class BrowserManager {
   }
 
   public async scroll(params: BrowserScrollParams = {}): Promise<BrowserScrollResult> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
+    this.assertNoActiveDialog();
     const amount = typeof params.amount === "number" && Number.isFinite(params.amount)
       ? Math.min(Math.max(Math.trunc(params.amount), 10), 10_000)
       : 500;
@@ -2012,6 +2164,10 @@ export class BrowserManager {
       if (!res?.result?.value?.ok) {
         throw new Error(res?.result?.value?.error || `Failed to scroll target: ${spec.rawLabel}`);
       }
+      this.recorder.recordStep(
+        { action: "scroll", selector: params.selector, target: params.target, direction: params.direction, amount, deltaX, deltaY },
+        { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+      );
       return { ok: true, deltaX, deltaY };
     }
 
@@ -2019,11 +2175,15 @@ export class BrowserManager {
       expression: `window.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' })`,
       returnByValue: true
     });
+    this.recorder.recordStep({ action: "scroll", direction: params.direction ?? "down", amount, deltaX, deltaY });
     return { ok: true, deltaX, deltaY };
+    });
   }
 
   public async selectOption(params: BrowserSelectParams): Promise<BrowserSelectResult> {
+    return this.withActiveOperation(async () => {
     await this.ensureBrowser();
+    this.assertNoActiveDialog();
     const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
     const expr = `
       (function() {
@@ -2045,7 +2205,19 @@ export class BrowserManager {
         if (!match) {
           return { ok: false, error: 'Option not found in select: ' + ${JSON.stringify(params.value ?? params.label ?? "")} };
         }
-        el.value = match.value;
+        const prevValue = el.value;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const SelectCtor = win.HTMLSelectElement || HTMLSelectElement;
+        const descriptor = Object.getOwnPropertyDescriptor(SelectCtor.prototype, 'value');
+        if (descriptor && typeof descriptor.set === 'function') {
+          descriptor.set.call(el, match.value);
+        } else {
+          el.value = match.value;
+        }
+        const tracker = el._valueTracker;
+        if (tracker && typeof tracker.setValue === 'function') {
+          tracker.setValue(prevValue);
+        }
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
         return { ok: true, value: match.value, label: (match.textContent || '').trim() };
@@ -2056,7 +2228,12 @@ export class BrowserManager {
     if (!val || !val.ok) {
       throw new Error(val?.error || `Failed to select option in ${spec.rawLabel}`);
     }
+    this.recorder.recordStep(
+      { action: "select", selector: params.selector, target: params.target, value: val.value, label: val.label },
+      { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+    );
     return { ok: true, selector: spec.rawLabel, value: val.value, label: val.label };
+    });
   }
 
   public async consoleMessages(params: { errorsOnly?: boolean; limit?: number } = {}): Promise<{
@@ -2232,6 +2409,10 @@ export class BrowserManager {
             backendNodeId: chooser.backendNodeId,
             files
           });
+          this.recorder.recordStep(
+            { action: "upload", triggerSelector: params.triggerSelector, triggerTarget: params.triggerTarget, files },
+            { refMeta: triggerSpec.refId ? this.refMetadata.get(triggerSpec.refId) : undefined }
+          );
           return {
             ok: true,
             selector: triggerSpec.rawLabel,
@@ -2297,6 +2478,10 @@ export class BrowserManager {
         );
       }
       await this.send("DOM.setFileInputFiles", { nodeId, files });
+      this.recorder.recordStep(
+        { action: "upload", selector: params.selector, target: params.target, files },
+        { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
+      );
       return {
         ok: true,
         selector: spec.cssSelector ?? spec.rawLabel,
@@ -2411,10 +2596,424 @@ export class BrowserManager {
     });
   }
 
+  private async readCurrentUrlAndTitle(): Promise<{ rawUrl: string; safeUrl: string; title: string }> {
+    try {
+      const res = await this.send("Runtime.evaluate", {
+        expression: "({ url: location.href, title: document.title })",
+        returnByValue: true
+      }, 5000);
+      const val = res?.result?.value || {};
+      const rawUrl = typeof val.url === "string" ? val.url : "about:blank";
+      return { rawUrl, safeUrl: this.safeUrl(rawUrl), title: typeof val.title === "string" ? val.title : "" };
+    } catch {
+      return { rawUrl: "about:blank", safeUrl: "about:blank", title: "" };
+    }
+  }
+
+  private async launchAndConnectManagedBrowser(options: {
+    headless: boolean;
+    profileName?: string | null;
+    browser?: "chrome" | "edge" | "chromium" | "any";
+    url?: string;
+    cookiesToRestore?: Array<Record<string, unknown>>;
+  }): Promise<{ url: string; title: string }> {
+    assertProfileEnvironmentAllowed({ headed: !options.headless });
+    if (options.url && options.url !== "about:blank") {
+      this.assertNavigableUrl(options.url);
+    }
+
+    let lock: ProfileLockHandle | null = null;
+    if (options.profileName) {
+      const resolved = resolveProfileDir(options.profileName);
+      lock = await acquireProfileLock(resolved.name, { headless: options.headless });
+    }
+
+    try {
+      const launched = await launchBrowser({
+        headless: options.headless,
+        browser: options.browser,
+        userDataDir: lock?.profileDir
+      });
+
+      this.browser = launched;
+      this.headlessMode = options.headless;
+      this.activeProfileName = lock?.profileName ?? null;
+      this.activeProfileLock = lock;
+      if (lock) {
+        await lock.update({ browserPid: launched.pid, port: launched.port, headless: options.headless });
+      }
+
+      const available = await this.targets(launched.port);
+      const target = available[0];
+      if (!target) {
+        throw new Error("No Chrome page found in launched browser");
+      }
+      await this.connectTarget(target, launched.port);
+
+      if (Array.isArray(options.cookiesToRestore) && options.cookiesToRestore.length > 0) {
+        const sanitizedCookies = options.cookiesToRestore
+          .filter(c => c && typeof c.name === "string" && typeof c.value === "string")
+          .map(c => ({
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            httpOnly: c.httpOnly,
+            sameSite: c.sameSite,
+            expires: c.expires
+          }));
+        if (sanitizedCookies.length > 0) {
+          await this.send("Network.setCookies", { cookies: sanitizedCookies }).catch(() => {});
+        }
+      }
+
+      if (options.url && options.url !== "about:blank") {
+        const nav = await this.navigate({ url: options.url });
+        if (!options.headless) {
+          await this.send("Page.bringToFront").catch(() => {});
+        }
+        this.scheduleHeadlessIdleClose();
+        return { url: nav.url, title: nav.title };
+      }
+
+      if (!options.headless) {
+        await this.send("Page.bringToFront").catch(() => {});
+      }
+      this.scheduleHeadlessIdleClose();
+      const info = await this.readCurrentUrlAndTitle();
+      return { url: info.safeUrl, title: info.title };
+    } catch (err) {
+      if (lock && this.activeProfileLock !== lock) {
+        await lock.release().catch(() => {});
+      }
+      await this.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  public async profile(params: BrowserProfileParams): Promise<Record<string, unknown>> {
+    return this.withActiveOperation(async () => {
+      switch (params.action) {
+        case "list": {
+          const profiles = await listBrowserProfiles(this.activeProfileName);
+          return {
+            ok: true,
+            action: "list",
+            activeProfile: this.activeProfileName,
+            profiles
+          };
+        }
+        case "status": {
+          return {
+            ok: true,
+            action: "status",
+            activeProfile: this.activeProfileName,
+            mode: this.attachedPort !== null ? "attached" : this.browser ? (this.headlessMode ? "headless" : "headed") : "closed",
+            headless: this.headlessMode,
+            takeoverActive: Boolean(this.takeoverState?.active),
+            recording: this.recorder.isActive()
+          };
+        }
+        case "delete": {
+          if (!params.profile || !params.profile.trim()) {
+            throw new Error("profile name is required for action='delete'");
+          }
+          const res = await deleteBrowserProfile(params.profile, this.activeProfileName);
+          return { ...res, action: "delete" };
+        }
+        case "open": {
+          if (!params.profile || !params.profile.trim()) {
+            throw new Error("profile name is required for action='open'");
+          }
+          const headless = params.headless !== false;
+          const resolved = resolveProfileDir(params.profile);
+          assertProfileEnvironmentAllowed({ headed: !headless });
+          if (params.url && params.url !== "about:blank") {
+            this.assertNavigableUrl(params.url);
+          }
+          await this.close();
+          const opened = await this.launchAndConnectManagedBrowser({
+            headless,
+            profileName: resolved.name,
+            browser: params.browser,
+            url: params.url
+          });
+          return {
+            ok: true,
+            action: "open",
+            profile: resolved.name,
+            headless,
+            url: opened.url,
+            title: opened.title
+          };
+        }
+        default:
+          throw new Error(`Unsupported browser_profile action: ${String((params as any)?.action)}`);
+      }
+    });
+  }
+
+  public async takeover(params: BrowserTakeoverParams): Promise<BrowserTakeoverResult> {
+    return this.withActiveOperation(async () => {
+      switch (params.action) {
+        case "start": {
+          assertProfileEnvironmentAllowed({ headed: true });
+          if (params.url && params.url !== "about:blank") {
+            this.assertNavigableUrl(params.url);
+          }
+
+          let cookiesToCarry: Array<Record<string, unknown>> = [];
+          let currentRawUrl = params.url || "about:blank";
+          const previousHeadless = this.headlessMode;
+          const previousProfile = this.activeProfileName;
+
+          if (this.hasReadyPageSession()) {
+            const info = await this.readCurrentUrlAndTitle();
+            if (!params.url && info.rawUrl && info.rawUrl !== "about:blank") {
+              currentRawUrl = info.rawUrl;
+            }
+            if (this.attachedPort === null && this.headlessMode) {
+              try {
+                const ck = await this.send("Network.getAllCookies", {}, 5000);
+                if (Array.isArray(ck?.cookies)) {
+                  cookiesToCarry = ck.cookies;
+                }
+              } catch {}
+            }
+          }
+
+          let finalUrl = this.safeUrl(currentRawUrl);
+          let finalTitle = "";
+
+          if (this.attachedPort !== null || (this.browser && !this.headlessMode)) {
+            if (params.url && params.url !== "about:blank") {
+              const nav = await this.navigate({ url: params.url });
+              finalUrl = nav.url;
+              finalTitle = nav.title;
+            } else {
+              const info = await this.readCurrentUrlAndTitle();
+              finalUrl = info.safeUrl;
+              finalTitle = info.title;
+            }
+            await this.send("Page.bringToFront").catch(() => {});
+          } else {
+            await this.close();
+            const opened = await this.launchAndConnectManagedBrowser({
+              headless: false,
+              profileName: previousProfile,
+              url: currentRawUrl,
+              cookiesToRestore: cookiesToCarry
+            });
+            finalUrl = opened.url;
+            finalTitle = opened.title;
+          }
+
+          this.takeoverState = {
+            active: true,
+            startedAt: new Date().toISOString(),
+            reason: params.reason,
+            previousHeadless,
+            previousProfile,
+            startUrl: finalUrl
+          };
+
+          return {
+            ok: true,
+            status: "takeover_active",
+            profile: this.activeProfileName,
+            headless: false,
+            url: finalUrl,
+            message: params.reason
+              ? `Headed browser is open for manual user action (${params.reason}). Call browser_takeover(action='wait') or browser_takeover(action='finish') when ready.`
+              : "Headed browser is open for manual user action. Call browser_takeover(action='wait') or browser_takeover(action='finish') when ready."
+          };
+        }
+
+        case "wait": {
+          if (!this.browser && this.attachedPort === null) {
+            throw new Error("No active browser session for takeover wait. Call browser_takeover(action='start') first.");
+          }
+          const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 500), 120_000);
+          const started = Date.now();
+          const hasSelectorOrTarget = Boolean(
+            (params.selector && params.selector.trim()) ||
+            (params.target && (params.target.selector || params.target.text || params.target.role || params.target.label || params.target.placeholder))
+          );
+          const spec = hasSelectorOrTarget
+            ? normalizeTargetSpec(params.selector, params.target, resolveBrowserSelector)
+            : null;
+          const hasExplicitCondition = Boolean(
+            params.urlContains || params.urlNotContains || params.text || params.textGone || spec
+          );
+          const startUrl = this.takeoverState?.startUrl || "";
+
+          const checkExpr = `
+            (function() {
+              ${IN_PAGE_FINDER_JS}
+              const spec = ${JSON.stringify(spec ? { cssSelector: spec.cssSelector, semantic: spec.semantic } : null)};
+              const urlContains = ${JSON.stringify(params.urlContains ?? null)};
+              const urlNotContains = ${JSON.stringify(params.urlNotContains ?? null)};
+              const wantText = ${JSON.stringify(params.text ?? null)};
+              const goneText = ${JSON.stringify(params.textGone ?? null)};
+              const href = location.href || '';
+              if (urlContains && !href.includes(urlContains)) return { matched: false, url: href, title: document.title };
+              if (urlNotContains && href.includes(urlNotContains)) return { matched: false, url: href, title: document.title };
+              if (spec) {
+                const el = __nomsodFindElement(spec);
+                if (!el || !__nomsodIsVisible(el)) return { matched: false, url: href, title: document.title };
+              }
+              if (wantText || goneText) {
+                const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+                if (wantText && !bodyText.includes(wantText)) return { matched: false, url: href, title: document.title };
+                if (goneText && bodyText.includes(goneText)) return { matched: false, url: href, title: document.title };
+              }
+              return { matched: true, url: href, title: document.title };
+            })()
+          `;
+
+          let lastSafeUrl = startUrl;
+          const port = this.attachedPort ?? this.browser!.port;
+
+          while (Date.now() - started < timeoutMs) {
+            if (!this.hasReadyPageSession()) {
+              try {
+                const available = await this.targets(port);
+                const survivor = available.find(t => t.id === this.activeTargetId) || available[0];
+                if (survivor) {
+                  await this.connectTarget(survivor, port);
+                }
+              } catch {}
+            }
+
+            if (this.hasReadyPageSession()) {
+              try {
+                const res = await this.send("Runtime.evaluate", { expression: checkExpr, returnByValue: true }, 4000);
+                const val = res?.result?.value;
+                if (val && typeof val === "object") {
+                  lastSafeUrl = this.safeUrl(typeof val.url === "string" ? val.url : "");
+                  const matched = hasExplicitCondition
+                    ? val.matched === true
+                    : Boolean(lastSafeUrl && startUrl && lastSafeUrl !== startUrl);
+                  if (matched) {
+                    return {
+                      ok: true,
+                      status: "completed",
+                      profile: this.activeProfileName,
+                      headless: this.headlessMode,
+                      url: lastSafeUrl,
+                      elapsedMs: Date.now() - started
+                    };
+                  }
+                }
+              } catch {
+                // Tab may be mid-navigation or OAuth popup closing; retry on next tick.
+              }
+            }
+
+            await new Promise(resolve => setTimeout(resolve, 400));
+          }
+
+          return {
+            ok: true,
+            status: "waiting",
+            profile: this.activeProfileName,
+            headless: this.headlessMode,
+            url: lastSafeUrl,
+            elapsedMs: Date.now() - started,
+            message: "Still waiting for user action. Call browser_takeover(action='wait') again or browser_takeover(action='finish') once done."
+          };
+        }
+
+        case "finish": {
+          const prevProfile = this.takeoverState?.previousProfile ?? this.activeProfileName;
+          this.takeoverState = null;
+
+          if (!this.browser && this.attachedPort === null) {
+            return {
+              ok: true,
+              status: "finished",
+              profile: null,
+              headless: this.headlessMode,
+              url: "about:blank"
+            };
+          }
+
+          const info = await this.readCurrentUrlAndTitle();
+          if (params.returnToHeadless === true && this.attachedPort === null && this.browser && !this.headlessMode) {
+            let cookiesToCarry: Array<Record<string, unknown>> = [];
+            try {
+              const ck = await this.send("Network.getAllCookies", {}, 5000);
+              if (Array.isArray(ck?.cookies)) cookiesToCarry = ck.cookies;
+            } catch {}
+            await this.close();
+            const reopened = await this.launchAndConnectManagedBrowser({
+              headless: true,
+              profileName: prevProfile,
+              url: info.rawUrl,
+              cookiesToRestore: cookiesToCarry
+            });
+            return {
+              ok: true,
+              status: "finished",
+              profile: this.activeProfileName,
+              headless: true,
+              url: reopened.url
+            };
+          }
+
+          return {
+            ok: true,
+            status: "finished",
+            profile: this.activeProfileName,
+            headless: this.headlessMode,
+            url: info.safeUrl
+          };
+        }
+
+        default:
+          throw new Error(`Unsupported browser_takeover action: ${String((params as any)?.action)}`);
+      }
+    });
+  }
+
+  public async record(params: BrowserRecordParams): Promise<Record<string, unknown>> {
+    switch (params.action) {
+      case "start":
+        return { ...this.recorder.start({ redactAllInputs: params.redactAllInputs }), action: "start" };
+      case "stop":
+        return { ...this.recorder.stop(), action: "stop" };
+      case "status":
+        return { ...this.recorder.status(), action: "status" };
+      case "clear":
+        return { ...this.recorder.clear(), action: "clear" };
+      case "export":
+        return params.format === "skill_md"
+          ? { ...this.recorder.exportSkillMd(params.skillName), action: "export" }
+          : { ...this.recorder.exportStepsJson(), action: "export" };
+      default:
+        throw new Error(`Unsupported browser_record action: ${String((params as any)?.action)}`);
+    }
+  }
+
   public async close(): Promise<BrowserCloseResult> {
     this.closeGeneration += 1;
     this.clearIdleTimer();
     const wasAttached = this.attachedPort !== null;
+    const browserToClose = this.browser;
+    this.browser = null;
+
+    if (browserToClose) {
+      const gracefulClose = async () => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          await this.sendRaw("Browser.close", {}, 3000);
+        }
+      };
+      try {
+        await browserToClose.close({ gracefulClose });
+      } catch {}
+    }
+
     for (const [id, pending] of this.pendingRequests.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new Error("Browser session closed"));
@@ -2422,12 +3021,15 @@ export class BrowserManager {
     }
     this.closeCurrentWs();
 
-    if (this.browser) {
+    if (this.activeProfileLock) {
       try {
-        await this.browser.close();
+        await this.activeProfileLock.release();
       } catch {}
-      this.browser = null;
+      this.activeProfileLock = null;
     }
+    this.activeProfileName = null;
+    this.headlessMode = true;
+    this.takeoverState = null;
 
     this.attachedPort = null;
     this.activeTargetId = null;
