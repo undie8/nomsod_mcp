@@ -322,7 +322,7 @@ describe("Round 15 Slice C — Agent, Worker, Browser, CUA, File Safety & Update
     expect(fetchIdx).toBeGreaterThan(lockIdx);
 
     const installPs1 = await fs.readFile(path.resolve("scripts/windows/install.ps1"), "utf8");
-    expect(installPs1).toContain("[IO.File]::Replace($tmpEnvFile, $envFile, $null)");
+    expect(installPs1).toContain("[IO.File]::Replace($tmpEnvFile, $envFile, [NullString]::Value)");
     expect(installPs1).toContain("[IO.File]::Move($tmpEnvFile, $envFile)");
 
     if (process.platform === "win32") {
