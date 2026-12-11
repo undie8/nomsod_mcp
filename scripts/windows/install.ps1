@@ -280,7 +280,7 @@ if (-not $DryRun) {
     try {
       [IO.File]::WriteAllLines($tmpEnvFile, $lines, (New-Object Text.UTF8Encoding($false)))
       if (Test-Path $envFile) {
-        [IO.File]::Replace($tmpEnvFile, $envFile, $null)
+        [IO.File]::Replace($tmpEnvFile, $envFile, [NullString]::Value)
       } else {
         [IO.File]::Move($tmpEnvFile, $envFile)
       }

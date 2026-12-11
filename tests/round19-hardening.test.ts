@@ -374,4 +374,16 @@ describe("Round 19 — Security & Reliability Hardening", () => {
       expect(text).toContain('stop_lingering_script "$ROOT/dist/bootstrap/supervisor.js"');
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // Windows PowerShell 5.1 regression: [IO.File]::Replace uses [NullString]::Value
+  // ---------------------------------------------------------------------------
+  describe("Windows PowerShell 5.1 compatibility in install.ps1", () => {
+    it("uses [NullString]::Value instead of $null in [IO.File]::Replace", async () => {
+      const scriptPath = path.resolve(process.cwd(), "scripts", "windows", "install.ps1");
+      const text = await fs.readFile(scriptPath, "utf-8");
+      expect(text).toContain("[IO.File]::Replace($tmpEnvFile, $envFile, [NullString]::Value)");
+      expect(text).not.toMatch(/\[(?:System\.)?IO\.File\]::Replace\([^)]*\$null\s*\)/);
+    });
+  });
 });
