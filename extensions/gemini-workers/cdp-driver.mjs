@@ -170,11 +170,25 @@ export async function readUsageFromOpenCdp(cdp, timeoutMs = 20_000) {
 
   while (Date.now() < deadline) {
     await sleep(600);
-    const snap = await cdp.evalJs(`(() => ({
-      url: location.href,
-      isAuthWall: /accounts\\.google\\.com/i.test(location.href) || !!document.querySelector('input[type="email"], input[type="password"]'),
-      text: (document.querySelector("main") || document.body)?.innerText || ""
-    }))()`);
+    const snap = await cdp.evalJs(`(() => {
+      const emailRe = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i;
+      let detectedEmail = null;
+      const candidates = document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], [data-email]');
+      for (const el of candidates) {
+        const raw = el.getAttribute("data-email") || el.getAttribute("aria-label") || el.getAttribute("title") || "";
+        const m = raw.match(emailRe);
+        if (m) {
+          detectedEmail = m[0].toLowerCase();
+          break;
+        }
+      }
+      return {
+        url: location.href,
+        isAuthWall: /accounts\\.google\\.com/i.test(location.href) || !!document.querySelector('input[type="email"], input[type="password"]'),
+        detectedEmail,
+        text: (document.querySelector("main") || document.body)?.innerText || ""
+      };
+    })()`);
     lastUrl = snap?.url || lastUrl;
     if (snap?.isAuthWall) {
       return { ok: false, needsAuth: true, url: lastUrl, error: "Sign-in required to check usage limits." };
@@ -182,7 +196,7 @@ export async function readUsageFromOpenCdp(cdp, timeoutMs = 20_000) {
     lastRaw = snap?.text || "";
     if (/(การใช้งานปัจจุบัน|Current usage)/i.test(lastRaw) && /\d{1,3}\s*%/.test(lastRaw)) {
       const parsed = parseGeminiUsageText(lastRaw);
-      return { ok: true, url: lastUrl, usage: parsed };
+      return { ok: true, url: lastUrl, usage: parsed, detectedEmail: snap?.detectedEmail || null };
     }
   }
   const fallback = parseGeminiUsageText(lastRaw);

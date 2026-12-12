@@ -1011,20 +1011,32 @@ export function recordAccountUsage(accountId, usage) {
         ? new Date(parsedReset + 60_000).toISOString()
         : new Date(nowMs + 3 * 3600_000).toISOString();
       manualCooldown = 0;
-    } else if (acc.status === "cooldown" && !acc.manualCooldown) {
-      // Only auto-clear non-manual cooldowns when usage is back under threshold
+    } else if (
+      acc.status === "needs_auth" ||
+      acc.status === "error" ||
+      (acc.status === "cooldown" && !acc.manualCooldown)
+    ) {
+      // Auto-recover to idle when live usage is verified and under threshold
       nextStatus = "idle";
       nextCooldown = null;
     }
 
-    const nextAcc = { ...acc, usage, status: nextStatus, cooldownUntil: nextCooldown, updatedAt: nowIso };
+    const nextLastError = nextStatus === "idle" ? null : acc.lastError;
+    const nextAcc = {
+      ...acc,
+      usage,
+      status: nextStatus,
+      cooldownUntil: nextCooldown,
+      lastError: nextLastError,
+      updatedAt: nowIso,
+    };
     nextAcc.nodeStates = withUpdatedLocalNodeState(acc.nodeStates, nextAcc, nowIso);
 
     db.prepare(`
       UPDATE accounts
-      SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, node_states_json = ?, updated_at = ?
+      SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, node_states_json = ?, updated_at = ?
       WHERE id = ?
-    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, JSON.stringify(nextAcc.nodeStates), nowIso, id);
+    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, nextLastError, JSON.stringify(nextAcc.nodeStates), nowIso, id);
 
     return nextAcc;
   });

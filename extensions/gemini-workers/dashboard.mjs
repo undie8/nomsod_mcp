@@ -2305,6 +2305,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const verifyAccountQuotaAndEmail = async (acc) => {
+      const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
+      if (r.needsAuth) {
+        setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
+        return { accountId: acc.id, ok: false, error: r.error || "Sign-in required" };
+      }
+      if (r.detectedEmail && acc.email && r.detectedEmail.toLowerCase() !== acc.email.toLowerCase()) {
+        const mismatchErr = `ล็อกอินผิดอีเมล (พบ ${r.detectedEmail} แต่การ์ดนี้คือ ${acc.email})`;
+        setAccountState(acc.id, { status: "needs_auth", lastError: mismatchErr });
+        return { accountId: acc.id, ok: false, detectedEmail: r.detectedEmail, error: mismatchErr };
+      }
+      if (r.ok && r.usage) {
+        recordAccountUsage(acc.id, r.usage);
+      }
+      return { accountId: acc.id, ok: r.ok, detectedEmail: r.detectedEmail || null, error: r.error || null };
+    };
+
     if (req.method === "POST" && pathname === "/api/quota-check") {
       const body = await readBody(req);
       const targets = body.accountId
@@ -2316,14 +2333,12 @@ const server = http.createServer(async (req, res) => {
       const results = [];
       for (const acc of targets) {
         try {
-          const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
-          if (r.needsAuth) setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
-          else if (r.ok && r.usage) recordAccountUsage(acc.id, r.usage);
-          results.push({ accountId: acc.id, ok: r.ok, error: r.error || null });
+          results.push(await verifyAccountQuotaAndEmail(acc));
         } catch (err) {
           results.push({ accountId: acc.id, ok: false, error: err instanceof Error ? err.message : String(err) });
         }
       }
+      void syncClusterRegistryWithPeers();
       sendJson(res, 200, { ok: true, results });
       return;
     }
@@ -2336,6 +2351,20 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 409, { ok: false, error: `Account "${acc.id}" is currently busy` });
       }
       const launched = await launchProfileBrowser({ profileDir: acc.profileDir, headless: false, detach: true });
+      if (launched.child && typeof launched.child.once === "function") {
+        launched.child.once("exit", () => {
+          setTimeout(async () => {
+            try {
+              const latest = getAccount(acc.id);
+              if (!latest || latest.status === "busy") return;
+              await verifyAccountQuotaAndEmail(latest);
+              void syncClusterRegistryWithPeers();
+            } catch {
+              // ignore background post-takeover check errors
+            }
+          }, 1500);
+        });
+      }
       sendJson(res, 200, { ok: true, pid: launched.pid });
       return;
     }
