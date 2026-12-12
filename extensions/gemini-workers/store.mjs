@@ -1933,9 +1933,28 @@ export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 
     });
   }
 
+  const allAccounts = listAccounts();
+  let readyAccounts = 0;
+  let idleAccounts = 0;
+  for (const a of allAccounts) {
+    let eff = a.status;
+    if (a.status === "cooldown" && a.cooldownUntil && Date.parse(a.cooldownUntil) <= nowMs) {
+      eff = "idle";
+    }
+    if (eff === "idle") {
+      idleAccounts += 1;
+      readyAccounts += 1;
+    } else if (eff === "busy") {
+      readyAccounts += 1;
+    }
+  }
+
   return {
     maxConcurrent: getMaxConcurrentWorkers(),
     runningCount: runningRows.length,
+    totalAccounts: allAccounts.length,
+    readyAccounts,
+    idleAccounts,
     counts: {
       working: working.length,
       stalled: stalled.length,

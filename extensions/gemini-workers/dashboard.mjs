@@ -714,7 +714,7 @@ const HTML = `<!doctype html>
       const sig = JSON.stringify({
         activeThreadId,
         t: threads.map(th => [th.threadId, th.title, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
-        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.usage?.currentUsedPct]),
+        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.usage?.currentUsedPct, a.nodeStates]),
       });
       if (sig === lastSidebarSig) return;
       lastSidebarSig = sig;
@@ -758,7 +758,16 @@ const HTML = `<!doctype html>
       const foot = document.getElementById("sidePoolSummary");
       foot.innerHTML = board.accounts.map(a => {
         const dotCls = a.status === "busy" ? "running" : a.status === "idle" ? "idle" : a.status === "cooldown" ? "warn" : "err";
-        const cur = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct + "%" : "-";
+        let pctVal = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : null;
+        if (pctVal === null && a.nodeStates) {
+          for (const ns of Object.values(a.nodeStates)) {
+            if (typeof ns?.currentUsedPct === "number") {
+              pctVal = ns.currentUsedPct;
+              break;
+            }
+          }
+        }
+        const cur = pctVal !== null ? pctVal + "%" : "-";
         const liveTag = a.liveRole === "controller" ? " (ctrl)" : "";
         return \`
           <div class="mini-acc" onclick="switchTab('pool')">

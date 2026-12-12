@@ -41,8 +41,118 @@ export type {
   DashboardSupportSessionSummary
 };
 
+interface WorkersTargetProbe {
+  url: string;
+  online: boolean;
+  readyAccounts: number;
+  idleAccounts: number;
+  isLocal: boolean;
+  order: number;
+}
+
+function probeWorkersTargetHealth(targetUrl: string, workersToken: string, timeoutMs = 1_200): Promise<{
+  online: boolean;
+  readyAccounts: number;
+  idleAccounts: number;
+}> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (online: boolean, readyAccounts = 0, idleAccounts = 0) => {
+      if (!settled) {
+        settled = true;
+        resolve({ online, readyAccounts, idleAccounts });
+      }
+    };
+    try {
+      const base = new URL(targetUrl);
+      const headers: Record<string, string> = {};
+      if (workersToken) headers["x-workers-token"] = workersToken;
+      const req = http.get(
+        {
+          hostname: base.hostname,
+          port: base.port || 80,
+          path: "/api/health",
+          headers,
+          timeout: timeoutMs
+        },
+        res => {
+          const chunks: Buffer[] = [];
+          res.on("data", c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.once("end", () => {
+            if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
+              finish(false);
+              return;
+            }
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                ok?: boolean;
+                readyAccounts?: number;
+                idleAccounts?: number;
+              };
+              finish(
+                parsed.ok !== false,
+                typeof parsed.readyAccounts === "number" ? parsed.readyAccounts : 0,
+                typeof parsed.idleAccounts === "number" ? parsed.idleAccounts : 0
+              );
+            } catch {
+              finish(true, 0, 0);
+            }
+          });
+          res.once("error", () => finish(false));
+        }
+      );
+      req.once("timeout", () => {
+        req.destroy();
+        finish(false);
+      });
+      req.once("error", () => finish(false));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 export class ClusterDashboard {
+  private workersRouteCache: { key: string; expiresAt: number; orderedUrls: string[] } | null = null;
+
   constructor(private readonly deps: DashboardDeps) {}
+
+  private async resolveRankedWorkersTargets(candidates: string[], workersToken: string): Promise<string[]> {
+    if (candidates.length <= 1) return candidates;
+    const cacheKey = candidates.join("|");
+    const now = Date.now();
+    if (this.workersRouteCache && this.workersRouteCache.key === cacheKey && this.workersRouteCache.expiresAt > now) {
+      return this.workersRouteCache.orderedUrls;
+    }
+    const probes: WorkersTargetProbe[] = await Promise.all(
+      candidates.map(async (url, order) => {
+        const health = await probeWorkersTargetHealth(url, workersToken);
+        const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
+        return {
+          url,
+          online: health.online,
+          readyAccounts: health.readyAccounts,
+          idleAccounts: health.idleAccounts,
+          isLocal,
+          order
+        };
+      })
+    );
+    probes.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.readyAccounts !== b.readyAccounts) return b.readyAccounts - a.readyAccounts;
+      if (a.idleAccounts !== b.idleAccounts) return b.idleAccounts - a.idleAccounts;
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+      return a.order - b.order;
+    });
+    const orderedUrls = probes.map(p => p.url);
+    this.workersRouteCache = {
+      key: cacheKey,
+      expiresAt: now + 5_000,
+      orderedUrls
+    };
+    return orderedUrls;
+  }
 
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const method = (req.method || "GET").toUpperCase();
@@ -100,7 +210,7 @@ export class ClusterDashboard {
               .map(node => `http://${node.tailscaleIp}:${workersPort}`)
           : [];
 
-      const targets = [
+      const candidateTargets = [
         process.env.NOMSOD_WORKERS_DASHBOARD_URL || localWorkersUrl,
         process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "",
         localWorkersUrl,
@@ -124,6 +234,8 @@ export class ClusterDashboard {
           // ignore
         }
       }
+
+      const targets = await this.resolveRankedWorkersTargets(candidateTargets, workersToken);
 
       const strippedPath = url.pathname.slice("/workers".length) || "/";
       const upstreamPath = `${strippedPath}${url.search}`;
@@ -192,6 +304,9 @@ export class ClusterDashboard {
         if (result === "ok") {
           proxied = true;
           break;
+        }
+        if (result === "connect_error") {
+          this.workersRouteCache = null;
         }
         if (result === "timeout") {
           timedOut = true;
