@@ -423,6 +423,13 @@ async function syncSupportSessionsWithPeers(): Promise<{ peersReached: number; a
         for (const revokedDeviceId of merged.newlyRevokedDeviceIds) {
           void hub.endSupportDevice(revokedDeviceId, "revoked_via_peer_sync");
         }
+        if (merged.applied > 0) {
+          for (const rec of supportSessions.listSessions()) {
+            if (rec.status !== "revoked") {
+              hub.updateSupportDeviceLabel(rec.deviceId, rec.label);
+            }
+          }
+        }
       }
     })
   );
@@ -547,6 +554,38 @@ async function forwardSupportRequestToPeers(
   }
 
   throw new Error(`Device is offline or unknown: ${deviceId}`);
+}
+
+async function renameSupportSessionAcrossCluster(
+  sessionIdOrDeviceId: string,
+  label: string
+): Promise<{ ok: boolean; sessionId?: string; deviceId?: string; label?: string; status?: "pending" | "active" | "revoked"; error?: string }> {
+  const target = sessionIdOrDeviceId.trim();
+  const nextLabel = label.trim().slice(0, 120);
+  if (!target || !nextLabel) {
+    return { ok: false, error: "Invalid sessionIdOrDeviceId or label." };
+  }
+
+  let updated = await supportSessions.renameSession(target, nextLabel);
+  if (!updated && clusterKey) {
+    await syncSupportSessionsWithPeers();
+    updated = await supportSessions.renameSession(target, nextLabel);
+  }
+  if (!updated) {
+    return { ok: false, error: `Support session not found: ${target}` };
+  }
+
+  hub.updateSupportDeviceLabel(updated.deviceId, updated.label);
+  if (clusterKey) {
+    await syncSupportSessionsWithPeers().catch(() => {});
+  }
+  return {
+    ok: true,
+    sessionId: updated.sessionId,
+    deviceId: updated.deviceId,
+    label: updated.label,
+    status: updated.status
+  };
 }
 
 async function endSupportSessionAcrossCluster(
@@ -931,6 +970,8 @@ const dashboard = new ClusterDashboard({
   },
   revokeSupportSession: async (sessionIdOrDeviceId, reason) =>
     endSupportSessionAcrossCluster(sessionIdOrDeviceId, reason),
+  renameSupportSession: async (sessionIdOrDeviceId, label) =>
+    renameSupportSessionAcrossCluster(sessionIdOrDeviceId, label),
   listDevices: () => hub.listDevices(),
   listJobs: async () => {
     const devices = hub.listDevices().filter(d => d.online);
@@ -1144,6 +1185,15 @@ const controlServer = http.createServer(async (req, res) => {
         toPublicSupportSessionView(rec, liveByDeviceId.get(rec.deviceId) ?? { online: false })
       );
       sendJson(res, 200, { sessions });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/support/sessions/rename") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const id = String(body.sessionIdOrDeviceId || body.sessionId || body.deviceId || "");
+      const label = typeof body.label === "string" ? body.label : "";
+      const renamed = await renameSupportSessionAcrossCluster(id, label);
+      sendJson(res, renamed.ok ? 200 : 404, renamed);
       return;
     }
 
@@ -2225,6 +2275,13 @@ function createPeerServer(): http.Server {
           const merged = await supportSessions.mergePeerRecords(body.records);
           for (const revokedDeviceId of merged.newlyRevokedDeviceIds) {
             void hub.endSupportDevice(revokedDeviceId, "revoked_via_peer_sync");
+          }
+          if (merged.applied > 0) {
+            for (const rec of supportSessions.listSessions()) {
+              if (rec.status !== "revoked") {
+                hub.updateSupportDeviceLabel(rec.deviceId, rec.label);
+              }
+            }
           }
           sendSignedPeer(200, {
             ok: true,

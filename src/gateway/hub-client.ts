@@ -44,6 +44,8 @@ import type {
   SupportSessionCreateResult,
   SupportSessionEndParams,
   SupportSessionEndResult,
+  SupportSessionRenameParams,
+  SupportSessionRenameResult,
   SupportSessionListResult
 } from "../shared/support-types.js";
 
@@ -106,6 +108,7 @@ export interface ComputerHub {
   createSupportSession?(params?: SupportSessionCreateParams): Promise<SupportSessionCreateResult>;
   listSupportSessions?(): Promise<SupportSessionListResult>;
   endSupportSession?(params: SupportSessionEndParams): Promise<SupportSessionEndResult>;
+  renameSupportSession?(params: SupportSessionRenameParams): Promise<SupportSessionRenameResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -388,6 +391,13 @@ export class RemoteComputerHub implements ComputerHub {
 
   async endSupportSession(params: SupportSessionEndParams): Promise<SupportSessionEndResult> {
     return this.call("/support/sessions/end", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async renameSupportSession(params: SupportSessionRenameParams): Promise<SupportSessionRenameResult> {
+    return this.call("/support/sessions/rename", {
       method: "POST",
       body: JSON.stringify(params)
     });

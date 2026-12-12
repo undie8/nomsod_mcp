@@ -60,6 +60,33 @@ export function registerSupportTools(ctx: ToolRegistrationContext): void {
   );
 
   server.registerTool(
+    "rename_support_session",
+    securedToolConfig(
+      {
+        title: "Rename a Support Mode device/session",
+        description:
+          "Update the display label/name of a Support Mode device/session by sessionId (sup_...) or deviceId (support_...), immediately updating its live displayName and syncing across all cluster hubs.",
+        inputSchema: z.object({
+          sessionIdOrDeviceId: z.string().min(1).max(128),
+          label: z.string().min(1).max(120)
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ sessionIdOrDeviceId, label }) => {
+      if (!hub.renameSupportSession) {
+        throw new Error("Support Mode is not available on this gateway.");
+      }
+      return textResult(
+        await hub.renameSupportSession({
+          sessionIdOrDeviceId,
+          label
+        })
+      );
+    }
+  );
+
+  server.registerTool(
     "end_support_session",
     securedToolConfig(
       {

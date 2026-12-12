@@ -360,6 +360,30 @@ export class SupportSessionStore {
     });
   }
 
+  async renameSession(sessionIdOrDeviceId: string, label: string): Promise<SupportSessionRecord | null> {
+    const id = (sessionIdOrDeviceId || "").trim();
+    const nextLabel = (label || "").trim().slice(0, 120);
+    if (!id || !nextLabel) return null;
+    return this.mutex.runExclusive(async () => {
+      let target: SupportSessionRecord | undefined = this.sessions.get(id);
+      if (!target) {
+        for (const rec of this.sessions.values()) {
+          if (rec.deviceId === id) {
+            target = rec;
+            break;
+          }
+        }
+      }
+      if (!target) return null;
+
+      const now = this.now();
+      target.label = nextLabel;
+      target.updatedAtMs = Math.max(target.updatedAtMs + 1, now);
+      await this.persistLocked();
+      return { ...target };
+    });
+  }
+
   getSession(sessionIdOrDeviceId: string): SupportSessionRecord | undefined {
     const id = (sessionIdOrDeviceId || "").trim();
     if (!id) return undefined;

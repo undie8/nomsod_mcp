@@ -172,6 +172,16 @@ export class AgentHub {
     }));
   }
 
+  updateSupportDeviceLabel(deviceId: string, label: string): boolean {
+    const device = this.devices.get(deviceId);
+    const nextLabel = (label || "").trim().slice(0, 120);
+    if (!device || !device.descriptor.isSupportGuest || !nextLabel) {
+      return false;
+    }
+    device.descriptor.displayName = nextLabel;
+    return true;
+  }
+
   async endSupportDevice(deviceId: string, reason = "support_session_revoked"): Promise<boolean> {
     const device = this.devices.get(deviceId);
     if (!device || !device.descriptor.isSupportGuest) {

@@ -75,6 +75,20 @@ export interface SupportSessionEndResult {
   error?: string;
 }
 
+export interface SupportSessionRenameParams {
+  sessionIdOrDeviceId: string;
+  label: string;
+}
+
+export interface SupportSessionRenameResult {
+  ok: boolean;
+  sessionId?: string;
+  deviceId?: string;
+  label?: string;
+  status?: SupportSessionStatus;
+  error?: string;
+}
+
 export type SupportRedeemResult =
   | {
       ok: true;

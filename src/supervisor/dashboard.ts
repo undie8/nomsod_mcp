@@ -86,6 +86,10 @@ export interface DashboardDeps {
     sessionIdOrDeviceId: string,
     reason?: string
   ) => Promise<{ ok: boolean; status?: string; disconnected?: boolean }>;
+  renameSupportSession?: (
+    sessionIdOrDeviceId: string,
+    label: string
+  ) => Promise<{ ok: boolean; sessionId?: string; deviceId?: string; label?: string; error?: string }>;
   listJobs?: () => Promise<DashboardDeviceJobs[]>;
   listBackups?: () => Promise<DashboardBackupEntry[]>;
   listDevices: () => Array<{
@@ -1505,6 +1509,42 @@ async function generateSupportLink(labelVal, modeVal, btnEl) {
   }
 }
 
+async function renameSupportSessionUi(sessionId, currentLabel, btnEl) {
+  const next = window.prompt("Rename support device:", currentLabel || "");
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed) {
+    showToast("Name cannot be empty");
+    return;
+  }
+  const prev = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = "Saving...";
+  try {
+    const res = await fetch("/dashboard/api/support/rename", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ sessionIdOrDeviceId: sessionId, label: trimmed })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    if (lastSupportInvite && lastSupportInvite.sessionId === sessionId) {
+      lastSupportInvite.label = data.label || trimmed;
+    }
+    showToast("Renamed to " + (data.label || trimmed));
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = prev;
+  }
+}
+
 async function revokeSupportSession(sessionId, btnEl) {
   const prev = btnEl.textContent;
   btnEl.disabled = true;
@@ -1635,10 +1675,19 @@ function renderInstallView(box) {
         sInfo.appendChild(el("div", "link-name", (s.label || s.deviceId) + " — " + statusLabel + " (" + modeLabel + ")"));
         sInfo.appendChild(el("div", "link-val", s.deviceId + (s.expiresAt ? " • expires " + s.expiresAt : " • no expiry")));
         sRow.appendChild(sInfo);
+        const sActions = el("div");
+        sActions.style.display = "flex";
+        sActions.style.gap = "6px";
+        sActions.style.flexShrink = "0";
+        const renBtn = el("button", "", "Rename");
+        renBtn.type = "button";
+        renBtn.addEventListener("click", () => { void renameSupportSessionUi(s.sessionId, s.label || "", renBtn); });
+        sActions.appendChild(renBtn);
         const endBtn = el("button", "", "End Support");
         endBtn.type = "button";
         endBtn.addEventListener("click", () => { void revokeSupportSession(s.sessionId, endBtn); });
-        sRow.appendChild(endBtn);
+        sActions.appendChild(endBtn);
+        sRow.appendChild(sActions);
         rs.appendChild(sRow);
       }
     }
@@ -2545,6 +2594,43 @@ export class ClusterDashboard {
         sendJson(res, 200, { ok: true, ...created });
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : "support_create_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/support/rename") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.renameSupportSession) {
+        sendJson(res, 501, { error: "support_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const target = typeof body.sessionIdOrDeviceId === "string" ? body.sessionIdOrDeviceId.trim() : "";
+      const label = typeof body.label === "string" ? body.label.trim().slice(0, 120) : "";
+      if (!target || !label) {
+        sendJson(res, 400, { error: "invalid_target_or_label" });
+        return true;
+      }
+      try {
+        const result = await this.deps.renameSupportSession(target, label);
+        sendJson(res, result.ok ? 200 : 404, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "support_rename_failed" });
       }
       return true;
     }
