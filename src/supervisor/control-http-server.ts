@@ -193,7 +193,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
 
       if (req.method === "GET" && url.pathname === "/ssh-targets") {
         sendJson(res, 200, {
-          targets: sshTargetStore.listTargets(),
+          targets: sshTargetStore.listEffectiveTargets(),
           setupCommands: getSshTargetSetupCommands()
         });
         return;
@@ -383,7 +383,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
             id: String(body.id || ""),
             name: typeof body.name === "string" ? body.name : undefined,
             description: typeof body.description === "string" ? body.description : undefined,
-            transport: body.transport === "http" ? "http" : body.transport === "stdio" ? "stdio" : ("" as any),
+            transport: (body.transport === "http" ? "http" : body.transport === "stdio" ? "stdio" : "") as "http" | "stdio",
             enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
             command: typeof body.command === "string" ? body.command : undefined,
             args: Array.isArray(body.args) ? body.args.map(String) : undefined,
@@ -528,10 +528,13 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
         };
         const agentTimeout = Math.min(200_000, Math.max(15_000, timeoutMs + 10_000));
         if (url.pathname === "/upstream-mcps/tools") {
-          const resTools = (await hub.request(targetDeviceId, "upstream_mcp.list_tools", specPayload, agentTimeout)) as any;
+          const resTools = (await hub.request(targetDeviceId, "upstream_mcp.list_tools", specPayload, agentTimeout)) as {
+            tools?: Array<{ name?: unknown; [key: string]: unknown }>;
+          } | null;
           const rawTools = Array.isArray(resTools?.tools) ? resTools.tools : [];
           const filteredTools = rawTools.filter(
-            (t: any) => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name)
+            (t): t is { name: string; [key: string]: unknown } =>
+              typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name)
           );
           sendJson(res, 200, { mcpId: record.id, transport: "stdio", deviceId: targetDeviceId, tools: filteredTools });
           return;

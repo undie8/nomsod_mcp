@@ -16,7 +16,7 @@ export class RuntimeManager {
   private active?: ManagedRuntime;
   private readonly draining = new Map<string, ManagedRuntime>();
   private readonly candidates = new Set<ManagedRuntime>();
-  private reloadPromise?: Promise<any>;
+  private reloadPromise?: Promise<Record<string, unknown>>;
   private activeOp: "reload" | "rollback" | null = null;
   private restartPromise?: Promise<void>;
   private restartAbort?: () => void;
@@ -230,7 +230,7 @@ export class RuntimeManager {
           signal: AbortSignal.timeout(1_000)
         });
         if (response.ok) {
-          const body = await response.json() as any;
+          const body = (await response.json()) as { ok?: unknown; pid?: unknown };
           if (
             body?.ok === true &&
             (typeof body?.pid !== "number" || runtime.process.pid == null || body.pid === runtime.process.pid)
@@ -405,7 +405,7 @@ export class RuntimeManager {
     console.log(`[supervisor] active runtime ${runtime.id} pid=${runtime.process.pid}`);
   }
 
-  async reload(): Promise<any> {
+  async reload(): Promise<Record<string, unknown>> {
     if (this.shuttingDown) {
       return {
         ok: false,
@@ -548,7 +548,7 @@ export class RuntimeManager {
     }
   }
 
-  async rollback(): Promise<any> {
+  async rollback(): Promise<Record<string, unknown>> {
     if (this.shuttingDown) {
       return {
         ok: false,

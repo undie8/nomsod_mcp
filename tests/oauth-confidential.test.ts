@@ -34,7 +34,16 @@ function createMockReq(options: {
   const req = stream as any;
   req.method = options.method || "GET";
   req.url = options.url;
-  req.headers = { ...(options.headers || {}) };
+  const headers: Record<string, string> = { ...(options.headers || {}) };
+  if (
+    req.method === "POST" &&
+    !("origin" in headers) &&
+    !("referer" in headers) &&
+    !("sec-fetch-site" in headers)
+  ) {
+    headers.origin = "https://mcp.nomsod.net";
+  }
+  req.headers = headers;
   req.socket = { remoteAddress: "127.0.0.1" };
   return req;
 }

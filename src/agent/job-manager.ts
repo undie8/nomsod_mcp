@@ -446,14 +446,17 @@ export class JobManager {
           try {
             process.kill(-pid, 0);
             groupAlive = true;
-          } catch (err: any) {
-            groupAlive = err?.code !== "ESRCH";
+          } catch (err: unknown) {
+            groupAlive = (err as NodeJS.ErrnoException)?.code !== "ESRCH";
           }
           if (groupAlive) {
             try {
               process.kill(-pid, "SIGKILL");
-            } catch (err: any) {
-              if (err?.code !== "ESRCH" && (!proc || (proc.exitCode === null && proc.signalCode === null))) {
+            } catch (err: unknown) {
+              if (
+                (err as NodeJS.ErrnoException)?.code !== "ESRCH" &&
+                (!proc || (proc.exitCode === null && proc.signalCode === null))
+              ) {
                 try { process.kill(pid, "SIGKILL"); } catch {}
               }
             }
@@ -463,7 +466,7 @@ export class JobManager {
         }, 2_000);
         killTimer.unref();
       }
-    } catch (err: any) {
+    } catch {
       // Ignore if process already exited
     }
 

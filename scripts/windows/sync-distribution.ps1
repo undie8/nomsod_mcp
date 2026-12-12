@@ -47,12 +47,14 @@ function Sync-Platform([string]$Platform, [string]$InstallerName) {
   $manifest = [IO.File]::ReadAllText($manifestTemp) | ConvertFrom-Json
   $signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
   $signingPublicKey = Join-Path $Root "scripts\release\release-public.pem"
-  $hasSigningVerifier = (Test-Path $signingScript) -and (Test-Path $signingPublicKey) -and [bool](Get-Command node -ErrorAction SilentlyContinue)
-  if ($hasSigningVerifier) {
-    & node $signingScript verify --manifest $manifestTemp --public $signingPublicKey 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "Invalid $Platform distribution manifest signature (exit=$LASTEXITCODE)."
-    }
+  $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+  $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { Join-Path $Root ".runtime\node\node.exe" }
+  if (-not (Test-Path $signingScript) -or -not (Test-Path $signingPublicKey) -or -not $nodeExe -or -not (Test-Path $nodeExe)) {
+    throw "Refusing unverified $Platform distribution manifest: Ed25519 verifier, public key, or node runtime is missing."
+  }
+  & $nodeExe $signingScript verify --manifest $manifestTemp --public $signingPublicKey 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    throw "Invalid $Platform distribution manifest signature (exit=$LASTEXITCODE)."
   }
   $version = [string]$manifest.version
   $artifactUrl = [string]$manifest.url
@@ -102,11 +104,9 @@ function Sync-Platform([string]$Platform, [string]$InstallerName) {
 
   $installerTemp = Join-Path $temp $InstallerName
   Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri "$PublicBaseUrl/install/${InstallerName}?t=$stamp" -OutFile $installerTemp
-  if ($hasSigningVerifier) {
-    & node $signingScript verify --manifest $manifestTemp --public $signingPublicKey --installer $installerTemp 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "$Platform installer checksum/signature verification failed (exit=$LASTEXITCODE)."
-    }
+  & $nodeExe $signingScript verify --manifest $manifestTemp --public $signingPublicKey --installer $installerTemp 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Platform installer checksum/signature verification failed (exit=$LASTEXITCODE)."
   }
 
   New-Item -ItemType Directory -Force -Path $targetReleaseDir,(Split-Path $targetInstaller -Parent),(Split-Path $targetManifest -Parent) | Out-Null

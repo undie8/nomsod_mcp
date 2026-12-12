@@ -289,14 +289,18 @@ export class UpstreamMcpManager {
           try {
             process.kill(-pid, 0);
             groupAlive = true;
-          } catch (err: any) {
-            groupAlive = err?.code !== "ESRCH";
+          } catch (err: unknown) {
+            groupAlive = (err as NodeJS.ErrnoException)?.code !== "ESRCH";
           }
           if (groupAlive) {
             try {
               process.kill(-pid, "SIGKILL");
-            } catch (err: any) {
-              if (err?.code !== "ESRCH" && session.child.exitCode === null && session.child.signalCode === null) {
+            } catch (err: unknown) {
+              if (
+                (err as NodeJS.ErrnoException)?.code !== "ESRCH" &&
+                session.child.exitCode === null &&
+                session.child.signalCode === null
+              ) {
                 try { session.child.kill("SIGKILL"); } catch {}
               }
             }
@@ -534,9 +538,9 @@ export class UpstreamMcpManager {
         const line = session.stdoutBuf.slice(0, idx).trim();
         session.stdoutBuf = session.stdoutBuf.slice(idx + 1);
         if (!line) continue;
-        let msg: any;
+        let msg: { id?: unknown; error?: { message?: string; code?: unknown }; result?: unknown } | null = null;
         try {
-          msg = JSON.parse(line);
+          msg = JSON.parse(line) as { id?: unknown; error?: { message?: string; code?: unknown }; result?: unknown };
         } catch {
           continue;
         }

@@ -115,14 +115,25 @@ export function createAgentResilientLookup(
   }
   const logPrefix = options?.logPrefix !== undefined ? options.logPrefix : "[agent-guardian]";
 
+  type LookupCallback = (
+    err: NodeJS.ErrnoException | null,
+    address?: string | dns.LookupAddress[],
+    family?: number
+  ) => void;
+
   return function resilientLookup(
     hostname: string,
-    options: any,
-    callback: (...args: any[]) => void
+    options: dns.LookupOptions | number,
+    callback: LookupCallback
   ): void {
-    dns.lookup(hostname, options, async (error: NodeJS.ErrnoException | null, address: any, family: any) => {
+    const opts: dns.LookupOptions = typeof options === "number" ? { family: options } : options || {};
+    const handleResult = async (
+      error: NodeJS.ErrnoException | null,
+      address: string | dns.LookupAddress[],
+      family?: number
+    ) => {
       if (!error) {
-        if (options && typeof options === "object" && options.all === true) {
+        if (opts.all === true) {
           callback(null, address);
         } else {
           callback(null, address, family);
@@ -160,7 +171,7 @@ export function createAgentResilientLookup(
           );
         }
 
-        if (options && typeof options === "object" && options.all === true) {
+        if (opts.all === true) {
           callback(null, addresses);
         } else {
           callback(null, addresses[0].address, addresses[0].family);
@@ -168,7 +179,17 @@ export function createAgentResilientLookup(
       } catch {
         callback(error);
       }
-    });
+    };
+
+    if (opts.all === true) {
+      dns.lookup(hostname, { ...opts, all: true }, (error, addresses) => {
+        void handleResult(error, addresses);
+      });
+    } else {
+      dns.lookup(hostname, { ...opts, all: false }, (error, address, family) => {
+        void handleResult(error, address, family);
+      });
+    }
   };
 }
 

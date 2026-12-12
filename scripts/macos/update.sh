@@ -198,15 +198,18 @@ MANIFEST="$TMP/manifest.json"
 /usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
 
 NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] && [ -x "$ROOT/.runtime/node/bin/node" ]; then NODE_BIN="$ROOT/.runtime/node/bin/node"; fi
 if [ -z "$NODE_BIN" ] && [ -x /opt/homebrew/bin/node ]; then NODE_BIN=/opt/homebrew/bin/node; fi
 if [ -z "$NODE_BIN" ] && [ -x /usr/local/bin/node ]; then NODE_BIN=/usr/local/bin/node; fi
 SIGNING_SCRIPT="$ROOT/scripts/release/release-signing.mjs"
 SIGNING_PUB="$ROOT/scripts/release/release-public.pem"
-if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
-  if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST" --public "$SIGNING_PUB" >/dev/null 2>&1; then
-    log "ERROR manifest Ed25519 signature verification failed"
-    exit 2
-  fi
+if [ -z "$NODE_BIN" ] || [ ! -f "$SIGNING_SCRIPT" ] || [ ! -f "$SIGNING_PUB" ]; then
+  log "ERROR refusing unverified manifest: Ed25519 verifier, public key, or node runtime is missing"
+  exit 2
+fi
+if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST" --public "$SIGNING_PUB" >/dev/null 2>&1; then
+  log "ERROR manifest Ed25519 signature verification failed"
+  exit 2
 fi
 
 read_json() {

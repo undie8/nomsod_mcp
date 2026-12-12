@@ -34,6 +34,7 @@ export interface SshTargetDispatcher {
   syncSshTargetKeys: (opts?: { idOrDeviceId?: string; force?: boolean }) => Promise<SshTargetKeySyncSummary>;
   scheduleSshTargetKeySync: (delayMs?: number) => void;
   startPeriodicProbes: (intervalMs?: number) => void;
+  runPeriodicProbeSweep: (minAgeMs?: number) => Promise<void>;
   clearTimers: () => void;
 }
 
@@ -473,7 +474,7 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
     sshKeySyncDebounceTimer.unref();
   }
 
-  async function runPeriodicProbeSweep(minAgeMs: number): Promise<void> {
+  async function runPeriodicProbeSweep(minAgeMs = 4 * 60_000): Promise<void> {
     if (sshProbeInFlight) return;
     sshProbeInFlight = true;
     try {
@@ -498,7 +499,9 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
           if (preferredOnline) continue;
         }
         try {
-          await dispatchSshTargetRequest(target.id, "ssh.probe", {}, 12_000, target.viaNode);
+          // Omit overrideViaNode so dispatchSshTargetRequest prefers target.viaNode
+          // when online and fails over cleanly to other online relays if preferred is offline.
+          await dispatchSshTargetRequest(target.id, "ssh.probe", {}, 12_000);
         } catch {
           // Best-effort background liveness check
         }
@@ -536,6 +539,7 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
     syncSshTargetKeys,
     scheduleSshTargetKeySync,
     startPeriodicProbes,
+    runPeriodicProbeSweep,
     clearTimers
   };
 }

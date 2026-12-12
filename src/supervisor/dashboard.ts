@@ -71,6 +71,7 @@ export class ClusterDashboard {
         sendJson(res, 403, { error: "cross_origin_forbidden" });
         return true;
       }
+      this.deps.oauth.revokeDashboardSession(req);
       res.writeHead(302, {
         location: "/",
         "cache-control": "no-store",

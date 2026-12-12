@@ -157,17 +157,20 @@ try {
 
   $signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
   $signingPublicKey = Join-Path $Root "scripts\release\release-public.pem"
-  if ((Test-Path $signingScript) -and (Test-Path $signingPublicKey) -and (Get-Command node -ErrorAction SilentlyContinue)) {
-    $manifestVerifyTmp = Join-Path $Root ("data\manifest-verify-" + [guid]::NewGuid().ToString("N") + ".json")
-    try {
-      [IO.File]::WriteAllText($manifestVerifyTmp, $manifestRaw, (New-Object Text.UTF8Encoding($false)))
-      & node $signingScript verify --manifest $manifestVerifyTmp --public $signingPublicKey 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        throw "Manifest Ed25519 signature verification failed (exit=$LASTEXITCODE)."
-      }
-    } finally {
-      Remove-Item $manifestVerifyTmp -Force -ErrorAction SilentlyContinue
+  $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+  $nodeExe = if ($nodeCmd) { $nodeCmd.Source } else { Join-Path $Root ".runtime\node\node.exe" }
+  if (-not (Test-Path $signingScript) -or -not (Test-Path $signingPublicKey) -or -not $nodeExe -or -not (Test-Path $nodeExe)) {
+    throw "Refusing unverified manifest: Ed25519 verifier, public key, or node runtime is missing."
+  }
+  $manifestVerifyTmp = Join-Path $Root ("data\manifest-verify-" + [guid]::NewGuid().ToString("N") + ".json")
+  try {
+    [IO.File]::WriteAllText($manifestVerifyTmp, $manifestRaw, (New-Object Text.UTF8Encoding($false)))
+    & $nodeExe $signingScript verify --manifest $manifestVerifyTmp --public $signingPublicKey 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "Manifest Ed25519 signature verification failed (exit=$LASTEXITCODE)."
     }
+  } finally {
+    Remove-Item $manifestVerifyTmp -Force -ErrorAction SilentlyContinue
   }
 
   if (-not $manifest.version -or -not $manifest.url -or -not $manifest.sha256) {

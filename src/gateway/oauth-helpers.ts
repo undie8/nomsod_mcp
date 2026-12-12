@@ -219,7 +219,7 @@ export function isSameOriginPost(req: IncomingMessage, publicBase: string): bool
   try {
     expectedOrigin = new URL(publicBase).origin;
   } catch {
-    return true;
+    return false;
   }
   const originHeader = String(req.headers["origin"] || "").trim();
   if (originHeader) {
@@ -233,7 +233,7 @@ export function isSameOriginPost(req: IncomingMessage, publicBase: string): bool
       return false;
     }
   }
-  return true;
+  return secFetchSite === "same-origin";
 }
 
 export interface ConsentPageOptions {

@@ -32,6 +32,14 @@ case "$ROLE" in
     ;;
 esac
 
+case "$PUBLIC_BASE" in
+  https://*) ;;
+  *)
+    echo "NOMSOD_PUBLIC_BASE_URL must use https:// (got $PUBLIC_BASE)." >&2
+    exit 2
+    ;;
+esac
+
 read_secret() {
   PROMPT=$1
   if [ -r /dev/tty ] && [ -w /dev/tty ]; then
@@ -129,7 +137,7 @@ if [ -n "$ENROLLMENT_TOKEN" ]; then
   ENROLL_JSON=$(mktemp "${TMPDIR:-/tmp}/nomsod-enroll.XXXXXX")
   umask "$OLD_UMASK"
   chmod 600 "$ENROLL_JSON"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 \
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 \
     -H "Authorization: Bearer $ENROLLMENT_TOKEN" \
     -H 'Cache-Control: no-store' \
     "$PUBLIC_BASE/enroll/bootstrap?platform=macos" \
@@ -204,7 +212,7 @@ if [ -n "$RECOVERY_DISTRIBUTION" ]; then
   [ -f "$RECOVERY_MANIFEST" ] || { echo "Recovery kit is missing the macOS release manifest." >&2; exit 16; }
   cp "$RECOVERY_MANIFEST" "$MANIFEST"
 else
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 -H 'Cache-Control: no-cache' "$MANIFEST_URL?t=$(date +%s)" -o "$MANIFEST"
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 -H 'Cache-Control: no-cache' "$MANIFEST_URL?t=$(date +%s)" -o "$MANIFEST"
 fi
 
 manifest_value() {
@@ -228,7 +236,7 @@ if [ -n "$RECOVERY_DISTRIBUTION" ]; then
   echo "Loading Nomsod MCP $VERSION from recovery kit..."
   cp "$RECOVERY_ARCHIVE" "$ARCHIVE"
 else
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE"
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE"
 fi
 ACTUAL=$(/usr/bin/shasum -a 256 "$ARCHIVE" | awk '{print $1}')
 if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -399,7 +407,7 @@ ensure_cloudflared() {
   RUNTIME_DIR="$INSTALL_ROOT/.runtime/cloudflared"
   mkdir -p "$RUNTIME_DIR"
   META="$TMP/cloudflared-release.json"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 \
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 \
     -H 'Accept: application/vnd.github+json' \
     -H 'User-Agent: Nomsod-MCP-Installer' \
     "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" \
@@ -424,7 +432,7 @@ ensure_cloudflared() {
   [ -n "$URL" ] && [ -n "$EXPECTED" ] || return 3
 
   ARCHIVE_CF="$TMP/$ASSET"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE_CF"
+  /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 "$URL" -o "$ARCHIVE_CF"
   ACTUAL_CF=$(/usr/bin/shasum -a 256 "$ARCHIVE_CF" | awk '{print $1}')
   if [ "$ACTUAL_CF" != "$EXPECTED" ]; then
     echo "cloudflared checksum mismatch." >&2

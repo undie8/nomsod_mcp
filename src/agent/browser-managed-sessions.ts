@@ -296,7 +296,7 @@ export async function executeBrowserProfile(
       };
     }
     default:
-      throw new Error(`Unsupported browser_profile action: ${String((params as any)?.action)}`);
+      throw new Error(`Unsupported browser_profile action: ${String((params as { action?: unknown })?.action)}`);
   }
 }
 
@@ -318,6 +318,6 @@ export function executeBrowserRecord(
         ? { ...recorder.exportSkillMd(params.skillName), action: "export" }
         : { ...recorder.exportStepsJson(), action: "export" };
     default:
-      throw new Error(`Unsupported browser_record action: ${String((params as any)?.action)}`);
+      throw new Error(`Unsupported browser_record action: ${String((params as { action?: unknown })?.action)}`);
   }
 }

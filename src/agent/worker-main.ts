@@ -39,7 +39,10 @@ function isAuthorizedExecuteRequest(req: http.IncomingMessage): { ok: true } | {
   return { ok: true };
 }
 
-async function readJsonBody(req: http.IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<any> {
+async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = 8 * 1024 * 1024
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
 
@@ -51,7 +54,12 @@ async function readJsonBody(req: http.IncomingMessage, maxBytes = 8 * 1024 * 102
   }
 
   const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function sendJson(res: http.ServerResponse, status: number, value: unknown): void {

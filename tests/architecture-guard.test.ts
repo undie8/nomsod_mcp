@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const SRC_ROOT = path.join(REPO_ROOT, "src");
 const MAX_SOURCE_LINES = 1_000;
-const MAX_EXPLICIT_ANY_COUNT = 85;
+const MAX_EXPLICIT_ANY_COUNT = 50;
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];

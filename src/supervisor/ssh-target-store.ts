@@ -202,6 +202,13 @@ export class ClusterSshTargetStore {
       .sort((a, b) => a.label.localeCompare(b.label));
   }
 
+  listEffectiveTargets(includeDeleted = false, nowMs = Date.now()): SshTargetRecord[] {
+    return this.listTargets(includeDeleted).map(t => ({
+      ...t,
+      online: isSshTargetEffectivelyOnline(t, nowMs)
+    }));
+  }
+
   getTarget(idOrDeviceId: string): SshTargetRecord | undefined {
     const id = normalizeSshTargetId(idOrDeviceId);
     const rec = this.targets[id];

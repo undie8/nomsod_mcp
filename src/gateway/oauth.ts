@@ -49,6 +49,7 @@ export class OAuthService {
   private readonly failedAuthByIp = new Map<string, number[]>();
   private readonly registerByIp = new Map<string, number[]>();
   private readonly tokenByIp = new Map<string, number[]>();
+  private readonly revokedDashboardTokens = new Map<string, number>();
   private googleAuth?: GoogleAuthConfig;
   private readonly fetchImpl: typeof fetch;
 
@@ -242,6 +243,24 @@ export class OAuthService {
     return this.buildDashboardCookie("", 0);
   }
 
+  revokeDashboardSession(req: IncomingMessage): void {
+    const cookies = parseCookies(req);
+    const token = cookies.nomsod_dash;
+    if (!token) return;
+    const now = Date.now();
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    if (this.revokedDashboardTokens.size >= 1024) {
+      for (const [k, exp] of this.revokedDashboardTokens.entries()) {
+        if (exp <= now) this.revokedDashboardTokens.delete(k);
+      }
+      if (this.revokedDashboardTokens.size >= 1024) {
+        const oldest = this.revokedDashboardTokens.keys().next().value;
+        if (oldest) this.revokedDashboardTokens.delete(oldest);
+      }
+    }
+    this.revokedDashboardTokens.set(tokenHash, now + 30 * 24 * 60 * 60_000);
+  }
+
   verifyDashboardSession(req: IncomingMessage): { email: string } | null {
     if (!this.googleAuth) return null;
     const key = this.dashboardSigningKey();
@@ -249,6 +268,12 @@ export class OAuthService {
     const cookies = parseCookies(req);
     const token = cookies.nomsod_dash;
     if (!token) return null;
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const revokedUntil = this.revokedDashboardTokens.get(tokenHash);
+    if (revokedUntil !== undefined) {
+      if (revokedUntil > Date.now()) return null;
+      this.revokedDashboardTokens.delete(tokenHash);
+    }
     const payload = verifyClusterToken<{ email?: string }>(token, "ndsh1", key);
     const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";
     if (!email || !this.googleAuth.allowedEmails.includes(email)) {

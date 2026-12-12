@@ -429,7 +429,7 @@ const dashboard = new ClusterDashboard({
   renameSupportSession: async (sessionIdOrDeviceId, label) =>
     renameSupportSessionAcrossCluster(sessionIdOrDeviceId, label),
   listSshTargets: () => ({
-    targets: sshTargetStore.listTargets(),
+    targets: sshTargetStore.listEffectiveTargets(),
     setupCommands: getSshTargetSetupCommands()
   }),
   saveSshTarget: async (params: SshTargetSaveParams) => {
@@ -455,7 +455,16 @@ const dashboard = new ClusterDashboard({
     return Promise.all(
       devices.map(async d => {
         try {
-          const res = (await hub.request(d.deviceId, "job.list", undefined, 2500)) as { jobs?: any[] };
+          const res = (await hub.request(d.deviceId, "job.list", undefined, 2500)) as {
+            jobs?: Array<{
+              jobId?: string;
+              id?: string;
+              status?: string;
+              command?: string;
+              startedAt?: string;
+              exitCode?: number | null;
+            }>;
+          };
           return { deviceId: d.deviceId, displayName: d.displayName, jobs: Array.isArray(res?.jobs) ? res.jobs : [] };
         } catch {
           return { deviceId: d.deviceId, displayName: d.displayName, jobs: [] };
@@ -699,12 +708,12 @@ publicServer.listen(port, host, () => {
 
 let shuttingDown = false;
 
-async function shutdown(): Promise<void> {
-  if (shuttingDown) return;
+async function shutdown(): Promise<number> {
+  if (shuttingDown) return 0;
   shuttingDown = true;
 
   console.log("[supervisor] shutting down");
-  await executeSupervisorShutdown({
+  const result = await executeSupervisorShutdown({
     servers: [publicServer, controlServer],
     stopTimers: () => {
       tempMedia.stop();
@@ -731,10 +740,14 @@ async function shutdown(): Promise<void> {
     shutdownRuntime: () => runtimeManager.shutdown(),
     closeHub: () => hub.close()
   });
+  return result.errors.length > 0 ? 1 : 0;
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
-    void shutdown().finally(() => process.exit(0));
+    void shutdown().then(
+      code => process.exit(code),
+      () => process.exit(1)
+    );
   });
 }

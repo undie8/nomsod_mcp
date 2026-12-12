@@ -200,7 +200,7 @@ async function run(): Promise<void> {
     const ws = new WebSocket(gatewayUrl, {
       handshakeTimeout: 15_000,
       perMessageDeflate: false,
-      lookup: resilientLookup as any
+      lookup: resilientLookup as never
     });
     sockets.add(ws);
     socketByGatewayUrl.set(gatewayUrl, ws);
@@ -259,7 +259,7 @@ async function run(): Promise<void> {
       connectedGateways.delete(gatewayUrl);
       liveness.received();
 
-      const netSocket = (ws as any)._socket;
+      const netSocket = (ws as unknown as { _socket?: { setKeepAlive?: (enable: boolean, delay: number) => void } })._socket;
       if (netSocket && typeof netSocket.setKeepAlive === "function") {
         try { netSocket.setKeepAlive(true, 10_000); } catch {}
       }
@@ -616,8 +616,8 @@ async function shutdown(): Promise<void> {
         clearTimeout(timer);
         resolve();
       });
-      if (typeof (healthServer as any).closeAllConnections === "function") {
-        try { (healthServer as any).closeAllConnections(); } catch {}
+      if (typeof healthServer.closeAllConnections === "function") {
+        try { healthServer.closeAllConnections(); } catch {}
       }
     })
   ]);

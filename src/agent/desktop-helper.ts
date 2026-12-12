@@ -86,9 +86,9 @@ export function findWindowsDesktopBinary(): string | undefined {
   return undefined;
 }
 
-async function runWindowsDesktopCommand(args: string[]): Promise<any> {
+async function runWindowsDesktopCommand<T = Record<string, unknown>>(args: string[]): Promise<T> {
   const bin = findWindowsDesktopBinary();
-  let parsed: any;
+  let parsed: Record<string, unknown>;
   if (bin) {
     const { stdout } = await execFileAsync(bin, args, {
       encoding: "utf8",
@@ -160,19 +160,19 @@ async function runWindowsDesktopCommand(args: string[]): Promise<any> {
     if (bridged?.ok === false && typeof bridged.error === "string") {
       throw new Error(bridged.error);
     }
-    return bridged;
+    return bridged as unknown as T;
   }
 
-  return parsed;
+  return parsed as T;
 }
 
-async function runMacJxa(code: string): Promise<any> {
+async function runMacJxa<T = Record<string, unknown>>(code: string): Promise<T> {
   const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", code], {
     encoding: "utf8",
     timeout: 15_000
   });
   const trimmed = stdout.trim();
-  return trimmed ? JSON.parse(trimmed) : { ok: true };
+  return (trimmed ? JSON.parse(trimmed) : { ok: true }) as T;
 }
 
 async function runMacAppleScript(script: string): Promise<string> {
@@ -193,7 +193,7 @@ export function escapeAppleScriptString(str: string): string {
 
 export async function desktopGetCursorPosition(): Promise<DesktopCursorPositionResult> {
   if (process.platform === "win32") {
-    const res = await runWindowsDesktopCommand(["pos"]);
+    const res = await runWindowsDesktopCommand<DesktopCursorPositionResult>(["pos"]);
     return { ok: true, x: res.x, y: res.y };
   }
 
@@ -215,7 +215,7 @@ export async function desktopMouseMove(params: DesktopMouseMoveParams): Promise<
   const y = Math.round(params.y);
 
   if (process.platform === "win32") {
-    const res = await runWindowsDesktopCommand(["move", String(x), String(y)]);
+    const res = await runWindowsDesktopCommand<DesktopMouseMoveResult>(["move", String(x), String(y)]);
     return { ok: true, x: res.x, y: res.y };
   }
 
@@ -248,7 +248,7 @@ export async function desktopClick(params: DesktopClickParams = {}): Promise<Des
     } else {
       args.push(button, String(double));
     }
-    const res = await runWindowsDesktopCommand(args);
+    const res = await runWindowsDesktopCommand<DesktopClickResult>(args);
     return {
       ok: true,
       x: res.x,
@@ -311,7 +311,7 @@ export async function desktopType(params: DesktopTypeParams): Promise<DesktopTyp
   }
 
   if (process.platform === "win32") {
-    const res = await runWindowsDesktopCommand(["type", text]);
+    const res = await runWindowsDesktopCommand<DesktopTypeResult>(["type", text]);
     return { ok: true, text: res.text, length: res.length };
   }
 
@@ -378,7 +378,7 @@ export async function desktopKeyPress(params: DesktopKeyPressParams): Promise<De
 
   if (process.platform === "win32") {
     const modsStr = modifiers.join(",");
-    const res = await runWindowsDesktopCommand(["key", key, modsStr]);
+    const res = await runWindowsDesktopCommand<DesktopKeyPressResult>(["key", key, modsStr]);
     return { ok: true, key: res.key, modifiers };
   }
 
@@ -425,7 +425,7 @@ export async function desktopListWindows(params: DesktopListWindowsParams = {}):
   if (process.platform === "win32") {
     const args = ["windows"];
     if (filter) args.push(filter);
-    const res = await runWindowsDesktopCommand(args);
+    const res = await runWindowsDesktopCommand<DesktopListWindowsResult>(args);
     return { ok: true, windows: res.windows || [] };
   }
 
@@ -490,7 +490,7 @@ export async function desktopFocusWindow(params: DesktopFocusWindowParams): Prom
       throw new Error("Must provide id, title, or processName to focus a window.");
     }
 
-    const res = await runWindowsDesktopCommand(args);
+    const res = await runWindowsDesktopCommand<DesktopFocusWindowResult>(args);
     return {
       ok: Boolean(res.ok),
       focused: Boolean(res.focused),

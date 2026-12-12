@@ -25,6 +25,7 @@ const MAX_DEPTH = 5;
 
 export interface ToolAuditEntry {
   ts: string;
+  reqId?: string;
   tool: string;
   ok: boolean;
   durationMs: number;
@@ -161,6 +162,7 @@ export function createToolAuditLogger(options?: {
         ok: entry.ok,
         durationMs: Math.round(entry.durationMs * 100) / 100
       };
+      if (entry.reqId) payload.reqId = entry.reqId;
       if (entry.deviceId) payload.deviceId = entry.deviceId;
       if (entry.sessionId) payload.sessionId = entry.sessionId;
       if (entry.accountEmail) payload.accountEmail = entry.accountEmail;
@@ -232,6 +234,7 @@ export async function readRecentAuditEntries(
           if (deviceFilter && parsed.deviceId !== deviceFilter) continue;
           entries.push({
             ts: parsed.ts,
+            ...(typeof parsed.reqId === "string" ? { reqId: parsed.reqId } : {}),
             tool: parsed.tool,
             ok: Boolean(parsed.ok),
             durationMs: typeof parsed.durationMs === "number" ? parsed.durationMs : 0,

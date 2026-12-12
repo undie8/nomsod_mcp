@@ -14,10 +14,15 @@ case "$PUBLIC_BASE" in
 esac
 
 NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] && [ -x "$ROOT/.runtime/node/bin/node" ]; then NODE_BIN="$ROOT/.runtime/node/bin/node"; fi
 if [ -z "$NODE_BIN" ] && [ -x /opt/homebrew/bin/node ]; then NODE_BIN=/opt/homebrew/bin/node; fi
 if [ -z "$NODE_BIN" ] && [ -x /usr/local/bin/node ]; then NODE_BIN=/usr/local/bin/node; fi
 SIGNING_SCRIPT="$ROOT/scripts/release/release-signing.mjs"
 SIGNING_PUB="$ROOT/scripts/release/release-public.pem"
+if [ -z "$NODE_BIN" ] || [ ! -f "$SIGNING_SCRIPT" ] || [ ! -f "$SIGNING_PUB" ]; then
+  echo "Refusing unverified distribution sync: Ed25519 verifier, public key, or node runtime is missing." >&2
+  exit 2
+fi
 
 DIST="$ROOT/data/distribution"
 mkdir -p "$ROOT/data"
@@ -41,11 +46,9 @@ sync_platform() {
     "$PUBLIC_BASE/releases/latest/$PLATFORM.json?t=$STAMP" \
     -o "$MANIFEST_TMP"
 
-  if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
-    if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" >/dev/null 2>&1; then
-      echo "Invalid $PLATFORM distribution manifest signature." >&2
-      return 2
-    fi
+  if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" >/dev/null 2>&1; then
+    echo "Invalid $PLATFORM distribution manifest signature." >&2
+    return 2
   fi
 
   VERSION=$(read_json "$MANIFEST_TMP" version)
@@ -101,11 +104,9 @@ sync_platform() {
     "$PUBLIC_BASE/install/$INSTALLER?t=$STAMP" \
     -o "$INSTALLER_TMP"
 
-  if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
-    if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" --installer "$INSTALLER_TMP" >/dev/null 2>&1; then
-      echo "$PLATFORM installer checksum/signature verification failed." >&2
-      return 3
-    fi
+  if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" --installer "$INSTALLER_TMP" >/dev/null 2>&1; then
+    echo "$PLATFORM installer checksum/signature verification failed." >&2
+    return 3
   fi
 
   mkdir -p "$RELEASE_DIR" "$DIST/install" "$DIST/releases/latest"

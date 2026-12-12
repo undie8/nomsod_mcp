@@ -12,6 +12,7 @@ import {
   type UpstreamMcpToolSummary
 } from "../shared/upstream-mcp-types.js";
 import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
+import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
 
 const MAX_UPSTREAM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -172,18 +173,6 @@ export function getBlockedLoopbackPorts(): Set<number> {
   return getBlockedNomsodInternalPorts();
 }
 
-function extractMappedIpv4(host: string): string | null {
-  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (dotted) return dotted[1];
-  const hexPair = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-  if (hexPair) {
-    const hi = parseInt(hexPair[1], 16);
-    const lo = parseInt(hexPair[2], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  return null;
-}
-
 function assertSafeHostOrIp(rawHost: string, port: number): void {
   const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const mappedIpv4 = extractMappedIpv4(host);
@@ -202,6 +191,7 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
     host.startsWith("169.254.") ||
     /^fe[89ab][0-9a-f]:/i.test(host) ||
     /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    isBlockedTransitionIpv6(host) ||
     isTailscaleCgnatIp(host)
   ) {
     throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);

@@ -94,6 +94,7 @@ export function upsertAccount({
   id,
   email,
   profileName,
+  role,
   headless,
   status,
   cooldownMinutes,
@@ -104,6 +105,9 @@ export function upsertAccount({
     const existing = state.accounts[accountId] || {};
     const now = new Date().toISOString();
     const resolvedProfile = sanitizeId(profileName || existing.profileName || `gw-${accountId}`, `gw-${accountId}`);
+    const resolvedRole = ["worker", "controller", "both"].includes(role)
+      ? role
+      : existing.role || "worker";
     let cooldownUntil = existing.cooldownUntil ?? null;
     if (typeof cooldownMinutes === "number") {
       cooldownUntil =
@@ -119,6 +123,7 @@ export function upsertAccount({
       email: typeof email === "string" && email.trim() ? email.trim() : existing.email || "",
       profileName: resolvedProfile,
       profileDir: path.join(getProfilesBaseDir(), resolvedProfile),
+      role: resolvedRole,
       hostNode: os.hostname(),
       headless: typeof headless === "boolean" ? headless : (existing.headless ?? true),
       status: status || existing.status || "needs_auth",
@@ -135,7 +140,18 @@ export function upsertAccount({
   });
 }
 
-export function pickAvailableAccount(preferredAccountId) {
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function pickAvailableAccount(preferredAccountId, excludeIds = []) {
+  const excluded = new Set((excludeIds || []).map((x) => sanitizeId(x)));
   return mutateState((state) => {
     const nowMs = Date.now();
     const accounts = Object.values(state.accounts);
@@ -175,6 +191,8 @@ export function pickAvailableAccount(preferredAccountId) {
     } else {
       const idle = accounts.filter((a) => {
         if (a.status !== "idle") return false;
+        if (a.role === "controller") return false;
+        if (excluded.has(a.id)) return false;
         const curPct = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : null;
         const wkPct = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : null;
         if (curPct !== null && curPct >= 95) return false;
@@ -206,6 +224,37 @@ export function pickAvailableAccount(preferredAccountId) {
     chosen.lastError = null;
     chosen.updatedAt = now;
     return { ...chosen };
+  });
+}
+
+export function reconcileStaleTasks() {
+  return mutateState((state) => {
+    const nowMs = Date.now();
+    const recovered = [];
+    for (const task of Object.values(state.tasks)) {
+      if (task.status !== "running") continue;
+      const ageMs = nowMs - Date.parse(task.updatedAt || task.createdAt);
+      const pidDead = task.runnerPid && ageMs > 5000 && !isProcessAlive(task.runnerPid);
+      const timedOut = ageMs > ((Number(task.timeoutSec) || 300) + 45) * 1000;
+      if (pidDead || timedOut) {
+        const reason = pidDead
+          ? `Runner process (PID ${task.runnerPid}) exited unexpectedly`
+          : `Task exceeded timeout window (${task.timeoutSec}s)`;
+        task.status = "failed";
+        task.error = reason;
+        task.completedAt = new Date().toISOString();
+        task.updatedAt = task.completedAt;
+        appendEvent(state, task, "reconciled", reason);
+        const acc = state.accounts[task.assignedAccountId];
+        if (acc && acc.status === "busy") {
+          acc.status = "idle";
+          acc.lastError = reason;
+          acc.updatedAt = task.completedAt;
+        }
+        recovered.push({ taskId: task.taskId, reason });
+      }
+    }
+    return recovered;
   });
 }
 
@@ -267,18 +316,35 @@ export function createTask({
   title,
   prompt,
   accountId,
+  controllerAccountId,
+  controllerEmail,
+  controllerChatUrl,
+  wakeOnComplete = false,
   nomsodSessionId,
   headless,
   timeoutSec,
+  maxRetries = 2,
+  notifyTelegram = true,
 }) {
   return mutateState((state) => {
     const taskId = `gw_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
     const now = new Date().toISOString();
+    const ctrlId = controllerAccountId ? sanitizeId(controllerAccountId) : null;
+    const ctrlRegistered = Boolean(ctrlId && state.accounts[ctrlId]);
     const task = {
       taskId,
       title: String(title || prompt || "").trim().slice(0, 120),
       prompt: String(prompt || "").trim(),
       assignedAccountId: accountId,
+      controllerAccountId: ctrlId,
+      controllerEmail: typeof controllerEmail === "string" && controllerEmail.trim() ? controllerEmail.trim() : null,
+      controllerChatUrl: typeof controllerChatUrl === "string" && controllerChatUrl.trim() ? controllerChatUrl.trim() : null,
+      wakeOnComplete: Boolean(wakeOnComplete),
+      canAutoWakeController: Boolean(wakeOnComplete && ctrlRegistered && controllerChatUrl),
+      triedAccountIds: [accountId],
+      attempt: 1,
+      maxRetries: Math.max(0, Math.min(Number(maxRetries) || 0, 5)),
+      notifyTelegram: notifyTelegram !== false,
       nomsodSessionId: nomsodSessionId || null,
       headless: Boolean(headless),
       timeoutSec: Number(timeoutSec) || 300,
@@ -348,6 +414,10 @@ export function getTaskCompact(taskId, { afterEventId, includeEvents = false } =
     title: task.title,
     status: task.status,
     assignedAccountId: task.assignedAccountId,
+    controllerAccountId: task.controllerAccountId || null,
+    controllerEmail: task.controllerEmail || null,
+    controllerChatUrl: task.controllerChatUrl || null,
+    canAutoWakeController: Boolean(task.canAutoWakeController),
     nomsodSessionId: task.nomsodSessionId,
     resultSummary: task.resultSummary,
     resultSource: task.resultSource,
@@ -388,6 +458,7 @@ export function getPoolBoard(limitTasks = 10) {
       id: a.id,
       email: a.email,
       profileName: a.profileName,
+      role: a.role || "worker",
       hostNode: a.hostNode,
       headless: a.headless,
       status: effectiveStatus,
@@ -421,7 +492,12 @@ export function getPoolBoard(limitTasks = 10) {
       title: t.title,
       status: t.status,
       assignedAccountId: t.assignedAccountId,
+      controllerAccountId: t.controllerAccountId || null,
+      controllerEmail: t.controllerEmail || null,
       resultSource: t.resultSource,
+      resultSummary: t.resultSummary || "",
+      error: t.error || null,
+      tabUrl: t.tabUrl || null,
       hasSummary: Boolean(t.resultSummary),
       updatedAt: t.updatedAt,
     }));

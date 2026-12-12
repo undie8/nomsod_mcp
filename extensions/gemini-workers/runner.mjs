@@ -3,21 +3,85 @@
  * Detached per-task Gemini Web worker runner.
  * Spawned by server.mjs so background tasks survive stdio MCP restarts.
  */
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { runGeminiWebWorker } from "./cdp-driver.mjs";
 import {
   addTaskEvent,
   getDataDir,
   getTaskCompact,
   loadState,
+  pickAvailableAccount,
   recordAccountUsage,
   setAccountState,
   updateTask,
 } from "./store.mjs";
 
+const __filename = fileURLToPath(import.meta.url);
 const DEFAULT_COOLDOWN_MINUTES = 180;
 const taskId = process.argv[2];
+
+async function notifyTelegramIfConfigured(text) {
+  const token = process.env.TELEGRAM_NOMSOD_BOT_TOKEN?.trim();
+  const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+  if (!token || !chatId) return false;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: String(text).slice(0, 3900),
+        disable_web_page_preview: true,
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function tryAutoFailover(currentTask, reason) {
+  const attempt = Number(currentTask.attempt) || 1;
+  const maxRetries = Number(currentTask.maxRetries ?? 2);
+  if (attempt > maxRetries) return null;
+
+  const tried = Array.isArray(currentTask.triedAccountIds)
+    ? [...currentTask.triedAccountIds]
+    : [currentTask.assignedAccountId];
+
+  let nextAcc;
+  try {
+    nextAcc = pickAvailableAccount(null, tried);
+  } catch {
+    return null;
+  }
+
+  tried.push(nextAcc.id);
+  updateTask(
+    currentTask.taskId,
+    {
+      status: "running",
+      assignedAccountId: nextAcc.id,
+      triedAccountIds: tried,
+      attempt: attempt + 1,
+      error: null,
+      completedAt: null,
+    },
+    `Auto-failover (attempt ${attempt + 1}) -> "${nextAcc.id}" (${nextAcc.email}) after: ${reason}`
+  );
+
+  const child = spawn(process.execPath, [__filename, currentTask.taskId], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.unref();
+  updateTask(currentTask.taskId, { runnerPid: child.pid || null });
+  return nextAcc;
+}
 
 if (!taskId) {
   process.stderr.write("Usage: node runner.mjs <taskId>\n");
@@ -95,6 +159,13 @@ try {
     if (!res.usage || (res.usage.currentUsedPct ?? 0) < 95) {
       setAccountState(account.id, { status: "idle", lastError: null });
     }
+    const latest = getTaskCompact(taskId);
+    if (task.notifyTelegram !== false && latest) {
+      const usageLine = res.usage ? `\nโควตา ${account.id}: รอบนี้ ${res.usage.currentUsedPct ?? "?"}% | สัปดาห์ ${res.usage.weeklyUsedPct ?? "?"}%` : "";
+      await notifyTelegramIfConfigured(
+        `✅ Nomsod Worker เสร็จแล้ว (${latest.status})\nงาน: ${latest.title}\nTask: ${taskId} (${account.email || account.id})${usageLine}\n\n${(latest.resultSummary || "").slice(0, 1200)}`
+      );
+    }
     process.exit(0);
   }
 
@@ -113,6 +184,11 @@ try {
     if (!res.usage || (res.usage.currentUsedPct ?? 0) < 95) {
       setAccountState(account.id, { status: "idle", lastError: null });
     }
+    if (task.notifyTelegram !== false) {
+      await notifyTelegramIfConfigured(
+        `✅ Nomsod Worker เสร็จแล้ว (DOM fallback)\nงาน: ${task.title}\nTask: ${taskId} (${account.email || account.id})\n\n${(res.answer || "").slice(0, 1200)}`
+      );
+    }
     process.exit(0);
   }
 
@@ -126,6 +202,11 @@ try {
       cooldownUntil: until,
       lastError: res.error || "Quota limit detected",
     });
+    const failoverAcc = tryAutoFailover(task, `quota_limited on ${account.id}`);
+    if (failoverAcc) {
+      log(`Failover dispatched to ${failoverAcc.id}`);
+      process.exit(0);
+    }
     updateTask(
       taskId,
       {
@@ -136,6 +217,11 @@ try {
       },
       `Account "${account.id}" hit quota limit; cooled down until ${until}`
     );
+    if (task.notifyTelegram !== false) {
+      await notifyTelegramIfConfigured(
+        `⚠️ Nomsod Worker ติดโควตา (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nรีเซ็ต: ${until}\nไม่มีไอดีสำรองว่างใน Pool`
+      );
+    }
     process.exit(0);
   }
 
@@ -144,6 +230,11 @@ try {
       status: "needs_auth",
       lastError: res.error || "Sign-in required",
     });
+    const failoverAcc = tryAutoFailover(task, `needs_auth on ${account.id}`);
+    if (failoverAcc) {
+      log(`Failover dispatched to ${failoverAcc.id}`);
+      process.exit(0);
+    }
     updateTask(
       taskId,
       {
@@ -154,6 +245,11 @@ try {
       },
       `Account "${account.id}" requires manual sign-in (worker_account_takeover)`
     );
+    if (task.notifyTelegram !== false) {
+      await notifyTelegramIfConfigured(
+        `🔐 Nomsod Worker ต้องล็อกอินใหม่ (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nใช้ worker_account_takeover เพื่อเข้าสู่ระบบใหม่`
+      );
+    }
     process.exit(0);
   }
 

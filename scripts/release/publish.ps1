@@ -5,7 +5,8 @@ param(
   [switch]$NoPromote,
   [switch]$Push,
   [switch]$SyncPeers,
-  [switch]$AllowDirty
+  [switch]$AllowDirty,
+  [switch]$AllowUnsigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -293,8 +294,10 @@ if ((Test-Path $signingScript) -and $signingKeyPath -and (Test-Path $signingKeyP
   }
   if ($LASTEXITCODE -ne 0) { throw "Failed to sign support-windows.json manifest" }
   Write-Host "Signed release manifests with Ed25519 key."
+} elseif ($AllowUnsigned) {
+  Write-Warning "Ed25519 release signing key not found; publishing unsigned manifests (-AllowUnsigned specified)."
 } else {
-  Write-Warning "Ed25519 release signing key not found; publishing unsigned manifests."
+  throw "Ed25519 release signing key not found at '$signingKeyPath'. Refusing to publish unsigned release manifests (pass -AllowUnsigned to override)."
 }
 
 Copy-Item $windowsManifestPath (Join-Path $latestDir "windows.json") -Force

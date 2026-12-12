@@ -13,6 +13,7 @@ import {
   type RelayRecord
 } from "../shared/relay-types.js";
 import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
+import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
 
 export type RelayDnsLookup = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 export type PinnedRelayAddress = { address: string; family: 4 | 6 };
@@ -83,18 +84,6 @@ export function getBlockedNomsodPorts(): Set<number> {
   return getBlockedNomsodInternalPorts();
 }
 
-function extractMappedIpv4(host: string): string | null {
-  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (dotted) return dotted[1];
-  const hexPair = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-  if (hexPair) {
-    const hi = parseInt(hexPair[1], 16);
-    const lo = parseInt(hexPair[2], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  return null;
-}
-
 function assertSafeRelayHostOrIp(rawHost: string, port: number, label: string): void {
   const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const mappedIpv4 = extractMappedIpv4(host);
@@ -113,6 +102,7 @@ function assertSafeRelayHostOrIp(rawHost: string, port: number, label: string): 
     host.startsWith("169.254.") ||
     /^fe[89ab][0-9a-f]:/i.test(host) ||
     /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    isBlockedTransitionIpv6(host) ||
     isTailscaleCgnatIp(host)
   ) {
     throw new Error(`Refusing to call blocked internal/metadata host for ${label}: ${host}`);
@@ -240,14 +230,15 @@ export async function sendPinnedRelayHttp(
       headers: reqHeaders,
       ...(pinnedAddress
         ? {
-            lookup: ((_hostname: string, options: any, cb: any) => {
-              const callback = typeof options === "function" ? options : cb;
-              if (options && typeof options === "object" && options.all) {
+            lookup: ((_hostname: string, options: unknown, cb?: (...args: unknown[]) => void) => {
+              const callback = typeof options === "function" ? (options as (...args: unknown[]) => void) : cb;
+              if (typeof callback !== "function") return;
+              if (options && typeof options === "object" && (options as { all?: boolean }).all) {
                 callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
               } else {
                 callback(null, pinnedAddress.address, pinnedAddress.family);
               }
-            }) as any
+            }) as http.RequestOptions["lookup"]
           }
         : {})
     };
@@ -552,14 +543,17 @@ export async function deliverRelayToRecord(
         ok = pinned.ok;
         bodyText = pinned.bodyText;
       }
-      let parsed: any = null;
+      let parsed: { ok?: unknown; description?: unknown; result?: { message_id?: unknown } } | null = null;
       try {
-        parsed = JSON.parse(bodyText);
+        parsed = JSON.parse(bodyText) as { ok?: unknown; description?: unknown; result?: { message_id?: unknown } };
       } catch {
         // Non-JSON
       }
       if (!ok || (parsed && parsed.ok === false)) {
-        const desc = parsed?.description || bodyText.slice(0, 240) || `HTTP ${status}`;
+        const desc =
+          (typeof parsed?.description === "string" && parsed.description) ||
+          bodyText.slice(0, 240) ||
+          `HTTP ${status}`;
         throw new Error(`Telegram API error (${status}): ${desc}`);
       }
       const messageId =

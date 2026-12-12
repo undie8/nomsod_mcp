@@ -19,7 +19,7 @@ export class AgentWorkerManager {
   private active?: ManagedWorker;
   private readonly draining = new Map<string, ManagedWorker>();
   private readonly startingWorkers = new Set<ManagedWorker>();
-  private operationPromise?: Promise<any>;
+  private operationPromise?: Promise<unknown>;
   private shuttingDown = false;
   private restartTimer: NodeJS.Timeout | null = null;
 
@@ -137,7 +137,7 @@ export class AgentWorkerManager {
           signal: AbortSignal.timeout(1_000)
         });
         if (response.ok) {
-          const body = await response.json() as any;
+          const body = (await response.json()) as { ok?: unknown; pid?: unknown };
           if (
             body?.ok === true &&
             (typeof body?.pid !== "number" || worker.process.pid == null || body.pid === worker.process.pid)
@@ -218,8 +218,8 @@ export class AgentWorkerManager {
         try {
           process.kill(-pid, "SIGKILL");
           return;
-        } catch (err: any) {
-          if (err?.code === "ESRCH") return;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return;
         }
       }
     }
@@ -394,7 +394,7 @@ export class AgentWorkerManager {
       });
 
       const text = await response.text();
-      let body: any;
+      let body: { error?: string; result?: unknown };
       try { body = text ? JSON.parse(text) : {}; }
       catch { body = { error: text || `HTTP ${response.status}` }; }
 
@@ -408,7 +408,7 @@ export class AgentWorkerManager {
     }
   }
 
-  async reload(): Promise<any> {
+  async reload(): Promise<Record<string, unknown>> {
     return this.runExclusive(async () => {
       const checked = await this.releaseManager.runTypecheck();
 
@@ -465,7 +465,7 @@ export class AgentWorkerManager {
     });
   }
 
-  async rollback(): Promise<any> {
+  async rollback(): Promise<Record<string, unknown>> {
     return this.runExclusive(async () => {
       const target = await this.releaseManager.getPreviousGood();
 

@@ -270,8 +270,12 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           const isErr = Boolean(
             result && typeof result === "object" && (result as McpToolResultLike).isError
           );
+          if (isErr && reqId) {
+            console.warn(`[mcp] [req=${reqId}] tool=${name} returned isError=true`);
+          }
           if (auditLogger) {
             auditLogger.record({
+              reqId,
               tool: name,
               ok: !isErr,
               durationMs: performance.now() - started,
@@ -306,6 +310,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           }
           if (auditLogger) {
             auditLogger.record({
+              reqId,
               tool: name,
               ok: false,
               durationMs: performance.now() - started,

@@ -9,6 +9,7 @@ import { captureFileBackup } from "./file-backup.js";
 import { assertSafeSystemWritePath } from "./file-safety-and-lint.js";
 import { renameWithRetry, requiredString } from "./system-info-helper.js";
 import { resolveAgentTempDir } from "./temp-dir.js";
+import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "metadata.google.internal",
@@ -54,19 +55,9 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
   const zoneIdx = ip.indexOf("%");
   if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
   if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice(7);
-    if (net.isIPv4(mapped)) {
-      ip = mapped;
-    } else {
-      const hexParts = mapped.split(":");
-      if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
-        const hi = parseInt(hexParts[0], 16);
-        const lo = parseInt(hexParts[1], 16);
-        ip = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      } else {
-        return "blocked";
-      }
-    }
+    const mapped = extractMappedIpv4(ip);
+    if (!mapped) return "blocked";
+    ip = mapped;
   }
 
   if (net.isIPv4(ip)) {
@@ -86,7 +77,7 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
   if (net.isIPv6(ip)) {
     if (ip === "::" || ip === "0:0:0:0:0:0:0:0") return "blocked";
     if (ip === "::1") return "internal";
-    // Block deprecated IPv4-compatible IPv6 addresses (::a.b.c.d or ::/96)
+    if (isBlockedTransitionIpv6(ip)) return "blocked";
     if (ip.startsWith("::") && ip !== "::1") {
       return "blocked";
     }
@@ -98,9 +89,6 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
     }
     if (ip.startsWith("fc") || ip.startsWith("fd")) return "blocked"; // ULA / AWS EC2 IMDSv2 fd00:ec2::254
     if (ip.startsWith("ff")) return "blocked"; // Multicast
-    if (ip.startsWith("64:ff9b:")) return "blocked"; // NAT64 well-known / local-use prefix (RFC 6052 / 8215)
-    if (ip.startsWith("2002:")) return "blocked"; // 6to4 tunnel prefix (RFC 3056)
-    if (ip.startsWith("2001:0:") || ip.startsWith("2001::")) return "blocked"; // Teredo (RFC 4380)
     return "public";
   }
 
