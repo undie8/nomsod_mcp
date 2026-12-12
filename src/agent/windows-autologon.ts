@@ -89,7 +89,8 @@ function runPowerShell(
         args,
         { encoding: "utf8", timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 },
         (error, stdout, stderr) => {
-          const exitCode = error && typeof (error as any).code === "number" ? (error as any).code : error ? 1 : 0;
+          const errCode = error && typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : undefined;
+          const exitCode = errCode !== undefined ? errCode : error ? 1 : 0;
           resolve({
             ok: !error,
             stdout: typeof stdout === "string" ? stdout : "",

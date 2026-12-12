@@ -352,7 +352,7 @@ export async function handleControlStoreRoutes(
         id: String(body.id || ""),
         name: typeof body.name === "string" ? body.name : undefined,
         description: typeof body.description === "string" ? body.description : undefined,
-        provider: body.provider === "telegram" ? "telegram" : body.provider === "webhook" ? "webhook" : ("" as any),
+        provider: (body.provider === "telegram" ? "telegram" : body.provider === "webhook" ? "webhook" : "") as "telegram" | "webhook",
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
         events: Array.isArray(body.events) ? (body.events.map(String) as RelayEventType[]) : undefined,
         config:

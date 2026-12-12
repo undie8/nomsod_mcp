@@ -132,7 +132,11 @@ pub fn matches_file_pattern(file_name: &str, pattern: Option<&str>) -> bool {
     let Some(raw) = pattern else {
         return true;
     };
-    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         return true;
     }
@@ -188,7 +192,12 @@ pub fn truncate_preview(line: &str) -> String {
     out
 }
 
-pub fn find_column_utf16(line: &str, query: &str, query_lower: &str, case_sensitive: bool) -> Option<usize> {
+pub fn find_column_utf16(
+    line: &str,
+    query: &str,
+    query_lower: &str,
+    case_sensitive: bool,
+) -> Option<usize> {
     if case_sensitive {
         let byte_idx = line.find(query)?;
         return Some(line[..byte_idx].encode_utf16().count() + 1);
@@ -198,50 +207,67 @@ pub fn find_column_utf16(line: &str, query: &str, query_lower: &str, case_sensit
     Some(line_lower[..byte_idx].encode_utf16().count() + 1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_file_into(
+struct ScanContext<'a> {
+    req: &'a SearchRequest,
+    query_lower: &'a str,
+    deadline: Instant,
+}
+
+struct FileScanOutcome {
+    matches: Vec<SearchMatch>,
+    timed_out: bool,
+    hit_limit: bool,
+}
+
+fn scan_file(
     full_path: &Path,
     rel_name: &str,
-    req: &SearchRequest,
-    query_lower: &str,
-    deadline: Instant,
+    ctx: &ScanContext<'_>,
     max_for_file: usize,
-    out_matches: &mut Vec<SearchMatch>,
-    timed_out: &mut bool,
-    hit_limit: &mut bool,
-) {
+) -> FileScanOutcome {
+    let mut outcome = FileScanOutcome {
+        matches: Vec::new(),
+        timed_out: false,
+        hit_limit: false,
+    };
     let bytes = match fs::read(full_path) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(_) => return outcome,
     };
     if is_binary(&bytes) {
-        return;
+        return outcome;
     }
     let content = String::from_utf8_lossy(&bytes);
     for (line_idx, raw_line) in content.split('\n').enumerate() {
-        if out_matches.len() >= max_for_file {
-            *hit_limit = true;
+        if outcome.matches.len() >= max_for_file {
+            outcome.hit_limit = true;
             break;
         }
-        if (line_idx & 1023) == 1023 && Instant::now() >= deadline {
-            *timed_out = true;
-            *hit_limit = true;
+        if (line_idx & 1023) == 1023 && Instant::now() >= ctx.deadline {
+            outcome.timed_out = true;
+            outcome.hit_limit = true;
             break;
         }
         let line_text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(column) = find_column_utf16(line_text, &req.query, query_lower, req.case_sensitive) {
-            out_matches.push(SearchMatch {
+        if let Some(column) = find_column_utf16(
+            line_text,
+            &ctx.req.query,
+            ctx.query_lower,
+            ctx.req.case_sensitive,
+        ) {
+            outcome.matches.push(SearchMatch {
                 file: rel_name.to_string(),
                 line: line_idx + 1,
                 column,
                 preview: truncate_preview(line_text),
             });
-            if out_matches.len() >= max_for_file {
-                *hit_limit = true;
+            if outcome.matches.len() >= max_for_file {
+                outcome.hit_limit = true;
                 break;
             }
         }
     }
+    outcome
 }
 
 pub fn collect_files(
@@ -331,6 +357,11 @@ pub fn scan_files_sequential(
     deadline: Instant,
     state: &mut SearchState,
 ) {
+    let ctx = ScanContext {
+        req,
+        query_lower,
+        deadline,
+    };
     for (full_path, rel) in files {
         if state.matches.len() >= req.max_results {
             state.truncated = true;
@@ -343,27 +374,14 @@ pub fn scan_files_sequential(
         }
         state.total_files_scanned += 1;
         let remaining = req.max_results.saturating_sub(state.matches.len());
-        let mut file_matches = Vec::new();
-        let mut timed_out = false;
-        let mut hit_limit = false;
-        scan_file_into(
-            full_path,
-            rel,
-            req,
-            query_lower,
-            deadline,
-            remaining,
-            &mut file_matches,
-            &mut timed_out,
-            &mut hit_limit,
-        );
-        state.matches.extend(file_matches);
-        if timed_out {
+        let outcome = scan_file(full_path, rel, &ctx, remaining);
+        state.matches.extend(outcome.matches);
+        if outcome.timed_out {
             state.timed_out = true;
             state.truncated = true;
             break;
         }
-        if hit_limit || state.matches.len() >= req.max_results {
+        if outcome.hit_limit || state.matches.len() >= req.max_results {
             state.truncated = true;
             break;
         }
@@ -377,7 +395,9 @@ pub fn scan_files_parallel(
     deadline: Instant,
     state: &mut SearchState,
 ) {
-    let available = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let available = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let worker_count = available.clamp(2, MAX_WORKER_THREADS).min(files.len());
 
     let next_idx = AtomicUsize::new(0);
@@ -414,39 +434,28 @@ pub fn scan_files_parallel(
                     }
                     let (ref full_path, ref rel) = files[idx];
                     local_scanned += 1;
-                    let mut file_matches = Vec::new();
-                    let mut file_timed_out = false;
-                    let mut file_hit_limit = false;
-                    scan_file_into(
-                        full_path,
-                        rel,
+                    let ctx = ScanContext {
                         req,
                         query_lower,
                         deadline,
-                        req.max_results,
-                        &mut file_matches,
-                        &mut file_timed_out,
-                        &mut file_hit_limit,
-                    );
-                    if file_timed_out {
+                    };
+                    let outcome = scan_file(full_path, rel, &ctx, req.max_results);
+                    if outcome.timed_out {
                         timed_out_ref.store(true, Ordering::Relaxed);
                         stop_ref.store(true, Ordering::Relaxed);
                     }
-                    if !file_matches.is_empty() {
-                        let prev = approx_ref.fetch_add(file_matches.len(), Ordering::Relaxed);
-                        if prev.saturating_add(file_matches.len()) >= stop_threshold {
+                    if !outcome.matches.is_empty() {
+                        let prev = approx_ref.fetch_add(outcome.matches.len(), Ordering::Relaxed);
+                        if prev.saturating_add(outcome.matches.len()) >= stop_threshold {
                             stop_ref.store(true, Ordering::Relaxed);
                         }
-                        local_batches.push((idx, file_matches));
+                        local_batches.push((idx, outcome.matches));
                     }
                 }
                 (local_scanned, local_batches)
             }));
         }
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
     let mut all_batches: Vec<(usize, Vec<SearchMatch>)> = Vec::new();
@@ -516,7 +525,9 @@ pub fn run_search() -> Result<(), String> {
         }
     } else if meta.is_dir() {
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        collect_files(&root_path, &root_path, &req, deadline, &mut files, &mut state);
+        collect_files(
+            &root_path, &root_path, &req, deadline, &mut files, &mut state,
+        );
         if !state.timed_out {
             if files.len() >= PARALLEL_FILE_THRESHOLD {
                 scan_files_parallel(&files, &req, &query_lower, deadline, &mut state);
@@ -525,7 +536,10 @@ pub fn run_search() -> Result<(), String> {
             }
         }
     } else {
-        return Err(format!("Search path must be a file or directory: {}", req.path));
+        return Err(format!(
+            "Search path must be a file or directory: {}",
+            req.path
+        ));
     }
 
     let duration_ms = start.elapsed().as_millis();
@@ -537,7 +551,10 @@ pub fn run_search() -> Result<(), String> {
         }
         out.push_str("{\"file\":");
         out.push_str(&json_escape(&m.file));
-        out.push_str(&format!(",\"line\":{},\"column\":{},\"preview\":", m.line, m.column));
+        out.push_str(&format!(
+            ",\"line\":{},\"column\":{},\"preview\":",
+            m.line, m.column
+        ));
         out.push_str(&json_escape(&m.preview));
         out.push('}');
     }

@@ -89,7 +89,7 @@ export async function executeBrowserSteps(
           result = await driver.uploadFiles(step);
           break;
         default:
-          throw new Error(`Unsupported browser step action: ${String((step as any)?.action)}`);
+          throw new Error(`Unsupported browser step action: ${String((step as { action?: unknown })?.action)}`);
       }
       outcomes.push({
         index: i,
@@ -98,14 +98,15 @@ export async function executeBrowserSteps(
         elapsedMs: Date.now() - stepStart,
         result
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
       allOk = false;
+      const msg = err instanceof Error ? err.message : String(err || "Step failed");
       outcomes.push({
         index: i,
         action: step.action,
         ok: false,
         elapsedMs: Date.now() - stepStart,
-        error: String(err?.message || err || "Step failed")
+        error: msg
       });
       if (stopOnError) break;
     }

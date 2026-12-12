@@ -110,8 +110,8 @@ export class ClusterSshTargetStore {
           }
         }
         this.targets = next;
-      } catch (err: any) {
-        if (err?.code !== "ENOENT") {
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
           console.warn(`[ssh-targets] Failed to load state file: ${err instanceof Error ? err.message : String(err)}`);
         }
         this.targets = nullProtoRecord();
@@ -202,11 +202,19 @@ export class ClusterSshTargetStore {
       .sort((a, b) => a.label.localeCompare(b.label));
   }
 
-  listEffectiveTargets(includeDeleted = false, nowMs = Date.now()): SshTargetRecord[] {
-    return this.listTargets(includeDeleted).map(t => ({
-      ...t,
-      online: isSshTargetEffectivelyOnline(t, nowMs)
-    }));
+  listEffectiveTargets(
+    includeDeleted = false,
+    nowMs = Date.now()
+  ): Array<SshTargetRecord & { statusStale?: boolean }> {
+    return this.listTargets(includeDeleted).map(t => {
+      const effectiveOnline = isSshTargetEffectivelyOnline(t, nowMs);
+      const statusStale = Boolean(t.online && !effectiveOnline);
+      return {
+        ...t,
+        online: effectiveOnline,
+        ...(statusStale ? { statusStale: true } : {})
+      };
+    });
   }
 
   getTarget(idOrDeviceId: string): SshTargetRecord | undefined {

@@ -859,8 +859,8 @@ export class CuaDriverManager {
             try {
               process.kill(-child.pid, sig);
               return;
-            } catch (err: any) {
-              if (err?.code === "ESRCH") return;
+            } catch (err: unknown) {
+              if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return;
             }
           }
           try {

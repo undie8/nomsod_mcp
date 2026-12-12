@@ -250,8 +250,9 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
   let rootStats;
   try {
     rootStats = await fs.stat(rootPath);
-  } catch (err: any) {
-    throw new Error(`Search path not found: ${rootPath} (${err?.code || "ENOENT"})`);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code || "ENOENT";
+    throw new Error(`Search path not found: ${rootPath} (${code})`);
   }
 
   if (!rootStats.isFile() && !rootStats.isDirectory()) {

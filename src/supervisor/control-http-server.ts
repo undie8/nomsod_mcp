@@ -376,6 +376,12 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
 
       if (req.method === "POST" && url.pathname === "/upstream-mcps/save") {
         const body = await readJsonBody(req, 128 * 1024);
+        const transport =
+          body.transport === "http" ? "http" : body.transport === "stdio" ? "stdio" : null;
+        if (!transport) {
+          sendJson(res, 400, { error: "Upstream MCP transport must be 'http' or 'stdio'." });
+          return;
+        }
         sendJson(
           res,
           200,
@@ -383,7 +389,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
             id: String(body.id || ""),
             name: typeof body.name === "string" ? body.name : undefined,
             description: typeof body.description === "string" ? body.description : undefined,
-            transport: (body.transport === "http" ? "http" : body.transport === "stdio" ? "stdio" : "") as "http" | "stdio",
+            transport,
             enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
             command: typeof body.command === "string" ? body.command : undefined,
             args: Array.isArray(body.args) ? body.args.map(String) : undefined,

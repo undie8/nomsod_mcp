@@ -288,19 +288,19 @@ export async function executeBrowserScreenshot(
     } catch {}
   }
 
-  let res: any;
+  let res: { data?: string } | undefined;
   try {
-    res = await ctx.send("Page.captureScreenshot", {
+    res = (await ctx.send("Page.captureScreenshot", {
       format: "png",
       captureBeyondViewport: fullPage
-    });
+    })) as { data?: string } | undefined;
   } finally {
     if (appliedDeviceOverride) {
       await ctx.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
     }
   }
 
-  const base64 = res.data;
+  const base64 = String(res?.data || "");
   const bytes = Math.round((base64.length * 3) / 4);
 
   return {

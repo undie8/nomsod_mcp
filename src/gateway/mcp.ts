@@ -270,8 +270,21 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           const isErr = Boolean(
             result && typeof result === "object" && (result as McpToolResultLike).isError
           );
-          if (isErr && reqId) {
-            console.warn(`[mcp] [req=${reqId}] tool=${name} returned isError=true`);
+          let softErrSummary: string | undefined;
+          if (isErr) {
+            const content = (result as McpToolResultLike).content;
+            if (Array.isArray(content)) {
+              const firstText = content.find(
+                (item): item is { type: string; text: string } =>
+                  Boolean(item && typeof item === "object" && typeof item.text === "string" && item.text.trim())
+              );
+              if (firstText) {
+                softErrSummary = firstText.text.trim().slice(0, 300);
+              }
+            }
+            console.warn(
+              `[mcp] [req=${reqId ?? "none"}] tool=${name} returned isError=true${softErrSummary ? `: ${softErrSummary.slice(0, 160)}` : ""}`
+            );
           }
           if (auditLogger) {
             auditLogger.record({
@@ -285,7 +298,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               approvalMode,
               approvalProvenance,
               payloadBytes,
-              args: toolArgs
+              args: toolArgs,
+              ...(softErrSummary ? { error: softErrSummary } : {})
             });
           }
           if (!isErr) {
@@ -305,9 +319,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           return result;
         } catch (error) {
           const errMessage = error instanceof Error ? error.message : String(error);
-          if (reqId) {
-            console.warn(`[mcp] [req=${reqId}] tool=${name} failed: ${errMessage}`);
-          }
+          console.warn(`[mcp] [req=${reqId ?? "none"}] tool=${name} failed: ${errMessage}`);
           if (auditLogger) {
             auditLogger.record({
               reqId,

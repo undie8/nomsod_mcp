@@ -33,7 +33,7 @@ export interface SearchableDocument<T> {
 const MAX_PERSISTENT_TRIGRAM_CHARS = 512;
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 const thaiWordSegmenter =
-  typeof Intl !== "undefined" && typeof (Intl as any).Segmenter === "function"
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter("th", { granularity: "word" })
     : null;
 

@@ -38,10 +38,11 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: native/nomsod-native
+      - run: cargo fmt --manifest-path native/nomsod-native/Cargo.toml -- --check
       - run: cargo test --manifest-path native/nomsod-native/Cargo.toml
       - run: cargo clippy --manifest-path native/nomsod-native/Cargo.toml --all-targets -- -D warnings
       - run: cargo build --release --manifest-path native/nomsod-native/Cargo.toml

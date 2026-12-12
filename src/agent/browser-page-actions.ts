@@ -323,11 +323,12 @@ export async function executeBrowserUploadFiles(
           reject(new Error(`CDP connection closed while waiting for file chooser dialog after clicking ${triggerSpec.rawLabel}`));
         };
         activeWs?.once("close", onWsClose);
-        unsub = ctx.on("Page.fileChooserOpened", (evt: any) => {
+        unsub = ctx.on("Page.fileChooserOpened", (evt: unknown) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          resolve({ backendNodeId: evt?.backendNodeId });
+          const backendNodeId = evt && typeof evt === "object" && typeof (evt as { backendNodeId?: unknown }).backendNodeId === "number" ? (evt as { backendNodeId: number }).backendNodeId : undefined;
+          resolve({ backendNodeId });
         });
       });
       // Prevent unhandledRejection if click() throws or outlasts chooserPromise's timeout/close.

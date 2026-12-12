@@ -243,11 +243,12 @@ export class OAuthService {
     return this.buildDashboardCookie("", 0);
   }
 
-  revokeDashboardSession(req: IncomingMessage): void {
+  revokeDashboardSession(req: IncomingMessage): Promise<void> {
     const cookies = parseCookies(req);
     const token = cookies.nomsod_dash;
-    if (!token) return;
+    if (!token) return Promise.resolve();
     const now = Date.now();
+    const expiresAt = now + 30 * 24 * 60 * 60_000;
     const tokenHash = createHash("sha256").update(token).digest("hex");
     if (this.revokedDashboardTokens.size >= 1024) {
       for (const [k, exp] of this.revokedDashboardTokens.entries()) {
@@ -258,7 +259,8 @@ export class OAuthService {
         if (oldest) this.revokedDashboardTokens.delete(oldest);
       }
     }
-    this.revokedDashboardTokens.set(tokenHash, now + 30 * 24 * 60 * 60_000);
+    this.revokedDashboardTokens.set(tokenHash, expiresAt);
+    return this.store.revokeTokenKey(`dash:${tokenHash}`, expiresAt).catch(() => {});
   }
 
   verifyDashboardSession(req: IncomingMessage): { email: string } | null {
@@ -273,6 +275,9 @@ export class OAuthService {
     if (revokedUntil !== undefined) {
       if (revokedUntil > Date.now()) return null;
       this.revokedDashboardTokens.delete(tokenHash);
+    }
+    if (this.store.isRevokedTokenSync(`dash:${tokenHash}`)) {
+      return null;
     }
     const payload = verifyClusterToken<{ email?: string }>(token, "ndsh1", key);
     const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";

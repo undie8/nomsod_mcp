@@ -284,6 +284,6 @@ export async function executeBrowserTakeover(
     }
 
     default:
-      throw new Error(`Unsupported browser_takeover action: ${String((params as any)?.action)}`);
+      throw new Error(`Unsupported browser_takeover action: ${String((params as { action?: unknown })?.action)}`);
   }
 }

@@ -129,11 +129,12 @@ export async function startAgentHealthServer(deps: AgentHealthServerDeps): Promi
           "cache-control": "no-store"
         });
         res.end(JSON.stringify(result));
-      } catch (err: any) {
+      } catch (err: unknown) {
         res.writeHead(400, {
           "content-type": "application/json; charset=utf-8"
         });
-        res.end(JSON.stringify({ ok: false, error: err.message || "Invalid JSON" }));
+        const msg = err instanceof Error ? err.message : "Invalid JSON";
+        res.end(JSON.stringify({ ok: false, error: msg || "Invalid JSON" }));
       }
       return;
     }

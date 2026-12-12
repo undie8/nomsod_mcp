@@ -97,7 +97,7 @@ export async function fetchHttpDevToolsTargets(port: number): Promise<BrowserTar
       httpOk = true;
       const body = await res.json();
       if (!Array.isArray(body)) throw new Error("Unexpected Chrome DevTools targets response");
-      return body.filter((item: any) => item && item.type === "page" && typeof item.id === "string");
+      return body.filter((item): item is BrowserTargetInfo => Boolean(item && typeof item === "object" && (item as { type?: unknown }).type === "page" && typeof (item as { id?: unknown }).id === "string"));
     }
   } catch (err) {
     if (httpOk) throw err;

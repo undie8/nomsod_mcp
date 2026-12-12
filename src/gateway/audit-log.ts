@@ -195,6 +195,7 @@ export async function readRecentAuditEntries(
     errorsOnly?: boolean;
     tool?: string;
     deviceId?: string;
+    reqId?: string;
     maxTailBytes?: number;
   }
 ): Promise<ToolAuditEntry[]> {
@@ -204,6 +205,7 @@ export async function readRecentAuditEntries(
   const errorsOnly = Boolean(options?.errorsOnly);
   const toolFilter = typeof options?.tool === "string" ? options.tool.trim().toLowerCase() : "";
   const deviceFilter = typeof options?.deviceId === "string" ? options.deviceId.trim() : "";
+  const reqIdFilter = typeof options?.reqId === "string" ? options.reqId.trim() : "";
   const maxTailBytes = Math.max(4096, Math.min(1024 * 1024, Math.trunc(options?.maxTailBytes ?? 256 * 1024)));
 
   const readFromFile = async (targetPath: string, remaining: number): Promise<ToolAuditEntry[]> => {
@@ -232,6 +234,7 @@ export async function readRecentAuditEntries(
           if (errorsOnly && parsed.ok !== false) continue;
           if (toolFilter && !parsed.tool.toLowerCase().includes(toolFilter)) continue;
           if (deviceFilter && parsed.deviceId !== deviceFilter) continue;
+          if (reqIdFilter && parsed.reqId !== reqIdFilter) continue;
           entries.push({
             ts: parsed.ts,
             ...(typeof parsed.reqId === "string" ? { reqId: parsed.reqId } : {}),

@@ -502,8 +502,10 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
           // Omit overrideViaNode so dispatchSshTargetRequest prefers target.viaNode
           // when online and fails over cleanly to other online relays if preferred is offline.
           await dispatchSshTargetRequest(target.id, "ssh.probe", {}, 12_000);
-        } catch {
-          // Best-effort background liveness check
+        } catch (err) {
+          // Best-effort background liveness check — log bounded warning to aid relay-pool diagnostics
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn(`[ssh-probe] periodic probe failed for target=${target.id}: ${reason.slice(0, 200)}`);
         }
       }
     } finally {

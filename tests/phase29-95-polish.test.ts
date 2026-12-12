@@ -167,7 +167,7 @@ describe("Phase 29 (v0.4.139) 9.5+ Polish & Hardening", () => {
         expect(probedRelays[0]).toBe("dev_fallback:ssh_target.exec_rpc");
         const refreshed = store.listEffectiveTargets(false, Date.now());
         expect(refreshed[0].online).toBe(true);
-        store.stop();
+        await store.stop();
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }

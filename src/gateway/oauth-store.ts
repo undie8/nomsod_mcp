@@ -208,6 +208,51 @@ export class OAuthStore {
     return this.loadPromise;
   }
 
+  private ensureLoadedSync(): void {
+    if (this.loaded) return;
+    try {
+      if (existsSync(this.file)) {
+        const parsed = JSON.parse(readFileSync(this.file, "utf8")) as OAuthStoreFile;
+        const cleanClients: Record<string, OAuthClientRecord> = Object.create(null);
+        if (parsed?.clients && typeof parsed.clients === "object") {
+          for (const [key, val] of Object.entries(parsed.clients)) {
+            if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+            cleanClients[key] = val;
+          }
+        }
+        this.data = {
+          clients: cleanClients,
+          accessTokens: parsed.accessTokens || {},
+          refreshTokens: parsed.refreshTokens || {},
+          revokedClusterTokens: parsed.revokedClusterTokens || {}
+        };
+      }
+    } catch {
+      // Keep initialized default store on unreadable file
+    }
+    this.prune();
+    this.loaded = true;
+  }
+
+  isRevokedTokenSync(tokenKey: string, now = Date.now()): boolean {
+    if (!tokenKey) return false;
+    this.ensureLoadedSync();
+    const exp = this.data.revokedClusterTokens?.[tokenKey];
+    if (typeof exp !== "number") return false;
+    if (exp > now) return true;
+    delete this.data.revokedClusterTokens![tokenKey];
+    return false;
+  }
+
+  async revokeTokenKey(tokenKey: string, expiresAtMs: number): Promise<void> {
+    if (!tokenKey) return;
+    this.ensureLoadedSync();
+    if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+    this.data.revokedClusterTokens[tokenKey] = expiresAtMs;
+    this.prune();
+    await this.persist();
+  }
+
   private consumeReplayOnce(map: Map<string, number>, token: string, expiresAt: number, now: number): boolean {
     for (const [k, exp] of map) {
       if (exp <= now) map.delete(k);

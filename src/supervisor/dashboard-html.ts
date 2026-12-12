@@ -205,6 +205,7 @@ ${DASHBOARD_STYLES}
     <div class="head-right">
       <span class="email">${escapeHtml(email)}</span>
       <button id="cmdPaletteBtn" type="button" class="btn-ghost cmd-trigger" title="Command Palette (Ctrl/Cmd+K or /)" aria-label="Open Command Palette"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="cmd-kbd">⌘K</span></button>
+      <a href="/workers" style="text-decoration:none;"><button type="button" class="btn-ghost">Workers</button></a>
       <button id="refreshBtn" type="button" class="btn-ghost">Refresh</button>
       <form method="POST" action="/dashboard/logout" style="margin:0">
         <button type="submit">Sign out</button>

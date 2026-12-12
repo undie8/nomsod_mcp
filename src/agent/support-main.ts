@@ -515,7 +515,7 @@ function connect(): void {
 
   ws.on("open", () => {
     liveness.received();
-    const netSocket = (ws as any)._socket;
+    const netSocket = (ws as unknown as { _socket?: import("node:net").Socket })._socket;
     if (netSocket && typeof netSocket.setKeepAlive === "function") {
       try {
         netSocket.setKeepAlive(true, 10_000);

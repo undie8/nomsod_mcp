@@ -146,6 +146,10 @@ try {
     }
   }
 
+  if (-not $ManifestUrl -or -not $ManifestUrl.StartsWith("https://", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing non-HTTPS ManifestUrl: $ManifestUrl"
+  }
+
   $headers = @{
     "Cache-Control" = "no-cache"
     "Pragma" = "no-cache"

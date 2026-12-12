@@ -403,8 +403,8 @@ export async function runFastSyntaxLint(
         windowsHide: true
       });
       return { ok: true, linter: "node-check", errors: [] };
-    } catch (err: any) {
-      const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
+    } catch (err: unknown) {
+      const stderr = err && typeof err === "object" && typeof (err as { stderr?: unknown }).stderr === "string" ? (err as { stderr: string }).stderr.trim() : "";
       const msg = stderr || (err instanceof Error ? err.message : String(err));
       return {
         ok: false,

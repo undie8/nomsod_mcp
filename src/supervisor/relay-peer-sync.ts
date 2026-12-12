@@ -220,8 +220,9 @@ export async function pullRelaysFromPeer(
         return true;
       });
       if (didApply) applied += 1;
-    } catch (err: any) {
-      ctx.log("warn", `relay sync entry "${id}" from ${cleanBase} skipped: ${err?.message || err}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      ctx.log("warn", `relay sync entry "${id}" from ${cleanBase} skipped: ${msg}`);
       continue;
     }
   }

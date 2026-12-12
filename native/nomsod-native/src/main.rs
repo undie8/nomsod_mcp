@@ -103,10 +103,19 @@ mod tests {
 
     #[test]
     fn find_column_utf16_handles_case_and_unicode() {
-        assert_eq!(find_column_utf16("alpha BETA gamma", "beta", "beta", false), Some(7));
-        assert_eq!(find_column_utf16("alpha BETA gamma", "beta", "beta", true), None);
+        assert_eq!(
+            find_column_utf16("alpha BETA gamma", "beta", "beta", false),
+            Some(7)
+        );
+        assert_eq!(
+            find_column_utf16("alpha BETA gamma", "beta", "beta", true),
+            None
+        );
         assert_eq!(find_column_utf16("🚀 ok", "ok", "ok", true), Some(4));
-        assert_eq!(find_column_utf16("สวัสดี Nomsod", "nomsod", "nomsod", false), Some(8));
+        assert_eq!(
+            find_column_utf16("สวัสดี Nomsod", "nomsod", "nomsod", false),
+            Some(8)
+        );
     }
 
     #[test]

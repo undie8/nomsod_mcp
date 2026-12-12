@@ -246,7 +246,7 @@ export async function executeDesktopAction(
     case "desktop.key_press": {
       const key = requiredString(params, "key");
       const modifiers = Array.isArray(params.modifiers)
-        ? (params.modifiers as any[])
+        ? params.modifiers.filter((m): m is "ctrl" | "alt" | "shift" | "meta" | "cmd" => typeof m === "string")
         : undefined;
       const elementToken =
         typeof params.elementToken === "string" && params.elementToken

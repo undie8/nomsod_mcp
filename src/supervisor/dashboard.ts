@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { validateSessionId } from "./session-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
@@ -58,6 +58,65 @@ export class ClusterDashboard {
         undefined,
         scriptNonce
       );
+      return true;
+    }
+
+    if (url.pathname === "/workers" || url.pathname.startsWith("/workers/")) {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      const isApi = url.pathname.startsWith("/workers/api/");
+      if (!session) {
+        if (isApi) {
+          sendJson(res, 401, { error: "unauthorized" });
+        } else {
+          sendHtml(res, 200, renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled()));
+        }
+        return true;
+      }
+      const targetBase = new URL(process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771");
+      const strippedPath = url.pathname.slice("/workers".length) || "/";
+      const upstreamPath = `${strippedPath}${url.search}`;
+      await new Promise<void>(resolve => {
+        const headers: Record<string, string | string[] | undefined> = { ...req.headers };
+        delete headers.host;
+        delete headers.connection;
+        const proxyReq = http.request(
+          {
+            hostname: targetBase.hostname,
+            port: targetBase.port || 80,
+            path: upstreamPath,
+            method: req.method,
+            headers
+          },
+          proxyRes => {
+            res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+            proxyRes.pipe(res);
+            proxyRes.once("end", resolve);
+            proxyRes.once("error", () => resolve());
+          }
+        );
+        proxyReq.setTimeout(120_000, () => {
+          proxyReq.destroy(new Error("Workers dashboard upstream timeout"));
+        });
+        proxyReq.once("error", () => {
+          if (!res.headersSent) {
+            if (isApi) {
+              sendJson(res, 503, {
+                ok: false,
+                error: "workers_dashboard_offline",
+                hint: "Start the local Gemini Workers dashboard via worker_dashboard_start on Undie."
+              });
+            } else {
+              sendHtml(
+                res,
+                503,
+                "<!doctype html><html><body style='font-family:system-ui;padding:32px;background:#09090b;color:#fafafa;'><h3>Gemini Workers Dashboard is offline on this node</h3><p>Start it via <code>worker_dashboard_start</code> (port 8771) or return to <a href='/' style='color:#fafafa;'>Nomsod MCP</a>.</p></body></html>"
+              );
+            }
+          }
+          resolve();
+        });
+        req.pipe(proxyReq);
+      });
       return true;
     }
 
