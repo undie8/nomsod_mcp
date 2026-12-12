@@ -548,7 +548,7 @@ async function fetchPeerDeviceInventories(): Promise<PeerDeviceInventoryPayload[
   if (peers.length === 0) return [];
   const results = await Promise.all(
     peers.map(async baseUrl => {
-      const res = await peerJsonRequest(baseUrl, "GET", "/internal/devices/inventory", undefined, 1_500, 2 * 1024 * 1024);
+      const res = await peerJsonRequest(baseUrl, "GET", "/internal/devices/inventory", undefined, 3_000, 2 * 1024 * 1024);
       if (!res || res.status !== 200 || !res.json?.ok) return null;
       return res.json as PeerDeviceInventoryPayload;
     })
@@ -2526,7 +2526,7 @@ function createPeerServer(): http.Server {
 
       if (await enrollment.servePeerHttp(req, res, url)) return;
 
-      if (url.pathname.startsWith("/internal/support/")) {
+      if (url.pathname.startsWith("/internal/support/") || url.pathname === "/internal/devices/inventory") {
         if (!clusterKey) {
           sendJson(res, 503, { error: "cluster_key_unavailable" });
           return;
