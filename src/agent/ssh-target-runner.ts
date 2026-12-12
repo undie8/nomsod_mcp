@@ -186,10 +186,23 @@ async function probeSshTarget(
 }
 
 function runWindowsPs(spec: SshTargetConnectionSpec, script: string, timeoutMs?: number): Promise<SshExecResult> {
-  const encoded = psEncodedCommand(
-    `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${script}`
-  );
-  return runSshCommand(spec, `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}`, { timeoutMs });
+  const fullScript = `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${script}`;
+  const encoded = psEncodedCommand(fullScript);
+  const cmdLine = `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}`;
+  // Windows OpenSSH default shell (cmd.exe) enforces an 8191-char command line limit.
+  // Stream UTF-8 base64 over stdin when the command line would approach that ceiling.
+  if (cmdLine.length > 7000) {
+    const scriptB64 = Buffer.from(fullScript, "utf8").toString("base64");
+    const stdinBootstrap = psEncodedCommand(
+      "$b=[Console]::In.ReadToEnd().Trim(); if($b){ Invoke-Expression ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))) }"
+    );
+    return runSshCommand(
+      spec,
+      `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${stdinBootstrap}`,
+      { stdin: scriptB64, timeoutMs }
+    );
+  }
+  return runSshCommand(spec, cmdLine, { timeoutMs });
 }
 
 export async function executeSshTargetRpc(
@@ -201,6 +214,23 @@ export async function executeSshTargetRpc(
 ): Promise<unknown> {
   if (method === "ssh.probe") {
     return probeSshTarget(spec, viaNodeLabel);
+  }
+
+  if (method === "agent.ping") {
+    const pingTimeout = timeoutMs ?? 10_000;
+    const res = await runSshCommand(spec, "echo nomsod-pong", { timeoutMs: pingTimeout });
+    if (res.timedOut) {
+      throw new Error(`SSH ping timed out after ${pingTimeout}ms`);
+    }
+    if (res.exitCode !== 0) {
+      throw new Error((res.stderr || res.stdout || `SSH ping exited with code ${res.exitCode}`).trim().slice(0, 400));
+    }
+    return {
+      pong: true,
+      agentTime: new Date().toISOString(),
+      transport: "ssh",
+      viaNode: viaNodeLabel
+    };
   }
 
   const isWinTarget = spec.platform === "windows";
