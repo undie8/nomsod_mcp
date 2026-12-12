@@ -59,6 +59,8 @@ describe("ssh-target-types", () => {
     expect(cmds.posix).toContain("authorized_keys");
     expect(cmds.posix).toContain("nomsod@undie");
     expect(cmds.windowsAdmin).toContain("OpenSSH.Server");
+    expect(cmds.windowsAdmin).toContain("PowerShell/Win32-OpenSSH");
+    expect(cmds.windowsAdmin).toContain("-Profile Any");
     expect(cmds.windowsAdmin).toContain("administrators_authorized_keys");
     expect(cmds.windowsUser).toContain("authorized_keys");
   });

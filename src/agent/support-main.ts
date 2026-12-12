@@ -364,8 +364,12 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     // NEVER call Stop-ScheduledTask from inside the task tree, and verify the new process starts.
     const nodeExePath = process.execPath;
     const swapScript = [
+      "$ProgressPreference = 'SilentlyContinue'",
       "$ErrorActionPreference = 'Stop'",
       `$WorkDir = '${psSingleQuote(workDir)}'`,
+      `$LogFile = Join-Path $WorkDir 'tmp\\apply-update.log'`,
+      "function Write-UpdLog([string]$m) { try { Add-Content -LiteralPath $LogFile -Value ('[' + (Get-Date).ToUniversalTime().ToString('o') + '] ' + $m) -Encoding UTF8 } catch {} }",
+      "Write-UpdLog 'apply-update.ps1 started'",
       "Set-Location -LiteralPath $WorkDir",
       `$ParentPid = ${process.pid}`,
       `$AppDir = '${psSingleQuote(appDir)}'`,
@@ -469,6 +473,8 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     );
     child.unref();
 
+    // Give detached PowerShell a brief window to initialize before parent exits
+    await new Promise(resolve => setTimeout(resolve, 1200));
     await shutdownGracefully();
     process.exit(0);
   } catch (err) {

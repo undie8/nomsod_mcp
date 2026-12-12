@@ -296,14 +296,24 @@ export function buildSshKeySetupCommands(rawPublicKeys: string[]): SshTargetSetu
 
   const psKeysArray = `@(${publicKeys.map(psSingleQuote).join(", ")})`;
   const windowsAdmin =
+    `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; ` +
     `$keys=${psKeysArray}; ` +
-    `if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }; ` +
+    `if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { ` +
+    `try { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null } catch {}; ` +
+    `if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { ` +
+    `$arch=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'OpenSSH-ARM64-*.msi'}else{'OpenSSH-Win64-*.msi'}; ` +
+    `$rel=Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{'User-Agent'='Nomsod'}; ` +
+    `$url=($rel.assets | Where-Object { $_.name -like $arch } | Select-Object -First 1).browser_download_url; ` +
+    `$msi=Join-Path $env:TEMP 'OpenSSH-Server.msi'; Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing; ` +
+    `Start-Process msiexec.exe -ArgumentList "/i \`"$msi\`" /qn" -Wait; Remove-Item $msi -Force -ErrorAction SilentlyContinue } }; ` +
     `Set-Service -Name sshd -StartupType Automatic; Start-Service sshd; ` +
-    `if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null }; ` +
+    `if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) { ` +
+    `New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any | Out-Null ` +
+    `} else { Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Any -ErrorAction SilentlyContinue }; ` +
     `$f='C:\\ProgramData\\ssh\\administrators_authorized_keys'; New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null; ` +
     `$cur=if(Test-Path $f){Get-Content $f}else{@()}; foreach($k in $keys){if($cur -notcontains $k){Add-Content -Path $f -Value $k -Encoding ASCII}}; ` +
     `icacls $f /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; ` +
-    `Write-Output "Nomsod SSH Server & keys ready ($($keys.Count) keys)"`;
+    `Write-Output "Nomsod SSH Server ($((Get-Service sshd).Status)) & keys ready ($($keys.Count) keys)"`;
 
   const windowsUser =
     `$keys=${psKeysArray}; ` +

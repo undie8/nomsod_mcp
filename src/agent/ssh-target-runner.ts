@@ -184,7 +184,7 @@ async function probeSshTarget(
 
 function runWindowsPs(spec: SshTargetConnectionSpec, script: string, timeoutMs?: number): Promise<SshExecResult> {
   const encoded = psEncodedCommand(
-    `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${script}`
+    `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${script}`
   );
   return runSshCommand(spec, `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`, { timeoutMs });
 }
