@@ -284,6 +284,11 @@ function initSchema(db) {
       FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS deleted_threads (
+      thread_id TEXT PRIMARY KEY,
+      deleted_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
     CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
     CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, event_id);
@@ -1316,8 +1321,343 @@ export function getThreadMeta(threadId) {
 
 export function deleteThread(threadId) {
   return withTransaction((db) => {
+    const now = new Date().toISOString();
     const info = db.prepare("DELETE FROM threads WHERE thread_id = ?").run(threadId);
+    db.prepare("INSERT OR REPLACE INTO deleted_threads (thread_id, deleted_at) VALUES (?, ?)").run(
+      String(threadId),
+      now,
+    );
+    const cutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    db.prepare("DELETE FROM deleted_threads WHERE deleted_at < ?").run(cutoff);
     return info.changes > 0;
+  });
+}
+
+function isTerminalMessageStatus(status) {
+  return status === "done" || status === "failed" || status === "cancelled";
+}
+
+export function exportThreadsSnapshot({ limitThreads = 100, limitMessagesPerThread = 100 } = {}) {
+  const db = getDb();
+  const threadRows = db
+    .prepare(
+      `SELECT thread_id, title, active_account_id, active_tab_url, rolling_summary,
+              summary_upto_seq, linked_session_id, origin, created_at, updated_at
+       FROM threads
+       ORDER BY updated_at DESC
+       LIMIT ?`,
+    )
+    .all(Math.max(1, Math.min(200, Number(limitThreads) || 100)));
+
+  const msgLimit = Math.max(1, Math.min(300, Number(limitMessagesPerThread) || 100));
+  const selectMsgs = db.prepare(
+    `SELECT * FROM (
+       SELECT id, seq, thread_id, role, task_id, account_id, account_email, status, text,
+              result_source, artifact_paths_json, attachments_json, tab_url, error, created_at, updated_at
+       FROM messages
+       WHERE thread_id = ?
+       ORDER BY seq DESC
+       LIMIT ?
+     ) ORDER BY created_at ASC, seq ASC`,
+  );
+
+  const threads = threadRows.map((th) => {
+    const msgs = selectMsgs.all(th.thread_id, msgLimit).map((m) => ({
+      id: m.id,
+      threadId: m.thread_id,
+      role: m.role,
+      taskId: m.task_id || null,
+      accountId: m.account_id || null,
+      accountEmail: m.account_email || "",
+      status: m.status || null,
+      text: m.text || "",
+      resultSource: m.result_source || null,
+      artifactPaths: safeJsonParse(m.artifact_paths_json, []),
+      attachments: safeJsonParse(m.attachments_json, []),
+      tabUrl: m.tab_url || null,
+      error: m.error || null,
+      createdAt: m.created_at,
+      updatedAt: m.updated_at,
+    }));
+    return {
+      threadId: th.thread_id,
+      title: th.title || "แชทใหม่",
+      activeAccountId: th.active_account_id || null,
+      activeTabUrl: th.active_tab_url || null,
+      rollingSummary: th.rolling_summary || "",
+      summaryUptoSeq: Number(th.summary_upto_seq || 0),
+      linkedSessionId: th.linked_session_id || "",
+      origin: th.origin || "dashboard",
+      createdAt: th.created_at,
+      updatedAt: th.updated_at,
+      messages: msgs,
+    };
+  });
+
+  const deletedThreads = db
+    .prepare("SELECT thread_id, deleted_at FROM deleted_threads ORDER BY deleted_at DESC LIMIT 200")
+    .all()
+    .map((r) => ({ threadId: r.thread_id, deletedAt: r.deleted_at }));
+
+  return {
+    hostNode: getLocalNodeName(),
+    exportedAt: new Date().toISOString(),
+    threads,
+    deletedThreads,
+  };
+}
+
+export function mergeThreadsSnapshot(payload) {
+  if (!payload || typeof payload !== "object") {
+    return {
+      hostNode: getLocalNodeName(),
+      threadsAdded: 0,
+      threadsUpdated: 0,
+      messagesAdded: 0,
+      messagesUpdated: 0,
+      deletedApplied: 0,
+    };
+  }
+
+  return withTransaction((db) => {
+    const now = new Date().toISOString();
+    let threadsAdded = 0;
+    let threadsUpdated = 0;
+    let messagesAdded = 0;
+    let messagesUpdated = 0;
+    let deletedApplied = 0;
+
+    // 1. Apply deletion tombstones first
+    const remoteDeleted = Array.isArray(payload.deletedThreads) ? payload.deletedThreads : [];
+    for (const dt of remoteDeleted) {
+      const threadId = String(dt?.threadId || "").trim();
+      const deletedAt = String(dt?.deletedAt || "").trim();
+      if (!threadId || !deletedAt) continue;
+
+      const localTomb = db
+        .prepare("SELECT deleted_at FROM deleted_threads WHERE thread_id = ?")
+        .get(threadId);
+      const effectiveDeletedAt =
+        localTomb && String(localTomb.deleted_at) > deletedAt
+          ? String(localTomb.deleted_at)
+          : deletedAt;
+
+      db.prepare("INSERT OR REPLACE INTO deleted_threads (thread_id, deleted_at) VALUES (?, ?)").run(
+        threadId,
+        effectiveDeletedAt,
+      );
+
+      const localThread = db
+        .prepare("SELECT updated_at FROM threads WHERE thread_id = ?")
+        .get(threadId);
+      if (localThread && effectiveDeletedAt >= String(localThread.updated_at || "")) {
+        db.prepare("DELETE FROM threads WHERE thread_id = ?").run(threadId);
+        deletedApplied += 1;
+      }
+    }
+
+    // 2. Merge threads & messages with logical LWW / CRDT rules
+    const remoteThreads = Array.isArray(payload.threads) ? payload.threads : [];
+    for (const rt of remoteThreads) {
+      const threadId = String(rt?.threadId || "").trim();
+      if (!threadId) continue;
+
+      const remoteCreated = String(rt.createdAt || now);
+      const remoteUpdated = String(rt.updatedAt || remoteCreated);
+
+      // Respect local deletion tombstone if it is at least as new as the remote thread
+      const localTomb = db
+        .prepare("SELECT deleted_at FROM deleted_threads WHERE thread_id = ?")
+        .get(threadId);
+      if (localTomb && String(localTomb.deleted_at) >= remoteUpdated) {
+        continue;
+      }
+
+      const localThread = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+      if (!localThread) {
+        db.prepare(
+          `INSERT INTO threads (
+             thread_id, title, active_account_id, active_tab_url, rolling_summary,
+             summary_upto_seq, linked_session_id, origin, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          threadId,
+          String(rt.title || "แชทใหม่").slice(0, 120),
+          rt.activeAccountId || null,
+          rt.activeTabUrl || null,
+          String(rt.rollingSummary || ""),
+          Number(rt.summaryUptoSeq || 0),
+          String(rt.linkedSessionId || ""),
+          String(rt.origin || "dashboard"),
+          remoteCreated,
+          remoteUpdated,
+        );
+        threadsAdded += 1;
+      } else {
+        const localUpdated = String(localThread.updated_at || "");
+        const remoteIsNewer = remoteUpdated > localUpdated;
+
+        const nextTitle =
+          remoteIsNewer && rt.title && (rt.title !== "แชทใหม่" || localThread.title === "แชทใหม่")
+            ? String(rt.title).slice(0, 120)
+            : localThread.title;
+        const nextActiveAccount =
+          remoteIsNewer && rt.activeAccountId
+            ? rt.activeAccountId
+            : localThread.active_account_id;
+        const nextActiveTabUrl =
+          remoteIsNewer && rt.activeTabUrl
+            ? rt.activeTabUrl
+            : localThread.active_tab_url;
+        const nextRollingSummary =
+          rt.rollingSummary && (!localThread.rolling_summary || remoteIsNewer)
+            ? String(rt.rollingSummary)
+            : localThread.rolling_summary || "";
+        const nextSummarySeq = Math.max(
+          Number(localThread.summary_upto_seq || 0),
+          Number(rt.summaryUptoSeq || 0),
+        );
+        const nextLinkedSession =
+          rt.linkedSessionId && (!localThread.linked_session_id || remoteIsNewer)
+            ? String(rt.linkedSessionId)
+            : localThread.linked_session_id || "";
+        const nextUpdatedAt = remoteIsNewer ? remoteUpdated : localUpdated;
+
+        const changed =
+          nextTitle !== localThread.title ||
+          nextActiveAccount !== localThread.active_account_id ||
+          nextActiveTabUrl !== localThread.active_tab_url ||
+          nextRollingSummary !== (localThread.rolling_summary || "") ||
+          nextSummarySeq !== Number(localThread.summary_upto_seq || 0) ||
+          nextLinkedSession !== (localThread.linked_session_id || "") ||
+          nextUpdatedAt !== localUpdated;
+
+        if (changed) {
+          db.prepare(
+            `UPDATE threads
+             SET title = ?, active_account_id = ?, active_tab_url = ?, rolling_summary = ?,
+                 summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
+             WHERE thread_id = ?`,
+          ).run(
+            nextTitle,
+            nextActiveAccount,
+            nextActiveTabUrl,
+            nextRollingSummary,
+            nextSummarySeq,
+            nextLinkedSession,
+            nextUpdatedAt,
+            threadId,
+          );
+          threadsUpdated += 1;
+        }
+      }
+
+      // 3. Merge messages in chronological order (keyed by globally unique message.id)
+      const remoteMsgs = (Array.isArray(rt.messages) ? rt.messages : [])
+        .filter((m) => m && typeof m.id === "string" && m.id.trim())
+        .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+
+      for (const rm of remoteMsgs) {
+        const msgId = rm.id.trim();
+        const msgCreated = String(rm.createdAt || now);
+        const msgUpdated = String(rm.updatedAt || msgCreated);
+        const localMsg = db.prepare("SELECT * FROM messages WHERE id = ?").get(msgId);
+
+        if (!localMsg) {
+          db.prepare(
+            `INSERT INTO messages (
+               id, thread_id, role, task_id, account_id, account_email, status, text,
+               result_source, artifact_paths_json, attachments_json, tab_url, error, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            msgId,
+            threadId,
+            String(rm.role || "user"),
+            rm.taskId || null,
+            rm.accountId || null,
+            String(rm.accountEmail || ""),
+            rm.status || null,
+            String(rm.text || ""),
+            rm.resultSource || null,
+            JSON.stringify(Array.isArray(rm.artifactPaths) ? rm.artifactPaths : []),
+            JSON.stringify(Array.isArray(rm.attachments) ? rm.attachments : []),
+            rm.tabUrl || null,
+            rm.error || null,
+            msgCreated,
+            msgUpdated,
+          );
+          messagesAdded += 1;
+        } else {
+          const localTerminal = isTerminalMessageStatus(localMsg.status);
+          const remoteTerminal = isTerminalMessageStatus(rm.status);
+
+          // Never overwrite a completed/terminal message with a stale running copy
+          if (localTerminal && !remoteTerminal) continue;
+
+          const shouldUpgrade =
+            (!localTerminal && remoteTerminal) ||
+            msgUpdated > String(localMsg.updated_at || "");
+
+          if (!shouldUpgrade) continue;
+
+          const nextText =
+            typeof rm.text === "string" && rm.text.length > 0
+              ? rm.text
+              : localMsg.text || "";
+          const nextStatus = rm.status || localMsg.status || null;
+          const nextAccountId = rm.accountId || localMsg.account_id || null;
+          const nextAccountEmail = rm.accountEmail || localMsg.account_email || "";
+          const nextResultSource = rm.resultSource || localMsg.result_source || null;
+          const nextArtifacts =
+            Array.isArray(rm.artifactPaths) && rm.artifactPaths.length > 0
+              ? JSON.stringify(rm.artifactPaths)
+              : localMsg.artifact_paths_json || "[]";
+          const nextAttachments =
+            Array.isArray(rm.attachments) && rm.attachments.length > 0
+              ? JSON.stringify(rm.attachments)
+              : localMsg.attachments_json || "[]";
+          const nextTabUrl = rm.tabUrl || localMsg.tab_url || null;
+          const nextError = rm.error !== undefined ? rm.error : localMsg.error;
+          const nextUpdatedAt =
+            msgUpdated > String(localMsg.updated_at || "")
+              ? msgUpdated
+              : String(localMsg.updated_at || now);
+
+          db.prepare(
+            `UPDATE messages
+             SET status = ?, text = ?, account_id = ?, account_email = ?,
+                 result_source = ?, artifact_paths_json = ?, attachments_json = ?,
+                 tab_url = ?, error = ?, updated_at = ?
+             WHERE id = ?`,
+          ).run(
+            nextStatus,
+            nextText,
+            nextAccountId,
+            nextAccountEmail,
+            nextResultSource,
+            nextArtifacts,
+            nextAttachments,
+            nextTabUrl,
+            nextError,
+            nextUpdatedAt,
+            msgId,
+          );
+          messagesUpdated += 1;
+        }
+      }
+    }
+
+    const cutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    db.prepare("DELETE FROM deleted_threads WHERE deleted_at < ?").run(cutoff);
+
+    return {
+      hostNode: getLocalNodeName(),
+      threadsAdded,
+      threadsUpdated,
+      messagesAdded,
+      messagesUpdated,
+      deletedApplied,
+    };
   });
 }
 

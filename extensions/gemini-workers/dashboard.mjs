@@ -20,6 +20,7 @@ import {
   createThread,
   deleteThread,
   exportAccountRegistry,
+  exportThreadsSnapshot,
   getAccount,
   getLatestTaskEvent,
   getLocalNodeName,
@@ -34,6 +35,7 @@ import {
   isAccountLocallyEligible,
   listAccounts,
   mergeAccountRegistry,
+  mergeThreadsSnapshot,
   pickAvailableAccount,
   reconcileStaleTasks,
   recordAccountUsage,
@@ -1749,6 +1751,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/api/cluster/threads") {
+      sendJson(res, 200, { ok: true, ...exportThreadsSnapshot() });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/cluster/threads/merge") {
+      const body = await readBody(req, 10 * 1024 * 1024);
+      const merged = mergeThreadsSnapshot(body);
+      sendJson(res, 200, { ok: true, ...merged });
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/api/cluster/execute") {
       const body = await readBody(req, 25 * 1024 * 1024);
       const prompt = String(body.prompt || "").trim();
@@ -2013,6 +2027,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === "DELETE") {
         const deleted = deleteThread(threadId);
+        if (deleted) void syncClusterThreadsWithPeers();
         sendJson(res, 200, { ok: deleted });
         return;
       }
@@ -2478,12 +2493,55 @@ async function syncClusterRegistryWithPeers() {
   } finally {
     registrySyncInFlight = false;
   }
+  void syncClusterThreadsWithPeers();
+}
+
+let threadsSyncInFlight = false;
+async function syncClusterThreadsWithPeers() {
+  if (threadsSyncInFlight) return;
+  const peers = resolveClusterRegistryPeers();
+  if (!peers.length) return;
+  threadsSyncInFlight = true;
+  try {
+    for (const peerBase of peers) {
+      try {
+        const pullRes = await fetch(`${peerBase}/api/cluster/threads`, {
+          headers: { "x-workers-token": SHARED_TOKEN },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (pullRes.ok) {
+          const remote = await pullRes.json();
+          if (remote?.ok && Array.isArray(remote.threads)) {
+            mergeThreadsSnapshot(remote);
+          }
+        }
+      } catch {
+        // peer may be offline; ignore
+      }
+      try {
+        const localSnapshot = exportThreadsSnapshot();
+        await fetch(`${peerBase}/api/cluster/threads/merge`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-workers-token": SHARED_TOKEN,
+          },
+          body: JSON.stringify(localSnapshot),
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch {
+        // peer may be offline; ignore
+      }
+    }
+  } finally {
+    threadsSyncInFlight = false;
+  }
 }
 
 server.listen(PORT, HOST, () => {
   console.log(`Nomsod Gemini Workers Dashboard listening at http://${HOST}:${PORT}`);
   const initialSync = setTimeout(() => void syncClusterRegistryWithPeers(), 5_000);
   initialSync.unref();
-  const periodicSync = setInterval(() => void syncClusterRegistryWithPeers(), 60_000);
+  const periodicSync = setInterval(() => void syncClusterRegistryWithPeers(), 30_000);
   periodicSync.unref();
 });
