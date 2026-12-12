@@ -26,24 +26,40 @@ import {
   atomicWriteUtf8,
   clampInt,
   clipTextSafe,
-  createPeerRequestAuth,
   decodeStrictUtf8Buffer,
-  httpRequestBuffer,
   isConfirmedMissing,
-  isRemoteManifestEntryNewer,
-  isValidRemoteTimestamp,
   isWindowsReservedSegment,
   normalizeOptionalEmail,
   normalizeOptionalHttpsUrl,
   nullProtoRecord,
   readBoundedUtf8File,
   safeUnlink,
-  sha256Utf8,
-  signPeerResponse,
-  verifyPeerAuthRequest,
-  verifyPeerResponseSig
+  sha256Utf8
 } from "./cluster-sync-utils.js";
 import { searchWeightedDocuments } from "./search-index.js";
+import {
+  SESSION_ID_RE,
+  generateSessionId,
+  isValidSessionRecord,
+  normalizeStringList,
+  parseSessionGetQuery,
+  scoreSessionQuery,
+  validateSessionId,
+  type SessionQueryMatch
+} from "./session-store-helpers.js";
+import {
+  notifySessionPeers,
+  serveSessionPeerHttp,
+  syncSessionStoreWithPeersOnce,
+  type SessionPeerSyncContext
+} from "./session-store-peer-sync.js";
+
+export {
+  parseSessionGetQuery,
+  scoreSessionQuery,
+  validateSessionId,
+  type SessionQueryMatch
+};
 
 export type SessionPeerProvider = () => Promise<string[]>;
 
@@ -75,7 +91,6 @@ const MAX_REMOTE_MANIFEST_ENTRIES = 4_000;
 const MAX_SYNC_BATCH_FILES = 200;
 const MAX_SYNC_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_TOMBSTONES = 1_500;
-const SESSION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const COMPACT_SUMMARY_CHARS = 1_000;
 const COMPACT_STATE_CHARS = 1_600;
 const COMPACT_DEFAULT_CHECKPOINTS = 5;
@@ -83,303 +98,6 @@ const COMPACT_LIST_ITEMS = 10;
 const COMPACT_LIST_ITEM_CHARS = 240;
 const STALE_ACTIVE_SESSION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_STALE_IDS_REPORTED = 20;
-
-export interface SessionQueryMatch {
-  score: number;
-  matchedFields: string[];
-  snippet: string;
-}
-
-function extractMatchSnippet(text: string, tokenLower: string, maxChars = 160): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  if (clean.length <= maxChars) return clean;
-  const idx = clean.toLowerCase().indexOf(tokenLower);
-  if (idx < 0) return clipTextSafe(clean, maxChars);
-  const start = Math.max(0, idx - 48);
-  const end = Math.min(clean.length, start + maxChars);
-  const prefix = start > 0 ? "..." : "";
-  const suffix = end < clean.length ? "..." : "";
-  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
-}
-
-export function scoreSessionQuery(rec: SessionRecord, rawQuery: string): SessionQueryMatch | null {
-  const normalized = rawQuery.trim().toLowerCase();
-  if (!normalized) return null;
-  const tokens = Array.from(
-    new Set(
-      normalized
-        .split(/\s+/)
-        .map(t => t.trim())
-        .filter(Boolean)
-    )
-  ).slice(0, 12);
-  if (tokens.length === 0) return null;
-
-  const checkpointsNewestFirst = [...rec.checkpoints].reverse().map(c => c.note);
-  const accountEmails = rec.accountEmails?.length
-    ? rec.accountEmails
-    : rec.accountEmail
-      ? [rec.accountEmail]
-      : [];
-  const fieldBuckets: Array<{ field: string; weight: number; values: string[] }> = [
-    { field: "title", weight: 10, values: [rec.title] },
-    { field: "tags", weight: 8, values: rec.tags },
-    { field: "accountEmails", weight: 8, values: accountEmails },
-    { field: "chatTitle", weight: 7, values: rec.chatTitle ? [rec.chatTitle] : [] },
-    { field: "summary", weight: 5, values: [rec.summary] },
-    { field: "currentState", weight: 4, values: [rec.currentState] },
-    { field: "decisions", weight: 4, values: rec.decisions },
-    { field: "nextSteps", weight: 3, values: rec.nextSteps },
-    { field: "relatedRepos", weight: 3, values: rec.relatedRepos },
-    { field: "devices", weight: 2, values: rec.devices },
-    { field: "checkpoints", weight: 3, values: checkpointsNewestFirst }
-  ];
-
-  const matchedTokens = new Set<string>();
-  const matchedFields: string[] = [];
-  let score = 0;
-  let bestSnippet = "";
-  let bestSnippetWeight = -1;
-
-  for (const bucket of fieldBuckets) {
-    let bucketMatched = false;
-    for (const val of bucket.values) {
-      if (!val) continue;
-      const lower = val.toLowerCase();
-      let valueHitToken = "";
-      for (const tok of tokens) {
-        if (lower.includes(tok)) {
-          matchedTokens.add(tok);
-          score += bucket.weight;
-          bucketMatched = true;
-          if (!valueHitToken) valueHitToken = tok;
-        }
-      }
-      if (tokens.length > 1 && lower.includes(normalized)) {
-        score += Math.ceil(bucket.weight * 0.6);
-        bucketMatched = true;
-        valueHitToken = normalized;
-      }
-      if (valueHitToken && bucket.weight > bestSnippetWeight) {
-        bestSnippetWeight = bucket.weight;
-        bestSnippet = extractMatchSnippet(val, valueHitToken, 160);
-      }
-    }
-    if (bucketMatched) {
-      matchedFields.push(bucket.field);
-    }
-  }
-
-  if (matchedTokens.size < tokens.length) {
-    return null;
-  }
-
-  return {
-    score,
-    matchedFields,
-    snippet: bestSnippet || clipTextSafe(rec.summary || rec.title, 160)
-  };
-}
-
-/** Shared production query parser for GET /sessions/get (exported for direct testing). */
-export function parseSessionGetQuery(url: URL): SessionGetParams {
-  const sessionId = url.searchParams.get("sessionId") || undefined;
-  const modeRaw = url.searchParams.get("mode") || undefined;
-  const mode = modeRaw === "full" || modeRaw === "compact" ? modeRaw : undefined;
-  const limitParam = url.searchParams.get("checkpointLimit");
-  const offsetParam = url.searchParams.get("checkpointOffset");
-  const limitRaw = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : NaN;
-  const offsetRaw = offsetParam !== null && offsetParam.trim() !== "" ? Number(offsetParam) : NaN;
-  return {
-    sessionId,
-    mode,
-    checkpointLimit: Number.isFinite(limitRaw) && limitRaw >= 0 ? Math.trunc(limitRaw) : undefined,
-    checkpointOffset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.trunc(offsetRaw) : undefined
-  };
-}
-
-export function validateSessionId(raw: string): string {
-  const normalized = (raw || "").trim().toLowerCase();
-  if (!SESSION_ID_RE.test(normalized) || isWindowsReservedSegment(normalized)) {
-    throw new Error(
-      `Invalid sessionId "${raw}". Use 1-96 lowercase letters, digits, hyphens, or underscores (non-reserved).`
-    );
-  }
-  return normalized;
-}
-
-function generateSessionId(title: string | undefined, nowMs: number): string {
-  const d = new Date(nowMs);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  const slug = (title || "session")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
-  const suffix = randomBytes(4).toString("hex");
-  return `${y}${m}${day}-${slug || "session"}-${suffix}`;
-}
-
-function normalizeStringList(
-  items: string[] | undefined,
-  maxItems: number,
-  maxItemChars: number,
-  fieldName: string,
-  truncatedFields: string[],
-  dedupe = false
-): string[] {
-  if (!Array.isArray(items)) return [];
-  const cleaned: string[] = [];
-  const seen = new Set<string>();
-  for (const item of items) {
-    const trimmed = String(item ?? "").trim();
-    if (!trimmed) continue;
-    if (dedupe) {
-      const key = trimmed.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-    }
-    if (cleaned.length >= maxItems) {
-      if (!truncatedFields.includes(fieldName)) truncatedFields.push(fieldName);
-      break;
-    }
-    cleaned.push(clipTextSafe(trimmed, maxItemChars, fieldName, truncatedFields));
-  }
-  return cleaned;
-}
-
-function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every(item => typeof item === "string");
-}
-
-function isValidCheckpoint(v: unknown): v is SessionCheckpoint {
-  if (!v || typeof v !== "object") return false;
-  const c = v as Partial<SessionCheckpoint>;
-  return (
-    typeof c.id === "string" &&
-    typeof c.atMs === "number" &&
-    Number.isFinite(c.atMs) &&
-    typeof c.note === "string" &&
-    typeof c.nodeName === "string"
-  );
-}
-
-function isValidSessionRecord(value: unknown, expectedId: string): value is SessionRecord {
-  if (!value || typeof value !== "object") return false;
-  const r = value as Partial<SessionRecord>;
-  return (
-    r.version === 1 &&
-    r.sessionId === expectedId &&
-    typeof r.title === "string" &&
-    (r.status === "active" || r.status === "done") &&
-    typeof r.summary === "string" &&
-    typeof r.currentState === "string" &&
-    typeof r.originNode === "string" &&
-    isStringArray(r.tags) &&
-    isStringArray(r.relatedRepos) &&
-    isStringArray(r.devices) &&
-    isStringArray(r.decisions) &&
-    isStringArray(r.nextSteps) &&
-    Array.isArray(r.checkpoints) &&
-    r.checkpoints.every(isValidCheckpoint) &&
-    typeof r.totalCheckpointsRecorded === "number" &&
-    Number.isFinite(r.totalCheckpointsRecorded) &&
-    typeof r.createdAtMs === "number" &&
-    Number.isFinite(r.createdAtMs) &&
-    typeof r.updatedAtMs === "number" &&
-    Number.isFinite(r.updatedAtMs) &&
-    (r.closedAtMs === null || (typeof r.closedAtMs === "number" && Number.isFinite(r.closedAtMs)))
-  );
-}
-
-function mergeConcurrentSessionRecord(
-  local: SessionRecord,
-  remote: SessionRecord,
-  maxCheckpoints: number,
-  nowMs: number,
-  nodeName: string
-): SessionRecord | null {
-  const remoteCpIds = new Set(remote.checkpoints.map(c => c.id));
-  const missingCps = local.checkpoints.filter(c => !remoteCpIds.has(c.id));
-
-  const remoteEmails = new Set(
-    [...(remote.accountEmails || []), ...(remote.accountEmail ? [remote.accountEmail] : [])].map(
-      e => e.toLowerCase()
-    )
-  );
-  const localEmails = [
-    ...(local.accountEmails || []),
-    ...(local.accountEmail ? [local.accountEmail] : [])
-  ].filter(Boolean);
-  const missingEmails = localEmails.filter(e => !remoteEmails.has(e.toLowerCase()));
-
-  const diverged = missingCps.length > 0;
-  const remoteTags = new Set(remote.tags.map(t => t.toLowerCase()));
-  const missingTags = diverged
-    ? local.tags.filter(t => !remoteTags.has(t.toLowerCase()))
-    : [];
-
-  if (missingCps.length === 0 && missingEmails.length === 0) {
-    return null;
-  }
-
-  const mergedCheckpoints = [...remote.checkpoints, ...missingCps].sort((a, b) =>
-    a.atMs !== b.atMs ? a.atMs - b.atMs : a.id.localeCompare(b.id)
-  );
-  if (mergedCheckpoints.length > maxCheckpoints) {
-    mergedCheckpoints.splice(0, mergedCheckpoints.length - maxCheckpoints);
-  }
-
-  const remoteEmailList = Array.from(
-    new Set(
-      [...(remote.accountEmails || []), ...(remote.accountEmail ? [remote.accountEmail] : [])].filter(
-        Boolean
-      )
-    )
-  );
-  const mergedEmails = Array.from(new Set([...remoteEmailList, ...missingEmails])).slice(0, 20);
-
-  const mergedTags = [...remote.tags, ...missingTags].slice(0, 20);
-
-  const checkpointsChanged =
-    mergedCheckpoints.length !== remote.checkpoints.length ||
-    mergedCheckpoints.some((cp, i) => cp.id !== remote.checkpoints[i]?.id);
-  const emailsChanged =
-    mergedEmails.length !== remoteEmailList.length ||
-    mergedEmails.some((e, i) => e.toLowerCase() !== remoteEmailList[i]?.toLowerCase());
-  const tagsChanged =
-    mergedTags.length !== remote.tags.length ||
-    mergedTags.some((t, i) => t.toLowerCase() !== remote.tags[i]?.toLowerCase());
-
-  if (!checkpointsChanged && !emailsChanged && !tagsChanged) {
-    return null;
-  }
-
-  const mergedUpdatedAtMs = Math.max(nowMs, remote.updatedAtMs + 1, local.updatedAtMs + 1);
-
-  return {
-    ...remote,
-    tags: mergedTags,
-    ...(mergedEmails.length > 0 ? { accountEmails: mergedEmails } : {}),
-    ...(!remote.accountEmail && local.accountEmail ? { accountEmail: local.accountEmail } : {}),
-    ...(!remote.chatPlatform && local.chatPlatform ? { chatPlatform: local.chatPlatform } : {}),
-    ...(!remote.chatTitle && local.chatTitle ? { chatTitle: local.chatTitle } : {}),
-    ...(!remote.conversationUrl && local.conversationUrl
-      ? { conversationUrl: local.conversationUrl }
-      : {}),
-    checkpoints: mergedCheckpoints,
-    totalCheckpointsRecorded: Math.max(
-      remote.totalCheckpointsRecorded,
-      local.totalCheckpointsRecorded,
-      mergedCheckpoints.length
-    ),
-    updatedAtMs: mergedUpdatedAtMs,
-    originNode: nodeName
-  };
-}
 
 export class ClusterSessionStore {
   readonly sessionsDir: string;
@@ -922,48 +640,61 @@ export class ClusterSessionStore {
     };
   }
 
-  async notifyPeers(): Promise<number> {
-    if (this.stopped || !this.resolvePeers || !this.clusterId || !this.clusterKey) return 0;
-    let peers: string[];
-    try {
-      peers = await this.resolvePeers();
-    } catch {
-      return 0;
-    }
-    if (!peers.length) return 0;
+  private getPeerSyncContext(): SessionPeerSyncContext {
+    return {
+      nodeName: this.nodeName,
+      sessionsDir: this.sessionsDir,
+      clusterId: this.clusterId,
+      clusterKey: this.clusterKey,
+      resolvePeers: this.resolvePeers,
+      maxFileBytes: this.maxFileBytes,
+      maxCheckpoints: this.maxCheckpoints,
+      tombstoneRetentionDays: this.tombstoneRetentionDays,
+      limits: {
+        maxManifestBytes: MAX_MANIFEST_BYTES,
+        maxActiveSessions: MAX_ACTIVE_SESSIONS,
+        maxRemoteManifestEntries: MAX_REMOTE_MANIFEST_ENTRIES,
+        maxSyncBatchFiles: MAX_SYNC_BATCH_FILES,
+        maxSyncBufferBytes: MAX_SYNC_BUFFER_BYTES,
+        maxTombstones: MAX_TOMBSTONES
+      },
+      now: this.now,
+      log: this.log,
+      mutex: this.mutex,
+      isStopped: () => this.stopped,
+      isInitialized: () => this.initialized,
+      initialize: () => this.initialize(),
+      getManifestRef: () => this.manifest,
+      getManifest: () => this.getManifest(),
+      reconcileLocalDisk: force => this.reconcileLocalDisk(force),
+      reconcileLocalDiskLocked: () => this.reconcileLocalDiskLocked(),
+      pruneOldClosedSessionsLocked: () => this.pruneOldClosedSessionsLocked(),
+      saveManifestLocked: () => this.saveManifestLocked(),
+      sessionFilePath: id => this.sessionFilePath(id),
+      activeSessionCount: () => this.activeSessionCount(),
+      readSessionRecord: id => this.readSessionRecord(id),
+      getStatusCache: () => this.statusCache,
+      deleteRecordCache: id => { this.recordCache.delete(id); },
+      putRecordCache: (id, entry) => this.putRecordCache(id, entry),
+      getSyncInFlight: () => this.syncInFlight,
+      getSyncPending: () => this.syncPending,
+      setSyncPending: v => { this.syncPending = v; },
+      getLastNotifyAtMs: () => this.lastNotifyAtMs,
+      setLastNotifyAtMs: v => { this.lastNotifyAtMs = v; },
+      getNotifyTimer: () => this.notifyTimer,
+      setNotifyTimer: t => { this.notifyTimer = t; },
+      syncWithPeers: () => this.syncWithPeers(),
+      setLastSyncStats: stats => {
+        if (stats.lastSyncAt !== undefined) this.lastSyncAt = stats.lastSyncAt;
+        if (stats.lastSyncPeersReached !== undefined) this.lastSyncPeersReached = stats.lastSyncPeersReached;
+        if (stats.lastSyncApplied !== undefined) this.lastSyncApplied = stats.lastSyncApplied;
+        if (stats.lastSyncError !== undefined) this.lastSyncError = stats.lastSyncError;
+      }
+    };
+  }
 
-    const results = await Promise.all(
-      peers.map(async base => {
-        try {
-          const cleanBase = base.replace(/\/$/, "");
-          const target = "/internal/sessions/notify";
-          const { headers, reqNonce } = createPeerRequestAuth(
-            this.clusterId!,
-            this.clusterKey!,
-            "POST",
-            cleanBase,
-            target
-          );
-          const res = await httpRequestBuffer(
-            cleanBase + target,
-            "POST",
-            16 * 1024,
-            2_500,
-            headers
-          );
-          if (!res || res.status < 200 || res.status >= 300) return false;
-          const sig = String(res.headers["x-nomsod-peer-sig"] || "");
-          if (!verifyPeerResponseSig(this.clusterId!, this.clusterKey!, reqNonce, res.status, res.body, sig)) {
-            return false;
-          }
-          const parsed = JSON.parse(decodeStrictUtf8Buffer(res.body)) as { ok?: boolean; synced?: boolean };
-          return parsed?.ok === true && parsed?.synced === true;
-        } catch {
-          return false;
-        }
-      })
-    );
-    return results.filter(Boolean).length;
+  async notifyPeers(): Promise<number> {
+    return notifySessionPeers(this.getPeerSyncContext());
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
@@ -1004,437 +735,7 @@ export class ClusterSessionStore {
   }
 
   private async syncWithPeersOnce(): Promise<{ peersReached: number; applied: number }> {
-    // Initialize BEFORE acquiring mutex to prevent non-re-entrant deadlock (P0-1)
-    if (!this.initialized) await this.initialize();
-
-    await this.mutex.runExclusive(async () => {
-      await this.reconcileLocalDiskLocked();
-      await this.pruneOldClosedSessionsLocked();
-    });
-
-    if (!this.resolvePeers) {
-      return { peersReached: 0, applied: 0 };
-    }
-    if (!this.clusterId || !this.clusterKey) {
-      this.lastSyncError = "clusterKey/clusterId not configured; peer sync skipped";
-      return { peersReached: 0, applied: 0 };
-    }
-
-    let peers: string[];
-    try {
-      peers = await this.resolvePeers();
-    } catch (error) {
-      this.lastSyncError = error instanceof Error ? error.message : String(error);
-      return { peersReached: 0, applied: 0 };
-    }
-
-    let peersReached = 0;
-    let applied = 0;
-    let lastErr: string | null = null;
-    const nowMs = this.now();
-
-    for (const base of peers) {
-      if (this.stopped) break;
-      const cleanBase = base.replace(/\/$/, "");
-      try {
-      const manifestTarget = "/internal/sessions/manifest";
-      const manifestAuth = createPeerRequestAuth(
-        this.clusterId,
-        this.clusterKey,
-        "GET",
-        cleanBase,
-        manifestTarget
-      );
-      const res = await httpRequestBuffer(
-        `${cleanBase}${manifestTarget}`,
-        "GET",
-        MAX_MANIFEST_BYTES,
-        3_000,
-        manifestAuth.headers
-      );
-      if (!res || res.status !== 200) {
-        lastErr = `peer ${cleanBase} manifest returned ${res ? res.status : "unreachable"}`;
-        continue;
-      }
-
-      const peerSig = String(res.headers["x-nomsod-peer-sig"] || "");
-      if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, manifestAuth.reqNonce, res.status, res.body, peerSig)) {
-        lastErr = `peer ${cleanBase} manifest signature verification failed`;
-        this.log("warn", `[session-sync] ${lastErr}`);
-        continue;
-      }
-
-      let remote: SessionManifest;
-      try {
-        remote = JSON.parse(decodeStrictUtf8Buffer(res.body)) as SessionManifest;
-      } catch {
-        lastErr = `invalid manifest JSON from ${cleanBase}`;
-        continue;
-      }
-      if (
-        !remote ||
-        remote.version !== 1 ||
-        !remote.entries ||
-        typeof remote.entries !== "object" ||
-        Array.isArray(remote.entries)
-      ) {
-        lastErr = `invalid manifest structure from ${cleanBase}`;
-        continue;
-      }
-      peersReached += 1;
-
-      const downloaded = new Map<string, { entry: SessionManifestEntry; content: string; status: "active" | "done" }>();
-      const pendingDeletes: SessionManifestEntry[] = [];
-      const rawEntries = Object.entries(remote.entries);
-      if (rawEntries.length > MAX_REMOTE_MANIFEST_ENTRIES) {
-        lastErr = `remote manifest from ${cleanBase} exceeded ${MAX_REMOTE_MANIFEST_ENTRIES} entries; truncating`;
-        this.log("warn", `[session-sync] ${lastErr}`);
-      }
-      const boundedEntries = rawEntries.slice(0, MAX_REMOTE_MANIFEST_ENTRIES);
-      const tombstoneCutoff = nowMs - this.tombstoneRetentionDays * 24 * 60 * 60 * 1000;
-      let batchBytes = 0;
-      const pendingFetches: SessionManifestEntry[] = [];
-
-      for (const [sessionId, remoteEntry] of boundedEntries) {
-        if (this.stopped) break;
-        try {
-          if (
-            !SESSION_ID_RE.test(sessionId) ||
-            isWindowsReservedSegment(sessionId) ||
-            !remoteEntry
-          ) {
-            continue;
-          }
-          if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) {
-            lastErr = `rejected out-of-range timestamp for ${sessionId}`;
-            this.log("warn", `[session-sync] ${lastErr} from ${cleanBase}`);
-            continue;
-          }
-
-          const normalizedRemote: SessionManifestEntry = {
-            sessionId,
-            sha256: typeof remoteEntry.sha256 === "string" ? remoteEntry.sha256 : "",
-            bytes: typeof remoteEntry.bytes === "number" ? remoteEntry.bytes : 0,
-            updatedAtMs: remoteEntry.updatedAtMs,
-            originNode:
-              typeof remoteEntry.originNode === "string"
-                ? clipTextSafe(remoteEntry.originNode, 64)
-                : typeof remote.nodeName === "string"
-                  ? clipTextSafe(remote.nodeName, 64)
-                  : "peer",
-            ...(remoteEntry.deleted ? { deleted: true } : {})
-          };
-
-          const localSnapshot = Object.hasOwn(this.manifest.entries, sessionId)
-            ? this.manifest.entries[sessionId]
-            : undefined;
-          if (!isRemoteManifestEntryNewer(localSnapshot, normalizedRemote)) continue;
-
-          if (normalizedRemote.deleted) {
-            if (!localSnapshot && normalizedRemote.updatedAtMs < tombstoneCutoff) {
-              continue;
-            }
-            if (pendingDeletes.length >= MAX_TOMBSTONES) {
-              lastErr = `pending delete batch capped at ${MAX_TOMBSTONES}`;
-              continue;
-            }
-            pendingDeletes.push(normalizedRemote);
-            continue;
-          }
-
-          if (!SHA256_HEX_RE.test(normalizedRemote.sha256)) {
-            lastErr = `skipping ${sessionId}: missing/invalid sha256`;
-            continue;
-          }
-          if (normalizedRemote.bytes < 0 || normalizedRemote.bytes > this.maxFileBytes) {
-            lastErr = `skipping ${sessionId}: advertised bytes (${normalizedRemote.bytes}) exceeds cap`;
-            continue;
-          }
-          if (pendingFetches.length >= MAX_SYNC_BATCH_FILES) {
-            lastErr = `session sync batch cap reached (${pendingFetches.length} files)`;
-            break;
-          }
-          pendingFetches.push(normalizedRemote);
-        } catch (entryErr) {
-          lastErr = `failed preparing ${sessionId}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`;
-        }
-      }
-
-      const acceptSessionPayload = (normalizedRemote: SessionManifestEntry, content: string): boolean => {
-        const sessionId = normalizedRemote.sessionId;
-        const contentBytes = Buffer.byteLength(content, "utf8");
-        if (contentBytes > this.maxFileBytes) {
-          lastErr = `session ${sessionId} exceeds byte cap`;
-          return true;
-        }
-        if (batchBytes + contentBytes > MAX_SYNC_BUFFER_BYTES) {
-          lastErr = `session sync batch buffer cap (${MAX_SYNC_BUFFER_BYTES} bytes) exceeded`;
-          return false;
-        }
-        const actualSha = sha256Utf8(content);
-        if (actualSha !== normalizedRemote.sha256) {
-          lastErr = `sha256 mismatch for ${sessionId} from ${cleanBase}`;
-          this.log("warn", `[session-sync] ${lastErr}`);
-          return true;
-        }
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(content);
-        } catch {
-          lastErr = `invalid JSON for ${sessionId}`;
-          return true;
-        }
-        if (!isValidSessionRecord(parsed, sessionId)) {
-          lastErr = `invalid session schema for ${sessionId}`;
-          return true;
-        }
-        batchBytes += contentBytes;
-        downloaded.set(sessionId, {
-          entry: {
-            ...normalizedRemote,
-            sha256: actualSha,
-            bytes: contentBytes
-          },
-          content,
-          status: parsed.status
-        });
-        return true;
-      };
-
-      const SESSION_BATCH_SIZE = 25;
-      const singleFallback: SessionManifestEntry[] = [];
-      if (pendingFetches.length > 1) {
-        let batchEnabled = true;
-        for (let i = 0; i < pendingFetches.length && batchBytes < MAX_SYNC_BUFFER_BYTES; i += SESSION_BATCH_SIZE) {
-          if (this.stopped) break;
-          if (!batchEnabled) {
-            singleFallback.push(...pendingFetches.slice(i));
-            break;
-          }
-          const chunk = pendingFetches.slice(i, i + SESSION_BATCH_SIZE);
-          const batchTarget = `/internal/sessions/batch?ids=${encodeURIComponent(chunk.map(c => c.sessionId).join(","))}`;
-          const batchAuth = createPeerRequestAuth(
-            this.clusterId,
-            this.clusterKey,
-            "GET",
-            cleanBase,
-            batchTarget
-          );
-          const batchRes = await httpRequestBuffer(
-            `${cleanBase}${batchTarget}`,
-            "GET",
-            MAX_SYNC_BUFFER_BYTES,
-            10_000,
-            batchAuth.headers
-          );
-          if (!batchRes || batchRes.status === 404) {
-            batchEnabled = false;
-            singleFallback.push(...pendingFetches.slice(i));
-            break;
-          }
-          if (batchRes.status !== 200) {
-            singleFallback.push(...chunk);
-            continue;
-          }
-          const batchSig = String(batchRes.headers["x-nomsod-peer-sig"] || "");
-          if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, batchAuth.reqNonce, batchRes.status, batchRes.body, batchSig)) {
-            singleFallback.push(...chunk);
-            continue;
-          }
-          try {
-            const parsedBatch = JSON.parse(decodeStrictUtf8Buffer(batchRes.body)) as {
-              items?: Record<string, string>;
-            };
-            const itemsMap = parsedBatch?.items && typeof parsedBatch.items === "object" ? parsedBatch.items : {};
-            for (const normalizedRemote of chunk) {
-              const content = Object.hasOwn(itemsMap, normalizedRemote.sessionId)
-                ? itemsMap[normalizedRemote.sessionId]
-                : undefined;
-              if (typeof content !== "string") continue;
-              if (!acceptSessionPayload(normalizedRemote, content)) break;
-            }
-          } catch {
-            singleFallback.push(...chunk);
-          }
-        }
-      } else {
-        singleFallback.push(...pendingFetches);
-      }
-
-      for (const normalizedRemote of singleFallback) {
-        if (this.stopped) break;
-        const sessionId = normalizedRemote.sessionId;
-        try {
-          if (downloaded.size >= MAX_SYNC_BATCH_FILES || batchBytes >= MAX_SYNC_BUFFER_BYTES) {
-            lastErr = `session sync batch cap reached (${downloaded.size} files, ${batchBytes} bytes)`;
-            break;
-          }
-          const fileTarget = `/internal/sessions/file?id=${encodeURIComponent(sessionId)}`;
-          const fileAuth = createPeerRequestAuth(
-            this.clusterId,
-            this.clusterKey,
-            "GET",
-            cleanBase,
-            fileTarget
-          );
-          const fileRes = await httpRequestBuffer(
-            `${cleanBase}${fileTarget}`,
-            "GET",
-            this.maxFileBytes,
-            3_000,
-            fileAuth.headers
-          );
-          if (!fileRes || fileRes.status !== 200) {
-            lastErr = `file fetch failed for ${sessionId} (${fileRes ? fileRes.status : "unreachable"})`;
-            continue;
-          }
-          const fileSig = String(fileRes.headers["x-nomsod-peer-sig"] || "");
-          if (!verifyPeerResponseSig(this.clusterId, this.clusterKey, fileAuth.reqNonce, fileRes.status, fileRes.body, fileSig)) {
-            lastErr = `file signature verification failed for ${sessionId}`;
-            this.log("warn", `[session-sync] ${lastErr}`);
-            continue;
-          }
-          const content = decodeStrictUtf8Buffer(fileRes.body);
-          if (!acceptSessionPayload(normalizedRemote, content)) break;
-        } catch (entryErr) {
-          lastErr = `failed fetching ${sessionId}: ${entryErr instanceof Error ? entryErr.message : String(entryErr)}`;
-        }
-      }
-
-      if (downloaded.size > 0 || pendingDeletes.length > 0) {
-        const peerApplied = await this.mutex.runExclusive(async () => {
-          let dirty = false;
-          let count = 0;
-          let hasDoneWrite = false;
-
-          try {
-            for (const delEntry of pendingDeletes) {
-              try {
-                const sessionId = delEntry.sessionId;
-                const current = Object.hasOwn(this.manifest.entries, sessionId)
-                  ? this.manifest.entries[sessionId]
-                  : undefined;
-                if (!isRemoteManifestEntryNewer(current, delEntry)) continue;
-                const absPath = this.sessionFilePath(sessionId);
-                await assertNoSymlinkInside(absPath, this.sessionsDir);
-                await safeUnlink(absPath);
-                this.statusCache.delete(sessionId);
-                this.recordCache.delete(sessionId);
-                this.manifest.entries[sessionId] = delEntry;
-                this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, delEntry.updatedAtMs);
-                dirty = true;
-                count += 1;
-              } catch (err) {
-                lastErr = `delete commit failed for ${delEntry.sessionId}: ${err instanceof Error ? err.message : String(err)}`;
-              }
-            }
-
-            for (const [sessionId, { entry, content, status }] of downloaded.entries()) {
-              try {
-                const current = Object.hasOwn(this.manifest.entries, sessionId)
-                  ? this.manifest.entries[sessionId]
-                  : undefined;
-                if (!isRemoteManifestEntryNewer(current, entry)) continue;
-                const wasActive =
-                  Boolean(current && !current.deleted) &&
-                  (this.statusCache.get(sessionId) ?? "active") === "active";
-                if (
-                  status === "active" &&
-                  !wasActive &&
-                  this.activeSessionCount() >= MAX_ACTIVE_SESSIONS
-                ) {
-                  lastErr = `max active sessions (${MAX_ACTIVE_SESSIONS}) reached`;
-                  continue;
-                }
-                let finalContent = content;
-                let finalEntry = entry;
-                let finalParsed: SessionRecord | null = null;
-                try {
-                  const remoteParsed = JSON.parse(content);
-                  if (isValidSessionRecord(remoteParsed, sessionId)) {
-                    finalParsed = remoteParsed;
-                    if (current && !current.deleted && current.sha256 !== entry.sha256) {
-                      const localRec = await this.readSessionRecord(sessionId);
-                      if (localRec) {
-                        const merged = mergeConcurrentSessionRecord(
-                          localRec,
-                          remoteParsed,
-                          this.maxCheckpoints,
-                          this.now(),
-                          this.nodeName
-                        );
-                        if (merged) {
-                          const mergedSerialized = JSON.stringify(merged, null, 2) + "\n";
-                          const mergedBytes = Buffer.byteLength(mergedSerialized, "utf8");
-                          if (mergedBytes <= this.maxFileBytes) {
-                            finalContent = mergedSerialized;
-                            finalParsed = merged;
-                            finalEntry = {
-                              sessionId,
-                              sha256: sha256Utf8(mergedSerialized),
-                              bytes: mergedBytes,
-                              updatedAtMs: merged.updatedAtMs,
-                              originNode: this.nodeName
-                            };
-                          }
-                        }
-                      }
-                    }
-                  }
-                } catch {
-                  finalParsed = null;
-                }
-                const absPath = this.sessionFilePath(sessionId);
-                await assertNoSymlinkInside(absPath, this.sessionsDir);
-                await atomicWriteUtf8(absPath, finalContent);
-                this.statusCache.set(sessionId, status);
-                if (finalParsed) {
-                  const st = await fs.lstat(absPath).catch(() => null);
-                  this.putRecordCache(sessionId, {
-                    record: finalParsed,
-                    sha256: finalEntry.sha256,
-                    mtimeMs: st?.mtimeMs ?? finalEntry.updatedAtMs,
-                    size: st?.size ?? finalEntry.bytes
-                  });
-                } else {
-                  this.recordCache.delete(sessionId);
-                }
-                this.manifest.entries[sessionId] = finalEntry;
-                this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, finalEntry.updatedAtMs);
-                dirty = true;
-                count += 1;
-                if (status === "done") hasDoneWrite = true;
-              } catch (err) {
-                lastErr = `write commit failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`;
-              }
-            }
-          } finally {
-            if (dirty) {
-              await this.saveManifestLocked();
-            }
-          }
-          if (hasDoneWrite) {
-            await this.pruneOldClosedSessionsLocked();
-          }
-          return count;
-        });
-        applied += peerApplied;
-      }
-      } catch (peerErr) {
-        lastErr = `peer ${cleanBase} sync error: ${peerErr instanceof Error ? peerErr.message : String(peerErr)}`;
-        this.log("warn", `[session-sync] ${lastErr}`);
-      }
-    }
-
-    if (applied > 0) {
-      this.log("info", `[session-sync] applied ${applied} session update(s) from ${peersReached} peer(s)`);
-    }
-
-    this.lastSyncAt = new Date(this.now()).toISOString();
-    this.lastSyncPeersReached = peersReached;
-    this.lastSyncApplied = applied;
-    this.lastSyncError = lastErr;
-    return { peersReached, applied };
+    return syncSessionStoreWithPeersOnce(this.getPeerSyncContext());
   }
 
   status(): SessionSyncStatus {
@@ -2071,163 +1372,6 @@ export class ClusterSessionStore {
   }
 
   async servePeerHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
-    if (!url.pathname.startsWith("/internal/sessions/")) return false;
-
-    const requestTarget = url.pathname + url.search;
-    const auth = verifyPeerAuthRequest(req, requestTarget, this.clusterId, this.clusterKey);
-    if (!auth.ok) {
-      res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: "unauthorized_peer" }));
-      return true;
-    }
-
-    if (req.method === "GET" && url.pathname === "/internal/sessions/manifest") {
-      const manifest = await this.getManifest();
-      const body = JSON.stringify(manifest);
-      const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-peer-sig": sig
-      });
-      res.end(body);
-      return true;
-    }
-
-    if (req.method === "GET" && url.pathname === "/internal/sessions/file") {
-      const rawId = url.searchParams.get("id") || "";
-      if (!SESSION_ID_RE.test(rawId) || isWindowsReservedSegment(rawId)) {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "invalid_session_id" }));
-        return true;
-      }
-      await this.reconcileLocalDisk();
-      const entry = Object.hasOwn(this.manifest.entries, rawId)
-        ? this.manifest.entries[rawId]
-        : undefined;
-      if (!entry || entry.deleted) {
-        res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "not_found" }));
-        return true;
-      }
-      try {
-        const abs = this.sessionFilePath(rawId);
-        const content = await readBoundedUtf8File(abs, this.sessionsDir, this.maxFileBytes);
-        const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, content);
-        res.writeHead(200, {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          "x-nomsod-sha256": entry.sha256,
-          "x-nomsod-peer-sig": sig
-        });
-        res.end(content);
-      } catch {
-        res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "not_found" }));
-      }
-      return true;
-    }
-
-    if (req.method === "GET" && url.pathname === "/internal/sessions/batch") {
-      const rawIds = (url.searchParams.get("ids") || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .slice(0, 25);
-      await this.reconcileLocalDisk(false);
-      const items = nullProtoRecord<string>();
-      let totalBytes = 0;
-      for (const rawId of rawIds) {
-        if (!SESSION_ID_RE.test(rawId) || isWindowsReservedSegment(rawId)) continue;
-        const entry = Object.hasOwn(this.manifest.entries, rawId)
-          ? this.manifest.entries[rawId]
-          : undefined;
-        if (!entry || entry.deleted) continue;
-        try {
-          const abs = this.sessionFilePath(rawId);
-          const content = await readBoundedUtf8File(abs, this.sessionsDir, this.maxFileBytes);
-          const bytes = Buffer.byteLength(content, "utf8");
-          if (totalBytes + bytes > MAX_SYNC_BUFFER_BYTES) break;
-          items[rawId] = content;
-          totalBytes += bytes;
-        } catch {
-          continue;
-        }
-      }
-      const body = JSON.stringify({ items });
-      const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-peer-sig": sig
-      });
-      res.end(body);
-      return true;
-    }
-
-    if (req.method === "POST" && url.pathname === "/internal/sessions/notify") {
-      if (this.stopped) {
-        const body = JSON.stringify({ ok: false, synced: false, error: "stopped" });
-        const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 503, body);
-        res.writeHead(503, {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "no-store",
-          "x-nomsod-peer-sig": sig
-        });
-        res.end(body);
-        return true;
-      }
-
-      const nowMs = this.now();
-      let syncPromise: Promise<{ peersReached: number; applied: number }> | undefined;
-      if (this.syncInFlight) {
-        this.syncPending = true;
-        syncPromise = this.syncInFlight;
-      } else if (nowMs - this.lastNotifyAtMs >= 250 || nowMs < this.lastNotifyAtMs) {
-        this.lastNotifyAtMs = nowMs;
-        syncPromise = this.syncWithPeers().catch(error => {
-          this.lastSyncError = error instanceof Error ? error.message : String(error);
-          return { peersReached: 0, applied: 0 };
-        });
-      } else if (!this.notifyTimer) {
-        this.notifyTimer = setTimeout(() => {
-          this.notifyTimer = undefined;
-          if (this.stopped) return;
-          this.lastNotifyAtMs = this.now();
-          void this.syncWithPeers().catch(error => {
-            this.lastSyncError = error instanceof Error ? error.message : String(error);
-          });
-        }, 250);
-        this.notifyTimer.unref();
-      }
-
-      let synced = false;
-      if (syncPromise) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          synced = await Promise.race([
-            syncPromise.then(() => !this.stopped && !this.syncPending),
-            new Promise<boolean>(resolve => {
-              timer = setTimeout(() => resolve(false), 1_500);
-              timer.unref();
-            })
-          ]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      }
-
-      const body = JSON.stringify({ ok: true, synced });
-      const sig = signPeerResponse(this.clusterId!, this.clusterKey!, auth.reqNonce, 200, body);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-peer-sig": sig
-      });
-      res.end(body);
-      return true;
-    }
-
-    return false;
+    return serveSessionPeerHttp(req, res, url, this.getPeerSyncContext());
   }
 }
