@@ -47,9 +47,10 @@ describe("Round 7 hardening — OAuth, Audit, Cluster Sync, Upstream MCP, Script
   });
 
   it("supports IPv6 loopback http://[::1] in OAuth redirect_uri validation", () => {
-    const oauthSource = readRepoFile("src/gateway/oauth.ts");
-    expect(oauthSource).toContain('"[::1]"');
-    expect(oauthSource).toContain("consumeAuthorizationCode(code, candidate =>");
+    const oauthHelpersSource = readRepoFile("src/gateway/oauth-helpers.ts");
+    const oauthTokenSource = readRepoFile("src/gateway/oauth-token.ts");
+    expect(oauthHelpersSource).toContain('"[::1]"');
+    expect(oauthTokenSource).toContain("consumeAuthorizationCode(code, candidate =>");
   });
 
   it("redacts expanded sensitive keys, non-HTTP URI credentials, and API/JWT tokens in audit logs", () => {
