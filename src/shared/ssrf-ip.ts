@@ -81,6 +81,44 @@ export function extractMappedIpv4(rawHost: string): string | null {
 }
 
 /**
+ * Returns true if the IPv6 literal (canonical or expanded/leading-zero) represents
+ * the IPv6 loopback address `::1`.
+ */
+export function isIpv6Loopback(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1
+  );
+}
+
+/**
+ * Returns true if the IPv6 literal (canonical or expanded/leading-zero) represents
+ * the unspecified IPv6 address `::`.
+ */
+export function isIpv6Unspecified(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 0
+  );
+}
+
+/**
  * Returns true if the IPv6 address (in canonical or non-canonical form) belongs to a
  * transition or tunneling range that can smuggle internal/metadata IPv4 targets:
  * - NAT64 well-known & local-use prefixes (`64:ff9b::/96` and `64:ff9b:1::/48`)

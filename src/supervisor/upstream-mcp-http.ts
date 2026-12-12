@@ -12,7 +12,12 @@ import {
   type UpstreamMcpToolSummary
 } from "../shared/upstream-mcp-types.js";
 import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
-import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
+import {
+  extractMappedIpv4,
+  isBlockedTransitionIpv6,
+  isIpv6Loopback,
+  isIpv6Unspecified
+} from "../shared/ssrf-ip.js";
 
 const MAX_UPSTREAM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
 
@@ -183,7 +188,7 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
   if (
     host === "0.0.0.0" ||
     host.startsWith("0.") ||
-    host === "::" ||
+    isIpv6Unspecified(host) ||
     host === "metadata" ||
     host.startsWith("metadata.") ||
     host === "metadata.google.internal" ||
@@ -199,7 +204,7 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
-    host === "::1" ||
+    isIpv6Loopback(host) ||
     host.startsWith("127.")
   ) {
     if (getBlockedNomsodInternalPorts().has(port)) {

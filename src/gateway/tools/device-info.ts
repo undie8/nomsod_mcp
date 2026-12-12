@@ -99,18 +99,19 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
       {
         title: "Get recent MCP tool activity",
         description:
-          "Read recent tool execution entries from the gateway's redacted JSONL audit log (read-only). Supports filtering by tool, deviceId, or errorsOnly.",
+          "Read recent tool execution entries from the gateway's redacted JSONL audit log (read-only). Supports filtering by tool, deviceId, reqId, or errorsOnly.",
         inputSchema: z.object({
           limit: z.number().int().min(1).max(100).optional(),
           errorsOnly: z.boolean().optional(),
           tool: z.string().min(1).max(120).optional(),
           deviceId: z.string().min(1).max(128).optional(),
+          reqId: z.string().min(1).max(128).optional(),
           includeArgs: z.boolean().optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ limit, errorsOnly, tool, deviceId, includeArgs }) => {
+    async ({ limit, errorsOnly, tool, deviceId, reqId, includeArgs }) => {
       if (auditLogger) {
         await auditLogger.flush();
       }
@@ -119,7 +120,8 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         limit: limit ?? 25,
         errorsOnly,
         tool,
-        deviceId
+        deviceId,
+        reqId
       });
       const entries = includeArgs
         ? rawEntries

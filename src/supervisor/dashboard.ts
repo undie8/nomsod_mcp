@@ -72,51 +72,77 @@ export class ClusterDashboard {
         }
         return true;
       }
-      const targetBase = new URL(process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771");
+      const targets = [
+        process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771",
+        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "http://100.109.221.123:8771"
+      ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+
       const strippedPath = url.pathname.slice("/workers".length) || "/";
       const upstreamPath = `${strippedPath}${url.search}`;
-      await new Promise<void>(resolve => {
-        const headers: Record<string, string | string[] | undefined> = { ...req.headers };
-        delete headers.host;
-        delete headers.connection;
-        const proxyReq = http.request(
-          {
-            hostname: targetBase.hostname,
-            port: targetBase.port || 80,
-            path: upstreamPath,
-            method: req.method,
-            headers
-          },
-          proxyRes => {
-            res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
-            proxyRes.pipe(res);
-            proxyRes.once("end", resolve);
-            proxyRes.once("error", () => resolve());
-          }
-        );
-        proxyReq.setTimeout(120_000, () => {
-          proxyReq.destroy(new Error("Workers dashboard upstream timeout"));
-        });
-        proxyReq.once("error", () => {
-          if (!res.headersSent) {
-            if (isApi) {
-              sendJson(res, 503, {
-                ok: false,
-                error: "workers_dashboard_offline",
-                hint: "Start the local Gemini Workers dashboard via worker_dashboard_start on Undie."
-              });
-            } else {
-              sendHtml(
-                res,
-                503,
-                "<!doctype html><html><body style='font-family:system-ui;padding:32px;background:#09090b;color:#fafafa;'><h3>Gemini Workers Dashboard is offline on this node</h3><p>Start it via <code>worker_dashboard_start</code> (port 8771) or return to <a href='/' style='color:#fafafa;'>Nomsod MCP</a>.</p></body></html>"
-              );
+      const bodyChunks: Buffer[] = [];
+      let bodyBytes = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bodyBytes += buf.length;
+        if (bodyBytes > 2 * 1024 * 1024) {
+          sendJson(res, 413, { ok: false, error: "payload_too_large" });
+          return true;
+        }
+        bodyChunks.push(buf);
+      }
+      const reqBody = bodyChunks.length ? Buffer.concat(bodyChunks) : null;
+
+      let proxied = false;
+      for (const targetUrl of targets) {
+        const targetBase = new URL(targetUrl);
+        const ok = await new Promise<boolean>(resolve => {
+          const headers: Record<string, string | string[] | undefined> = { ...req.headers };
+          delete headers.host;
+          delete headers.connection;
+          if (reqBody) headers["content-length"] = String(reqBody.length);
+          const proxyReq = http.request(
+            {
+              hostname: targetBase.hostname,
+              port: targetBase.port || 80,
+              path: upstreamPath,
+              method: req.method,
+              headers
+            },
+            proxyRes => {
+              res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+              proxyRes.pipe(res);
+              proxyRes.once("end", () => resolve(true));
+              proxyRes.once("error", () => resolve(true));
             }
-          }
-          resolve();
+          );
+          proxyReq.setTimeout(120_000, () => {
+            proxyReq.destroy(new Error("Workers dashboard upstream timeout"));
+          });
+          proxyReq.once("error", () => resolve(false));
+          if (reqBody) proxyReq.write(reqBody);
+          proxyReq.end();
         });
-        req.pipe(proxyReq);
-      });
+        if (ok) {
+          proxied = true;
+          break;
+        }
+      }
+
+      if (!proxied && !res.headersSent) {
+        if (isApi) {
+          sendJson(res, 503, {
+            ok: false,
+            error: "workers_dashboard_offline",
+            hint: "Start the local Gemini Workers dashboard via worker_dashboard_start on Undie."
+          });
+        } else {
+          sendHtml(
+            res,
+            503,
+            "<!doctype html><html><body style='font-family:system-ui;padding:32px;background:#09090b;color:#fafafa;'><h3>Gemini Workers Dashboard is offline</h3><p>Start it via <code>worker_dashboard_start</code> on Undie or return to <a href='/' style='color:#fafafa;'>Nomsod MCP</a>.</p></body></html>"
+          );
+        }
+      }
       return true;
     }
 
@@ -130,7 +156,7 @@ export class ClusterDashboard {
         sendJson(res, 403, { error: "cross_origin_forbidden" });
         return true;
       }
-      this.deps.oauth.revokeDashboardSession(req);
+      await this.deps.oauth.revokeDashboardSession(req);
       res.writeHead(302, {
         location: "/",
         "cache-control": "no-store",
@@ -399,10 +425,11 @@ export class ClusterDashboard {
       const limitRaw = Number(url.searchParams.get("limit") || "50");
       const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.trunc(limitRaw))) : 50;
       const errorsOnly = url.searchParams.get("errorsOnly") === "1";
+      const reqId = (url.searchParams.get("reqId") || "").trim() || undefined;
       const deviceNames = new Map(this.deps.listDevices().map(d => [d.deviceId, d.displayName]));
       const [rawEntries, jobs] = await Promise.all([
         this.deps.auditLogPath
-          ? readRecentAuditEntries(this.deps.auditLogPath, { limit, errorsOnly })
+          ? readRecentAuditEntries(this.deps.auditLogPath, { limit, errorsOnly, reqId })
           : Promise.resolve([]),
         this.deps.listJobs ? this.deps.listJobs().catch(() => []) : Promise.resolve([])
       ]);

@@ -45,6 +45,21 @@ export {
 
 export const MCP_MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Extracts a bounded plain-text error summary (max 300 chars) from a soft-error
+ * MCP tool result (`{ isError: true, content: [{ type: "text", text: "..." }] }`).
+ */
+export function extractSoftToolErrorSummary(result: unknown): string | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const typed = result as { isError?: unknown; content?: unknown };
+  if (!typed.isError || !Array.isArray(typed.content)) return undefined;
+  const firstText = typed.content.find(
+    (item): item is { type?: unknown; text: string } =>
+      Boolean(item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string" && (item as { text: string }).text.trim())
+  );
+  return firstText ? firstText.text.trim().slice(0, 300) : undefined;
+}
+
 const MUTATING_WORK_TOOLS = new Set([
   "write_text_file",
   "write_binary_file",
@@ -270,18 +285,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           const isErr = Boolean(
             result && typeof result === "object" && (result as McpToolResultLike).isError
           );
-          let softErrSummary: string | undefined;
+          const softErrSummary = isErr ? extractSoftToolErrorSummary(result) : undefined;
           if (isErr) {
-            const content = (result as McpToolResultLike).content;
-            if (Array.isArray(content)) {
-              const firstText = content.find(
-                (item): item is { type: string; text: string } =>
-                  Boolean(item && typeof item === "object" && typeof item.text === "string" && item.text.trim())
-              );
-              if (firstText) {
-                softErrSummary = firstText.text.trim().slice(0, 300);
-              }
-            }
             console.warn(
               `[mcp] [req=${reqId ?? "none"}] tool=${name} returned isError=true${softErrSummary ? `: ${softErrSummary.slice(0, 160)}` : ""}`
             );

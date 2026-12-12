@@ -345,6 +345,11 @@ export async function handleControlStoreRoutes(
 
   if (req.method === "POST" && url.pathname === "/relays/save") {
     const body = await readJsonBody(req, 128 * 1024);
+    if (body.provider !== "telegram" && body.provider !== "webhook") {
+      sendJson(res, 400, { error: "Relay provider must be 'telegram' or 'webhook'." });
+      return true;
+    }
+    const provider: "telegram" | "webhook" = body.provider;
     sendJson(
       res,
       200,
@@ -352,7 +357,7 @@ export async function handleControlStoreRoutes(
         id: String(body.id || ""),
         name: typeof body.name === "string" ? body.name : undefined,
         description: typeof body.description === "string" ? body.description : undefined,
-        provider: (body.provider === "telegram" ? "telegram" : body.provider === "webhook" ? "webhook" : "") as "telegram" | "webhook",
+        provider,
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
         events: Array.isArray(body.events) ? (body.events.map(String) as RelayEventType[]) : undefined,
         config:

@@ -162,6 +162,25 @@ export async function executeSupervisorShutdown(
   return { errors };
 }
 
+/**
+ * Wraps an async shutdown routine so concurrent or duplicate signal invocations
+ * (e.g. SIGINT followed by SIGTERM) share the same in-flight promise instead of
+ * triggering parallel teardowns or premature exits.
+ */
+export function createCoalescedShutdownRunner(run: () => Promise<number>): () => Promise<number> {
+  let inFlight: Promise<number> | null = null;
+  return () => {
+    if (!inFlight) {
+      try {
+        inFlight = run();
+      } catch (err) {
+        inFlight = Promise.reject(err);
+      }
+    }
+    return inFlight;
+  };
+}
+
 export function psSingleQuote(value: string): string {
   return value.replace(/'/g, "''");
 }

@@ -9,6 +9,7 @@ import { OAuthStore } from "../src/gateway/oauth-store.js";
 import { signClusterToken } from "../src/shared/cluster-token.js";
 import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../src/shared/ssrf-ip.js";
 import { ClusterSshTargetStore } from "../src/supervisor/ssh-target-store.js";
+import { createCoalescedShutdownRunner } from "../src/supervisor/supervisor-helpers.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -144,10 +145,30 @@ describe("Phase 30 — 9.8+ Polish Verification (v0.4.140)", () => {
       }
     });
 
-    it("shares a single in-flight shutdownPromise on duplicate signals in supervisor/main.ts", () => {
+    it("coalesces concurrent/duplicate shutdown invocations via createCoalescedShutdownRunner", async () => {
       const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "src/supervisor/main.ts"), "utf8");
-      expect(mainSrc).toContain("let shutdownPromise: Promise<number> | null = null;");
-      expect(mainSrc).toContain("if (shutdownPromise) return shutdownPromise;");
+      expect(mainSrc).toContain("createCoalescedShutdownRunner(");
+
+      let executions = 0;
+      let resolveRun!: (code: number) => void;
+      const run = createCoalescedShutdownRunner(
+        () =>
+          new Promise<number>(resolve => {
+            executions += 1;
+            resolveRun = resolve;
+          })
+      );
+
+      const p1 = run();
+      const p2 = run();
+      const p3 = run();
+      expect(p1).toBe(p2);
+      expect(p2).toBe(p3);
+      expect(executions).toBe(1);
+
+      resolveRun(0);
+      expect(await Promise.all([p1, p2, p3])).toEqual([0, 0, 0]);
+      expect(executions).toBe(1);
     });
   });
 });

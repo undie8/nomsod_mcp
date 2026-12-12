@@ -19,6 +19,7 @@ import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import {
+  createCoalescedShutdownRunner,
   executeSupervisorShutdown,
   psSingleQuote,
   renderSupportCmd as renderSupportCmdHelper,
@@ -706,43 +707,37 @@ publicServer.listen(port, host, () => {
   console.log(`[supervisor] agent endpoint: ws://${host}:${port}/agent`);
 });
 
-let shutdownPromise: Promise<number> | null = null;
-
-function shutdown(): Promise<number> {
-  if (shutdownPromise) return shutdownPromise;
-  shutdownPromise = (async () => {
-    console.log("[supervisor] shutting down");
-    const result = await executeSupervisorShutdown({
-      servers: [publicServer, controlServer],
-      stopTimers: () => {
-        tempMedia.stop();
-        macHousekeeping.stop();
-        clusterMonitor.stop();
-        clearInterval(tunnelReadyTimer);
-        clearInterval(supportSyncTimer);
-        clearInterval(sshKeySyncTimer);
-        sshTargetDispatcher.clearTimers();
-        if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
-        macHousekeeping = { stop: () => {} };
-      },
-      storeAndPeerSteps: [
-        { label: "peerListener", stop: () => peerListener.stop() },
-        { label: "profileStore", stop: () => profileStore.stop() },
-        { label: "sessionStore", stop: () => sessionStore.stop() },
-        { label: "memoryStore", stop: () => memoryStore.stop() },
-        { label: "sshMeshStore", stop: () => sshMeshStore.stop() },
-        { label: "sshTargetStore", stop: () => sshTargetStore.stop() },
-        { label: "upstreamMcpStore", stop: () => upstreamMcpStore.stop() },
-        { label: "relayStore", stop: () => relayStore.stop() },
-        { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() }
-      ],
-      shutdownRuntime: () => runtimeManager.shutdown(),
-      closeHub: () => hub.close()
-    });
-    return result.errors.length > 0 ? 1 : 0;
-  })();
-  return shutdownPromise;
-}
+const shutdown = createCoalescedShutdownRunner(async () => {
+  console.log("[supervisor] shutting down");
+  const result = await executeSupervisorShutdown({
+    servers: [publicServer, controlServer],
+    stopTimers: () => {
+      tempMedia.stop();
+      macHousekeeping.stop();
+      clusterMonitor.stop();
+      clearInterval(tunnelReadyTimer);
+      clearInterval(supportSyncTimer);
+      clearInterval(sshKeySyncTimer);
+      sshTargetDispatcher.clearTimers();
+      if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
+      macHousekeeping = { stop: () => {} };
+    },
+    storeAndPeerSteps: [
+      { label: "peerListener", stop: () => peerListener.stop() },
+      { label: "profileStore", stop: () => profileStore.stop() },
+      { label: "sessionStore", stop: () => sessionStore.stop() },
+      { label: "memoryStore", stop: () => memoryStore.stop() },
+      { label: "sshMeshStore", stop: () => sshMeshStore.stop() },
+      { label: "sshTargetStore", stop: () => sshTargetStore.stop() },
+      { label: "upstreamMcpStore", stop: () => upstreamMcpStore.stop() },
+      { label: "relayStore", stop: () => relayStore.stop() },
+      { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() }
+    ],
+    shutdownRuntime: () => runtimeManager.shutdown(),
+    closeHub: () => hub.close()
+  });
+  return result.errors.length > 0 ? 1 : 0;
+});
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
