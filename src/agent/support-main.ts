@@ -494,7 +494,7 @@ function connect(): void {
   const ws = new WebSocket(wsUrl, {
     handshakeTimeout: 15_000,
     perMessageDeflate: false,
-    lookup: resilientLookup as any
+    lookup: resilientLookup as unknown as import("node:net").LookupFunction
   });
   activeSocket = ws;
 

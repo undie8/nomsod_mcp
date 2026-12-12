@@ -75,7 +75,7 @@ export class ClusterDashboard {
         }
         return true;
       }
-      if (isApi && method !== "GET" && method !== "HEAD") {
+      if (method !== "GET" && method !== "HEAD") {
         if (!isSameOriginAction(req, url, false, this.deps.publicBaseUrl)) {
           sendJson(res, 403, { ok: false, error: "cross_origin_forbidden" });
           return true;
@@ -150,7 +150,9 @@ export class ClusterDashboard {
               headers
             },
             proxyRes => {
-              res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+              const resHeaders = { ...proxyRes.headers };
+              delete resHeaders["set-cookie"];
+              res.writeHead(proxyRes.statusCode || 502, resHeaders);
               proxyRes.pipe(res);
               proxyRes.once("end", () => finish("ok"));
               proxyRes.once("error", () => finish("ok"));

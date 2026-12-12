@@ -109,15 +109,44 @@ async function broadcastOAuthRevocation(tokenKey: string, expiresAtMs: number): 
   const peers = await resolveAuthenticatedPeersRef().catch(() => [] as string[]);
   if (peers.length === 0) return;
   await Promise.allSettled(
-    peers.map(peer =>
-      peerJsonRequest(
+    peers.map(async peer => {
+      const res = await peerJsonRequest(
         peer,
         "POST",
         "/internal/oauth/revocations",
         { revocations: { [tokenKey]: expiresAtMs } },
         5_000
-      )
-    )
+      );
+      if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
+        const remoteRevocations = res.json.revocations;
+        if (remoteRevocations) {
+          await oauth.mergeRevokedTokens(remoteRevocations);
+        }
+      }
+    })
+  );
+}
+
+async function syncOAuthRevocationsFromPeers(): Promise<void> {
+  if (!clusterKey) return;
+  const peers = await resolveAuthenticatedPeersRef().catch(() => [] as string[]);
+  if (peers.length === 0) return;
+  await Promise.allSettled(
+    peers.map(async peer => {
+      const res = await peerJsonRequest(
+        peer,
+        "GET",
+        "/internal/oauth/revocations",
+        undefined,
+        5_000
+      );
+      if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
+        const remoteRevocations = res.json.revocations;
+        if (remoteRevocations) {
+          await oauth.mergeRevokedTokens(remoteRevocations);
+        }
+      }
+    })
   );
 }
 
@@ -721,6 +750,15 @@ macHousekeeping = startMacHousekeeping({
   getDrainRecommended: () => clusterMonitor.current().drainRecommended
 });
 
+const oauthRevocationStartupTimer = setTimeout(() => {
+  void syncOAuthRevocationsFromPeers();
+}, 4_000);
+oauthRevocationStartupTimer.unref?.();
+const oauthRevocationSyncTimer = setInterval(() => {
+  void syncOAuthRevocationsFromPeers();
+}, 60_000);
+oauthRevocationSyncTimer.unref?.();
+
 publicServer.on("error", exitOnServerError("public"));
 publicServer.listen(port, host, () => {
   console.log(`[supervisor] node=${nodeName}`);
@@ -741,6 +779,8 @@ const shutdown = createCoalescedShutdownRunner(async () => {
       clearInterval(tunnelReadyTimer);
       clearInterval(supportSyncTimer);
       clearInterval(sshKeySyncTimer);
+      clearTimeout(oauthRevocationStartupTimer);
+      clearInterval(oauthRevocationSyncTimer);
       sshTargetDispatcher.clearTimers();
       if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
       macHousekeeping = { stop: () => {} };

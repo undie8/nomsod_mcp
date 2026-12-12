@@ -349,8 +349,15 @@ export class AgentHub {
           return;
         }
       }
-      let message: any;
-      try { message = JSON.parse(raw.toString()); }
+      let message: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(raw.toString());
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          ws.close(4002, "invalid json");
+          return;
+        }
+        message = parsed as Record<string, unknown>;
+      }
       catch { ws.close(4002, "invalid json"); return; }
 
       if (!authenticatedDeviceId) {
@@ -364,7 +371,7 @@ export class AgentHub {
         }
         helloInFlight = true;
 
-        const hello = message as AgentHello;
+        const hello = message as unknown as AgentHello;
         const device = hello.device;
         if (
           !device ||
@@ -613,7 +620,7 @@ export class AgentHub {
           return;
         }
         if (message?.type === "response") {
-          const response = message as AgentResponse;
+          const response = message as unknown as AgentResponse;
           const pending =
             typeof response.requestId === "string" ? this.pending.get(response.requestId) : undefined;
           if (!pending || pending.deviceId !== authenticatedDeviceId || pending.ws !== ws) {
@@ -637,9 +644,14 @@ export class AgentHub {
 
       if (message?.type === "ssh_mesh_publish" && this.sshMeshHooks) {
         const candidate = message.node;
-        if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && candidate.deviceId === authenticatedDeviceId) {
+        if (
+          candidate &&
+          typeof candidate === "object" &&
+          !Array.isArray(candidate) &&
+          (candidate as Record<string, unknown>).deviceId === authenticatedDeviceId
+        ) {
           try {
-            await this.sshMeshHooks.onPublish(authenticatedDeviceId, candidate);
+            await this.sshMeshHooks.onPublish(authenticatedDeviceId, candidate as Parameters<NonNullable<AgentHubSshMeshHooks["onPublish"]>>[1]);
           } catch (error) {
             console.warn(
               `[agent-hub] ignored invalid ssh_mesh_publish from ${authenticatedDeviceId}: ${error instanceof Error ? error.message : String(error)}`

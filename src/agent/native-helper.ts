@@ -283,10 +283,22 @@ export async function summarizeDirectoryTree(
   }
 
   const includeHidden = params.includeHidden === true;
-  const maxDepth = Math.min(Math.max(Math.trunc(params.maxDepth ?? 8), 0), 32);
-  const maxEntries = Math.min(Math.max(Math.trunc(params.maxEntries ?? 20_000), 1), 200_000);
-  const topLargest = Math.min(Math.max(Math.trunc(params.topLargest ?? 10), 0), 50);
-  const timeoutMs = Math.min(Math.max(Math.trunc(params.timeoutMs ?? 10_000), 500), 60_000);
+  const maxDepth =
+    typeof params.maxDepth === "number" && Number.isFinite(params.maxDepth) && params.maxDepth >= 0
+      ? Math.min(Math.trunc(params.maxDepth), 32)
+      : 8;
+  const maxEntries =
+    typeof params.maxEntries === "number" && Number.isFinite(params.maxEntries) && params.maxEntries >= 1
+      ? Math.min(Math.trunc(params.maxEntries), 200_000)
+      : 20_000;
+  const topLargest =
+    typeof params.topLargest === "number" && Number.isFinite(params.topLargest) && params.topLargest >= 0
+      ? Math.min(Math.trunc(params.topLargest), 50)
+      : 10;
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs >= 1
+      ? Math.min(Math.max(Math.trunc(params.timeoutMs), 500), 60_000)
+      : 10_000;
   const deadline = Date.now() + timeoutMs;
 
   const summary: NativeTreeSummaryResult = {
@@ -311,7 +323,9 @@ export async function summarizeDirectoryTree(
       return;
     }
     summary.topLargestFiles.push({ path: relPath, bytes });
-    summary.topLargestFiles.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
+    summary.topLargestFiles.sort(
+      (a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    );
     if (summary.topLargestFiles.length > topLargest) {
       summary.topLargestFiles.length = topLargest;
     }

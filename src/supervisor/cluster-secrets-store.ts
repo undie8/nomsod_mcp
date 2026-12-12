@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
 import { readDotEnvFile } from "../shared/env.js";
+import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
 import {
   AsyncMutex,
   SHA256_HEX_RE,
@@ -231,8 +232,8 @@ export class ClusterSecretsStore {
 
   private initialized = false;
   private stopped = false;
-  private timer: NodeJS.Timeout | null = null;
-  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
+  private started = false;
+  private readonly syncController: CoalescedSyncController<{ peersReached: number; applied: number }>;
   private manifest: ClusterSecretsManifest = {
     version: 1,
     updatedAtMs: 0,
@@ -256,6 +257,13 @@ export class ClusterSecretsStore {
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (() => undefined);
     this.onChange = options.onChange;
+    this.syncController = createCoalescedSyncController({
+      runOnce: () => this.syncWithPeersInternal(),
+      emptyResult: () => ({ peersReached: 0, applied: 0 }),
+      intervalMs: this.syncIntervalMs,
+      initialDelayMs: 0,
+      canRun: () => !this.stopped && Boolean(this.resolvePeers && this.clusterId && this.clusterKey)
+    });
   }
 
   private async emitChange(): Promise<void> {
@@ -386,24 +394,16 @@ export class ClusterSecretsStore {
   }
 
   start(): void {
-    if (this.stopped || this.timer) return;
+    if (this.stopped || this.started) return;
     if (!this.resolvePeers || !this.clusterId || !this.clusterKey) return;
-    void this.syncWithPeers().catch(() => undefined);
-    this.timer = setInterval(() => {
-      void this.syncWithPeers().catch(() => undefined);
-    }, this.syncIntervalMs);
-    this.timer.unref();
+    this.started = true;
+    this.syncController.start();
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => undefined);
-    }
+    this.started = false;
+    await this.syncController.stop();
   }
 
   status(): ClusterSecretsSyncStatus {
@@ -626,25 +626,8 @@ export class ClusterSecretsStore {
     return results.filter(Boolean).length;
   }
 
-  private syncPending = false;
-
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.syncInFlight) {
-      this.syncPending = true;
-      return this.syncInFlight;
-    }
-    const run = (async () => {
-      let last = { peersReached: 0, applied: 0 };
-      do {
-        this.syncPending = false;
-        last = await this.syncWithPeersInternal();
-      } while (this.syncPending && !this.stopped);
-      return last;
-    })().finally(() => {
-      if (this.syncInFlight === run) this.syncInFlight = null;
-    });
-    this.syncInFlight = run;
-    return run;
+    return this.syncController.runNow();
   }
 
   private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {

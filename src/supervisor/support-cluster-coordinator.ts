@@ -45,7 +45,7 @@ export type PeerJsonRequestFn = (
   bodyObj?: unknown,
   timeoutMs?: number,
   maxResponseBytes?: number
-) => Promise<{ status: number; json: any } | null>;
+) => Promise<{ status: number; json: Record<string, unknown> } | null>;
 
 export interface SupportClusterCoordinatorDeps {
   root: string;
@@ -179,17 +179,18 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
         );
         if (!res) continue;
         if (res.status === 200 && res.json?.ok && res.json.session && typeof res.json.supportToken === "string") {
-          await supportSessions.mergePeerRecords([res.json.session]);
+          const remoteSession = res.json.session as SupportSessionRecord;
+          await supportSessions.mergePeerRecords([remoteSession]);
           return {
             ok: true,
-            session: res.json.session as SupportSessionRecord,
+            session: remoteSession,
             supportToken: res.json.supportToken
           };
         }
-        if (res.status === 401 && res.json?.reason) {
+        if (res.status === 401 && typeof res.json?.reason === "string") {
           return {
             ok: false,
-            reason: res.json.reason
+            reason: res.json.reason as "invalid" | "expired" | "revoked" | "already_redeemed"
           };
         }
       }
@@ -219,7 +220,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
       peers.map(async baseUrl => {
         const res = await peerJsonRequest(baseUrl, "GET", "/internal/devices/inventory", undefined, 3_000, 2 * 1024 * 1024);
         if (!res || res.status !== 200 || !res.json?.ok) return null;
-        return res.json as PeerDeviceInventoryPayload;
+        return res.json as unknown as PeerDeviceInventoryPayload;
       })
     );
     return results.filter((r): r is PeerDeviceInventoryPayload => Boolean(r));
@@ -574,7 +575,10 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
       if (res.status >= 200 && res.status < 300 && res.json?.ok) {
         return res.json.result;
       }
-      throw new Error(res.json?.error || `Remote support request failed: HTTP ${res.status}`);
+      throw new Error(
+        (typeof res.json?.error === "string" && res.json.error) ||
+          `Remote support request failed: HTTP ${res.status}`
+      );
     }
 
     throw new Error(`Device is offline or unknown: ${deviceId}`);

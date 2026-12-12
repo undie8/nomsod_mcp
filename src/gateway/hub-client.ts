@@ -132,7 +132,7 @@ export class RemoteComputerHub implements ComputerHub {
     private readonly controlKey: string
   ) {}
 
-  private async call(path: string, init?: RequestInit): Promise<any> {
+  private async call<T = Record<string, unknown>>(path: string, init?: RequestInit): Promise<T> {
     const response = await fetch(new URL(path, this.controlBase), {
       ...init,
       headers: {
@@ -144,19 +144,24 @@ export class RemoteComputerHub implements ComputerHub {
     });
 
     const text = await response.text();
-    let body: any;
+    let body: unknown;
     try { body = text ? JSON.parse(text) : {}; }
     catch { body = { error: text || `HTTP ${response.status}` }; }
 
     if (!response.ok) {
-      if (response.status === 404 && body?.error === "not_found") {
+      const errObj = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+      if (response.status === 404 && errObj?.error === "not_found") {
         throw new Error(
           `Supervisor control route not found (${path}). The runtime may have reloaded ahead of an older supervisor process; restart the supervisor service and retry.`
         );
       }
-      throw new Error(body?.error || body?.message || `Control request failed: HTTP ${response.status}`);
+      const errMsg =
+        (typeof errObj?.error === "string" && errObj.error) ||
+        (typeof errObj?.message === "string" && errObj.message) ||
+        `Control request failed: HTTP ${response.status}`;
+      throw new Error(errMsg);
     }
-    return body;
+    return body as T;
   }
 
   async listDevices(): Promise<unknown> {
@@ -227,6 +232,8 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.repo) query.set("repo", params.repo);
     if (params?.device) query.set("device", params.device);
     if (params?.query) query.set("query", params.query);
+    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
+    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
     return this.call(`/sessions${qs ? `?${qs}` : ""}`);
@@ -266,6 +273,10 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.category) query.set("category", params.category);
     if (params?.tag) query.set("tag", params.tag);
     if (params?.accountEmail) query.set("accountEmail", params.accountEmail);
+    if (params?.observationType) query.set("observationType", params.observationType);
+    if (params?.needsReview !== undefined) query.set("needsReview", params.needsReview ? "1" : "0");
+    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
+    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     if (params?.includeContent) query.set("includeContent", "1");
     const qs = query.toString();

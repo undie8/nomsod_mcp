@@ -510,6 +510,7 @@ function openAuditModal(entry) {
     "Status: " + (entry.ok ? "OK" : "ERROR") + "\\n" +
     "Duration: " + (entry.durationMs || 0) + " ms\\n" +
     "Device: " + (entry.deviceName || entry.deviceId || "cluster") + "\\n" +
+    (entry.reqId ? "Request ID: " + entry.reqId + "\\n" : "") +
     "Time: " + fmtTime(Date.parse(entry.ts))
   ));
   nodes.push(meta);
@@ -525,7 +526,18 @@ function openAuditModal(entry) {
     as.appendChild(el("pre", "sec-pre", JSON.stringify(entry.args, null, 2)));
     nodes.push(as);
   }
-  openModal(entry.tool, (entry.ok ? "OK" : "ERROR") + " · " + (entry.durationMs || 0) + "ms", [], nodes);
+  const actions = [];
+  if (entry.reqId) {
+    const traceBtn = el("button", "btn btn-sm", "Trace reqId");
+    traceBtn.type = "button";
+    traceBtn.addEventListener("click", () => {
+      closeModal();
+      activityReqId = String(entry.reqId);
+      void loadActivity();
+    });
+    actions.push(traceBtn);
+  }
+  openModal(entry.tool, (entry.ok ? "OK" : "ERROR") + " · " + (entry.durationMs || 0) + "ms", actions, nodes);
 }
 
 async function revokeSshNode(deviceId, hostname, btnEl) {

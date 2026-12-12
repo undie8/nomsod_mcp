@@ -12,7 +12,10 @@ import { resolveAgentTempDir } from "./temp-dir.js";
 import {
   extractMappedIpv4,
   isBlockedTransitionIpv6,
+  isIpv6LinkLocal,
   isIpv6Loopback,
+  isIpv6Multicast,
+  isIpv6UniqueLocal,
   isIpv6Unspecified
 } from "../shared/ssrf-ip.js";
 
@@ -88,11 +91,11 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
     if (ip.startsWith("0:0:0:0:0:0:")) {
       return "blocked";
     }
-    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) {
+    if (isIpv6LinkLocal(ip)) {
       return "blocked"; // Link-local fe80::/10
     }
-    if (ip.startsWith("fc") || ip.startsWith("fd")) return "blocked"; // ULA / AWS EC2 IMDSv2 fd00:ec2::254
-    if (ip.startsWith("ff")) return "blocked"; // Multicast
+    if (isIpv6UniqueLocal(ip)) return "blocked"; // ULA / AWS EC2 IMDSv2 fd00:ec2::254
+    if (isIpv6Multicast(ip)) return "blocked"; // Multicast ff00::/8
     return "public";
   }
 

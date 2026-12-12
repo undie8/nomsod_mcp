@@ -155,3 +155,31 @@ export function isBlockedTransitionIpv6(rawHost: string): boolean {
 
   return false;
 }
+
+/**
+ * Returns true if the IPv6 literal belongs to the link-local range `fe80::/10`.
+ */
+export function isIpv6LinkLocal(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (groups[0]! & 0xffc0) === 0xfe80;
+}
+
+/**
+ * Returns true if the IPv6 literal belongs to the Unique Local Address range `fc00::/7`
+ * (including AWS EC2 IMDSv2 `fd00:ec2::254`).
+ */
+export function isIpv6UniqueLocal(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (groups[0]! & 0xfe00) === 0xfc00;
+}
+
+/**
+ * Returns true if the IPv6 literal belongs to the multicast range `ff00::/8`.
+ */
+export function isIpv6Multicast(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (groups[0]! & 0xff00) === 0xff00;
+}

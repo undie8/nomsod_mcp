@@ -471,18 +471,19 @@ export class OAuthService {
       res.end(JSON.stringify({ error: "too_many_requests" }));
       return true;
     }
-    let body: any;
+    let rawBody: unknown;
     try {
-      body = JSON.parse(await readBody(req));
+      rawBody = JSON.parse(await readBody(req));
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       json(res, msg.includes("too large") ? 413 : 400, { error: "invalid_client_metadata" });
       return true;
     }
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
+    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
       json(res, 400, { error: "invalid_client_metadata" });
       return true;
     }
+    const body = rawBody as Record<string, unknown>;
 
     const rawRedirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
     if (rawRedirectUris.length === 0 || rawRedirectUris.length > 16) {

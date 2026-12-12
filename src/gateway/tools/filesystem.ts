@@ -545,7 +545,13 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       let cumulativeBytes = 0;
       let fileSha256 = "";
       let chunksTransferred = 0;
-      let finalWrite: any = null;
+      type ChunkWriteResult = {
+        path?: string;
+        bytes?: number;
+        sha256?: string;
+        backupId?: string;
+      };
+      let finalWrite: ChunkWriteResult | null = null;
       let writeAttempted = false;
 
       type ChunkReadResult = {
@@ -629,7 +635,7 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
 
           chunksTransferred += 1;
           if (readRes.eof) {
-            finalWrite = writeRes;
+            finalWrite = (writeRes && typeof writeRes === "object" ? (writeRes as ChunkWriteResult) : null);
             break;
           }
           offset = nextOffset;

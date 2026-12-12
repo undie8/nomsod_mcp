@@ -36,7 +36,7 @@ export function createPeerJsonRequester(clusterId: string, clusterKey: string) {
     bodyObj?: unknown,
     timeoutMs = 10_000,
     maxResponseBytes = 20 * 1024 * 1024
-  ): Promise<{ status: number; json: any } | null> {
+  ): Promise<{ status: number; json: Record<string, unknown> } | null> {
     if (!clusterKey) return null;
     const payloadStr = method === "POST" ? JSON.stringify(bodyObj ?? {}) : undefined;
     const auth = createPeerRequestAuth(clusterId, clusterKey, method, baseUrl, requestTarget, payloadStr);
@@ -45,7 +45,7 @@ export function createPeerJsonRequester(clusterId: string, clusterKey: string) {
     return new Promise(resolve => {
       let settled = false;
       let req: http.ClientRequest | undefined;
-      const finish = (value: { status: number; json: any } | null) => {
+      const finish = (value: { status: number; json: Record<string, unknown> } | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(wallTimer);
@@ -99,8 +99,12 @@ export function createPeerJsonRequester(clusterId: string, clusterKey: string) {
               return;
             }
             try {
-              const parsed = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString("utf8")) : {};
-              finish({ status, json: parsed });
+              const parsed: unknown = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString("utf8")) : {};
+              const jsonObj =
+                parsed && typeof parsed === "object" && !Array.isArray(parsed)
+                  ? (parsed as Record<string, unknown>)
+                  : {};
+              finish({ status, json: jsonObj });
             } catch {
               finish(null);
             }

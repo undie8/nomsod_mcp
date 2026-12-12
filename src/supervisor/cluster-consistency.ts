@@ -58,10 +58,10 @@ export function evaluateCluster(localDeviceIds: string[], peers: PeerHubView[]):
 function fetchJsonWithMeta(
   url: string,
   timeoutMs: number
-): Promise<{ parsed: any; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined> {
+): Promise<{ parsed: unknown; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined> {
   return new Promise(resolve => {
     let settled = false;
-    const finish = (value: { parsed: any; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined) => {
+    const finish = (value: { parsed: unknown; rawBody: Buffer; headers: http.IncomingHttpHeaders } | undefined) => {
       if (settled) return;
       settled = true;
       clearTimeout(wallTimer);
@@ -99,7 +99,7 @@ function fetchJsonWithMeta(
   });
 }
 
-export async function fetchJson(url: string, timeoutMs: number): Promise<any | undefined> {
+export async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
   const result = await fetchJsonWithMeta(url, timeoutMs);
   return result?.parsed;
 }
@@ -114,7 +114,10 @@ export async function fetchPeerHubView(
     ? `${base}/health?nonce=${encodeURIComponent(nonce)}`
     : `${base}/health`;
   const response = await fetchJsonWithMeta(healthUrl, timeoutMs);
-  const body = response?.parsed;
+  const body =
+    response?.parsed && typeof response.parsed === "object" && !Array.isArray(response.parsed)
+      ? (response.parsed as Record<string, unknown>)
+      : undefined;
   if (!response || !body?.ok || !Array.isArray(body.deviceIds)) {
     return { base, reachable: false, deviceIds: [], tunnelReady: false };
   }
@@ -271,5 +274,9 @@ export class ClusterMonitor {
 export async function isLocalTunnelReady(metricsPort: number, timeoutMs = 1_500): Promise<boolean> {
   if (!metricsPort) return false;
   const body = await fetchJson(`http://127.0.0.1:${metricsPort}/ready`, timeoutMs);
-  return Number(body?.readyConnections || 0) >= 1;
+  const readyConnections =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>).readyConnections
+      : 0;
+  return Number(readyConnections || 0) >= 1;
 }

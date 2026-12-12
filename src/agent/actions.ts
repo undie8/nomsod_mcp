@@ -36,17 +36,7 @@ import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
 import { isEphemeralSupportMode } from "./temp-dir.js";
 import { executeSshTargetRpc, type SshTargetConnectionSpec } from "./ssh-target-runner.js";
-
-export async function shutdownActions(): Promise<void> {
-  await Promise.allSettled([
-    closeUpstreamMcpManager(),
-    browserManager.close(),
-    cuaManager.close()
-  ]);
-}
-
-const execFileAsync = promisify(execFile);
-
+import { summarizeDirectoryTree } from "./native-helper.js";
 import {
   asObject,
   parseNvidiaSmiOutput,
@@ -57,7 +47,18 @@ import {
   type GpuInfo,
   type ProcessEntry
 } from "./system-info-helper.js";
+
 export { parseNvidiaSmiOutput, parsePosixPsOutput, type GpuInfo, type ProcessEntry };
+
+export async function shutdownActions(): Promise<void> {
+  await Promise.allSettled([
+    closeUpstreamMcpManager(),
+    browserManager.close(),
+    cuaManager.close()
+  ]);
+}
+
+const execFileAsync = promisify(execFile);
 
 export async function executeAction(method: string, rawParams: unknown): Promise<unknown> {
   const params = asObject(rawParams);
@@ -751,6 +752,23 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         maxResults,
         isRegex,
         caseSensitive,
+        includeHidden,
+        timeoutMs
+      });
+    }
+
+    case "fs.tree_summary": {
+      const targetPath = requiredString(params, "path");
+      const maxDepth = typeof params.maxDepth === "number" ? params.maxDepth : undefined;
+      const maxEntries = typeof params.maxEntries === "number" ? params.maxEntries : undefined;
+      const topLargest = typeof params.topLargest === "number" ? params.topLargest : undefined;
+      const includeHidden = typeof params.includeHidden === "boolean" ? params.includeHidden : undefined;
+      const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
+      return summarizeDirectoryTree({
+        path: targetPath,
+        maxDepth,
+        maxEntries,
+        topLargest,
         includeHidden,
         timeoutMs
       });

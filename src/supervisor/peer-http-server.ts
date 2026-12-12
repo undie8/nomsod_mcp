@@ -178,7 +178,9 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
             ? 20 * 1024 * 1024
             : url.pathname === "/internal/support/sync"
               ? 4 * 1024 * 1024
-              : 32 * 1024;
+              : url.pathname === "/internal/oauth/revocations"
+                ? 256 * 1024
+                : 32 * 1024;
         const rawBody = req.method === "POST" ? await readRawBody(req, maxPostBytes) : undefined;
         const auth = verifyPeerAuthRequest(req, requestTarget, clusterId, clusterKey, rawBody);
         if (!auth.ok) {
@@ -362,6 +364,19 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
             const message = err instanceof Error ? err.message : String(err);
             sendSignedPeer(500, { ok: false, error: message });
           }
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/internal/oauth/revocations") {
+          if (!oauth) {
+            sendSignedPeer(503, { ok: false, error: "oauth_unavailable" });
+            return;
+          }
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            revocations: oauth.exportRevokedTokens()
+          });
           return;
         }
 

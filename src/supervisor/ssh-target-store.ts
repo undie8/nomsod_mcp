@@ -1,7 +1,33 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
+import {
+  isValidSshTargetId,
+  normalizeSshPlatform,
+  normalizeSshTargetId,
+  normalizeSshTargetRecord,
+  validateSshHost,
+  validateSshPort,
+  validateSshUsername,
+  type SshTargetProbeResult,
+  type SshTargetRecord,
+  type SshTargetSaveParams,
+  type SshTargetStateFile,
+  type SshTargetSyncStatus
+} from "../shared/ssh-target-types.js";
 import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
+import {
+  AsyncMutex,
+  atomicWriteUtf8,
+  createPeerRequestAuth,
+  httpRequestBuffer,
+  isValidRemoteTimestamp,
+  nullProtoRecord,
+  readBoundedUtf8File,
+  signPeerResponse,
+  verifyPeerAuthRequest,
+  verifyPeerResponseSig
+} from "./cluster-sync-utils.js";
 
 export const DEFAULT_SSH_ONLINE_STALE_MS = 15 * 60_000;
 
@@ -25,32 +51,6 @@ export function isSshTargetEffectivelyOnline(
   if (freshestMs <= 0) return false;
   return nowMs - freshestMs <= maxStaleMs;
 }
-import {
-  isValidSshTargetId,
-  normalizeSshPlatform,
-  normalizeSshTargetId,
-  normalizeSshTargetRecord,
-  validateSshHost,
-  validateSshPort,
-  validateSshUsername,
-  type SshTargetProbeResult,
-  type SshTargetRecord,
-  type SshTargetSaveParams,
-  type SshTargetStateFile,
-  type SshTargetSyncStatus
-} from "../shared/ssh-target-types.js";
-import {
-  AsyncMutex,
-  atomicWriteUtf8,
-  createPeerRequestAuth,
-  httpRequestBuffer,
-  isValidRemoteTimestamp,
-  nullProtoRecord,
-  readBoundedUtf8File,
-  signPeerResponse,
-  verifyPeerAuthRequest,
-  verifyPeerResponseSig
-} from "./cluster-sync-utils.js";
 
 const MAX_TARGETS = 128;
 const MAX_STATE_BYTES = 512 * 1024;
