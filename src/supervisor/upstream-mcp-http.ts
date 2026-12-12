@@ -1,0 +1,377 @@
+import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { URL } from "node:url";
+import { readDotEnvFile } from "../bootstrap/env.js";
+import {
+  isUpstreamToolAllowed,
+  resolveEnvPlaceholders,
+  type UpstreamMcpRecord,
+  type UpstreamMcpToolDetail,
+  type UpstreamMcpToolSummary
+} from "../shared/upstream-mcp-types.js";
+import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
+
+const MAX_UPSTREAM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+function parseStreamableHttpRpcText(status: number, contentType: string, raw: string): any {
+  const ct = contentType.toLowerCase();
+  if (status < 200 || status >= 300) {
+    throw new Error(`HTTP ${status}: ${raw.slice(0, 300)}`);
+  }
+  if (ct.includes("application/json")) {
+    return JSON.parse(raw);
+  }
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line.startsWith("data:")) {
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr || jsonStr === "[DONE]") continue;
+      try {
+        return JSON.parse(jsonStr);
+      } catch {}
+    }
+  }
+  throw new Error(`Unexpected upstream MCP HTTP response: ${raw.slice(0, 200)}`);
+}
+
+export async function postPinnedUpstreamHttp(
+  rawUrl: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+  pinnedAddress?: { address: string; family: number }
+): Promise<{ status: number; contentType: string; sessionId?: string; raw: string }> {
+  const parsed = new URL(rawUrl);
+  const isHttps = parsed.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const payload = Buffer.from(body, "utf8");
+  const reqHeaders: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length" || lower === "transfer-encoding" || lower === "host") {
+      continue;
+    }
+    reqHeaders[k] = v;
+  }
+  reqHeaders["content-length"] = payload.byteLength;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (
+      err: Error | null,
+      value?: { status: number; contentType: string; sessionId?: string; raw: string }
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+
+    const reqOptions: http.RequestOptions = {
+      method: "POST",
+      headers: reqHeaders,
+      ...(pinnedAddress
+        ? {
+            lookup: ((_hostname: string, options: any, cb: any) => {
+              const callback = typeof options === "function" ? options : cb;
+              if (options && typeof options === "object" && options.all) {
+                callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+              } else {
+                callback(null, pinnedAddress.address, pinnedAddress.family);
+              }
+            }) as any
+          }
+        : {})
+    };
+
+    const req = mod.request(parsed, reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        finish(new Error(`Upstream MCP HTTP request redirected (HTTP ${status}), redirects are not allowed.`));
+        return;
+      }
+      const contentLength = Number(res.headers["content-length"] || "");
+      if (Number.isFinite(contentLength) && contentLength > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
+        finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+        res.destroy();
+        req.destroy();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
+          finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+          res.destroy();
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on("end", () => {
+        const ctHeader = res.headers["content-type"];
+        const sidHeader = res.headers["mcp-session-id"];
+        finish(null, {
+          status,
+          contentType: Array.isArray(ctHeader) ? ctHeader.join(", ") : String(ctHeader || ""),
+          sessionId: Array.isArray(sidHeader) ? sidHeader[0] : sidHeader,
+          raw: Buffer.concat(chunks, total).toString("utf8")
+        });
+      });
+      res.on("aborted", () => {
+        finish(new Error("Upstream MCP HTTP response aborted mid-stream."));
+      });
+      res.on("close", () => {
+        if (!res.complete) {
+          finish(new Error("Upstream MCP HTTP response closed prematurely before completion."));
+        }
+      });
+      res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Upstream MCP HTTP request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref();
+
+    req.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    req.end(payload);
+  });
+}
+
+function isTailscaleCgnatIp(host: string): boolean {
+  const m = host.match(/^100\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 64 && second <= 127;
+}
+
+function isRfc1918Ip(host: string): boolean {
+  if (host.startsWith("10.") || host.startsWith("192.168.")) return true;
+  const m = host.match(/^172\.(\d+)\.\d+\.\d+$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 16 && second <= 31;
+}
+
+export function getBlockedLoopbackPorts(): Set<number> {
+  return getBlockedNomsodInternalPorts();
+}
+
+function extractMappedIpv4(host: string): string | null {
+  const dotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (dotted) return dotted[1];
+  const hexPair = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexPair) {
+    const hi = parseInt(hexPair[1], 16);
+    const lo = parseInt(hexPair[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+function assertSafeHostOrIp(rawHost: string, port: number): void {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const mappedIpv4 = extractMappedIpv4(host);
+  if (mappedIpv4) {
+    assertSafeHostOrIp(mappedIpv4, port);
+    return;
+  }
+  if (
+    host === "0.0.0.0" ||
+    host.startsWith("0.") ||
+    host === "::" ||
+    host === "metadata" ||
+    host.startsWith("metadata.") ||
+    host === "metadata.google.internal" ||
+    host === "169.254.169.254" ||
+    host.startsWith("169.254.") ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    isTailscaleCgnatIp(host)
+  ) {
+    throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host.startsWith("127.")
+  ) {
+    if (getBlockedNomsodInternalPorts().has(port)) {
+      throw new Error(`Refusing to call internal Nomsod loopback port (${port}) via HTTP upstream MCP`);
+    }
+    return;
+  }
+  if (isRfc1918Ip(host) && getBlockedNomsodInternalPorts().has(port)) {
+    throw new Error(`Refusing to call internal Nomsod port (${port}) on private host via HTTP upstream MCP`);
+  }
+}
+
+export function assertSafeHttpUpstreamUrl(rawUrl: string): void {
+  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid HTTP upstream MCP URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported HTTP upstream MCP URL protocol: ${parsed.protocol}`);
+  }
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  assertSafeHostOrIp(parsed.hostname, port);
+}
+
+export async function assertSafeHttpUpstreamUrlResolved(
+  rawUrl: string
+): Promise<{ address: string; family: number } | undefined> {
+  assertSafeHttpUpstreamUrl(rawUrl);
+  if (process.env.NOMSOD_UPSTREAM_ALLOW_PRIVATE_HOSTS === "true") return undefined;
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || net.isIP(host) !== 0) {
+    return undefined;
+  }
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Refusing to call HTTP upstream MCP host "${host}": DNS resolution failed (${msg})`);
+  }
+  for (const entry of records) {
+    assertSafeHostOrIp(entry.address, port);
+  }
+  return records[0] ? { address: records[0].address, family: records[0].family } : undefined;
+}
+
+export async function callHttpUpstreamMcp(
+  record: UpstreamMcpRecord,
+  action: "list_tools" | "describe_tool" | "call_tool",
+  params?: {
+    toolName?: string;
+    arguments?: Record<string, unknown>;
+    timeoutMs?: number;
+    fallbackEnv?: Record<string, string>;
+  }
+): Promise<unknown> {
+  if (record.transport !== "http" || !record.url) {
+    throw new Error(`Upstream MCP "${record.id}" is not configured for HTTP transport.`);
+  }
+  const pinnedAddress = await assertSafeHttpUpstreamUrlResolved(record.url);
+  let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers);
+  if (blockedVars.length > 0) {
+    throw new Error(
+      `Upstream MCP "${record.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+    );
+  }
+  if (missingVars.length > 0) {
+    let dotEnv: { file: string; values: Record<string, string> } | undefined;
+    try {
+      dotEnv = await readDotEnvFile();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to read .env fallback for upstream MCP "${record.id}": ${msg}`);
+    }
+    const mergedEnv: NodeJS.ProcessEnv = {
+      ...(params?.fallbackEnv || {}),
+      ...(dotEnv?.values || {})
+    };
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && v !== "") mergedEnv[k] = v;
+    }
+    ({ resolved, missingVars, blockedVars } = resolveEnvPlaceholders(record.headers, mergedEnv));
+    if (blockedVars.length > 0) {
+      throw new Error(
+        `Upstream MCP "${record.id}" is not allowed to reference sensitive environment variable(s): ${blockedVars.join(", ")}`
+      );
+    }
+  }
+  if (missingVars.length > 0) {
+    throw new Error(
+      `Upstream MCP "${record.id}" requires environment variable(s) not set on supervisor: ${missingVars.join(", ")}`
+    );
+  }
+  const timeoutMs = Math.max(1_000, Math.min(180_000, Math.trunc(params?.timeoutMs ?? 60_000)));
+  const baseHeaders: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": "2025-06-18",
+    ...resolved
+  };
+
+  const rpc = async (method: string, rpcParams: unknown, sessionId?: string): Promise<{ result: any; sessionId?: string }> => {
+    const res = await postPinnedUpstreamHttp(
+      record.url!,
+      sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: rpcParams }),
+      timeoutMs,
+      pinnedAddress
+    );
+    const nextSession = res.sessionId || sessionId;
+    const body = parseStreamableHttpRpcText(res.status, res.contentType, res.raw);
+    if (body?.error) {
+      throw new Error(body.error.message || `Upstream MCP error (${body.error.code ?? "unknown"})`);
+    }
+    return { result: body?.result, sessionId: nextSession };
+  };
+
+  // Initialize session (best-effort for stateless servers)
+  let sessionId: string | undefined;
+  try {
+    const initRes = await rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "nomsod-mcp-hub", version: "1.0.0" }
+    });
+    sessionId = initRes.sessionId;
+  } catch {
+    // Some stateless HTTP MCP servers accept tools/list and tools/call directly without initialize
+  }
+
+  if (action === "list_tools") {
+    const { result } = await rpc("tools/list", {}, sessionId);
+    const tools: UpstreamMcpToolSummary[] = (result?.tools || [])
+      .filter((t: any) => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name))
+      .map((t: any) => ({
+        name: t.name,
+        ...(typeof t.description === "string" ? { description: t.description.slice(0, 200) } : {})
+      }));
+    return tools;
+  }
+
+  if (action === "describe_tool") {
+    const requestedTool = String(params?.toolName || "");
+    if (!isUpstreamToolAllowed(record, requestedTool)) return null;
+    const { result } = await rpc("tools/list", {}, sessionId);
+    const match = (result?.tools || []).find((t: any) => t?.name === requestedTool);
+    if (!match) return null;
+    const detail: UpstreamMcpToolDetail = {
+      name: match.name,
+      ...(typeof match.description === "string" ? { description: match.description } : {}),
+      ...(match.inputSchema && typeof match.inputSchema === "object" ? { inputSchema: match.inputSchema } : {})
+    };
+    return detail;
+  }
+
+  const requestedCallTool = String(params?.toolName || "");
+  if (!isUpstreamToolAllowed(record, requestedCallTool)) {
+    throw new Error(
+      `Tool "${requestedCallTool}" is blocked by upstream MCP "${record.id}" tool filter policy.`
+    );
+  }
+  const { result } = await rpc(
+    "tools/call",
+    { name: requestedCallTool, arguments: params?.arguments || {} },
+    sessionId
+  );
+  return result;
+}
