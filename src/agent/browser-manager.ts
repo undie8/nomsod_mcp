@@ -50,19 +50,10 @@ import {
 } from "./browser-profiles.js";
 import { BrowserRecorder, type RecordCaptureContext } from "./browser-recorder.js";
 import {
-  computeSnapshotDiff,
-  filterSnapshotLinesByQuery,
-  IN_PAGE_FINDER_JS,
   normalizeTargetSpec,
   type RefSnapshotMeta
 } from "./browser-dom-helpers.js";
-import {
-  buildAuditExpression,
-  buildHoverPointExpression,
-  buildSnapshotExpression,
-  buildTypeDomExpression,
-  buildTypeProbeExpression
-} from "./browser-cdp-scripts.js";
+import { buildAuditExpression } from "./browser-cdp-scripts.js";
 import {
   assertLoopbackWsUrl as assertLoopbackWsUrlHelper,
   assertNavigableUrl as assertNavigableUrlHelper,
@@ -88,15 +79,29 @@ import {
   type BrowserPageActionsContext
 } from "./browser-page-actions.js";
 import { executeBrowserTakeover } from "./browser-takeover.js";
+import {
+  executeBrowserScreenshot,
+  executeBrowserSnapshot,
+  resolveBrowserFrameContext,
+  type BrowserFrameAndSnapshotContext,
+  type ResolvedFrameContext
+} from "./browser-frame-and-snapshot.js";
+import {
+  dispatchTrustedMouseClick as dispatchTrustedMouseClickHelper,
+  executeBrowserClick,
+  executeBrowserHover,
+  executeBrowserKeypress,
+  executeBrowserResize,
+  executeBrowserType,
+  type BrowserInputActionsContext
+} from "./browser-input-actions.js";
 
 import {
   devToolsActivePortCandidates,
-  flattenFrameTree,
   isTextualMimeType,
   normalizeBrowserKey,
   parseDevToolsActivePort,
-  resolveBrowserSelector,
-  type FrameTreeNode
+  resolveBrowserSelector
 } from "./browser-helpers.js";
 export { normalizeBrowserKey, parseDevToolsActivePort, resolveBrowserSelector };
 
@@ -829,532 +834,71 @@ export class BrowserManager {
     return { spec, fallbackSemantic };
   }
 
-  private async dispatchTrustedMouseClick(
+  private getFrameAndSnapshotContext(): BrowserFrameAndSnapshotContext {
+    return {
+      ensureBrowser: () => this.ensureBrowser(),
+      assertNoActiveDialog: () => this.assertNoActiveDialog(),
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      safeUrl: raw => this.safeUrl(raw),
+      isAttachedMode: () => this.attachedPort !== null,
+      getRefMetadata: () => this.refMetadata,
+      getHasErrors: () => this.hasErrors,
+      getConsoleLogs: () => this.consoleLogs,
+      getLastSnapshot: () => ({ url: this.lastSnapshotUrl, lines: this.lastSnapshotLines }),
+      setLastSnapshot: (url, lines) => {
+        this.lastSnapshotUrl = url;
+        this.lastSnapshotLines = lines;
+      }
+    };
+  }
+
+  private getInputActionsContext(): BrowserInputActionsContext {
+    return {
+      ensureBrowser: () => this.ensureBrowser(),
+      assertNoActiveDialog: () => this.assertNoActiveDialog(),
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      on: (method, cb) => this.on(method, cb),
+      resolveFrameContext: frame => this.resolveFrameContext(frame),
+      buildTargetSpecWithHealing: (s, t) => this.buildTargetSpecWithHealing(s, t),
+      getRefMeta: refId => (refId ? this.refMetadata.get(refId) : undefined),
+      recordStep: (step, ctx) => this.recordStep(step, ctx),
+      withRecordingSuppressed: fn => this.withRecordingSuppressed(fn),
+      dispatchTrustedMouseClick: (x, y, button, clickCount) =>
+        this.dispatchTrustedMouseClick(x, y, button, clickCount),
+      keypress: p => this.keypress(p)
+    };
+  }
+
+  private dispatchTrustedMouseClick(
     x: number,
     y: number,
     button: "left" | "right" | "middle" = "left",
     clickCount = 1
   ): Promise<void> {
-    const buttonsMap: Record<"left" | "right" | "middle", number> = {
-      left: 1,
-      right: 2,
-      middle: 4
-    };
-    const clampedClicks = Math.min(Math.max(Math.trunc(clickCount || 1), 1), 3);
-    const rx = Math.round(x);
-    const ry = Math.round(y);
-    await this.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: rx,
-      y: ry,
-      button: "none",
-      buttons: 0,
-      clickCount: 0
+    return dispatchTrustedMouseClickHelper(x, y, button, clickCount, {
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      on: (method, cb) => this.on(method, cb)
     });
-    for (let c = 1; c <= clampedClicks; c++) {
-      await this.send("Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x: rx,
-        y: ry,
-        button,
-        buttons: buttonsMap[button],
-        clickCount: c
-      });
-      const releasePromise = this.send("Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x: rx,
-        y: ry,
-        button,
-        buttons: 0,
-        clickCount: c
-      });
-      // Clicking a button that synchronously calls alert()/confirm()/prompt() blocks
-      // CDP's mouseReleased ACK until the dialog is handled; unblock immediately when a dialog opens.
-      let unsubDialog: (() => void) | undefined;
-      const dialogOpened = new Promise<void>((resolve) => {
-        unsubDialog = this.on("Page.javascriptDialogOpening", () => resolve());
-      });
-      releasePromise.catch(() => {});
-      try {
-        await Promise.race([releasePromise, dialogOpened]);
-      } finally {
-        unsubDialog?.();
-      }
-    }
   }
 
-  private async resolveFrameContext(frame?: string | number): Promise<{
-    executionContextId?: number;
-    frameInfo?: { id: string; name?: string; url: string };
-    offsetX: number;
-    offsetY: number;
-    offsetResolved: boolean;
-  }> {
-    if (frame === undefined || (typeof frame === "string" && !frame.trim())) {
-      return { offsetX: 0, offsetY: 0, offsetResolved: true };
-    }
-    const treeRes = await this.send("Page.getFrameTree", {});
-    const frames = flattenFrameTree(treeRes?.frameTree);
-    if (frames.length === 0) {
-      throw new Error("No frames available in the current browser page.");
-    }
-
-    let matchedIndex = -1;
-    if (typeof frame === "number" && Number.isInteger(frame)) {
-      if (frame >= 0 && frame < frames.length) matchedIndex = frame;
-    } else if (typeof frame === "string") {
-      const trimmed = frame.trim();
-      if (/^\d+$/.test(trimmed)) {
-        const idx = Number(trimmed);
-        if (idx >= 0 && idx < frames.length) matchedIndex = idx;
-      }
-      if (matchedIndex === -1) {
-        const lower = trimmed.toLowerCase();
-        matchedIndex = frames.findIndex(
-          f =>
-            f.id === trimmed ||
-            (f.name && f.name.toLowerCase() === lower) ||
-            f.url.toLowerCase().includes(lower)
-        );
-      }
-    }
-
-    if (matchedIndex < 0) {
-      const summary = frames
-        .slice(0, 10)
-        .map((f, i) => `[${i}] ${f.name ? `name="${f.name}" ` : ""}${this.safeUrl(f.url)}`)
-        .join(", ");
-      throw new Error(`Frame not found: ${JSON.stringify(frame)}. Available frames (${frames.length}): ${summary}`);
-    }
-
-    const matched = frames[matchedIndex];
-    const frameInfo = {
-      id: matched.id,
-      ...(matched.name ? { name: matched.name } : {}),
-      url: this.safeUrl(matched.url)
-    };
-    if (matchedIndex === 0) {
-      return { frameInfo, offsetX: 0, offsetY: 0, offsetResolved: true };
-    }
-
-    const worldRes = await this.send("Page.createIsolatedWorld", {
-      frameId: matched.id,
-      worldName: "nomsod_frame"
-    });
-    const executionContextId = typeof worldRes?.executionContextId === "number" ? worldRes.executionContextId : undefined;
-    if (!executionContextId) {
-      throw new Error(`Failed to create execution context for frame ${matched.id}`);
-    }
-
-    let offsetX = 0;
-    let offsetY = 0;
-    let offsetResolved = true;
-    const byId = new Map(frames.map(f => [f.id, f]));
-    const rootId = frames[0].id;
-    let curId: string | undefined = matched.id;
-    const visited = new Set<string>();
-    try {
-      while (curId && curId !== rootId && !visited.has(curId)) {
-        visited.add(curId);
-        const owner = await this.send("DOM.getFrameOwner", { frameId: curId }, 5000);
-        if (typeof owner?.backendNodeId !== "number") {
-          offsetResolved = false;
-          break;
-        }
-        let stepX: number | undefined;
-        let stepY: number | undefined;
-        const resolved = await this.send("DOM.resolveNode", { backendNodeId: owner.backendNodeId }, 5000).catch(() => null);
-        const objectId = resolved?.object?.objectId;
-        if (typeof objectId === "string" && objectId) {
-          const rectRes = await this.send(
-            "Runtime.callFunctionOn",
-            {
-              objectId,
-              functionDeclaration:
-                "function() { const r = this.getBoundingClientRect(); return { left: r.left, top: r.top }; }",
-              returnByValue: true
-            },
-            5000
-          ).catch(() => null);
-          const v = rectRes?.result?.value;
-          if (v && typeof v.left === "number" && typeof v.top === "number") {
-            stepX = v.left;
-            stepY = v.top;
-          }
-        }
-        if (stepX === undefined || stepY === undefined) {
-          const box = await this.send("DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, 5000).catch(() => null);
-          const content = box?.model?.content;
-          if (Array.isArray(content) && content.length >= 2 && typeof content[0] === "number" && typeof content[1] === "number") {
-            stepX = content[0];
-            stepY = content[1];
-          }
-        }
-        if (stepX === undefined || stepY === undefined) {
-          offsetResolved = false;
-          break;
-        }
-        offsetX += stepX;
-        offsetY += stepY;
-        curId = byId.get(curId)?.parentId;
-      }
-    } catch {
-      offsetResolved = false;
-    }
-
-    return { executionContextId, frameInfo, offsetX, offsetY, offsetResolved };
+  private resolveFrameContext(frame?: string | number): Promise<ResolvedFrameContext> {
+    return resolveBrowserFrameContext(frame, this.getFrameAndSnapshotContext());
   }
 
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
-    return this.withActiveOperation(async () => {
-      await this.ensureBrowser();
-      this.assertNoActiveDialog();
-      const button = params.button ?? "left";
-      const clickCount = params.clickCount ?? 1;
-
-      if (typeof params.x === "number" && typeof params.y === "number" && Number.isFinite(params.x) && Number.isFinite(params.y)) {
-        await this.dispatchTrustedMouseClick(params.x, params.y, button, clickCount);
-        this.recordStep({ action: "clickAt", x: params.x, y: params.y, button, clickCount });
-        return {
-          ok: true,
-          selector: `coords(${Math.round(params.x)},${Math.round(params.y)})`,
-          x: Math.round(params.x),
-          y: Math.round(params.y),
-          trusted: true
-        };
-      }
-
-      const frameCtx = await this.resolveFrameContext(params.frame);
-      const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
-      const synthetic = params.synthetic === true || (Boolean(frameCtx.executionContextId) && !frameCtx.offsetResolved);
-      const expr = `
-      (function() {
-        ${IN_PAGE_FINDER_JS}
-        const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
-        const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
-        let el = __nomsodFindElement(primarySpec);
-        let healedRef = false;
-        if (!el && fallbackSpec) {
-          el = __nomsodFindElement(fallbackSpec);
-          if (el) healedRef = true;
-        }
-        if (!el) {
-          return {
-            success: false,
-            error: 'Element not found: ' + ${JSON.stringify(spec.rawLabel)} + (${JSON.stringify(spec.isRef)} ? ' (ref may be stale after page update; call browser_snapshot again)' : '')
-          };
-        }
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        const rect = el.getBoundingClientRect();
-        const hasBox = rect.width > 0 && rect.height > 0;
-        if (${synthetic ? "true" : "false"} || !hasBox) {
-          if (typeof el.click === 'function') {
-            el.click();
-          } else {
-            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
-          }
-          return { success: true, syntheticUsed: true, healedRef };
-        }
-        return {
-          success: true,
-          syntheticUsed: false,
-          healedRef,
-          x: rect.left + rect.width / 2,
-          y: rect.top + rect.height / 2
-        };
-      })()
-    `;
-
-      const res = await this.send(
-        "Runtime.evaluate",
-        {
-          expression: expr,
-          returnByValue: true,
-          ...(frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {})
-        },
-        params.timeoutMs || 30000
-      );
-      const val = res?.result?.value;
-      if (!val || !val.success) {
-        throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
-      }
-
-      if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
-        const clickX = val.x + frameCtx.offsetX;
-        const clickY = val.y + frameCtx.offsetY;
-        await this.dispatchTrustedMouseClick(clickX, clickY, button, clickCount);
-        this.recordStep(
-          { action: "click", selector: params.selector, target: params.target, ...(params.frame !== undefined ? { frame: params.frame } : {}), button, clickCount },
-          { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
-        );
-        return {
-          ok: true,
-          selector: spec.cssSelector ?? spec.rawLabel,
-          x: Math.round(clickX),
-          y: Math.round(clickY),
-          trusted: true,
-          ...(val.healedRef ? { healedRef: true } : {})
-        };
-      }
-
-      this.recordStep(
-        { action: "click", selector: params.selector, target: params.target, ...(params.frame !== undefined ? { frame: params.frame } : {}), button, clickCount },
-        { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
-      );
-      return {
-        ok: true,
-        selector: spec.cssSelector ?? spec.rawLabel,
-        trusted: false,
-        ...(val.healedRef ? { healedRef: true } : {})
-      };
-    });
+    return this.withActiveOperation(() => executeBrowserClick(params, this.getInputActionsContext()));
   }
 
   public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
-    return this.withActiveOperation(async () => {
-      await this.ensureBrowser();
-      this.assertNoActiveDialog();
-      const frameCtx = await this.resolveFrameContext(params.frame);
-      const evalContext = frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {};
-      const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
-      const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
-
-      // Probe target element to decide between CDP Input.insertText (best for contenteditable / forced insertText)
-      // and React-safe native prototype setter (best for controlled <input> / <textarea>).
-      const probeExpr = buildTypeProbeExpression({
-        spec,
-        fallbackSemantic,
-        inputMode,
-        clearFirst
-      });
-
-      const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true, ...evalContext });
-      const probe = probeRes?.result?.value;
-      if (!probe || !probe.found) {
-        throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
-      }
-
-      let finalLength = text.length;
-      let resolvedMode: "insertText" | "dom" = "dom";
-
-      if (probe.useInsertText) {
-        resolvedMode = "insertText";
-        if (text.length > 0) {
-          await this.send("Input.insertText", { text });
-        }
-        const lenRes = await this.send("Runtime.evaluate", {
-          expression: `(() => {
-          const el = document.activeElement;
-          if (!el) return ${text.length};
-          return el.isContentEditable ? (el.textContent || '').length : String(el.value ?? '').length;
-        })()`,
-          returnByValue: true,
-          ...evalContext
-        });
-        if (typeof lenRes?.result?.value === "number") {
-          finalLength = lenRes.result.value;
-        }
-      } else {
-        const expr = buildTypeDomExpression({
-          spec,
-          fallbackSemantic,
-          text,
-          clearFirst
-        });
-
-        const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true, ...evalContext });
-        const val = res?.result?.value;
-        if (!val || !val.success) {
-          throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
-        }
-        finalLength = typeof val.length === "number" ? val.length : text.length;
-      }
-
-      if (pressEnter) {
-        await this.withRecordingSuppressed(() => this.keypress({ key: "Enter" }));
-      }
-
-      this.recordStep(
-        {
-          action: "type",
-          selector: params.selector,
-          target: params.target,
-          ...(params.frame !== undefined ? { frame: params.frame } : {}),
-          text,
-          clearFirst,
-          pressEnter,
-          inputMode
-        },
-        {
-          refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined,
-          isSensitive: Boolean(probe.isSensitive),
-          fieldHint: typeof probe.fieldHint === "string" ? probe.fieldHint : undefined,
-          fieldHints: Array.isArray(probe.fieldHints)
-            ? probe.fieldHints.filter((v: unknown): v is string => typeof v === "string" && v.trim().length > 0)
-            : undefined
-        }
-      );
-
-      return {
-        ok: true,
-        selector: spec.cssSelector ?? spec.rawLabel,
-        textLength: finalLength,
-        inputMode: resolvedMode,
-        ...(pressEnter ? { pressedEnter: true } : {})
-      };
-    });
+    return this.withActiveOperation(() => executeBrowserType(params, this.getInputActionsContext()));
   }
 
   public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
-    return this.withActiveOperation(async () => {
-    await this.ensureBrowser();
-    this.assertNoActiveDialog();
-    const frameCtx = await this.resolveFrameContext(params.frame);
-    const maxDepth = params.maxDepth || 6;
-    const textOnly = params.textOnly === true;
-    const mode: BrowserSnapshotMode = params.mode ?? "compact";
-    const includeConsole = params.includeConsole === true;
-    const diff = params.diff === true;
-    const query = typeof params.query === "string" && params.query.trim() ? params.query.trim() : "";
-    const selector = typeof params.selector === "string" && params.selector.trim()
-      ? resolveBrowserSelector(params.selector.trim())
-      : null;
-    const defaultMaxChars = textOnly ? 32_000 : mode === "full" ? 4_000 : 8_000;
-    const maxChars = typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
-      ? Math.min(Math.max(Math.trunc(params.maxChars), 200), 100_000)
-      : defaultMaxChars;
-
-    const expr = buildSnapshotExpression({
-      selector,
-      textOnly,
-      mode,
-      maxChars,
-      maxDepth
-    });
-
-    const res = await this.send("Runtime.evaluate", {
-      expression: expr,
-      returnByValue: true,
-      ...(frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {})
-    });
-    const val = res?.result?.value || {};
-    const currentUrl = this.safeUrl(typeof val.url === "string" ? val.url : "");
-
-    const isMainFrame = frameCtx.executionContextId === undefined;
-    if (!selector && isMainFrame) {
-      this.refMetadata.clear();
-    }
-    if (Array.isArray(val.refs)) {
-      for (const r of val.refs as RefSnapshotMeta[]) {
-        if (r && r.refId) this.refMetadata.set(r.refId, r);
-      }
-    }
-
-    let finalSnippet = "";
-    let totalChars = 0;
-    let truncated = false;
-    let diffStats: BrowserSnapshotResult["diffStats"];
-
-    if (textOnly) {
-      finalSnippet = "";
-      totalChars = typeof val.totalChars === "number" ? val.totalChars : 0;
-      truncated = Boolean(val.truncated);
-    } else if (mode === "full") {
-      const rawHtml = typeof val.htmlSnippet === "string" ? val.htmlSnippet : "";
-      totalChars = rawHtml.length;
-      truncated = rawHtml.length > maxChars;
-      finalSnippet = rawHtml.slice(0, maxChars);
-    } else {
-      let lines: string[] = Array.isArray(val.lines) ? val.lines : [];
-      const baseLinesForHistory = [...lines];
-
-      if (query) {
-        lines = filterSnapshotLinesByQuery(lines, query);
-      }
-      if (diff && isMainFrame && this.lastSnapshotUrl === currentUrl && this.lastSnapshotLines.length > 0) {
-        const diffRes = computeSnapshotDiff(this.lastSnapshotLines, lines);
-        lines = diffRes.lines;
-        diffStats = diffRes.stats;
-      }
-      if (isMainFrame && !selector && !query) {
-        this.lastSnapshotUrl = currentUrl;
-        this.lastSnapshotLines = baseLinesForHistory;
-      }
-      const joined = lines.join("\n");
-      totalChars = joined.length;
-      truncated = joined.length > maxChars;
-      finalSnippet = joined.slice(0, maxChars);
-    }
-
-    const result: BrowserSnapshotResult = {
-      url: currentUrl,
-      title: val.title || "",
-      mode,
-      htmlSnippet: finalSnippet,
-      hasErrors: this.hasErrors,
-      consoleCount: this.consoleLogs.length,
-      ...(Array.isArray(val.refs) ? { refCount: val.refs.length } : {}),
-      ...(includeConsole ? { consoleLogs: [...this.consoleLogs] } : {}),
-      ...(diffStats ? { diffStats } : {}),
-      ...(frameCtx.frameInfo ? { frame: frameCtx.frameInfo } : {})
-    };
-    if (textOnly) {
-      result.textContent = typeof val.textContent === "string" ? val.textContent : "";
-    }
-    if (selector !== null) {
-      result.selectorMatched = Boolean(val.selectorMatched);
-    }
-    result.truncated = truncated;
-    result.totalChars = totalChars;
-    return result;
-    });
+    return this.withActiveOperation(() => executeBrowserSnapshot(params, this.getFrameAndSnapshotContext()));
   }
 
   public async screenshot(params: BrowserScreenshotParams = {}): Promise<BrowserScreenshotResult> {
-    return this.withActiveOperation(async () => {
-      await this.ensureBrowser();
-      this.assertNoActiveDialog();
-      const fullPage = params.fullPage || false;
-
-      // Avoid changing a user-owned Chrome window when capturing a full-page screenshot.
-      let appliedDeviceOverride = false;
-      if (fullPage && this.attachedPort === null) {
-        try {
-          const metrics = await this.send("Page.getLayoutMetrics");
-          const contentSize = metrics?.contentSize || metrics?.cssContentSize;
-          if (contentSize && contentSize.width > 0 && contentSize.height > 0) {
-            await this.send("Emulation.setDeviceMetricsOverride", {
-              mobile: false,
-              width: Math.ceil(contentSize.width),
-              height: Math.ceil(contentSize.height),
-              deviceScaleFactor: 1
-            });
-            appliedDeviceOverride = true;
-          }
-        } catch {}
-      }
-
-      let res: any;
-      try {
-        res = await this.send("Page.captureScreenshot", {
-          format: "png",
-          captureBeyondViewport: fullPage
-        });
-      } finally {
-        if (appliedDeviceOverride) {
-          await this.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
-        }
-      }
-
-      const base64 = res.data;
-      const bytes = Math.round((base64.length * 3) / 4);
-
-      return {
-        base64,
-        mimeType: "image/png",
-        bytes
-      };
-    });
+    return this.withActiveOperation(() => executeBrowserScreenshot(params, this.getFrameAndSnapshotContext()));
   }
 
 
@@ -1607,64 +1151,19 @@ export class BrowserManager {
   public async hover(
     rawSelectorOrParams: string | { selector?: string; target?: BrowserSemanticTarget }
   ): Promise<{ ok: boolean; selector: string }> {
-    return this.withActiveOperation(async () => {
-    await this.ensureBrowser();
-    this.assertNoActiveDialog();
-    const params = typeof rawSelectorOrParams === "string"
-      ? { selector: rawSelectorOrParams }
-      : rawSelectorOrParams;
-    const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
-    const expression = buildHoverPointExpression({ spec, fallbackSemantic });
-    const result = await this.send("Runtime.evaluate", { expression, returnByValue: true });
-    const point = result?.result?.value;
-    if (!point) throw new Error("Hover target missing or hidden: " + spec.rawLabel);
-    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(point.x), y: Math.round(point.y) });
-    this.recordStep(
-      { action: "hover", selector: params.selector, target: params.target },
-      { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
-    );
-    return { ok: true, selector: spec.rawLabel };
-    });
+    return this.withActiveOperation(() => executeBrowserHover(rawSelectorOrParams, this.getInputActionsContext()));
   }
 
   public async keypress(params: { key: string; modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift"> }): Promise<{
     ok: boolean; key: string;
   }> {
-    return this.withActiveOperation(async () => {
-    await this.ensureBrowser();
-    const keyCodes: Record<string, number> = {
-      Enter: 13, Escape: 27, Tab: 9, Backspace: 8, Delete: 46,
-      ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Space: 32
-    };
-    const key = normalizeBrowserKey(params.key);
-    if (!Object.hasOwn(keyCodes, key) && !/^[a-zA-Z0-9]$/.test(key)) {
-      throw new Error("Unsupported key: " + params.key);
-    }
-    const mask: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
-    const modifiers = (params.modifiers || []).reduce((sum, item) => sum | (mask[item] || 0), 0);
-    const windowsVirtualKeyCode = keyCodes[key] ?? key.toUpperCase().charCodeAt(0);
-    const args = { key: key === "Space" ? " " : key, modifiers, windowsVirtualKeyCode };
-    await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...args });
-    await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...args });
-    this.recordStep({ action: "keypress", key, modifiers: params.modifiers });
-    return { ok: true, key };
-    });
+    return this.withActiveOperation(() => executeBrowserKeypress(params, this.getInputActionsContext()));
   }
 
   public async resize(params: { width: number; height: number; mobile?: boolean; deviceScaleFactor?: number }): Promise<{
     ok: boolean; width: number; height: number; mobile: boolean;
   }> {
-    return this.withActiveOperation(async () => {
-    await this.ensureBrowser();
-    const { width, height, mobile = false, deviceScaleFactor = 1 } = params;
-    if (!Number.isInteger(width) || width < 240 || width > 3840 ||
-        !Number.isInteger(height) || height < 240 || height > 2160 ||
-        !Number.isFinite(deviceScaleFactor) || deviceScaleFactor < 0.5 || deviceScaleFactor > 4) {
-      throw new Error("Invalid viewport size or device scale factor");
-    }
-    await this.send("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor });
-    return { ok: true, width, height, mobile };
-    });
+    return this.withActiveOperation(() => executeBrowserResize(params, this.getInputActionsContext()));
   }
 
   private getPageActionsContext(): BrowserPageActionsContext {
