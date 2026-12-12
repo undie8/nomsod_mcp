@@ -7,7 +7,6 @@ import type {
   MemoryDeleteResult,
   MemoryGetParams,
   MemoryGetResult,
-  MemoryListItem,
   MemoryManifest,
   MemoryManifestEntry,
   MemoryRecord,
@@ -32,13 +31,8 @@ import {
   safeUnlink,
   sha256Utf8
 } from "./cluster-sync-utils.js";
+import type { PreparedSearchDocument } from "./search-index.js";
 import {
-  prepareSearchDocument,
-  searchWeightedDocuments,
-  type PreparedSearchDocument
-} from "./search-index.js";
-import {
-  buildMemorySearchBuckets,
   bumpRevision,
   detectMemoryBump,
   generateMemoryId,
@@ -50,6 +44,24 @@ import {
   validateMemoryId,
   type MemoryQueryMatch
 } from "./memory-store-helpers.js";
+import {
+  MANIFEST_FILENAME,
+  MAX_CHANGE_NOTE_CHARS,
+  createCachedMemoryEntry,
+  loadMemoryManifest,
+  parseMemoryJson as parseMemoryJsonWithOpts,
+  readMemoryRecordCached,
+  reconcileMemoryDiskLocked,
+  saveMemoryManifest,
+  type MemoryDiskContext,
+  type MemoryRecordCacheEntry
+} from "./memory-store-disk.js";
+import {
+  findSimilarMemories,
+  formatMemoryGetResult,
+  searchLoadedMemories,
+  type LoadedMemoryEntry
+} from "./memory-store-query.js";
 import {
   notifyMemoryPeers,
   pullMemoriesFromPeer,
@@ -90,13 +102,6 @@ export interface ClusterMemoryStoreOptions {
   log?: (level: "info" | "warn", message: string) => void;
 }
 
-const MANIFEST_FILENAME = ".memories-manifest.json";
-const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-const MAX_TOMBSTONES = 1_500;
-const MAX_SEARCH_CONTENT_TOTAL_CHARS = 32_000;
-const RECONCILE_CONCURRENCY = 16;
-const MAX_CHANGE_NOTE_CHARS = 240;
-
 export class ClusterMemoryStore {
   readonly memoriesDir: string;
   private readonly nodeName: string;
@@ -117,16 +122,7 @@ export class ClusterMemoryStore {
   private readonly log: (level: "info" | "warn", message: string) => void;
   private readonly mutex = new AsyncMutex();
   private readonly inFlightNotifyPeers = new Set<string>();
-  private readonly recordCache = new Map<
-    string,
-    {
-      record: MemoryRecord;
-      sha256: string;
-      mtimeMs: number;
-      size: number;
-      preparedSearch: PreparedSearchDocument;
-    }
-  >();
+  private readonly recordCache = new Map<string, MemoryRecordCacheEntry>();
 
   private manifest: MemoryManifest;
   private initialized = false;
@@ -194,6 +190,20 @@ export class ClusterMemoryStore {
     }
   }
 
+  private getDiskContext(): MemoryDiskContext {
+    return {
+      memoriesDir: this.memoriesDir,
+      nodeName: this.nodeName,
+      maxFileBytes: this.maxFileBytes,
+      maxRevisions: this.maxRevisions,
+      recordCache: this.recordCache,
+      manifest: this.manifest,
+      now: this.now,
+      memoryFilePath: memoryId => this.memoryFilePath(memoryId),
+      tryReadBounded: (absPath, maxBytes) => this.tryReadBounded(absPath, maxBytes)
+    };
+  }
+
   async initialize(): Promise<void> {
     if (this.initialized) return;
     if (this.initPromise) return this.initPromise;
@@ -211,7 +221,10 @@ export class ClusterMemoryStore {
   private async initializeLocked(): Promise<void> {
     if (this.initialized) return;
     await fs.mkdir(this.memoriesDir, { recursive: true });
-    await this.loadManifestLocked();
+    const loaded = await loadMemoryManifest(this.manifestPath, this.memoriesDir, this.nodeName);
+    if (loaded) {
+      this.manifest = loaded;
+    }
     await this.reconcileLocalDiskLocked();
     this.initialized = true;
   }
@@ -254,74 +267,15 @@ export class ClusterMemoryStore {
     await this.mutex.runExclusive(async () => {});
   }
 
-  private async loadManifestLocked(): Promise<void> {
-    const raw = await this.tryReadBounded(this.manifestPath, MAX_MANIFEST_BYTES);
-    if (!raw) return;
-    try {
-      const parsed = JSON.parse(raw) as Partial<MemoryManifest>;
-      if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === "object") {
-        const clean = nullProtoRecord<MemoryManifestEntry>();
-        for (const [key, entry] of Object.entries(parsed.entries)) {
-          if (!entry || typeof entry !== "object") continue;
-          let validId: string;
-          try {
-            validId = validateMemoryId(key);
-          } catch {
-            continue;
-          }
-          if (
-            typeof entry.updatedAtMs === "number" &&
-            Number.isFinite(entry.updatedAtMs) &&
-            typeof entry.originNode === "string"
-          ) {
-            clean[validId] = {
-              memoryId: validId,
-              sha256: typeof entry.sha256 === "string" ? entry.sha256 : "",
-              bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
-              updatedAtMs: entry.updatedAtMs,
-              originNode: entry.originNode,
-              ...(entry.deleted ? { deleted: true } : {})
-            };
-          }
-        }
-        this.manifest = {
-          version: 1,
-          nodeName: this.nodeName,
-          updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
-          entries: clean
-        };
-      }
-    } catch {
-      // Corrupt manifest will be rebuilt from disk on reconcile
-    }
-  }
-
   private async saveManifestLocked(): Promise<void> {
-    this.pruneTombstonesLocked();
-    this.manifest.nodeName = this.nodeName;
-    this.manifest.updatedAtMs = this.now();
-    await assertNoSymlinkInside(this.manifestPath, this.memoriesDir);
-    await atomicWriteUtf8(this.manifestPath, JSON.stringify(this.manifest, null, 2));
-  }
-
-  private pruneTombstonesLocked(): void {
-    const cutoff = this.now() - this.tombstoneRetentionMs;
-    const tombstones: Array<[string, MemoryManifestEntry]> = [];
-    for (const [id, entry] of Object.entries(this.manifest.entries)) {
-      if (!entry.deleted) continue;
-      if (entry.updatedAtMs < cutoff) {
-        delete this.manifest.entries[id];
-      } else {
-        tombstones.push([id, entry]);
-      }
-    }
-    if (tombstones.length > MAX_TOMBSTONES) {
-      tombstones.sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
-      const excess = tombstones.length - MAX_TOMBSTONES;
-      for (let i = 0; i < excess; i++) {
-        delete this.manifest.entries[tombstones[i][0]];
-      }
-    }
+    await saveMemoryManifest(
+      this.manifest,
+      this.manifestPath,
+      this.memoriesDir,
+      this.nodeName,
+      this.now(),
+      this.tombstoneRetentionMs
+    );
   }
 
   private async reconcileLocalDisk(force = false): Promise<void> {
@@ -351,169 +305,14 @@ export class ClusterMemoryStore {
     sha256: string,
     mtimeMs: number,
     size: number
-  ): {
-    record: MemoryRecord;
-    sha256: string;
-    mtimeMs: number;
-    size: number;
-    preparedSearch: PreparedSearchDocument;
-  } {
-    const entry = {
-      record,
-      sha256,
-      mtimeMs,
-      size,
-      preparedSearch: prepareSearchDocument(buildMemorySearchBuckets(record))
-    };
+  ): MemoryRecordCacheEntry {
+    const entry = createCachedMemoryEntry(record, sha256, mtimeMs, size);
     this.recordCache.set(record.memoryId, entry);
     return entry;
   }
 
   private async reconcileLocalDiskLocked(): Promise<void> {
-    await fs.mkdir(this.memoriesDir, { recursive: true });
-    let dirents: import("node:fs").Dirent[] = [];
-    try {
-      dirents = await fs.readdir(this.memoriesDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    const candidates: Array<{ validId: string; fullPath: string }> = [];
-    for (const d of dirents) {
-      if (d.isSymbolicLink() || d.isDirectory()) continue;
-      const file = d.name;
-      if (!file.endsWith(".json") || file === MANIFEST_FILENAME) continue;
-      const base = file.slice(0, -5);
-      try {
-        const validId = validateMemoryId(base);
-        candidates.push({ validId, fullPath: path.join(this.memoriesDir, file) });
-      } catch {
-        continue;
-      }
-    }
-
-    const foundOnDisk = new Set<string>();
-    let changed = false;
-
-    for (let i = 0; i < candidates.length; i += RECONCILE_CONCURRENCY) {
-      const batch = candidates.slice(i, i + RECONCILE_CONCURRENCY);
-      const inspected = await Promise.all(
-        batch.map(async ({ validId, fullPath }) => {
-          let stat: import("node:fs").Stats;
-          try {
-            stat = await fs.lstat(fullPath);
-            if (stat.isSymbolicLink() || !stat.isFile() || stat.size > this.maxFileBytes) {
-              return null;
-            }
-          } catch {
-            return null;
-          }
-          const cached = this.recordCache.get(validId);
-          if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-            return { validId, fullPath, stat, cached, raw: null as string | null, rec: null as MemoryRecord | null };
-          }
-          const raw = await this.tryReadBounded(fullPath, this.maxFileBytes);
-          if (!raw) return null;
-          const rec = this.parseMemoryJson(raw, validId);
-          if (!rec) return null;
-          return { validId, fullPath, stat, cached: null, raw, rec };
-        })
-      );
-
-      for (const item of inspected) {
-        if (!item) continue;
-        const { validId, fullPath, stat } = item;
-        const existing = Object.hasOwn(this.manifest.entries, validId)
-          ? this.manifest.entries[validId]
-          : undefined;
-
-        if (item.cached) {
-          if (existing?.deleted) {
-            const recordUpdatedAtMs =
-              typeof item.cached.record.updatedAtMs === "number" &&
-              Number.isFinite(item.cached.record.updatedAtMs) &&
-              item.cached.record.updatedAtMs > 0
-                ? item.cached.record.updatedAtMs
-                : Math.round(stat.mtimeMs);
-            if (recordUpdatedAtMs <= existing.updatedAtMs) {
-              await safeUnlink(fullPath).catch(() => undefined);
-              this.recordCache.delete(validId);
-              continue;
-            }
-          }
-          foundOnDisk.add(validId);
-          if (!existing || existing.deleted || existing.sha256 !== item.cached.sha256) {
-            this.manifest.entries[validId] = {
-              memoryId: validId,
-              sha256: item.cached.sha256,
-              bytes: stat.size,
-              updatedAtMs: item.cached.record.updatedAtMs,
-              originNode: item.cached.record.originNode
-            };
-            changed = true;
-          }
-          continue;
-        }
-
-        const raw = item.raw!;
-        const rec = item.rec!;
-        if (existing?.deleted) {
-          const recordUpdatedAtMs =
-            typeof rec.updatedAtMs === "number" &&
-            Number.isFinite(rec.updatedAtMs) &&
-            rec.updatedAtMs > 0
-              ? rec.updatedAtMs
-              : Math.round(stat.mtimeMs);
-          if (recordUpdatedAtMs <= existing.updatedAtMs) {
-            await safeUnlink(fullPath).catch(() => undefined);
-            this.recordCache.delete(validId);
-            continue;
-          }
-        }
-        foundOnDisk.add(validId);
-        const sha = sha256Utf8(raw);
-        const bytes = Buffer.byteLength(raw, "utf8");
-        this.setCachedRecord(rec, sha, stat.mtimeMs, stat.size);
-        if (!existing || existing.deleted || existing.sha256 !== sha) {
-          this.manifest.entries[validId] = {
-            memoryId: validId,
-            sha256: sha,
-            bytes,
-            updatedAtMs: rec.updatedAtMs,
-            originNode: rec.originNode
-          };
-          changed = true;
-        }
-      }
-    }
-
-    for (const [id, entry] of Object.entries(this.manifest.entries)) {
-      if (!entry.deleted && !foundOnDisk.has(id)) {
-        const missing = await fs.lstat(this.memoryFilePath(id)).then(
-          () => false,
-          (err: NodeJS.ErrnoException) => err?.code === "ENOENT"
-        );
-        if (!missing) {
-          continue;
-        }
-        this.recordCache.delete(id);
-        this.manifest.entries[id] = {
-          memoryId: id,
-          sha256: "",
-          bytes: 0,
-          updatedAtMs: Math.max(this.now(), (entry.updatedAtMs ?? 0) + 1),
-          originNode: this.nodeName,
-          deleted: true
-        };
-        changed = true;
-      }
-    }
-    for (const cachedId of Array.from(this.recordCache.keys())) {
-      if (!foundOnDisk.has(cachedId)) {
-        this.recordCache.delete(cachedId);
-      }
-    }
-
+    const { changed } = await reconcileMemoryDiskLocked(this.getDiskContext());
     this.lastReconcileMs = this.now();
     if (changed) {
       await this.saveManifestLocked();
@@ -521,125 +320,15 @@ export class ClusterMemoryStore {
   }
 
   private parseMemoryJson(raw: string, expectedId?: string): MemoryRecord | null {
-    try {
-      const parsed = JSON.parse(raw) as Partial<MemoryRecord>;
-      if (!parsed || parsed.version !== 1) return null;
-      if (typeof parsed.memoryId !== "string") return null;
-      const validId = validateMemoryId(parsed.memoryId);
-      if (expectedId && validId !== expectedId) return null;
-      if (typeof parsed.title !== "string" || typeof parsed.content !== "string") return null;
-      const accountEmail = normalizeOptionalEmail(
-        typeof parsed.accountEmail === "string" ? parsed.accountEmail : undefined
-      );
-      const chatPlatform =
-        typeof parsed.chatPlatform === "string" && parsed.chatPlatform.trim()
-          ? parsed.chatPlatform.trim().toLowerCase().slice(0, 64)
-          : undefined;
-      const sourceSessionId =
-        typeof parsed.sourceSessionId === "string" && parsed.sourceSessionId.trim()
-          ? parsed.sourceSessionId.trim().slice(0, 96)
-          : undefined;
-      const lastVerifiedAtMs =
-        typeof parsed.lastVerifiedAtMs === "number" &&
-        Number.isFinite(parsed.lastVerifiedAtMs) &&
-        parsed.lastVerifiedAtMs > 0
-          ? Math.trunc(parsed.lastVerifiedAtMs)
-          : undefined;
-      const expiresAtMs =
-        typeof parsed.expiresAtMs === "number" &&
-        Number.isFinite(parsed.expiresAtMs) &&
-        parsed.expiresAtMs > 0
-          ? Math.trunc(parsed.expiresAtMs)
-          : undefined;
-      const revision = normalizeRevision(typeof parsed.revision === "string" ? parsed.revision : undefined);
-      const changeNote =
-        typeof parsed.changeNote === "string" && parsed.changeNote.trim()
-          ? clipTextSafe(parsed.changeNote.trim(), MAX_CHANGE_NOTE_CHARS)
-          : undefined;
-      const history: MemoryRevisionEntry[] | undefined = Array.isArray(parsed.history)
-        ? (parsed.history as unknown[])
-            .filter((h): h is Partial<MemoryRevisionEntry> => Boolean(h && typeof h === "object"))
-            .map(h => {
-              if (typeof h.title !== "string" || typeof h.content !== "string") return null;
-              const entryNote =
-                typeof h.changeNote === "string" && h.changeNote.trim()
-                  ? clipTextSafe(h.changeNote.trim(), MAX_CHANGE_NOTE_CHARS)
-                  : undefined;
-              return {
-                revision: normalizeRevision(typeof h.revision === "string" ? h.revision : undefined),
-                title: h.title,
-                category: normalizeCategory(typeof h.category === "string" ? h.category : "general"),
-                tags: Array.isArray(h.tags)
-                  ? h.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-                  : [],
-                content: h.content,
-                updatedAtMs: typeof h.updatedAtMs === "number" && Number.isFinite(h.updatedAtMs) ? h.updatedAtMs : 0,
-                originNode: typeof h.originNode === "string" ? h.originNode : this.nodeName,
-                ...(entryNote ? { changeNote: entryNote } : {})
-              } satisfies MemoryRevisionEntry;
-            })
-            .filter((h): h is MemoryRevisionEntry => h !== null)
-            .slice(0, this.maxRevisions)
-        : undefined;
-      return {
-        version: 1,
-        memoryId: validId,
-        title: parsed.title,
-        category: normalizeCategory(typeof parsed.category === "string" ? parsed.category : "general"),
-        tags: Array.isArray(parsed.tags)
-          ? parsed.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-          : [],
-        content: parsed.content,
-        createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0,
-        updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
-        originNode: typeof parsed.originNode === "string" ? parsed.originNode : this.nodeName,
-        revision,
-        ...(changeNote ? { changeNote } : {}),
-        ...(history && history.length > 0 ? { history } : {}),
-        ...(accountEmail ? { accountEmail } : {}),
-        ...(chatPlatform ? { chatPlatform } : {}),
-        ...(sourceSessionId ? { sourceSessionId } : {}),
-        ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
-        ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
-      };
-    } catch {
-      return null;
-    }
+    return parseMemoryJsonWithOpts(raw, {
+      expectedId,
+      nodeName: this.nodeName,
+      maxRevisions: this.maxRevisions
+    });
   }
 
-  private async readMemoryRecord(
-    memoryId: string
-  ): Promise<{
-    record: MemoryRecord;
-    sha256: string;
-    preparedSearch: PreparedSearchDocument;
-  } | null> {
-    const cached = this.recordCache.get(memoryId);
-    if (cached) {
-      return {
-        record: cached.record,
-        sha256: cached.sha256,
-        preparedSearch: cached.preparedSearch
-      };
-    }
-    const filePath = this.memoryFilePath(memoryId);
-    let stat: import("node:fs").Stats;
-    try {
-      stat = await fs.lstat(filePath);
-    } catch {
-      return null;
-    }
-    const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
-    if (!raw) return null;
-    const record = this.parseMemoryJson(raw, memoryId);
-    if (!record) return null;
-    const sha = sha256Utf8(raw);
-    const entry = this.setCachedRecord(record, sha, stat.mtimeMs, stat.size);
-    return {
-      record: entry.record,
-      sha256: entry.sha256,
-      preparedSearch: entry.preparedSearch
-    };
+  private async readMemoryRecord(memoryId: string): Promise<LoadedMemoryEntry | null> {
+    return readMemoryRecordCached(this.getDiskContext(), memoryId);
   }
 
   status(): MemorySyncStatus {
@@ -657,168 +346,20 @@ export class ClusterMemoryStore {
 
   async searchMemories(params?: MemorySearchParams): Promise<MemorySearchResult> {
     await this.reconcileLocalDisk();
-    const queryText = params?.query?.trim() || "";
-    const categoryFilter = params?.category ? normalizeCategory(params.category) : "";
-    const tagFilter = params?.tag?.trim().toLowerCase() || "";
-    const accountEmailFilter =
-      normalizeOptionalEmail(params?.accountEmail) || params?.accountEmail?.trim().toLowerCase() || "";
-    const limit = clampInt(params?.limit, 20, 1, 50);
-    const includeContent = Boolean(params?.includeContent);
-
     const manifestEntries = Object.values(this.manifest.entries)
       .filter(e => !e.deleted)
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
-    type LoadedEntry = {
-      record: MemoryRecord;
-      sha256: string;
-      preparedSearch: PreparedSearchDocument;
-    };
-    const allRecords: LoadedEntry[] = [];
+    const allRecords: LoadedMemoryEntry[] = [];
     for (const entry of manifestEntries) {
       const loaded = await this.readMemoryRecord(entry.memoryId);
       if (loaded) allRecords.push(loaded);
     }
-    allRecords.sort((a, b) => b.record.updatedAtMs - a.record.updatedAtMs);
 
-    const preFiltered: LoadedEntry[] = [];
-    for (const loaded of allRecords) {
-      if (categoryFilter && loaded.record.category !== categoryFilter) continue;
-      if (tagFilter && !loaded.record.tags.some(t => t.toLowerCase() === tagFilter)) continue;
-      if (
-        accountEmailFilter &&
-        (loaded.record.accountEmail || "").toLowerCase() !== accountEmailFilter
-      ) {
-        continue;
-      }
-      preFiltered.push(loaded);
-    }
-
-    let scored: Array<{ loaded: LoadedEntry; match: MemoryQueryMatch | null }>;
-    if (queryText) {
-      const searchHits = searchWeightedDocuments(
-        preFiltered.map(loaded => ({
-          item: loaded,
-          fallbackText: loaded.record.content || loaded.record.title,
-          prepared: loaded.preparedSearch
-        })),
-        queryText
-      );
-      scored = searchHits
-        .sort((a, b) => {
-          const diff = b.score - a.score;
-          if (diff !== 0) return diff;
-          return b.item.record.updatedAtMs - a.item.record.updatedAtMs;
-        })
-        .map(h => ({
-          loaded: h.item,
-          match: { score: h.score, matchedFields: h.matchedFields, snippet: h.snippet }
-        }));
-    } else {
-      scored = preFiltered.map(loaded => ({ loaded, match: null }));
-    }
-
-    const nowMs = this.now();
-    let remainingContentChars = MAX_SEARCH_CONTENT_TOTAL_CHARS;
-    const memories: MemoryListItem[] = scored.slice(0, limit).map(({ loaded, match }) => {
-      const rec = loaded.record;
-      const item: MemoryListItem = {
-        memoryId: rec.memoryId,
-        title: rec.title,
-        category: rec.category,
-        tags: [...rec.tags],
-        revision: normalizeRevision(rec.revision),
-        historyCount: rec.history?.length ?? 0,
-        preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
-        updatedAtMs: rec.updatedAtMs,
-        originNode: rec.originNode,
-        ...(rec.accountEmail ? { accountEmail: rec.accountEmail } : {}),
-        ...(rec.chatPlatform ? { chatPlatform: rec.chatPlatform } : {}),
-        ...(rec.sourceSessionId ? { sourceSessionId: rec.sourceSessionId } : {}),
-        ...(rec.lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs: rec.lastVerifiedAtMs } : {}),
-        ...(rec.expiresAtMs !== undefined ? { expiresAtMs: rec.expiresAtMs } : {}),
-        ...(rec.expiresAtMs !== undefined && rec.expiresAtMs <= nowMs ? { expired: true } : {})
-      };
-      if (includeContent) {
-        item.sha256 = loaded.sha256;
-        if (rec.content.length <= remainingContentChars) {
-          item.content = rec.content;
-          remainingContentChars -= rec.content.length;
-        } else if (remainingContentChars >= 4) {
-          item.content = clipTextSafe(rec.content, remainingContentChars);
-          item.contentTruncated = true;
-          remainingContentChars = 0;
-        } else {
-          item.contentTruncated = true;
-        }
-      }
-      if (match) {
-        item.matchScore = match.score;
-        item.matchSnippet = match.snippet;
-        item.matchedFields = match.matchedFields;
-      }
-      return item;
-    });
-
-    const result: MemorySearchResult = {
+    return searchLoadedMemories(allRecords, params, {
       nodeName: this.nodeName,
-      total: scored.length,
-      memories
-    };
-    if (queryText) result.query = queryText;
-    return result;
-  }
-
-  private formatGetResult(
-    record: MemoryRecord,
-    sha256: string,
-    params: MemoryGetParams
-  ): MemoryGetResult {
-    const rev = normalizeRevision(record.revision);
-    const history = record.history ?? [];
-    const historyCount = history.length;
-    const includeHistory = Boolean(params.includeHistory);
-    let memoryView: MemoryRecord;
-    if (includeHistory) {
-      memoryView = {
-        ...record,
-        tags: [...record.tags],
-        revision: rev,
-        ...(historyCount > 0
-          ? { history: history.map(h => ({ ...h, tags: [...h.tags] })) }
-          : {})
-      };
-    } else {
-      const { history: _omitted, ...rest } = record;
-      memoryView = { ...rest, tags: [...record.tags], revision: rev };
-    }
-    const result: MemoryGetResult = {
-      found: true,
-      memory: memoryView,
-      sha256,
-      historyCount
-    };
-    if (params.revision !== undefined) {
-      const targetRev = parseRevision(params.revision);
-      if (!targetRev) {
-        result.requestedRevision = null;
-      } else if (targetRev === rev) {
-        result.requestedRevision = {
-          revision: rev,
-          title: record.title,
-          category: record.category,
-          tags: [...record.tags],
-          content: record.content,
-          updatedAtMs: record.updatedAtMs,
-          originNode: record.originNode,
-          ...(record.changeNote ? { changeNote: record.changeNote } : {})
-        };
-      } else {
-        const matched = history.find(h => normalizeRevision(h.revision) === targetRev);
-        result.requestedRevision = matched ? { ...matched, tags: [...matched.tags] } : null;
-      }
-    }
-    return result;
+      nowMs: this.now()
+    });
   }
 
   async getMemory(params: MemoryGetParams): Promise<MemoryGetResult> {
@@ -848,7 +389,7 @@ export class ClusterMemoryStore {
 
       const cached = this.recordCache.get(validId);
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-        return this.formatGetResult(cached.record, cached.sha256, params);
+        return formatMemoryGetResult(cached.record, cached.sha256, params);
       }
 
       const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
@@ -873,7 +414,7 @@ export class ClusterMemoryStore {
         };
         await this.saveManifestLocked();
       }
-      return this.formatGetResult(entry.record, entry.sha256, params);
+      return formatMemoryGetResult(entry.record, entry.sha256, params);
     });
   }
 
@@ -961,18 +502,7 @@ export class ClusterMemoryStore {
             });
           }
         }
-        if (candidates.length > 0) {
-          const hits = searchWeightedDocuments(candidates, title)
-            .sort((a, b) => b.score - a.score)
-            .slice(0, 3);
-          if (hits.length > 0) {
-            similarMemories = hits.map(h => ({
-              memoryId: h.item.memoryId,
-              title: h.item.title,
-              score: h.score
-            }));
-          }
-        }
+        similarMemories = findSimilarMemories(candidates, title, 3);
       }
 
       const nowMs = Math.max(this.now(), (existingEntry?.updatedAtMs ?? 0) + 1);
