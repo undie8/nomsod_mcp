@@ -1,9 +1,9 @@
 {
   "name": "nomsod-mcp",
-  "version": "0.4.111",
+  "version": "0.4.112",
   "private": true,
   "type": "module",
-  "description": "Cross-platform multi-computer MCP gateway and agent for ChatGPT",
+  "description": "Cross-platform multi-computer MCP gateway, cluster sync hub, and agent for Gemini, ChatGPT, and Claude",
   "scripts": {
     "start": "tsx src/bootstrap/supervisor.ts",
     "agent": "tsx src/bootstrap/agent.ts",
@@ -15,7 +15,9 @@
     "dev:agent": "tsx src/bootstrap/agent.ts",
     "runtime": "tsx src/gateway/main.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "doctor": "node scripts/doctor.mjs",
+    "sync:repos": "node scripts/release/sync-cluster-repos.mjs"
   },
   "engines": {
     "node": ">=20"

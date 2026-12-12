@@ -11,10 +11,10 @@ A fresh Windows or macOS computer normally installs through the dedicated `insta
 ## Topology
 
 ```text
-                         ChatGPT
+                 Gemini / ChatGPT / Claude (MCP Clients)
                             |
-                    OAuth 2.0 + PKCE
-                    Streamable HTTP
+                    OAuth 2.0 + PKCE (or Confidential)
+                    Streamable HTTP (/mcp?tools=...)
                             |
                             v
 +-----------------------------------------------------------+
@@ -63,6 +63,8 @@ Responsibilities:
 - localhost-only Runtime control API
 - Gateway Runtime release management
 - blue/green cut-over and rollback
+- cluster-synced state stores (sessions, memories with lossless revision merge, global profile/skills, SSH Mesh, agentless SSH targets, Upstream MCP registry, Relay channels, and encrypted Cluster Secrets)
+- unified single-round-trip peer digest (`GET /internal/sync/digest`) and Web Dashboard (`/dashboard`) with Release Cockpit
 
 It is intentionally small and should not be part of ordinary self-repair edits.
 

@@ -34,11 +34,11 @@ Baseline: `v0.4.108` (`a688c87`) — Overall 3-Agent Review Score: **7.9 / 10**
 - [x] Subagent Review + Release `v0.4.111`.
 
 ## Phase 4 — Cross-Platform DX (`npm run doctor`, Parallel Node Repo Sync) & Docs Refresh (`v0.4.112`)
-- [ ] Add `scripts/doctor.mjs` (`npm run doctor`) for cross-OS preflight checks (`VERSION` == `package.json` == `package-lock.json`, `.env` vs `.env.example`, SOT drift, local health, `NOMSOD_DEV_REPO_DIR`).
-- [ ] Add `scripts/release/sync-cluster-repos.mjs` (parallel `Promise.allSettled` SSH repo sync usable on both Windows & macOS; `npm run sync:repos`).
-- [ ] Refresh `README.md`, `package.json` description, `.env.example`, `docs/ARCHITECTURE.md` to match current architecture, and trim/archive outdated handoff docs.
-- [ ] Add tests for `sync-cluster-repos` and `scripts/mcp/codex-mcp-bridge.mjs`.
-- [ ] Subagent Review + Release `v0.4.112`.
+- [x] Add `scripts/doctor.mjs` (`npm run doctor`) for cross-OS preflight checks (`VERSION` == `package.json` == `package-lock.json`, `.env` vs `.env.example`, SOT drift, local health, `NOMSOD_DEV_REPO_DIR`).
+- [x] Add `scripts/release/sync-cluster-repos.mjs` (parallel `Promise.allSettled` SSH repo sync usable on both Windows & macOS; `npm run sync:repos`).
+- [x] Refresh `README.md`, `package.json` description, `.env.example`, `docs/ARCHITECTURE.md` to match current architecture, and trim/archive outdated handoff docs.
+- [x] Add tests for `sync-cluster-repos` and `scripts/mcp/codex-mcp-bridge.mjs`.
+- [x] Subagent Review + Release `v0.4.112`.
 
 ## Phase 5 — Modularization Refactor (Decompose Monoliths Safely) (`v0.4.113`)
 - [ ] Decompose `src/supervisor/main.ts` (extract `ssh-target-dispatcher.ts`, `support-cluster-coordinator.ts`, `control-routes.ts`).

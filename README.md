@@ -1,8 +1,8 @@
 # Nomsod MCP
 
-Nomsod MCP is a cross-platform remote-computer MCP bridge designed for ChatGPT.
+Nomsod MCP is a cross-platform remote-computer MCP gateway, cluster sync hub, and agent for Gemini, ChatGPT, Claude, and MCP-compatible clients.
 
-The project is intended to replace separate Windows/macOS connectors with one architecture that can run on Windows, macOS, or Linux without hardcoded computer names and without any 9Router dependency.
+The project replaces separate Windows/macOS connectors with one active-active architecture that runs on Windows, macOS, and Linux without hardcoded computer names.
 
 ## Core architecture
 
@@ -452,3 +452,13 @@ Nomsod includes Chrome attach, tabs, hover, keyboard, responsive emulation, netw
 ### Auto Approve tool policy
 
 Nomsod uses centralized owner-trusted Auto Approve hints across all existing and future MCP tools by default. Set NOMSOD_AUTO_APPROVE_TOOLS=false for Strict mode. These hints do not change actual tool effects, and the host may still request confirmation. See [Project policy](AGENTS.md) and [Tool registration skill](.agents/skills/nomsod-tool-approval/SKILL.md).
+
+### MCP Toolsets (Slim Mode)
+
+Clients can reduce `tools/list` token overhead by requesting specific toolsets via query string (`/mcp?tools=core,browser`) or HTTP header (`X-Nomsod-Toolsets: core,desktop`). Available toolsets: `core`, `browser`, `desktop`, `admin`, and `all` (default).
+
+### Cluster Dashboard, Command Palette & Developer Commands
+
+- **Web Dashboard (`/dashboard`)**: Google OAuth / owner-key protected monochrome UI with smart background polling (preserves active form focus and pauses while hidden), keyboard-first Command Palette (`⌘K` / `Ctrl+K` / `/`), native modal dialogs, and a **Release & Cluster Cockpit** with one-click dev repo sync.
+- **`npm run doctor`**: Cross-platform preflight check for `VERSION` / `package.json` / `package-lock.json` parity, Node.js >= 22, compiled `dist/`, `.env` key coverage, `NOMSOD_DEV_REPO_DIR` branch/cleanliness, and local Supervisor/Guardian health.
+- **`npm run sync:repos`**: Cross-platform parallel SSH Mesh dev-repo sync (`git pull --ff-only origin main`) across opted-in peer nodes (`--json`, `--alias`, `--timeout`).

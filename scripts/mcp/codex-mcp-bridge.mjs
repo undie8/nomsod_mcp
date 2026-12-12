@@ -53,12 +53,29 @@ function runCommand(bin, args, options = {}) {
     let stderr = "";
     let timedOut = false;
 
-    const child = spawn(bin, args, {
-      cwd: options.cwd || process.cwd(),
-      env: process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const quoteCmdArg = (value) => {
+      const s = String(value).replace(/"/g, '""');
+      return `"${s}"`;
+    };
+    const child = isWinBatch
+      ? spawn(
+          process.env.ComSpec || "cmd.exe",
+          ["/d", "/s", "/c", `"${[bin, ...args].map(quoteCmdArg).join(" ")}"`],
+          {
+            cwd: options.cwd || process.cwd(),
+            env: process.env,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          }
+        )
+      : spawn(bin, args, {
+          cwd: options.cwd || process.cwd(),
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
 
     const timer = setTimeout(() => {
       timedOut = true;
