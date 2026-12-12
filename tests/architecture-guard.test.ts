@@ -28,7 +28,11 @@ function toRel(absPath: string): string {
 function extractRelativeImportsFromAst(sf: ts.SourceFile): string[] {
   const specs: string[] = [];
   const recordSpec = (node: ts.Expression | undefined) => {
-    if (node && ts.isStringLiteral(node) && node.text.startsWith(".")) {
+    if (
+      node &&
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      node.text.startsWith(".")
+    ) {
       specs.push(node.text);
     }
   };
@@ -41,6 +45,8 @@ function extractRelativeImportsFromAst(sf: ts.SourceFile): string[] {
       node.arguments.length >= 1
     ) {
       recordSpec(node.arguments[0]);
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      recordSpec(node.argument.literal);
     }
     ts.forEachChild(node, visit);
   };

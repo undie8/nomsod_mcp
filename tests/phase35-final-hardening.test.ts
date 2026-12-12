@@ -123,11 +123,11 @@ describe("phase35 final hardening", () => {
   it("accepts signed >256 KiB OAuth revocation sync payloads up to 1 MiB", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-oauth-large-"));
     tempDirs.push(dir);
-    const oauth = new OAuthService("https://mcp.example.test", "owner-key-123");
-    await oauth.initialize();
-
     const clusterId = "test-cluster";
     const clusterKey = "super-secret-cluster-key-0123456789abcdef";
+    const store = new OAuthStore(path.join(dir, "oauth.json"), clusterKey, dir);
+    const oauth = new OAuthService("https://mcp.example.test", "owner-key-123", store);
+    await oauth.initialize();
 
     const peerServer = createPeerHttpServer({
       root: dir,
