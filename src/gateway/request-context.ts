@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 
 export type McpToolsetName =
   | "cluster-context"
@@ -64,6 +65,7 @@ export function parseMcpToolsets(raw: string | string[] | null | undefined): Set
 }
 
 export interface McpRequestContext {
+  reqId?: string;
   accountEmail?: string;
   tokenKey?: string;
   toolsets?: Set<McpToolsetName> | null;
@@ -72,7 +74,10 @@ export interface McpRequestContext {
 const mcpRequestContextStorage = new AsyncLocalStorage<McpRequestContext>();
 
 export function runWithMcpRequestContext<T>(ctx: McpRequestContext, fn: () => T): T {
-  return mcpRequestContextStorage.run(ctx, fn);
+  const withReqId: McpRequestContext = ctx.reqId
+    ? ctx
+    : { ...ctx, reqId: randomBytes(4).toString("hex") };
+  return mcpRequestContextStorage.run(withReqId, fn);
 }
 
 export function getMcpRequestContext(): McpRequestContext | undefined {

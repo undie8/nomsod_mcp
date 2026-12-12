@@ -8,11 +8,32 @@ import {
 } from "./browser-chrome-discovery.js";
 
 export interface PendingCdpRequest {
-  resolve: (val: any) => void;
-  reject: (err: any) => void;
+  resolve: (val: unknown) => void;
+  reject: (err: unknown) => void;
   timer: NodeJS.Timeout;
   method: string;
   sessionId?: string;
+}
+
+interface RawCdpTargetInfo {
+  targetId?: unknown;
+  type?: unknown;
+  title?: unknown;
+  url?: unknown;
+}
+
+function mapRawCdpTargetInfos(raw: unknown): BrowserTargetInfo[] {
+  const infos = Array.isArray(raw) ? (raw as RawCdpTargetInfo[]) : [];
+  return infos
+    .filter((item): item is RawCdpTargetInfo & { targetId: string; type: string } =>
+      Boolean(item && item.type === "page" && typeof item.targetId === "string"))
+    .map((item) => ({
+      id: item.targetId,
+      type: item.type,
+      title: typeof item.title === "string" ? item.title : "",
+      url: typeof item.url === "string" ? item.url : "",
+      viaBrowserSession: true
+    }));
 }
 
 export interface BrowserCdpConnectionContext {
@@ -88,16 +109,7 @@ export async function targetsViaBrowserWsHelper(
   const canReuseWs = ctx.getBrowserWsUrl() === wsUrl && ws && ws.readyState === WebSocket.OPEN;
   if (canReuseWs) {
     const res = await ctx.sendRaw("Target.getTargets", {}, 10000);
-    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-    return infos
-      .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
-      .map((item: any) => ({
-        id: item.targetId,
-        type: item.type,
-        title: typeof item.title === "string" ? item.title : "",
-        url: typeof item.url === "string" ? item.url : "",
-        viaBrowserSession: true
-      }));
+    return mapRawCdpTargetInfos(res?.targetInfos);
   }
 
   // Open and REUSE a single persistent browser-level WebSocket so Chrome 136+
@@ -113,23 +125,14 @@ export async function targetsViaBrowserWsHelper(
     await ctx.connectWs(wsUrl, 15000);
     ctx.setBrowserWsUrl(wsUrl);
     const res = await ctx.sendRaw("Target.getTargets", {}, 15000);
-    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-    return infos
-      .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
-      .map((item: any) => ({
-        id: item.targetId,
-        type: item.type,
-        title: typeof item.title === "string" ? item.title : "",
-        url: typeof item.url === "string" ? item.url : "",
-        viaBrowserSession: true
-      }));
-  } catch (err: any) {
+    return mapRawCdpTargetInfos(res?.targetInfos);
+  } catch (err: unknown) {
     if (ctx.getWs()) {
       ctx.closeCurrentWs("replacing browser websocket");
     }
     ctx.setBrowserWsUrl(null);
     ctx.setActiveSessionId(null);
-    const msg = String(err?.message || err || "");
+    const msg = err instanceof Error ? err.message : String(err || "");
     if (/timeout/i.test(msg)) {
       throw new Error(
         "Timeout querying Chrome DevTools targets via DevToolsActivePort (Chrome 136+ may be waiting for the 'Allow remote debugging?' confirmation dialog; auto-approval was attempted)."
@@ -291,9 +294,16 @@ export async function connectWsHelper(
 }
 
 export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: string): void {
-  let msg: any;
+  let msg: {
+    id?: number;
+    error?: { message?: string };
+    result?: unknown;
+    method?: string;
+    sessionId?: string;
+    params?: Record<string, unknown>;
+  };
   try {
-    msg = JSON.parse(data);
+    msg = JSON.parse(data) as typeof msg;
   } catch {
     return;
   }

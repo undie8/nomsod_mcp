@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import { captureFileBackup } from "./file-backup.js";
@@ -84,18 +86,30 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
   if (net.isIPv6(ip)) {
     if (ip === "::" || ip === "0:0:0:0:0:0:0:0") return "blocked";
     if (ip === "::1") return "internal";
+    // Block deprecated IPv4-compatible IPv6 addresses (::a.b.c.d or ::/96)
+    if (ip.startsWith("::") && ip !== "::1") {
+      return "blocked";
+    }
+    if (ip.startsWith("0:0:0:0:0:0:")) {
+      return "blocked";
+    }
     if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) {
       return "blocked"; // Link-local fe80::/10
     }
     if (ip.startsWith("fc") || ip.startsWith("fd")) return "blocked"; // ULA / AWS EC2 IMDSv2 fd00:ec2::254
     if (ip.startsWith("ff")) return "blocked"; // Multicast
+    if (ip.startsWith("64:ff9b:")) return "blocked"; // NAT64 well-known / local-use prefix (RFC 6052 / 8215)
+    if (ip.startsWith("2002:")) return "blocked"; // 6to4 tunnel prefix (RFC 3056)
+    if (ip.startsWith("2001:0:") || ip.startsWith("2001::")) return "blocked"; // Teredo (RFC 4380)
     return "public";
   }
 
   return "blocked";
 }
 
-export async function assertSafeBinarySourceUrl(parsedUrl: URL): Promise<void> {
+export async function assertSafeBinarySourceUrl(
+  parsedUrl: URL
+): Promise<{ pinnedAddress: string; family: 4 | 6 }> {
   if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
     throw new Error(`sourceUrl must use http:// or https:// protocol (got ${parsedUrl.protocol})`);
   }
@@ -140,26 +154,89 @@ export async function assertSafeBinarySourceUrl(parsedUrl: URL): Promise<void> {
       );
     }
   }
+  const pinnedAddress = ips[0];
+  const family: 4 | 6 = net.isIPv6(pinnedAddress) ? 6 : 4;
+  return { pinnedAddress, family };
+}
+
+interface PinnedHttpResponse {
+  status: number;
+  statusText: string;
+  headers: http.IncomingHttpHeaders;
+  stream: http.IncomingMessage;
+}
+
+function requestWithPinnedAddress(
+  targetUrl: URL,
+  pinnedAddress: string,
+  family: 4 | 6,
+  timeoutMs: number
+): Promise<PinnedHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const isHttps = targetUrl.protocol === "https:";
+    const transport = isHttps ? https : http;
+    const pinnedLookup: http.RequestOptions["lookup"] = ((
+      _hostname: string,
+      options: unknown,
+      callback?: (...args: unknown[]) => void
+    ) => {
+      const cb = typeof options === "function" ? options : callback;
+      if (typeof cb !== "function") return;
+      const wantsAll = typeof options === "object" && options !== null && Boolean((options as { all?: boolean }).all);
+      if (wantsAll) {
+        cb(null, [{ address: pinnedAddress, family }]);
+      } else {
+        cb(null, pinnedAddress, family);
+      }
+    }) as http.RequestOptions["lookup"];
+
+    const req = transport.request(
+      targetUrl,
+      {
+        method: "GET",
+        lookup: pinnedLookup,
+        timeout: timeoutMs,
+        ...(isHttps && !net.isIP(targetUrl.hostname)
+          ? { servername: targetUrl.hostname }
+          : {})
+      },
+      res => {
+        resolve({
+          status: res.statusCode ?? 0,
+          statusText: res.statusMessage ?? "",
+          headers: res.headers,
+          stream: res
+        });
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`sourceUrl request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", err => {
+      reject(err);
+    });
+    req.end();
+  });
 }
 
 async function fetchValidatedSourceUrl(
   initialUrl: URL,
   timeoutMs: number
-): Promise<{ response: Response; finalUrl: URL }> {
+): Promise<{ response: PinnedHttpResponse; finalUrl: URL }> {
   const MAX_REDIRECTS = 5;
   const deadline = Date.now() + timeoutMs;
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    await assertSafeBinarySourceUrl(currentUrl);
+    const { pinnedAddress, family } = await assertSafeBinarySourceUrl(currentUrl);
     const remainingMs = Math.max(1_000, deadline - Date.now());
-    const response = await fetch(currentUrl.toString(), {
-      redirect: "manual",
-      signal: AbortSignal.timeout(remainingMs)
-    });
+    const response = await requestWithPinnedAddress(currentUrl, pinnedAddress, family, remainingMs);
     if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      await response.body?.cancel().catch(() => undefined);
+      const rawLocation = response.headers.location;
+      const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+      response.stream.resume();
+      response.stream.destroy();
       if (!location) {
         throw new Error(`Redirect response (HTTP ${response.status}) missing Location header`);
       }
@@ -546,19 +623,24 @@ export async function executeBinaryFsAction(
             ? Math.min(Math.max(Math.trunc(params.timeoutMs), 1000), 300_000)
             : 120_000;
         const { response } = await fetchValidatedSourceUrl(parsedSourceUrl, timeoutMs);
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => undefined);
+        if (response.status < 200 || response.status >= 300) {
+          response.stream.resume();
+          response.stream.destroy();
           throw new Error(`Failed to download sourceUrl: HTTP ${response.status} ${response.statusText}`);
         }
-        const contentLengthHeader = response.headers.get("content-length");
+        const rawContentLength = response.headers["content-length"];
+        const contentLengthHeader = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
         if (contentLengthHeader) {
           const declaredSize = Number(contentLengthHeader);
           if (Number.isFinite(declaredSize) && declaredSize > maxBytes) {
-            await response.body?.cancel().catch(() => undefined);
+            response.stream.resume();
+            response.stream.destroy();
             throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
           }
         }
-        const contentType = response.headers.get("content-type")?.split(";")[0]?.trim() || undefined;
+        const rawContentType = response.headers["content-type"];
+        const contentTypeStr = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+        const contentType = contentTypeStr?.split(";")[0]?.trim() || undefined;
         const tmpSibling = `${target}.nomsod-bin-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`;
         const hash = createHash("sha256");
         let bytesWritten = 0;
@@ -568,42 +650,34 @@ export async function executeBinaryFsAction(
           if (!streamError) streamError = err;
         });
         try {
-          if (response.body) {
-            const reader = response.body.getReader();
-            try {
-              while (true) {
-                if (streamError) throw streamError;
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (!value || value.byteLength === 0) continue;
-                bytesWritten += value.byteLength;
-                if (bytesWritten > maxBytes) {
-                  await reader.cancel().catch(() => undefined);
-                  throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+          for await (const rawChunk of response.stream) {
+            if (streamError) throw streamError;
+            const value = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            if (value.byteLength === 0) continue;
+            bytesWritten += value.byteLength;
+            if (bytesWritten > maxBytes) {
+              response.stream.destroy();
+              throw new Error(`File exceeds maximum size of ${maxBytes} bytes.`);
+            }
+            hash.update(value);
+            if (streamError) throw streamError;
+            if (!ws.write(value)) {
+              await new Promise<void>((resolve, reject) => {
+                if (streamError) {
+                  reject(streamError);
+                  return;
                 }
-                hash.update(value);
-                if (streamError) throw streamError;
-                if (!ws.write(value)) {
-                  await new Promise<void>((resolve, reject) => {
-                    if (streamError) {
-                      reject(streamError);
-                      return;
-                    }
-                    const onDrain = () => {
-                      ws.off("error", onErr);
-                      resolve();
-                    };
-                    const onErr = (e: Error) => {
-                      ws.off("drain", onDrain);
-                      reject(e);
-                    };
-                    ws.once("drain", onDrain);
-                    ws.once("error", onErr);
-                  });
-                }
-              }
-            } finally {
-              reader.releaseLock();
+                const onDrain = () => {
+                  ws.off("error", onErr);
+                  resolve();
+                };
+                const onErr = (e: Error) => {
+                  ws.off("drain", onDrain);
+                  reject(e);
+                };
+                ws.once("drain", onDrain);
+                ws.once("error", onErr);
+              });
             }
           }
           if (streamError) throw streamError;

@@ -8,6 +8,7 @@ import {
   normalizeSocketHostPort,
   signPeerHealthProof,
   signPeerResponse,
+  verifyPeerAuthHeaders,
   verifyPeerAuthRequest
 } from "./cluster-sync-utils.js";
 import { serveDistribution } from "./distribution.js";
@@ -163,6 +164,11 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
           return;
         }
         const requestTarget = url.pathname + url.search;
+        const preAuth = verifyPeerAuthHeaders(req, requestTarget, clusterId, clusterKey);
+        if (!preAuth.ok) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
         const maxPostBytes =
           url.pathname === "/internal/support/request"
             ? 20 * 1024 * 1024

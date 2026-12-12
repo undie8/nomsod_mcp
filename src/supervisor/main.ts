@@ -19,6 +19,7 @@ import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import {
+  executeSupervisorShutdown,
   psSingleQuote,
   renderSupportCmd as renderSupportCmdHelper,
   renderSupportRunPs1 as renderSupportRunPs1Helper
@@ -657,6 +658,7 @@ sessionStore.start();
 memoryStore.start();
 sshMeshStore.start();
 sshTargetStore.start();
+sshTargetDispatcher.startPeriodicProbes();
 upstreamMcpStore.start();
 relayStore.start();
 clusterSecretsStore.start();
@@ -702,43 +704,33 @@ async function shutdown(): Promise<void> {
   shuttingDown = true;
 
   console.log("[supervisor] shutting down");
-  tempMedia.stop();
-  macHousekeeping.stop();
-  clusterMonitor.stop();
-  clearInterval(tunnelReadyTimer);
-  clearInterval(supportSyncTimer);
-  clearInterval(sshKeySyncTimer);
-  sshTargetDispatcher.clearTimers();
-  if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
-  macHousekeeping = { stop: () => {} };
-  const forceExitTimer = setTimeout(() => {
-    console.warn("[supervisor] graceful shutdown timed out; forcing exit");
-    process.exit(0);
-  }, 8_000);
-  forceExitTimer.unref();
-
-  // Stop accepting new HTTP requests and give in-flight requests a brief drain window
-  // BEFORE shutting down runtime workers and the agent hub so active requests do not get 502s.
-  publicServer.closeIdleConnections?.();
-  controlServer.closeIdleConnections?.();
-
-  const closeGraceTimer = setTimeout(() => {
-    publicServer.closeAllConnections?.();
-    controlServer.closeAllConnections?.();
-  }, 2_500);
-  closeGraceTimer.unref();
-
-  await Promise.all([
-    new Promise<void>(resolve => publicServer.close(() => resolve())),
-    new Promise<void>(resolve => controlServer.close(() => resolve()))
-  ]);
-  clearTimeout(closeGraceTimer);
-
-  await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
-  await runtimeManager.shutdown();
-  hub.close();
-  clearTimeout(forceExitTimer);
+  await executeSupervisorShutdown({
+    servers: [publicServer, controlServer],
+    stopTimers: () => {
+      tempMedia.stop();
+      macHousekeeping.stop();
+      clusterMonitor.stop();
+      clearInterval(tunnelReadyTimer);
+      clearInterval(supportSyncTimer);
+      clearInterval(sshKeySyncTimer);
+      sshTargetDispatcher.clearTimers();
+      if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
+      macHousekeeping = { stop: () => {} };
+    },
+    storeAndPeerSteps: [
+      { label: "peerListener", stop: () => peerListener.stop() },
+      { label: "profileStore", stop: () => profileStore.stop() },
+      { label: "sessionStore", stop: () => sessionStore.stop() },
+      { label: "memoryStore", stop: () => memoryStore.stop() },
+      { label: "sshMeshStore", stop: () => sshMeshStore.stop() },
+      { label: "sshTargetStore", stop: () => sshTargetStore.stop() },
+      { label: "upstreamMcpStore", stop: () => upstreamMcpStore.stop() },
+      { label: "relayStore", stop: () => relayStore.stop() },
+      { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() }
+    ],
+    shutdownRuntime: () => runtimeManager.shutdown(),
+    closeHub: () => hub.close()
+  });
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

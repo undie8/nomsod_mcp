@@ -1,7 +1,8 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import util from "node:util";
-export { readIncidentsSummary, type IncidentsSummary } from "../shared/incidents.js";
+import { archiveIncidentsFile } from "../shared/incidents.js";
+export { archiveIncidentsFile, readIncidentsSummary, type ArchiveIncidentsResult, type IncidentsSummary } from "../shared/incidents.js";
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const ROTATE_CHECK_INTERVAL_WRITES = 64;
@@ -22,13 +23,8 @@ function rotate(logFile: string): void {
  * incidents.log is intentionally never auto-rotated during normal operation.
  */
 export function archiveIncidentsLog(logDirInput?: string): string | null {
-  const logDir = logDirInput?.trim() || process.env.NOMSOD_LOG_DIR?.trim() || path.resolve("data", "logs");
-  const incidentsFile = path.join(logDir, "incidents.log");
-  if (!existsSync(incidentsFile)) return null;
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const archivedPath = path.join(logDir, `incidents-resolved-${stamp}.log`);
-  renameSync(incidentsFile, archivedPath);
-  return archivedPath;
+  const result = archiveIncidentsFile(logDirInput);
+  return result.archived && result.archivePath ? result.archivePath : null;
 }
 
 export function installFileLogging(role: string): string {

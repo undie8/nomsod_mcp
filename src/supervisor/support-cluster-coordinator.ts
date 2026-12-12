@@ -4,7 +4,7 @@ import type { AgentHub } from "../gateway/agent-hub.js";
 import type { DeviceRegistry } from "../gateway/registry.js";
 import type { DashboardDeviceInventoryItem } from "./dashboard.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
-import type { ClusterSshTargetStore } from "./ssh-target-store.js";
+import { isSshTargetEffectivelyOnline, type ClusterSshTargetStore } from "./ssh-target-store.js";
 import type { SupportSessionStore } from "./support-sessions.js";
 import type {
   SupportRedeemResult,
@@ -490,6 +490,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
       });
 
     // 4. Agentless SSH Targets
+    const nowForSshMs = Date.now();
     const sshTargetItems: DashboardDeviceInventoryItem[] = sshTargetStore.listTargets().map(t => ({
       deviceId: t.deviceId,
       displayName: t.label,
@@ -498,7 +499,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
       platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : t.platform === "linux" ? "linux" : "ssh",
       arch: "ssh",
       version: "agentless-ssh",
-      online: t.online,
+      online: isSshTargetEffectivelyOnline(t, nowForSshMs),
       lastSeenAt: t.lastSeenAtMs
         ? new Date(t.lastSeenAtMs).toISOString()
         : t.lastCheckedAtMs

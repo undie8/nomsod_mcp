@@ -8,8 +8,12 @@ on:
 
 jobs:
   verify-ts:
-    name: TypeScript Verify (build, typecheck, test, doctor)
-    runs-on: ubuntu-latest
+    name: TypeScript Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,9 +24,19 @@ jobs:
       - run: npm run verify
 
   verify-rust:
-    name: Rust Native Helper Tests
+    name: Rust Native Helper (test, clippy, release & TS parity)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo test --manifest-path native/nomsod-native/Cargo.toml
+      - run: cargo clippy --manifest-path native/nomsod-native/Cargo.toml --all-targets -- -D warnings
+      - run: cargo build --release --manifest-path native/nomsod-native/Cargo.toml
+      - run: npm ci
+      - run: npx vitest run tests/phase6-native-helper.test.ts

@@ -203,14 +203,16 @@ export function createPeerRequestAuth(
   };
 }
 
-/** Fail-closed peer request verification bound to targetHost, method, requestTarget (path+query), optional bodySha256, and replay-checked nonce. */
-export function verifyPeerAuthRequest(
+/**
+ * Pre-body header-only peer auth check (does NOT consume the replay nonce).
+ * Use before buffering large POST request bodies to prevent unauthenticated memory DoS.
+ */
+export function verifyPeerAuthHeaders(
   req: IncomingMessage,
   requestTarget: string,
   clusterId: string | undefined,
-  clusterKey: string | undefined,
-  body?: string | Buffer
-): { ok: true; reqNonce: string; bodySha256?: string } | { ok: false } {
+  clusterKey: string | undefined
+): { ok: true; reqNonce: string; payload: PeerSyncTokenPayload } | { ok: false } {
   if (!clusterKey || !clusterId) return { ok: false };
   const auth = String(req.headers.authorization || "");
   const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -240,6 +242,31 @@ export function verifyPeerAuthRequest(
     payload.expAt <= nowSec ||
     payload.expAt > nowSec + PEER_SYNC_MAX_FUTURE_SECONDS
   ) {
+    return { ok: false };
+  }
+  if (payload.bodySha256 !== undefined && !SHA256_HEX_RE.test(payload.bodySha256)) {
+    return { ok: false };
+  }
+  const existing = seenReqNonces.get(headerNonce);
+  if (existing !== undefined && existing > Date.now()) {
+    return { ok: false };
+  }
+  return { ok: true, reqNonce: headerNonce, payload };
+}
+
+/** Fail-closed peer request verification bound to targetHost, method, requestTarget (path+query), bodySha256 (required on non-empty bodies), and replay-checked nonce. */
+export function verifyPeerAuthRequest(
+  req: IncomingMessage,
+  requestTarget: string,
+  clusterId: string | undefined,
+  clusterKey: string | undefined,
+  body?: string | Buffer
+): { ok: true; reqNonce: string; bodySha256?: string } | { ok: false } {
+  const headerCheck = verifyPeerAuthHeaders(req, requestTarget, clusterId, clusterKey);
+  if (!headerCheck.ok) return { ok: false };
+  const { reqNonce: headerNonce, payload } = headerCheck;
+  const hasNonEmptyBody = body !== undefined && (typeof body === "string" ? body.length > 0 : body.byteLength > 0);
+  if (hasNonEmptyBody && payload.bodySha256 === undefined) {
     return { ok: false };
   }
   if (payload.bodySha256 !== undefined) {

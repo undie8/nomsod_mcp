@@ -45,7 +45,7 @@ describe("phase 27 audit remediation & incidents archive", () => {
     // Valid RFC1918 LAN target on non-internal port remains allowed
     await expect(
       assertSafeBinarySourceUrl(new URL("http://[::ffff:c0a8:101]:8080/file.bin"))
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ pinnedAddress: "::ffff:c0a8:101", family: 6 });
   });
 
   it("includes agent worker blue/green ports 34120/34121 in getBlockedNomsodInternalPorts", () => {

@@ -15,13 +15,18 @@ import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
 
 const MAX_UPSTREAM_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-function parseStreamableHttpRpcText(status: number, contentType: string, raw: string): any {
+interface StreamableRpcEnvelope {
+  error?: { message?: string; code?: unknown };
+  result?: unknown;
+}
+
+function parseStreamableHttpRpcText(status: number, contentType: string, raw: string): StreamableRpcEnvelope {
   const ct = contentType.toLowerCase();
   if (status < 200 || status >= 300) {
     throw new Error(`HTTP ${status}: ${raw.slice(0, 300)}`);
   }
   if (ct.includes("application/json")) {
-    return JSON.parse(raw);
+    return JSON.parse(raw) as StreamableRpcEnvelope;
   }
   const lines = raw.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -30,7 +35,7 @@ function parseStreamableHttpRpcText(status: number, contentType: string, raw: st
       const jsonStr = line.slice(5).trim();
       if (!jsonStr || jsonStr === "[DONE]") continue;
       try {
-        return JSON.parse(jsonStr);
+        return JSON.parse(jsonStr) as StreamableRpcEnvelope;
       } catch {}
     }
   }
@@ -70,21 +75,24 @@ export async function postPinnedUpstreamHttp(
       else resolve(value!);
     };
 
+    const pinnedLookup: http.RequestOptions["lookup"] | undefined = pinnedAddress
+      ? ((_hostname, options, cb) => {
+          const isAll = typeof options === "object" && options !== null && "all" in options && Boolean(options.all);
+          if (isAll) {
+            (cb as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
+              null,
+              [{ address: pinnedAddress.address, family: pinnedAddress.family }]
+            );
+          } else {
+            cb(null, pinnedAddress.address, pinnedAddress.family);
+          }
+        })
+      : undefined;
+
     const reqOptions: http.RequestOptions = {
       method: "POST",
       headers: reqHeaders,
-      ...(pinnedAddress
-        ? {
-            lookup: ((_hostname: string, options: any, cb: any) => {
-              const callback = typeof options === "function" ? options : cb;
-              if (options && typeof options === "object" && options.all) {
-                callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
-              } else {
-                callback(null, pinnedAddress.address, pinnedAddress.family);
-              }
-            }) as any
-          }
-        : {})
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {})
     };
 
     const req = mod.request(parsed, reqOptions, (res) => {
@@ -308,7 +316,11 @@ export async function callHttpUpstreamMcp(
     ...resolved
   };
 
-  const rpc = async (method: string, rpcParams: unknown, sessionId?: string): Promise<{ result: any; sessionId?: string }> => {
+  const rpc = async (
+    method: string,
+    rpcParams: unknown,
+    sessionId?: string
+  ): Promise<{ result: unknown; sessionId?: string }> => {
     const res = await postPinnedUpstreamHttp(
       record.url!,
       sessionId ? { ...baseHeaders, "mcp-session-id": sessionId } : baseHeaders,
@@ -337,11 +349,18 @@ export async function callHttpUpstreamMcp(
     // Some stateless HTTP MCP servers accept tools/list and tools/call directly without initialize
   }
 
+  type RawUpstreamTool = { name?: unknown; description?: unknown; inputSchema?: unknown };
+  const extractToolList = (result: unknown): RawUpstreamTool[] => {
+    if (!result || typeof result !== "object") return [];
+    const raw = (result as { tools?: unknown }).tools;
+    return Array.isArray(raw) ? (raw as RawUpstreamTool[]) : [];
+  };
+
   if (action === "list_tools") {
     const { result } = await rpc("tools/list", {}, sessionId);
-    const tools: UpstreamMcpToolSummary[] = (result?.tools || [])
-      .filter((t: any) => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name))
-      .map((t: any) => ({
+    const tools: UpstreamMcpToolSummary[] = extractToolList(result)
+      .filter((t): t is RawUpstreamTool & { name: string } => typeof t?.name === "string" && isUpstreamToolAllowed(record, t.name))
+      .map((t) => ({
         name: t.name,
         ...(typeof t.description === "string" ? { description: t.description.slice(0, 200) } : {})
       }));
@@ -352,12 +371,14 @@ export async function callHttpUpstreamMcp(
     const requestedTool = String(params?.toolName || "");
     if (!isUpstreamToolAllowed(record, requestedTool)) return null;
     const { result } = await rpc("tools/list", {}, sessionId);
-    const match = (result?.tools || []).find((t: any) => t?.name === requestedTool);
+    const match = extractToolList(result).find((t): t is RawUpstreamTool & { name: string } => t?.name === requestedTool);
     if (!match) return null;
     const detail: UpstreamMcpToolDetail = {
       name: match.name,
       ...(typeof match.description === "string" ? { description: match.description } : {}),
-      ...(match.inputSchema && typeof match.inputSchema === "object" ? { inputSchema: match.inputSchema } : {})
+      ...(match.inputSchema && typeof match.inputSchema === "object"
+        ? { inputSchema: match.inputSchema as Record<string, unknown> }
+        : {})
     };
     return detail;
   }

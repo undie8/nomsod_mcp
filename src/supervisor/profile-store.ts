@@ -22,8 +22,6 @@ import {
   atomicWriteUtf8,
   clampInt,
   clipTextSafe,
-  decodeStrictUtf8Buffer,
-  isConfirmedMissing,
   nullProtoRecord,
   pruneEmptyDirs,
   readBoundedUtf8File,
@@ -32,17 +30,21 @@ import {
   sha256Utf8
 } from "./cluster-sync-utils.js";
 import {
+  profileManifestPath,
+  reconcileProfileLocalDisk,
+  saveProfileManifestToDisk,
+  type ProfileFileHashCacheEntry
+} from "./profile-store-disk.js";
+import {
   DEFAULT_MAX_POLICY_BYTES,
   DEFAULT_MAX_SKILLS,
   FRONTMATTER_PREFIX_BYTES,
-  MANIFEST_FILENAME,
   MAX_DESCRIPTION_CHARS,
   MAX_MANIFEST_BYTES,
   MAX_POLICY_BYTES,
   MAX_PROFILE_ENTRIES,
   MAX_PROFILE_FILE_BYTES,
   MAX_SKILLS_CAP,
-  MAX_TOMBSTONES,
   MIN_POLICY_BYTES,
   extractFrontmatterAndBody,
   fallbackDescriptionFromBody,
@@ -96,10 +98,7 @@ export class ClusterProfileStore {
 
   private readonly mutex = new AsyncMutex();
   private manifest: ProfileManifest;
-  private fileHashCache = new Map<
-    string,
-    { sha256: string; bytes: number; mtimeMs: number; size: number }
-  >();
+  private fileHashCache = new Map<string, ProfileFileHashCacheEntry>();
   private initialized = false;
   private lastReconcileMs = 0;
   private stopped = false;
@@ -140,7 +139,7 @@ export class ClusterProfileStore {
   }
 
   private manifestPath(): string {
-    return path.join(this.profileDir, MANIFEST_FILENAME);
+    return profileManifestPath(this.profileDir);
   }
 
   private resolveSafePath(relativePath: string): string {
@@ -272,218 +271,21 @@ export class ClusterProfileStore {
     await this.syncInFlight?.catch(() => undefined);
   }
 
-  private pruneExcessTombstonesLocked(): void {
-    const tombstones = Object.values(this.manifest.entries).filter(e => e.deleted);
-    if (tombstones.length <= MAX_TOMBSTONES) return;
-    tombstones.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
-    const removeCount = tombstones.length - MAX_TOMBSTONES;
-    for (let i = 0; i < removeCount; i++) {
-      delete this.manifest.entries[tombstones[i].relativePath];
-    }
-  }
-
   private async saveManifestLocked(): Promise<void> {
-    this.manifest.nodeName = this.nodeName;
-    this.pruneExcessTombstonesLocked();
-    await assertNoSymlinkInside(this.manifestPath(), this.profileDir);
-    let json = JSON.stringify(this.manifest, null, 2) + "\n";
-    if (Buffer.byteLength(json, "utf8") > MAX_MANIFEST_BYTES) {
-      const tombstones = Object.values(this.manifest.entries)
-        .filter(e => e.deleted)
-        .sort((a, b) => a.updatedAtMs - b.updatedAtMs);
-      for (const tombstone of tombstones) {
-        delete this.manifest.entries[tombstone.relativePath];
-        json = JSON.stringify(this.manifest, null, 2) + "\n";
-        if (Buffer.byteLength(json, "utf8") <= MAX_MANIFEST_BYTES) break;
-      }
-      if (Buffer.byteLength(json, "utf8") > MAX_MANIFEST_BYTES) {
-        json = JSON.stringify(this.manifest);
-      }
-    }
-    await atomicWriteUtf8(this.manifestPath(), json);
-  }
-
-  private async scanDiskFiles(): Promise<{
-    files: Map<string, { sha256: string; bytes: number; mtimeMs: number }>;
-    presentPaths: Set<string>;
-  }> {
-    const files = new Map<string, { sha256: string; bytes: number; mtimeMs: number }>();
-    const presentPaths = new Set<string>();
-
-    const inspectFile = async (relPath: string, absPath: string) => {
-      try {
-        await assertNoSymlinkInside(absPath, this.profileDir);
-        const lstat = await fs.lstat(absPath);
-        if (lstat.isSymbolicLink() || !lstat.isFile()) return;
-        presentPaths.add(relPath);
-        if (lstat.size > MAX_PROFILE_FILE_BYTES) {
-          this.fileHashCache.delete(relPath);
-          this.log("warn", `[profile-sync] skipping oversize file (${lstat.size} bytes): ${relPath}`);
-          return;
-        }
-        const cached = this.fileHashCache.get(relPath);
-        if (cached && cached.mtimeMs === lstat.mtimeMs && cached.size === lstat.size) {
-          files.set(relPath, {
-            sha256: cached.sha256,
-            bytes: cached.bytes,
-            mtimeMs: Math.round(lstat.mtimeMs)
-          });
-          return;
-        }
-        const buf = await fs.readFile(absPath);
-        if (buf.length > MAX_PROFILE_FILE_BYTES) {
-          this.fileHashCache.delete(relPath);
-          return;
-        }
-        const content = decodeStrictUtf8Buffer(buf);
-        const bytes = Buffer.byteLength(content, "utf8");
-        if (bytes > MAX_PROFILE_FILE_BYTES) {
-          this.fileHashCache.delete(relPath);
-          return;
-        }
-        const sha256 = sha256Utf8(content);
-        this.fileHashCache.set(relPath, {
-          sha256,
-          bytes,
-          mtimeMs: lstat.mtimeMs,
-          size: lstat.size
-        });
-        files.set(relPath, {
-          sha256,
-          bytes,
-          mtimeMs: Math.round(lstat.mtimeMs)
-        });
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT") {
-          presentPaths.add(relPath);
-        }
-      }
-    };
-
-    await inspectFile("AGENTS.md", path.join(this.profileDir, "AGENTS.md"));
-
-    const skillsRoot = path.join(this.profileDir, "skills");
-    try {
-      await assertNoSymlinkInside(skillsRoot, this.profileDir);
-    } catch {
-      return { files, presentPaths };
-    }
-
-    const walkSkills = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
-      if (depth > 5) return;
-      let entries;
-      try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (entry.name.startsWith(".") || entry.name.toLowerCase().endsWith(".tmp")) continue;
-        if (entry.isSymbolicLink()) continue;
-        const abs = path.join(dir, entry.name);
-        const rel = `${relPrefix}/${entry.name}`;
-        if (entry.isDirectory()) {
-          await walkSkills(abs, rel, depth + 1);
-        } else if (entry.isFile()) {
-          const valid = validateProfileRelativePath(rel);
-          if (valid && valid === rel) {
-            await inspectFile(valid, abs);
-          }
-        }
-      }
-    };
-
-    await walkSkills(skillsRoot, "skills", 1);
-    return { files, presentPaths };
+    await saveProfileManifestToDisk(this.profileDir, this.nodeName, this.manifest);
   }
 
   private async reconcileLocalDiskLocked(): Promise<boolean> {
-    const { files: onDisk, presentPaths } = await this.scanDiskFiles();
-    let changed = false;
-    const nowMs = this.now();
-
-    for (const [relPath, file] of onDisk.entries()) {
-      const existing = Object.hasOwn(this.manifest.entries, relPath)
-        ? this.manifest.entries[relPath]
-        : undefined;
-      if (!existing) {
-        const clampedMtime = Math.max(0, Math.min(file.mtimeMs, nowMs));
-        this.manifest.entries[relPath] = {
-          relativePath: relPath,
-          sha256: file.sha256,
-          bytes: file.bytes,
-          updatedAtMs: clampedMtime,
-          originNode: this.nodeName
-        };
-        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, clampedMtime);
-        changed = true;
-      } else if (existing.deleted) {
-        if (file.mtimeMs <= existing.updatedAtMs) {
-          const abs = this.resolveSafePath(relPath);
-          try {
-            await assertNoSymlinkInside(abs, this.profileDir);
-            await safeUnlink(abs);
-            await pruneEmptyDirs(path.dirname(abs), this.profileDir);
-          } catch {}
-          this.fileHashCache.delete(relPath);
-          continue;
-        }
-        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
-        this.manifest.entries[relPath] = {
-          relativePath: relPath,
-          sha256: file.sha256,
-          bytes: file.bytes,
-          updatedAtMs,
-          originNode: this.nodeName
-        };
-        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-        changed = true;
-      } else if (existing.sha256 !== file.sha256) {
-        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
-        this.manifest.entries[relPath] = {
-          relativePath: relPath,
-          sha256: file.sha256,
-          bytes: file.bytes,
-          updatedAtMs,
-          originNode: this.nodeName
-        };
-        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-        changed = true;
-      }
-    }
-
-    for (const [relPath, existing] of Object.entries(this.manifest.entries)) {
-      if (!existing.deleted && !presentPaths.has(relPath)) {
-        const abs = this.resolveSafePath(relPath);
-        if (!(await isConfirmedMissing(abs))) continue;
-        this.fileHashCache.delete(relPath);
-        const updatedAtMs = Math.max(nowMs, existing.updatedAtMs + 1);
-        this.manifest.entries[relPath] = {
-          relativePath: relPath,
-          sha256: "",
-          bytes: 0,
-          updatedAtMs,
-          originNode: this.nodeName,
-          deleted: true
-        };
-        this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
-        changed = true;
-      }
-    }
-
-    const tombstoneCutoff = nowMs - this.tombstoneRetentionDays * 24 * 60 * 60 * 1000;
-    for (const [relPath, existing] of Object.entries(this.manifest.entries)) {
-      if (existing.deleted && existing.updatedAtMs < tombstoneCutoff) {
-        delete this.manifest.entries[relPath];
-        changed = true;
-      }
-    }
-
+    const { changed, nowMs } = await reconcileProfileLocalDisk({
+      profileDir: this.profileDir,
+      nodeName: this.nodeName,
+      tombstoneRetentionDays: this.tombstoneRetentionDays,
+      manifest: this.manifest,
+      fileHashCache: this.fileHashCache,
+      now: this.now,
+      log: this.log
+    });
     this.lastReconcileMs = nowMs;
-    if (changed) {
-      await this.saveManifestLocked();
-    }
     return changed;
   }
 

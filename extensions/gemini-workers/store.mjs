@@ -140,13 +140,16 @@ export function pickAvailableAccount(preferredAccountId) {
     const nowMs = Date.now();
     const accounts = Object.values(state.accounts);
 
-    // Auto-expire finished cooldowns.
+    // Auto-expire finished cooldowns & stale reset windows.
     for (const acc of accounts) {
       if (acc.status === "cooldown" && acc.cooldownUntil) {
         const untilMs = Date.parse(acc.cooldownUntil);
         if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
           acc.status = "idle";
           acc.cooldownUntil = null;
+          if (acc.usage?.currentResetAt && Date.parse(acc.usage.currentResetAt) <= nowMs) {
+            acc.usage.currentUsedPct = 0;
+          }
           acc.updatedAt = new Date().toISOString();
         }
       }
@@ -170,12 +173,26 @@ export function pickAvailableAccount(preferredAccountId) {
       }
       chosen = exact;
     } else {
-      const idle = accounts.filter((a) => a.status === "idle");
+      const idle = accounts.filter((a) => {
+        if (a.status !== "idle") return false;
+        const curPct = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : null;
+        const wkPct = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : null;
+        if (curPct !== null && curPct >= 95) return false;
+        if (wkPct !== null && wkPct >= 98) return false;
+        return true;
+      });
       if (!idle.length) {
         const summary = accounts.map((a) => `${a.id}:${a.status}`).join(", ") || "(no accounts registered)";
-        throw new Error(`No idle Gemini Web worker accounts available (${summary}).`);
+        throw new Error(`No idle Gemini Web worker accounts with remaining quota (${summary}).`);
       }
+      // Smart quota-aware selection: lowest currentUsedPct -> lowest weeklyUsedPct -> LRU
       idle.sort((a, b) => {
+        const ca = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 50;
+        const cb = typeof b.usage?.currentUsedPct === "number" ? b.usage.currentUsedPct : 50;
+        if (ca !== cb) return ca - cb;
+        const wa = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : 50;
+        const wb = typeof b.usage?.weeklyUsedPct === "number" ? b.usage.weeklyUsedPct : 50;
+        if (wa !== wb) return wa - wb;
         const ta = a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0;
         const tb = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
         return ta - tb;
@@ -197,6 +214,35 @@ export function setAccountState(accountId, patch) {
     const acc = state.accounts[accountId];
     if (!acc) return null;
     Object.assign(acc, patch, { updatedAt: new Date().toISOString() });
+    return { ...acc };
+  });
+}
+
+export function recordAccountUsage(accountId, usage) {
+  if (!usage) return null;
+  return mutateState((state) => {
+    const acc = state.accounts[accountId];
+    if (!acc) return null;
+    acc.usage = usage;
+
+    // Auto-set exact cooldown timer if usage reached limit threshold
+    const nowMs = Date.now();
+    if (typeof usage.weeklyUsedPct === "number" && usage.weeklyUsedPct >= 98) {
+      acc.status = "cooldown";
+      acc.cooldownUntil = usage.weeklyResetAt
+        ? new Date(Date.parse(usage.weeklyResetAt) + 60_000).toISOString()
+        : new Date(nowMs + 6 * 3600_000).toISOString();
+    } else if (typeof usage.currentUsedPct === "number" && usage.currentUsedPct >= 95) {
+      acc.status = "cooldown";
+      acc.cooldownUntil = usage.currentResetAt
+        ? new Date(Date.parse(usage.currentResetAt) + 60_000).toISOString()
+        : new Date(nowMs + 3 * 3600_000).toISOString();
+    } else if (acc.status === "cooldown") {
+      acc.status = "idle";
+      acc.cooldownUntil = null;
+    }
+
+    acc.updatedAt = new Date().toISOString();
     return { ...acc };
   });
 }
@@ -321,6 +367,14 @@ export function getTaskCompact(taskId, { afterEventId, includeEvents = false } =
   return out;
 }
 
+function minsUntil(iso, nowMs) {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const diff = Math.round((ms - nowMs) / 60_000);
+  return diff > 0 ? diff : 0;
+}
+
 export function getPoolBoard(limitTasks = 10) {
   const state = loadState();
   const nowMs = Date.now();
@@ -329,6 +383,7 @@ export function getPoolBoard(limitTasks = 10) {
     if (a.status === "cooldown" && a.cooldownUntil && Date.parse(a.cooldownUntil) <= nowMs) {
       effectiveStatus = "idle";
     }
+    const u = a.usage || null;
     return {
       id: a.id,
       email: a.email,
@@ -337,6 +392,21 @@ export function getPoolBoard(limitTasks = 10) {
       headless: a.headless,
       status: effectiveStatus,
       cooldownUntil: effectiveStatus === "cooldown" ? a.cooldownUntil : null,
+      cooldownRemainingMin: effectiveStatus === "cooldown" ? minsUntil(a.cooldownUntil, nowMs) : null,
+      usage: u
+        ? {
+            plan: u.plan,
+            currentUsedPct: u.currentUsedPct,
+            currentResetText: u.currentResetText,
+            currentResetAt: u.currentResetAt,
+            currentResetsInMin: minsUntil(u.currentResetAt, nowMs),
+            weeklyUsedPct: u.weeklyUsedPct,
+            weeklyResetText: u.weeklyResetText,
+            weeklyResetAt: u.weeklyResetAt,
+            weeklyResetsInMin: minsUntil(u.weeklyResetAt, nowMs),
+            checkedAt: u.checkedAt,
+          }
+        : null,
       lastUsedAt: a.lastUsedAt,
       lastError: a.lastError,
       profileExists: fs.existsSync(a.profileDir),

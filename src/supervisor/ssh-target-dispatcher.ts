@@ -33,6 +33,7 @@ export interface SshTargetDispatcher {
   ) => Promise<unknown>;
   syncSshTargetKeys: (opts?: { idOrDeviceId?: string; force?: boolean }) => Promise<SshTargetKeySyncSummary>;
   scheduleSshTargetKeySync: (delayMs?: number) => void;
+  startPeriodicProbes: (intervalMs?: number) => void;
   clearTimers: () => void;
 }
 
@@ -77,6 +78,8 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
   let sshKeySyncInFlight = false;
   let sshKeySyncPending = false;
   let sshKeySyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let sshProbeTimer: ReturnType<typeof setInterval> | null = null;
+  let sshProbeInFlight = false;
   const sshTargetSyncLocks = new Map<string, Promise<SshTargetKeySyncItemResult>>();
 
   function getClusterSshKeys(): { activeKeys: string[]; revokedKeys: string[]; keysHash: string } {
@@ -192,6 +195,8 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
     const deadlineMs = Date.now() + totalBudgetMs;
     let lastErr: unknown = null;
     let lastViaNodeLabel = candidates[0].displayName || candidates[0].hostname || nodeName;
+    const attemptedViaNodes: string[] = [];
+    const attemptErrors: string[] = [];
     for (let i = 0; i < candidates.length; i++) {
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs < 3_000) {
@@ -205,6 +210,7 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
       const relay = candidates[i];
       const viaNodeLabel = relay.displayName || relay.hostname || nodeName;
       lastViaNodeLabel = viaNodeLabel;
+      attemptedViaNodes.push(viaNodeLabel);
       try {
         const result = await hub.request(
           relay.deviceId,
@@ -228,9 +234,22 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
         );
         if (method === "ssh.probe" && result && typeof result === "object") {
           const probeRes = result as SshTargetProbeResult;
-          if (!probeRes.ok && i < candidates.length - 1 && isSshRelayFailoverError(probeRes.error || "", method)) {
-            lastErr = new Error(probeRes.error || "SSH probe failed");
-            continue;
+          if (!probeRes.ok) {
+            attemptErrors.push(`${viaNodeLabel}: ${probeRes.error || "SSH probe failed"}`);
+            if (i < candidates.length - 1 && isSshRelayFailoverError(probeRes.error || "", method)) {
+              lastErr = new Error(probeRes.error || "SSH probe failed");
+              continue;
+            }
+            const enrichedProbe: SshTargetProbeResult =
+              attemptedViaNodes.length > 1
+                ? {
+                    ...probeRes,
+                    viaNode: attemptedViaNodes.join(" -> "),
+                    error: attemptErrors.join(" | ")
+                  }
+                : probeRes;
+            await sshTargetStore.recordProbeResult(target.id, enrichedProbe);
+            return enrichedProbe;
           }
           await sshTargetStore.recordProbeResult(target.id, probeRes);
           if (probeRes.ok) {
@@ -250,6 +269,7 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        attemptErrors.push(`${viaNodeLabel}: ${msg}`);
         if (i < candidates.length - 1 && isSshRelayFailoverError(msg, method)) {
           console.log(
             `[ssh-target] relay ${viaNodeLabel} failed for ${target.deviceId} (${msg}); failing over to next cluster agent`
@@ -259,13 +279,18 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
         break;
       }
     }
-    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || "SSH request failed");
+    const msg =
+      attemptErrors.length > 1
+        ? attemptErrors.join(" | ")
+        : lastErr instanceof Error
+          ? lastErr.message
+          : String(lastErr || "SSH request failed");
     if (method === "ssh.probe") {
       const failProbe: SshTargetProbeResult = {
         ok: false,
         id: target.id,
         deviceId: target.deviceId,
-        viaNode: lastViaNodeLabel,
+        viaNode: attemptedViaNodes.length > 1 ? attemptedViaNodes.join(" -> ") : lastViaNodeLabel,
         latencyMs: 0,
         error: msg
       };
@@ -448,10 +473,59 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
     sshKeySyncDebounceTimer.unref();
   }
 
+  async function runPeriodicProbeSweep(minAgeMs: number): Promise<void> {
+    if (sshProbeInFlight) return;
+    sshProbeInFlight = true;
+    try {
+      const targets = sshTargetStore.listTargets();
+      if (targets.length === 0) return;
+      const nowMs = Date.now();
+      const localNorm = nodeName.trim().toLowerCase();
+      for (const target of targets) {
+        const lastCheck = target.lastCheckedAtMs ?? 0;
+        if (nowMs - lastCheck < minAgeMs) continue;
+        // Prefer running periodic probe from the target's configured viaNode when it is online;
+        // otherwise allow any node to probe if no preferred viaNode is set or preferred node is offline.
+        const prefNorm = target.viaNode?.trim().toLowerCase();
+        if (prefNorm && prefNorm !== localNorm) {
+          const onlineAgents = hub.listDevices().filter(d => d.online && !d.isSupportGuest);
+          const preferredOnline = onlineAgents.some(
+            d =>
+              d.deviceId.toLowerCase() === prefNorm ||
+              d.displayName.toLowerCase() === prefNorm ||
+              d.hostname.toLowerCase() === prefNorm
+          );
+          if (preferredOnline) continue;
+        }
+        try {
+          await dispatchSshTargetRequest(target.id, "ssh.probe", {}, 12_000, target.viaNode);
+        } catch {
+          // Best-effort background liveness check
+        }
+      }
+    } finally {
+      sshProbeInFlight = false;
+    }
+  }
+
+  function startPeriodicProbes(intervalMs = 5 * 60_000): void {
+    if (sshProbeTimer) return;
+    const clampedInterval = Math.max(60_000, intervalMs);
+    const minAgeMs = Math.max(30_000, Math.floor(clampedInterval * 0.8));
+    sshProbeTimer = setInterval(() => {
+      void runPeriodicProbeSweep(minAgeMs);
+    }, clampedInterval);
+    sshProbeTimer.unref();
+  }
+
   function clearTimers(): void {
     if (sshKeySyncDebounceTimer) {
       clearTimeout(sshKeySyncDebounceTimer);
       sshKeySyncDebounceTimer = null;
+    }
+    if (sshProbeTimer) {
+      clearInterval(sshProbeTimer);
+      sshProbeTimer = null;
     }
   }
 
@@ -461,6 +535,7 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
     dispatchSshTargetRequest,
     syncSshTargetKeys,
     scheduleSshTargetKeySync,
+    startPeriodicProbes,
     clearTimers
   };
 }

@@ -8,6 +8,16 @@ if [ -z "$ROOT" ]; then
   ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 fi
 PUBLIC_BASE=${PUBLIC_BASE%/}
+case "$PUBLIC_BASE" in
+  https://*) ;;
+  *) echo "Invalid public base URL (must be https): $PUBLIC_BASE" >&2; exit 2 ;;
+esac
+
+NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] && [ -x /opt/homebrew/bin/node ]; then NODE_BIN=/opt/homebrew/bin/node; fi
+if [ -z "$NODE_BIN" ] && [ -x /usr/local/bin/node ]; then NODE_BIN=/usr/local/bin/node; fi
+SIGNING_SCRIPT="$ROOT/scripts/release/release-signing.mjs"
+SIGNING_PUB="$ROOT/scripts/release/release-public.pem"
 
 DIST="$ROOT/data/distribution"
 mkdir -p "$ROOT/data"
@@ -26,10 +36,17 @@ sync_platform() {
   STAMP=$(date +%s)
   MANIFEST_TMP="$TMP/$PLATFORM.json"
 
-  /usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30 \
+  /usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/releases/latest/$PLATFORM.json?t=$STAMP" \
     -o "$MANIFEST_TMP"
+
+  if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
+    if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" >/dev/null 2>&1; then
+      echo "Invalid $PLATFORM distribution manifest signature." >&2
+      return 2
+    fi
+  fi
 
   VERSION=$(read_json "$MANIFEST_TMP" version)
   ARTIFACT_URL=$(read_json "$MANIFEST_TMP" url)
@@ -71,7 +88,7 @@ sync_platform() {
   fi
 
   ARTIFACT_TMP="$TMP/$ARTIFACT_NAME"
-  /usr/bin/curl -fsS --retry 3 --connect-timeout 15 --max-time 300 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
+  /usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 300 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
   ACTUAL=$(/usr/bin/shasum -a 256 "$ARTIFACT_TMP" | awk '{print $1}')
   if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "$PLATFORM artifact checksum mismatch. Expected $EXPECTED, got $ACTUAL" >&2
@@ -79,10 +96,17 @@ sync_platform() {
   fi
 
   INSTALLER_TMP="$TMP/$INSTALLER"
-  /usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30 \
+  /usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/install/$INSTALLER?t=$STAMP" \
     -o "$INSTALLER_TMP"
+
+  if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
+    if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST_TMP" --public "$SIGNING_PUB" --installer "$INSTALLER_TMP" >/dev/null 2>&1; then
+      echo "$PLATFORM installer checksum/signature verification failed." >&2
+      return 3
+    fi
+  fi
 
   mkdir -p "$RELEASE_DIR" "$DIST/install" "$DIST/releases/latest"
 

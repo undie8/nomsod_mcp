@@ -151,7 +151,24 @@ try {
     "Pragma" = "no-cache"
     "User-Agent" = "Nomsod-MCP-Updater/$current"
   }
-  $manifest = Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $manifestResponse = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $manifestRaw = $manifestResponse.Content
+  $manifest = $manifestRaw | ConvertFrom-Json
+
+  $signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
+  $signingPublicKey = Join-Path $Root "scripts\release\release-public.pem"
+  if ((Test-Path $signingScript) -and (Test-Path $signingPublicKey) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+    $manifestVerifyTmp = Join-Path $Root ("data\manifest-verify-" + [guid]::NewGuid().ToString("N") + ".json")
+    try {
+      [IO.File]::WriteAllText($manifestVerifyTmp, $manifestRaw, (New-Object Text.UTF8Encoding($false)))
+      & node $signingScript verify --manifest $manifestVerifyTmp --public $signingPublicKey 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        throw "Manifest Ed25519 signature verification failed (exit=$LASTEXITCODE)."
+      }
+    } finally {
+      Remove-Item $manifestVerifyTmp -Force -ErrorAction SilentlyContinue
+    }
+  }
 
   if (-not $manifest.version -or -not $manifest.url -or -not $manifest.sha256) {
     throw "Invalid Nomsod MCP update manifest."

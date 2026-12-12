@@ -25,7 +25,7 @@ export async function readRawBody(req: IncomingMessage, maxBytes = 2 * 1024 * 10
   return Buffer.concat(chunks);
 }
 
-export function parseJsonObjectBody(rawBuf: Buffer): any {
+export function parseJsonObjectBody(rawBuf: Buffer): Record<string, unknown> {
   const raw = rawBuf.toString("utf8");
   if (!raw.trim()) return {};
   let parsed: unknown;
@@ -37,11 +37,129 @@ export function parseJsonObjectBody(rawBuf: Buffer): any {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid request body: expected JSON object");
   }
-  return parsed;
+  return parsed as Record<string, unknown>;
 }
 
-export async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
+export async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024
+): Promise<Record<string, unknown>> {
   return parseJsonObjectBody(await readRawBody(req, maxBytes));
+}
+
+export interface ShutdownClosableServer {
+  close: (cb?: () => void) => void;
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
+}
+
+export interface ShutdownStep {
+  label: string;
+  stop: () => Promise<unknown> | unknown;
+}
+
+export interface SupervisorShutdownDeps {
+  servers: ShutdownClosableServer[];
+  stopTimers: () => void;
+  storeAndPeerSteps: ShutdownStep[];
+  shutdownRuntime: () => Promise<unknown>;
+  closeHub: () => void;
+  httpGraceMs?: number;
+  forceExitMs?: number;
+  onForceExit?: (code: number) => void;
+  onError?: (label: string, error: unknown) => void;
+}
+
+/**
+ * Fault-isolated graceful supervisor shutdown:
+ * 1) Stop timers and drain HTTP servers (closing idle/active connections after httpGraceMs).
+ * 2) Teardown peer listener and all cluster stores concurrently via Promise.allSettled so one
+ *    failing store never skips runtimeManager.shutdown() or hub.close().
+ * 3) Shut down runtime workers and close the agent hub.
+ * 4) If forceExitMs elapses before completion, exits with non-zero code (1).
+ */
+export async function executeSupervisorShutdown(
+  deps: SupervisorShutdownDeps
+): Promise<{ errors: Array<{ label: string; error: unknown }> }> {
+  const errors: Array<{ label: string; error: unknown }> = [];
+  const reportErr = (label: string, error: unknown) => {
+    errors.push({ label, error });
+    if (deps.onError) {
+      deps.onError(label, error);
+    } else {
+      console.warn(`[supervisor] shutdown step "${label}" failed:`, error);
+    }
+  };
+
+  try {
+    deps.stopTimers();
+  } catch (error) {
+    reportErr("stopTimers", error);
+  }
+
+  const forceExitMs = deps.forceExitMs ?? 8_000;
+  const forceExitTimer = setTimeout(() => {
+    console.warn("[supervisor] graceful shutdown timed out; forcing exit with code 1");
+    (deps.onForceExit ?? (code => process.exit(code)))(1);
+  }, forceExitMs);
+  forceExitTimer.unref();
+
+  try {
+    for (const server of deps.servers) {
+      try {
+        server.closeIdleConnections?.();
+      } catch {}
+    }
+
+    const httpGraceMs = deps.httpGraceMs ?? 2_500;
+    const closeGraceTimer = setTimeout(() => {
+      for (const server of deps.servers) {
+        try {
+          server.closeAllConnections?.();
+        } catch {}
+      }
+    }, httpGraceMs);
+    closeGraceTimer.unref();
+
+    await Promise.allSettled(
+      deps.servers.map(
+        server =>
+          new Promise<void>(resolve => {
+            try {
+              server.close(() => resolve());
+            } catch {
+              resolve();
+            }
+          })
+      )
+    );
+    clearTimeout(closeGraceTimer);
+
+    const stepResults = await Promise.allSettled(
+      deps.storeAndPeerSteps.map(step => Promise.resolve().then(() => step.stop()))
+    );
+    stepResults.forEach((res, idx) => {
+      if (res.status === "rejected") {
+        reportErr(deps.storeAndPeerSteps[idx].label, res.reason);
+      }
+    });
+
+    try {
+      await deps.shutdownRuntime();
+    } catch (error) {
+      reportErr("runtimeManager.shutdown", error);
+    }
+
+    try {
+      deps.closeHub();
+    } catch (error) {
+      reportErr("hub.close", error);
+    }
+  } finally {
+    clearTimeout(forceExitTimer);
+  }
+
+  return { errors };
 }
 
 export function psSingleQuote(value: string): string {

@@ -120,24 +120,34 @@ export class CheckpointNudgeTracker {
   }
 }
 
-function attachCheckpointReminder(result: any, reminder: string): any {
-  if (!result || typeof result !== "object" || !Array.isArray(result.content)) {
+interface McpToolResultLike {
+  isError?: boolean;
+  content?: Array<{ type?: string; text?: string; [key: string]: unknown }>;
+  [key: string]: unknown;
+}
+
+function attachCheckpointReminder(result: unknown, reminder: string): unknown {
+  if (!result || typeof result !== "object") {
     return result;
   }
-  const first = result.content[0];
+  const typed = result as McpToolResultLike;
+  if (!Array.isArray(typed.content)) {
+    return result;
+  }
+  const first = typed.content[0];
   if (!first || first.type !== "text" || typeof first.text !== "string") {
     return result;
   }
   try {
-    const parsed = JSON.parse(first.text);
+    const parsed = JSON.parse(first.text) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       if (!Object.hasOwn(parsed, "_checkpointReminder")) {
         parsed._checkpointReminder = reminder;
         return {
-          ...result,
+          ...typed,
           content: [
             { ...first, text: JSON.stringify(parsed, null, 2) },
-            ...result.content.slice(1)
+            ...typed.content.slice(1)
           ]
         };
       }
@@ -213,25 +223,40 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     );
 
     const auditLogger = options?.auditLogger;
-    const rawRegisterTool = server.registerTool.bind(server) as (...args: any[]) => any;
-    (server as any).registerTool = (name: string, config: any, cb: (...args: any[]) => any) => {
+    type GenericRegisterTool = (
+      name: string,
+      config: Record<string, unknown> | undefined,
+      cb: (...args: unknown[]) => unknown
+    ) => unknown;
+    const rawRegisterTool = server.registerTool.bind(server) as unknown as GenericRegisterTool;
+    (server as unknown as { registerTool: GenericRegisterTool }).registerTool = (
+      name: string,
+      config: Record<string, unknown> | undefined,
+      cb: (...args: unknown[]) => unknown
+    ) => {
       const riskTier = (config && typeof config === "object" ? toolRiskTierByConfig.get(config) : undefined) ?? "destructive";
       const approvalProvenance = resolveApprovalProvenance(riskTier);
       const hasInputSchema = Boolean(config?.inputSchema);
-      const runWrapped = async (toolArgs: any, extra: any) => {
+      const runWrapped = async (toolArgs: unknown, extra: unknown) => {
         const started = performance.now();
         const reqCtx = getMcpRequestContext();
+        const reqId = reqCtx?.reqId;
+        const argsObj =
+          toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)
+            ? (toolArgs as Record<string, unknown>)
+            : undefined;
+        const extraObj =
+          extra && typeof extra === "object" ? (extra as { sessionId?: unknown }) : undefined;
         const deviceId =
-          toolArgs && typeof toolArgs === "object" && typeof toolArgs.deviceId === "string"
-            ? toolArgs.deviceId
+          argsObj && typeof argsObj.deviceId === "string"
+            ? argsObj.deviceId
             : undefined;
         const workSessionId =
           WORK_SESSION_AUDIT_TOOLS.has(name) &&
-          toolArgs &&
-          typeof toolArgs === "object" &&
-          typeof toolArgs.sessionId === "string" &&
-          toolArgs.sessionId.trim()
-            ? toolArgs.sessionId.trim()
+          argsObj &&
+          typeof argsObj.sessionId === "string" &&
+          argsObj.sessionId.trim()
+            ? argsObj.sessionId.trim()
             : undefined;
         let payloadBytes: number | undefined;
         if (auditLogger) {
@@ -242,7 +267,9 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         }
         try {
           let result = hasInputSchema ? await cb(toolArgs, extra) : await cb(extra);
-          const isErr = Boolean(result && typeof result === "object" && (result as any).isError);
+          const isErr = Boolean(
+            result && typeof result === "object" && (result as McpToolResultLike).isError
+          );
           if (auditLogger) {
             auditLogger.record({
               tool: name,
@@ -259,8 +286,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           }
           if (!isErr) {
             const sessionKey =
-              typeof extra?.sessionId === "string" && extra.sessionId
-                ? extra.sessionId
+              typeof extraObj?.sessionId === "string" && extraObj.sessionId
+                ? extraObj.sessionId
                 : reqCtx?.accountEmail
                   ? `acct:${reqCtx.accountEmail}`
                   : reqCtx?.tokenKey
@@ -273,6 +300,10 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
           }
           return result;
         } catch (error) {
+          const errMessage = error instanceof Error ? error.message : String(error);
+          if (reqId) {
+            console.warn(`[mcp] [req=${reqId}] tool=${name} failed: ${errMessage}`);
+          }
           if (auditLogger) {
             auditLogger.record({
               tool: name,
@@ -285,7 +316,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
               approvalProvenance,
               payloadBytes,
               args: toolArgs,
-              error: error instanceof Error ? error.message : String(error)
+              error: errMessage
             });
           }
           throw error;
@@ -295,8 +326,8 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         name,
         config,
         hasInputSchema
-          ? async (toolArgs: any, extra: any) => runWrapped(toolArgs, extra)
-          : async (extra: any) => runWrapped(undefined, extra)
+          ? async (toolArgs: unknown, extra: unknown) => runWrapped(toolArgs, extra)
+          : async (extra: unknown) => runWrapped(undefined, extra)
       );
     };
 
@@ -327,6 +358,9 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
   }, {
     legacy: "stateless",
     maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
-    onerror: error => console.error("[mcp] handler error:", error)
+    onerror: error => {
+      const reqId = getMcpRequestContext()?.reqId;
+      console.error(reqId ? `[mcp] [req=${reqId}] handler error:` : "[mcp] handler error:", error);
+    }
   });
 }

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const SRC_ROOT = path.join(REPO_ROOT, "src");
 const MAX_SOURCE_LINES = 1_000;
+const MAX_EXPLICIT_ANY_COUNT = 85;
 
 function collectTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -142,6 +143,16 @@ describe("Architecture guardrails (AGENTS.md)", () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it(`keeps explicit 'any' annotations across src/ at or below ${MAX_EXPLICIT_ANY_COUNT} (ratchet)`, () => {
+    let total = 0;
+    for (const file of allFiles) {
+      const src = readFileSync(file, "utf8");
+      const matches = src.match(/:\s*any\b|\bas\s+any\b|<any>/g);
+      if (matches) total += matches.length;
+    }
+    expect(total).toBeLessThanOrEqual(MAX_EXPLICIT_ANY_COUNT);
   });
 
   it("maintains strict version parity across VERSION, package.json, package-lock.json, and Cargo.toml", () => {

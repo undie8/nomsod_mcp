@@ -497,6 +497,27 @@ async function loadOverview(opts) {
     alertBar.appendChild(el("span", "", "Alerts: " + data.alerts.join(" · ")));
     if (data.incidents && data.incidents.totalLines > 0) {
       const actions = el("span", "alert-actions");
+      const archiveIncidents = async (btn, shouldCloseModal) => {
+        btn.disabled = true;
+        try {
+          const r = await fetch("/dashboard/api/incidents/archive", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+            body: "{}"
+          });
+          if (r.status === 401) { location.reload(); return; }
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok || !j.ok) { showToast("Archive failed: " + (j.error || r.status)); return; }
+          if (shouldCloseModal) closeModal();
+          showToast("incidents.log archived");
+          await loadOverview();
+        } catch {
+          showToast("Network error");
+        } finally {
+          btn.disabled = false;
+        }
+      };
       const viewBtn = el("button", "btn btn-sm", "View");
       viewBtn.type = "button";
       viewBtn.addEventListener("click", () => {
@@ -508,51 +529,12 @@ async function loadOverview(opts) {
         bodyNodes.push(pre);
         const archiveModalBtn = el("button", "btn btn-sm", "Archive & Clear");
         archiveModalBtn.type = "button";
-        archiveModalBtn.addEventListener("click", async () => {
-          archiveModalBtn.disabled = true;
-          try {
-            const r = await fetch("/dashboard/api/incidents/archive", {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "content-type": "application/json", "x-nomsod-action": "1" },
-              body: "{}"
-            });
-            if (r.status === 401) { location.reload(); return; }
-            const j = await r.json().catch(() => ({}));
-            if (!r.ok || !j.ok) { showToast("Archive failed: " + (j.error || r.status)); return; }
-            closeModal();
-            showToast("incidents.log archived");
-            await loadOverview();
-          } catch {
-            showToast("Network error");
-          } finally {
-            archiveModalBtn.disabled = false;
-          }
-        });
+        archiveModalBtn.addEventListener("click", () => archiveIncidents(archiveModalBtn, true));
         openModal("incidents.log", inc.filePath || "", [archiveModalBtn], bodyNodes);
       });
       const archiveBtn = el("button", "btn btn-sm", "Archive");
       archiveBtn.type = "button";
-      archiveBtn.addEventListener("click", async () => {
-        archiveBtn.disabled = true;
-        try {
-          const r = await fetch("/dashboard/api/incidents/archive", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "content-type": "application/json", "x-nomsod-action": "1" },
-            body: "{}"
-          });
-          if (r.status === 401) { location.reload(); return; }
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok || !j.ok) { showToast("Archive failed: " + (j.error || r.status)); return; }
-          showToast("incidents.log archived");
-          await loadOverview();
-        } catch {
-          showToast("Network error");
-        } finally {
-          archiveBtn.disabled = false;
-        }
-      });
+      archiveBtn.addEventListener("click", () => archiveIncidents(archiveBtn, false));
       actions.appendChild(viewBtn);
       actions.appendChild(archiveBtn);
       alertBar.appendChild(actions);

@@ -123,6 +123,13 @@ function Copy-SharedFiles([string]$stage) {
   New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts") | Out-Null
   Copy-Item (Join-Path $Root "scripts\recovery") (Join-Path $stage "scripts\recovery") -Recurse -Force
   Copy-Item (Join-Path $Root "scripts\nas-bootstrap") (Join-Path $stage "scripts\nas-bootstrap") -Recurse -Force
+  $releaseSigningScript = Join-Path $Root "scripts\release\release-signing.mjs"
+  $releasePublicKey = Join-Path $Root "scripts\release\release-public.pem"
+  if ((Test-Path $releaseSigningScript) -and (Test-Path $releasePublicKey)) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts\release") | Out-Null
+    Copy-Item $releaseSigningScript (Join-Path $stage "scripts\release\release-signing.mjs") -Force
+    Copy-Item $releasePublicKey (Join-Path $stage "scripts\release\release-public.pem") -Force
+  }
 }
 
 $windowsStage = Join-Path $stageRoot "windows"
@@ -255,12 +262,44 @@ $windowsJson = $windowsManifest | ConvertTo-Json -Depth 5
 $macJson = $macManifest | ConvertTo-Json -Depth 5
 $supportWindowsJson = $supportWindowsManifest | ConvertTo-Json -Depth 5
 
-[IO.File]::WriteAllText((Join-Path $releaseDir "windows.json"), $windowsJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText((Join-Path $releaseDir "macos.json"), $macJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText((Join-Path $releaseDir "support-windows.json"), $supportWindowsJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText((Join-Path $latestDir "windows.json"), $windowsJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText((Join-Path $latestDir "macos.json"), $macJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText((Join-Path $latestDir "support-windows.json"), $supportWindowsJson + [Environment]::NewLine, $utf8)
+$windowsManifestPath = Join-Path $releaseDir "windows.json"
+$macManifestPath = Join-Path $releaseDir "macos.json"
+$supportWindowsManifestPath = Join-Path $releaseDir "support-windows.json"
+
+[IO.File]::WriteAllText($windowsManifestPath, $windowsJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText($macManifestPath, $macJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText($supportWindowsManifestPath, $supportWindowsJson + [Environment]::NewLine, $utf8)
+
+$signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
+$signingKeyPath = if ($env:NOMSOD_RELEASE_SIGNING_KEY) {
+  $env:NOMSOD_RELEASE_SIGNING_KEY
+} elseif ($env:LOCALAPPDATA) {
+  Join-Path $env:LOCALAPPDATA "Nomsod MCP\data\release-signing.key.pem"
+} else {
+  ""
+}
+if ((Test-Path $signingScript) -and $signingKeyPath -and (Test-Path $signingKeyPath)) {
+  $winInstallerPath = Join-Path $installDir "windows.ps1"
+  $macInstallerPath = Join-Path $installDir "macos.sh"
+  $supportInstallerPath = Join-Path $installDir "support-bootstrap.ps1"
+  & node $signingScript sign --manifest $windowsManifestPath --private $signingKeyPath --installer $winInstallerPath
+  if ($LASTEXITCODE -ne 0) { throw "Failed to sign windows.json manifest" }
+  & node $signingScript sign --manifest $macManifestPath --private $signingKeyPath --installer $macInstallerPath
+  if ($LASTEXITCODE -ne 0) { throw "Failed to sign macos.json manifest" }
+  if (Test-Path $supportInstallerPath) {
+    & node $signingScript sign --manifest $supportWindowsManifestPath --private $signingKeyPath --installer $supportInstallerPath
+  } else {
+    & node $signingScript sign --manifest $supportWindowsManifestPath --private $signingKeyPath
+  }
+  if ($LASTEXITCODE -ne 0) { throw "Failed to sign support-windows.json manifest" }
+  Write-Host "Signed release manifests with Ed25519 key."
+} else {
+  Write-Warning "Ed25519 release signing key not found; publishing unsigned manifests."
+}
+
+Copy-Item $windowsManifestPath (Join-Path $latestDir "windows.json") -Force
+Copy-Item $macManifestPath (Join-Path $latestDir "macos.json") -Force
+Copy-Item $supportWindowsManifestPath (Join-Path $latestDir "support-windows.json") -Force
 
 $promotedTo = ""
 if ($DistributionTarget) {

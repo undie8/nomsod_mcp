@@ -6,7 +6,7 @@ import path from "node:path";
 import { OAuthService, resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { createPeerRequestAuth, verifyPeerResponseSig } from "./cluster-sync-utils.js";
-import type { ClusterSshTargetStore } from "./ssh-target-store.js";
+import { isSshTargetEffectivelyOnline, type ClusterSshTargetStore } from "./ssh-target-store.js";
 
 export function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -125,37 +125,44 @@ export function createPeerJsonRequester(clusterId: string, clusterKey: string) {
 }
 
 export function buildVirtualSshDevices(sshTargetStore: ClusterSshTargetStore, nodeName: string) {
-  return sshTargetStore.listTargets().map(t => ({
-    deviceId: t.deviceId,
-    displayName: t.label,
-    hostname: t.remoteHostname || t.host,
-    platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : "linux",
-    arch: "ssh",
-    version: "agentless-ssh",
-    capabilities: [
-      "system.info",
-      "fs.list",
-      "fs.read",
-      "fs.read_range",
-      "fs.write",
-      "fs.patch",
-      "fs.info",
-      "fs.mkdir",
-      "fs.move",
-      "shell.exec",
-      "system.processes",
-      "ssh.agentless"
-    ],
-    online: t.online,
-    isSshTarget: true,
-    sshHost: t.host,
-    sshPort: t.port,
-    sshUsername: t.username,
-    sshPlatform: t.platform,
-    viaNode: t.viaNode || nodeName,
-    lastSeenAt: t.lastSeenAtMs ? new Date(t.lastSeenAtMs).toISOString() : undefined,
-    ...(t.lastError ? { lastError: t.lastError } : {})
-  }));
+  const nowMs = Date.now();
+  return sshTargetStore.listTargets().map(t => {
+    const effectivelyOnline = isSshTargetEffectivelyOnline(t, nowMs);
+    const statusStale = Boolean(t.online && !effectivelyOnline);
+    return {
+      deviceId: t.deviceId,
+      displayName: t.label,
+      hostname: t.remoteHostname || t.host,
+      platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : "linux",
+      arch: "ssh",
+      version: "agentless-ssh",
+      capabilities: [
+        "system.info",
+        "fs.list",
+        "fs.read",
+        "fs.read_range",
+        "fs.write",
+        "fs.patch",
+        "fs.info",
+        "fs.mkdir",
+        "fs.move",
+        "shell.exec",
+        "system.processes",
+        "ssh.agentless"
+      ],
+      online: effectivelyOnline,
+      isSshTarget: true,
+      sshHost: t.host,
+      sshPort: t.port,
+      sshUsername: t.username,
+      sshPlatform: t.platform,
+      viaNode: t.viaNode || nodeName,
+      lastSeenAt: t.lastSeenAtMs ? new Date(t.lastSeenAtMs).toISOString() : undefined,
+      ...(t.lastCheckedAtMs ? { lastCheckedAt: new Date(t.lastCheckedAtMs).toISOString() } : {}),
+      ...(statusStale ? { statusStale: true } : {}),
+      ...(t.lastError ? { lastError: t.lastError } : {})
+    };
+  });
 }
 
 export async function seedOrLoadGoogleAuthFromClusterSecrets(

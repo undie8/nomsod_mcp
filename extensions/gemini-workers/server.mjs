@@ -4,39 +4,41 @@
  *
  * Isolated stdio MCP server under `extensions/gemini-workers/` that lets any
  * Gemini chat dispatch async tasks to other pinned Gemini Web Google accounts
- * via Chrome CDP, collecting compact results via direct MCP callback
- * (`worker_task_report`) with DOM extraction as fallback.
+ * via detached Chrome CDP runners, collecting compact results via direct MCP
+ * callback (`worker_task_report`) with DOM extraction as fallback.
  */
+import { spawn } from "node:child_process";
+import path from "node:path";
 import readline from "node:readline";
-import { launchProfileBrowser, runGeminiWebWorker } from "./cdp-driver.mjs";
+import { fileURLToPath } from "node:url";
+import { checkGeminiUsage, launchProfileBrowser } from "./cdp-driver.mjs";
 import {
-  addTaskEvent,
   createTask,
   getPoolBoard,
   getTaskCompact,
   loadState,
   pickAvailableAccount,
+  recordAccountUsage,
   sanitizeId,
   setAccountState,
   updateTask,
   upsertAccount,
 } from "./store.mjs";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RUNNER_PATH = path.join(__dirname, "runner.mjs");
+
 const SERVER_INFO = {
   name: "nomsod-gemini-workers",
-  version: "0.1.0",
+  version: "0.1.1",
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
-const DEFAULT_COOLDOWN_MINUTES = 180;
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
   destructiveHint: false,
   openWorldHint: false,
 };
-
-/** @type {Map<string, AbortController>} */
-const activeRuns = new Map();
 
 const TOOLS = [
   {
@@ -62,35 +64,13 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        id: {
-          type: "string",
-          description: "Short account identifier (e.g. \"gunctm\").",
-        },
-        email: {
-          type: "string",
-          description: "Google account email (e.g. \"gunctm@gmail.com\").",
-        },
-        profileName: {
-          type: "string",
-          description: "Persistent Chrome profile folder name (defaults to \"gw-<id>\").",
-        },
-        headless: {
-          type: "boolean",
-          description: "Run Chrome headless for background tasks (default true; set false if Google challenges headless).",
-        },
-        status: {
-          type: "string",
-          enum: ["idle", "needs_auth", "cooldown"],
-          description: "Account status (set to \"idle\" after completing manual sign-in via worker_account_takeover).",
-        },
-        cooldownMinutes: {
-          type: "number",
-          description: "Optional cooldown minutes (0 clears cooldown).",
-        },
-        note: {
-          type: "string",
-          description: "Optional note (e.g. tier/plan).",
-        },
+        id: { type: "string", description: 'Short account identifier (e.g. "gunctm").' },
+        email: { type: "string", description: 'Google account email (e.g. "gunctm@gmail.com").' },
+        profileName: { type: "string", description: 'Persistent Chrome profile folder name (defaults to "gw-<id>").' },
+        headless: { type: "boolean", description: "Run Chrome headless for background tasks (default true)." },
+        status: { type: "string", enum: ["idle", "needs_auth", "cooldown"], description: "Account status." },
+        cooldownMinutes: { type: "number", description: "Optional cooldown minutes (0 clears cooldown)." },
+        note: { type: "string", description: "Optional note." },
       },
       required: ["id"],
     },
@@ -103,14 +83,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        accountId: {
-          type: "string",
-          description: "Registered worker account id (e.g. \"gunctm\").",
-        },
-        url: {
-          type: "string",
-          description: "Optional URL to open (default: https://gemini.google.com/app).",
-        },
+        accountId: { type: "string", description: 'Registered worker account id (e.g. "gunctm").' },
+        url: { type: "string", description: "Optional URL to open (default: https://gemini.google.com/app)." },
       },
       required: ["accountId"],
     },
@@ -118,39 +92,18 @@ const TOOLS = [
   {
     name: "worker_task_dispatch",
     description:
-      "Dispatch an asynchronous task to an idle Gemini Web worker account (or a specific accountId). Returns taskId immediately while Chrome runs in the background.",
+      "Dispatch an asynchronous task to an idle Gemini Web worker account (or a specific accountId). Spawns a detached background runner and returns taskId immediately.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
-        prompt: {
-          type: "string",
-          description: "Clear, self-contained task instruction for the worker Gemini account.",
-        },
-        title: {
-          type: "string",
-          description: "Short task title for the rolling board.",
-        },
-        accountId: {
-          type: "string",
-          description: "Optional specific worker account id (omit to auto-pick least-recently-used idle account).",
-        },
-        nomsodSessionId: {
-          type: "string",
-          description: "Optional Nomsod MCP session ID to link with this task.",
-        },
-        headless: {
-          type: "boolean",
-          description: "Override headless mode for this run (defaults to the account's setting).",
-        },
-        mentionNomsod: {
-          type: "boolean",
-          description: "Prefix the dispatched prompt with @Nomsod Mcp (default true).",
-        },
-        timeoutSec: {
-          type: "integer",
-          description: "Max wait seconds for the worker run (30-900, default 300).",
-        },
+        prompt: { type: "string", description: "Clear, self-contained task instruction for the worker Gemini account." },
+        title: { type: "string", description: "Short task title for the rolling board." },
+        accountId: { type: "string", description: "Optional specific worker account id (omit for LRU idle pick)." },
+        nomsodSessionId: { type: "string", description: "Optional Nomsod MCP session ID to link with this task." },
+        headless: { type: "boolean", description: "Override headless mode for this run." },
+        mentionNomsod: { type: "boolean", description: "Prefix the dispatched prompt with @Nomsod Mcp (default true)." },
+        timeoutSec: { type: "integer", description: "Max wait seconds for the worker run (30-900, default 300)." },
       },
       required: ["prompt"],
     },
@@ -163,18 +116,9 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        taskId: {
-          type: "string",
-          description: "Task ID returned by worker_task_dispatch.",
-        },
-        afterEventId: {
-          type: "integer",
-          description: "Optional delta cursor: return only events with eventId > afterEventId.",
-        },
-        includeEvents: {
-          type: "boolean",
-          description: "Include event log array (default false to prevent context bloat).",
-        },
+        taskId: { type: "string", description: "Task ID returned by worker_task_dispatch." },
+        afterEventId: { type: "integer", description: "Optional delta cursor: return only events with eventId > afterEventId." },
+        includeEvents: { type: "boolean", description: "Include event log array (default false)." },
       },
       required: ["taskId"],
     },
@@ -187,28 +131,11 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        taskId: {
-          type: "string",
-          description: "Task ID from the [NOMSOD_WORKER_TASK:<taskId>] header.",
-        },
-        status: {
-          type: "string",
-          enum: ["done", "blocked", "failed"],
-          description: "Final status of the worker run.",
-        },
-        resultSummary: {
-          type: "string",
-          description: "Concise result summary (keep under 4,000 chars; save large outputs to files and list them in artifactPaths).",
-        },
-        artifactPaths: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional list of file paths created or updated by the worker.",
-        },
-        nomsodSessionId: {
-          type: "string",
-          description: "Optional Nomsod MCP session ID updated by the worker.",
-        },
+        taskId: { type: "string", description: "Task ID from the [NOMSOD_WORKER_TASK:<taskId>] header." },
+        status: { type: "string", enum: ["done", "blocked", "failed"], description: "Final status of the worker run." },
+        resultSummary: { type: "string", description: "Concise result summary (keep under 4,000 chars)." },
+        artifactPaths: { type: "array", items: { type: "string" }, description: "Optional list of file paths created/updated." },
+        nomsodSessionId: { type: "string", description: "Optional Nomsod MCP session ID updated by the worker." },
       },
       required: ["taskId", "status", "resultSummary"],
     },
@@ -216,29 +143,41 @@ const TOOLS = [
   {
     name: "worker_task_cancel",
     description:
-      "Cancel a running worker task, close its Chrome instance, and release the worker account back to idle.",
+      "Cancel a running worker task, terminate its detached runner/Chrome instance, and release the worker account back to idle.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
-        taskId: {
-          type: "string",
-          description: "Task ID to cancel.",
-        },
+        taskId: { type: "string", description: "Task ID to cancel." },
       },
       required: ["taskId"],
     },
   },
+  {
+    name: "worker_quota_check",
+    description:
+      "Check live Gemini Web usage limits (https://gemini.google.com/usage) for one accountId (or all non-busy accounts), capturing currentUsedPct, weeklyUsedPct, and exact reset countdown timers.",
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: "object",
+      properties: {
+        accountId: {
+          type: "string",
+          description: "Optional specific accountId to check (omit to check all non-busy registered accounts).",
+        },
+        headless: {
+          type: "boolean",
+          description: "Override headless mode (default true).",
+        },
+      },
+    },
+  },
 ];
 
-function buildWorkerPrompt({ taskId, prompt, nomsodSessionId, mentionNomsod }) {
-  const prefix = mentionNomsod !== false ? "@Nomsod Mcp " : "";
-  const sessionHint = nomsodSessionId
-    ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}`
-    : "";
-
+function buildWorkerPrompt({ taskId, prompt, nomsodSessionId }) {
+  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
   return [
-    `${prefix}[NOMSOD_WORKER_TASK:${taskId}]`,
+    `[NOMSOD_WORKER_TASK:${taskId}]`,
     "You are running as a background Gemini Web Worker dispatched by Nomsod.",
     "Rules:",
     "- Do NOT call worker_task_dispatch (no nested worker spawning).",
@@ -251,136 +190,6 @@ function buildWorkerPrompt({ taskId, prompt, nomsodSessionId, mentionNomsod }) {
   ].join("\n");
 }
 
-function startBackgroundRun(task, account, fullPrompt) {
-  const ac = new AbortController();
-  activeRuns.set(task.taskId, ac);
-
-  const isExternallyCompleted = () => {
-    const latest = getTaskCompact(task.taskId);
-    return Boolean(
-      latest &&
-        latest.resultSource === "mcp_report" &&
-        (latest.status === "done" || latest.status === "blocked" || latest.status === "failed")
-    );
-  };
-
-  runGeminiWebWorker({
-    profileDir: account.profileDir,
-    prompt: fullPrompt,
-    headless: task.headless,
-    timeoutSec: task.timeoutSec,
-    signal: ac.signal,
-    isExternallyCompleted,
-    onEvent: (type, msg) => addTaskEvent(task.taskId, type, msg),
-  })
-    .then((res) => {
-      const now = new Date().toISOString();
-      if (res.outcome === "reported" || isExternallyCompleted()) {
-        updateTask(task.taskId, { tabUrl: res.tabUrl || null });
-        setAccountState(account.id, { status: "idle", lastError: null });
-        return;
-      }
-
-      if (res.outcome === "dom_done") {
-        updateTask(
-          task.taskId,
-          {
-            status: "done",
-            resultSummary: res.answer || "",
-            resultSource: "dom_fallback",
-            tabUrl: res.tabUrl || null,
-            completedAt: now,
-          },
-          "Completed via DOM fallback extraction"
-        );
-        setAccountState(account.id, { status: "idle", lastError: null });
-        return;
-      }
-
-      if (res.outcome === "quota_limited") {
-        const until = new Date(Date.now() + DEFAULT_COOLDOWN_MINUTES * 60_000).toISOString();
-        setAccountState(account.id, {
-          status: "cooldown",
-          cooldownUntil: until,
-          lastError: res.error || "Quota limit detected",
-        });
-        updateTask(
-          task.taskId,
-          {
-            status: "failed",
-            error: res.error || "Quota limit detected",
-            tabUrl: res.tabUrl || null,
-            completedAt: now,
-          },
-          `Account "${account.id}" hit quota limit; cooled down until ${until}`
-        );
-        return;
-      }
-
-      if (res.outcome === "needs_auth") {
-        setAccountState(account.id, {
-          status: "needs_auth",
-          lastError: res.error || "Sign-in required",
-        });
-        updateTask(
-          task.taskId,
-          {
-            status: "blocked",
-            error: res.error || "Sign-in required",
-            tabUrl: res.tabUrl || null,
-            completedAt: now,
-          },
-          `Account "${account.id}" requires manual sign-in (worker_account_takeover)`
-        );
-        return;
-      }
-
-      if (res.outcome === "cancelled") {
-        setAccountState(account.id, { status: "idle" });
-        updateTask(
-          task.taskId,
-          {
-            status: "cancelled",
-            error: res.error || "Cancelled",
-            tabUrl: res.tabUrl || null,
-            completedAt: now,
-          },
-          "Task cancelled"
-        );
-        return;
-      }
-
-      // timeout or failed
-      setAccountState(account.id, { status: "idle", lastError: res.error || res.outcome });
-      updateTask(
-        task.taskId,
-        {
-          status: "failed",
-          error: res.error || `Worker ended with outcome: ${res.outcome}`,
-          tabUrl: res.tabUrl || null,
-          completedAt: now,
-        },
-        res.error || `Worker failed (${res.outcome})`
-      );
-    })
-    .catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      setAccountState(account.id, { status: "idle", lastError: msg });
-      updateTask(
-        task.taskId,
-        {
-          status: "failed",
-          error: msg,
-          completedAt: new Date().toISOString(),
-        },
-        `Worker runtime error: ${msg}`
-      );
-    })
-    .finally(() => {
-      activeRuns.delete(task.taskId);
-    });
-}
-
 function jsonText(obj) {
   return { content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] };
 }
@@ -391,14 +200,11 @@ function errText(msg) {
 
 async function handleToolCall(name, args = {}) {
   switch (name) {
-    case "worker_pool_status": {
+    case "worker_pool_status":
       return jsonText(getPoolBoard(args.limitTasks));
-    }
 
     case "worker_account_upsert": {
-      if (!args.id || typeof args.id !== "string") {
-        return errText("Missing required parameter: id");
-      }
+      if (!args.id || typeof args.id !== "string") return errText("Missing required parameter: id");
       const record = upsertAccount({
         id: args.id,
         email: args.email,
@@ -415,9 +221,7 @@ async function handleToolCall(name, args = {}) {
       const accountId = sanitizeId(args.accountId);
       const state = loadState();
       const acc = state.accounts[accountId];
-      if (!acc) {
-        return errText(`Worker account "${args.accountId}" not found. Register it first via worker_account_upsert.`);
-      }
+      if (!acc) return errText(`Worker account "${args.accountId}" not found.`);
       const launched = await launchProfileBrowser({
         profileDir: acc.profileDir,
         headless: false,
@@ -431,7 +235,7 @@ async function handleToolCall(name, args = {}) {
         profileName: acc.profileName,
         profileDir: acc.profileDir,
         pid: launched.pid,
-        nextStep: `Sign in as ${acc.email || acc.id} in the opened Chrome window, confirm Nomsod MCP works, close Chrome, then set status="idle" via worker_account_upsert(id="${acc.id}", status="idle").`,
+        nextStep: `Sign in as ${acc.email || acc.id} in the opened Chrome window, confirm Nomsod MCP works, close Chrome, then set status="idle".`,
       });
     }
 
@@ -457,12 +261,22 @@ async function handleToolCall(name, args = {}) {
         mentionNomsod: args.mentionNomsod,
       });
 
-      startBackgroundRun(task, account, fullPrompt);
+      updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
+
+      const child = spawn(process.execPath, [RUNNER_PATH, task.taskId], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+
+      updateTask(task.taskId, { runnerPid: child.pid || null });
 
       return jsonText({
         ok: true,
         dispatched: true,
         taskId: task.taskId,
+        runnerPid: child.pid || null,
         assignedAccountId: account.id,
         email: account.email,
         headless: task.headless,
@@ -471,9 +285,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "worker_task_get": {
-      if (!args.taskId || typeof args.taskId !== "string") {
-        return errText("Missing required parameter: taskId");
-      }
+      if (!args.taskId || typeof args.taskId !== "string") return errText("Missing required parameter: taskId");
       const task = getTaskCompact(args.taskId.trim(), {
         afterEventId: typeof args.afterEventId === "number" ? args.afterEventId : undefined,
         includeEvents: Boolean(args.includeEvents),
@@ -513,18 +325,73 @@ async function handleToolCall(name, args = {}) {
     case "worker_task_cancel": {
       const taskId = typeof args.taskId === "string" ? args.taskId.trim() : "";
       if (!taskId) return errText("Missing required parameter: taskId");
-      const ac = activeRuns.get(taskId);
-      if (ac) ac.abort();
+      const raw = loadState().tasks[taskId];
+      if (!raw) return errText(`Task not found: ${taskId}`);
+      if (raw.runnerPid) {
+        try {
+          process.kill(raw.runnerPid, "SIGTERM");
+        } catch {
+          // ignore
+        }
+      }
       const updated = updateTask(
         taskId,
         { status: "cancelled", error: "Cancelled by user", completedAt: new Date().toISOString() },
         "Cancellation requested"
       );
-      if (!updated) return errText(`Task not found: ${taskId}`);
-      if (updated.assignedAccountId) {
+      if (updated?.assignedAccountId) {
         setAccountState(updated.assignedAccountId, { status: "idle" });
       }
       return jsonText({ ok: true, taskId, status: "cancelled" });
+    }
+
+    case "worker_quota_check": {
+      const state = loadState();
+      const targets = args.accountId
+        ? [state.accounts[sanitizeId(args.accountId)]].filter(Boolean)
+        : Object.values(state.accounts).filter((a) => a.status !== "busy");
+
+      if (!targets.length) {
+        return errText(args.accountId ? `Worker account "${args.accountId}" not found.` : "No non-busy worker accounts to check.");
+      }
+
+      const results = [];
+      for (const acc of targets) {
+        try {
+          const useHeadless = typeof args.headless === "boolean" ? args.headless : acc.headless;
+          const res = await checkGeminiUsage({ profileDir: acc.profileDir, headless: useHeadless });
+          if (res.needsAuth) {
+            setAccountState(acc.id, { status: "needs_auth", lastError: res.error });
+            results.push({ accountId: acc.id, email: acc.email, ok: false, needsAuth: true, error: res.error });
+          } else if (res.ok && res.usage) {
+            const updatedAcc = recordAccountUsage(acc.id, res.usage);
+            results.push({
+              accountId: acc.id,
+              email: acc.email,
+              ok: true,
+              status: updatedAcc?.status || acc.status,
+              cooldownUntil: updatedAcc?.cooldownUntil || null,
+              usage: res.usage,
+            });
+          } else {
+            results.push({
+              accountId: acc.id,
+              email: acc.email,
+              ok: false,
+              error: "Could not parse usage percentages from page",
+              rawSnippet: res.rawSnippet || "",
+            });
+          }
+        } catch (err) {
+          results.push({
+            accountId: acc.id,
+            email: acc.email,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      return jsonText({ ok: true, checked: results.length, results });
     }
 
     default:
@@ -532,7 +399,6 @@ async function handleToolCall(name, args = {}) {
   }
 }
 
-// Optional CLI helper for quick inspection without MCP framing.
 if (process.argv.includes("--status")) {
   console.log(JSON.stringify(getPoolBoard(10), null, 2));
   process.exit(0);
@@ -562,11 +428,7 @@ rl.on("line", async (line) => {
       send({
         jsonrpc: "2.0",
         id,
-        result: {
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: { tools: {} },
-          serverInfo: SERVER_INFO,
-        },
+        result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO },
       });
       return;
     }
@@ -583,19 +445,12 @@ rl.on("line", async (line) => {
       send({ jsonrpc: "2.0", id, result });
       return;
     }
-    send({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    });
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
   } catch (err) {
     send({
       jsonrpc: "2.0",
       id,
-      error: {
-        code: -32603,
-        message: err instanceof Error ? err.message : String(err),
-      },
+      error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
     });
   }
 });

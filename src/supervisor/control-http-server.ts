@@ -201,7 +201,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
 
       if (req.method === "POST" && url.pathname === "/ssh-targets") {
         const body = await readJsonBody(req, 32 * 1024);
-        const target = await sshTargetStore.saveTarget(body as SshTargetSaveParams);
+        const target = await sshTargetStore.saveTarget(body as unknown as SshTargetSaveParams);
         sendJson(res, 200, {
           ok: true,
           target,

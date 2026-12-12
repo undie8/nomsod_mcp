@@ -79,9 +79,11 @@ describe("background script safety", () => {
 
   it("closes active sockets and bounds supervisor shutdown duration", () => {
     const sup = read("src/supervisor/main.ts");
-    expect(sup).toMatch(/publicServer\.closeAllConnections\?\.\(\)/);
-    expect(sup).toMatch(/controlServer\.closeAllConnections\?\.\(\)/);
-    expect(sup).toMatch(/forceExitTimer/);
+    const helpers = read("src/supervisor/supervisor-helpers.ts");
+    expect(sup).toMatch(/executeSupervisorShutdown\(/);
+    expect(sup).toMatch(/servers:\s*\[publicServer,\s*controlServer\]/);
+    expect(helpers).toMatch(/server\.closeAllConnections\?\.\(\)/);
+    expect(helpers).toMatch(/forceExitTimer/);
   });
 
   it("exposes skip flags and best-effort Cua Driver wiring in install and update scripts", () => {

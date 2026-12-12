@@ -24,8 +24,14 @@ export function safeDiagnosticText(raw: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[JWT REDACTED]");
 }
 
+type CdpRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): CdpRecord | undefined {
+  return value && typeof value === "object" ? (value as CdpRecord) : undefined;
+}
+
 export interface BrowserDiagnosticsSink {
-  on(method: string, callback: (params: any) => void): () => void;
+  on(method: string, callback: (params: CdpRecord) => void): () => void;
   setActiveDialog(dialog: BrowserDialogInfo | null): void;
   onTargetDetached(sessionId?: string): void;
   onTargetDestroyed(targetId?: string): void;
@@ -38,10 +44,10 @@ export interface BrowserDiagnosticsSink {
 }
 
 export function bindBrowserDiagnostics(sink: BrowserDiagnosticsSink): void {
-  sink.on("Page.javascriptDialogOpening", (params: any) => {
+  sink.on("Page.javascriptDialogOpening", (params) => {
     sink.setActiveDialog({
       type: String(params?.type || "alert"),
-      message: safeDiagnosticText(params?.message || ""),
+      message: safeDiagnosticText(String(params?.message || "")),
       ...(typeof params?.defaultPrompt === "string" && params.defaultPrompt.length > 0
         ? { defaultPrompt: safeDiagnosticText(params.defaultPrompt) }
         : {}),
@@ -54,73 +60,81 @@ export function bindBrowserDiagnostics(sink: BrowserDiagnosticsSink): void {
   sink.on("Page.javascriptDialogClosed", () => {
     sink.setActiveDialog(null);
   });
-  sink.on("Target.detachedFromTarget", (params: any) => {
-    sink.onTargetDetached(params?.sessionId);
+  sink.on("Target.detachedFromTarget", (params) => {
+    sink.onTargetDetached(typeof params?.sessionId === "string" ? params.sessionId : undefined);
   });
-  sink.on("Target.targetDestroyed", (params: any) => {
-    sink.onTargetDestroyed(params?.targetId);
+  sink.on("Target.targetDestroyed", (params) => {
+    sink.onTargetDestroyed(typeof params?.targetId === "string" ? params.targetId : undefined);
   });
-  sink.on("Page.frameNavigated", (params: any) => {
-    if (!params?.frame?.parentId) {
+  sink.on("Page.frameNavigated", (params) => {
+    const frame = asRecord(params?.frame);
+    if (!frame?.parentId) {
       sink.clearInflightRequests();
     }
   });
-  sink.on("Runtime.consoleAPICalled", (params: any) => {
+  sink.on("Runtime.consoleAPICalled", (params) => {
     const type: BrowserConsoleLog["type"] =
       params.type === "error" ? "error" : params.type === "warning" ? "warn" : "log";
-    const message = (params.args || [])
-      .map((a: any) => a.value === undefined ? (a.description || "") : String(a.value))
+    const args = Array.isArray(params.args) ? params.args : [];
+    const message = args
+      .map((item) => {
+        const a = asRecord(item);
+        return a?.value === undefined ? String(a?.description || "") : String(a.value);
+      })
       .join(" ");
     sink.pushConsoleLog(
       { type, text: safeDiagnosticText(message), timestamp: Date.now() },
       type === "error"
     );
   });
-  sink.on("Runtime.exceptionThrown", (params: any) => {
-    const message = params.exceptionDetails?.exception?.description ||
-      params.exceptionDetails?.text || "Unknown exception";
+  sink.on("Runtime.exceptionThrown", (params) => {
+    const details = asRecord(params.exceptionDetails);
+    const exception = asRecord(details?.exception);
+    const message = String(exception?.description || details?.text || "Unknown exception");
     sink.pushConsoleLog(
       { type: "error", text: safeDiagnosticText(message), timestamp: Date.now() },
       true
     );
   });
-  sink.on("Network.requestWillBeSent", (params: any) => {
+  sink.on("Network.requestWillBeSent", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
     const now = Date.now();
+    const request = asRecord(params.request);
     sink.setInflightRequest(requestId, now);
     sink.touchNetworkActivity(now);
     sink.rememberRequest(requestId, {
-      url: safeUrl(params.request?.url || ""),
-      method: params.request?.method || "GET",
-      type: params.type || "Other",
+      url: safeUrl(String(request?.url || "")),
+      method: typeof request?.method === "string" ? request.method : "GET",
+      type: typeof params.type === "string" ? params.type : "Other",
       timestamp: now
     });
   });
-  sink.on("Network.responseReceived", (params: any) => {
+  sink.on("Network.responseReceived", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
+    const response = asRecord(params.response);
     sink.touchNetworkActivity(Date.now());
     sink.rememberRequest(requestId, {
-      url: safeUrl(params.response?.url || ""),
-      status: params.response?.status,
-      mimeType: typeof params.response?.mimeType === "string" ? params.response.mimeType : undefined,
-      type: params.type || "Other"
+      url: safeUrl(String(response?.url || "")),
+      status: typeof response?.status === "number" ? response.status : undefined,
+      mimeType: typeof response?.mimeType === "string" ? response.mimeType : undefined,
+      type: typeof params.type === "string" ? params.type : "Other"
     });
   });
-  sink.on("Network.loadingFinished", (params: any) => {
+  sink.on("Network.loadingFinished", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
     sink.deleteInflightRequest(requestId);
     sink.touchNetworkActivity(Date.now());
   });
-  sink.on("Network.loadingFailed", (params: any) => {
+  sink.on("Network.loadingFailed", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
     sink.deleteInflightRequest(requestId);
     sink.touchNetworkActivity(Date.now());
     sink.rememberRequest(requestId, {
-      error: safeDiagnosticText(params.errorText || "Network loading failed").slice(0, 250)
+      error: safeDiagnosticText(String(params.errorText || "Network loading failed")).slice(0, 250)
     });
   });
 }
@@ -133,7 +147,7 @@ export async function collectNetworkMessages(
     includeBodies?: boolean;
     maxBodyBytes?: number;
   },
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>
+  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>
 ): Promise<{ count: number; requests: BrowserNetworkRecord[] }> {
   const requests = params.failuresOnly
     ? networkRequests.filter(x => (x.status ?? 0) >= 400 || Boolean(x.error))
@@ -156,7 +170,7 @@ export async function collectNetworkMessages(
       }
       fetched += 1;
       try {
-        const bodyRes = await send("Network.getResponseBody", { requestId: rec.requestId }, 3000);
+        const bodyRes = asRecord(await send("Network.getResponseBody", { requestId: rec.requestId }, 3000));
         if (bodyRes && !bodyRes.base64Encoded && typeof bodyRes.body === "string") {
           const preCap = Math.max(maxBodyBytes * 4, 65_536);
           const wasPreCapped = bodyRes.body.length > preCap;

@@ -1,6 +1,29 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
+
+export const DEFAULT_SSH_ONLINE_STALE_MS = 15 * 60_000;
+
+export function resolveSshOnlineStaleMs(): number {
+  const raw = Number(process.env.NOMSOD_SSH_ONLINE_STALE_MS);
+  if (Number.isFinite(raw) && raw >= 60_000) return Math.trunc(raw);
+  return DEFAULT_SSH_ONLINE_STALE_MS;
+}
+
+/**
+ * Returns true only if the SSH target's cached status is online AND it was verified
+ * recently (within maxStaleMs), preventing hours-old dead SSH hosts from appearing online.
+ */
+export function isSshTargetEffectivelyOnline(
+  target: Pick<SshTargetRecord, "online" | "lastSeenAtMs" | "lastCheckedAtMs">,
+  nowMs = Date.now(),
+  maxStaleMs = resolveSshOnlineStaleMs()
+): boolean {
+  if (!target.online) return false;
+  const freshestMs = Math.max(target.lastSeenAtMs ?? 0, target.lastCheckedAtMs ?? 0);
+  if (freshestMs <= 0) return false;
+  return nowMs - freshestMs <= maxStaleMs;
+}
 import {
   isValidSshTargetId,
   normalizeSshPlatform,
@@ -160,11 +183,12 @@ export class ClusterSshTargetStore {
 
   status(): SshTargetSyncStatus {
     const active = this.listTargets();
+    const nowMs = Date.now();
     return {
       enabled: this.enabled,
       nodeName: this.options.nodeName,
       totalTargets: active.length,
-      onlineTargets: active.filter(t => t.online).length,
+      onlineTargets: active.filter(t => isSshTargetEffectivelyOnline(t, nowMs)).length,
       lastSyncAt: this.lastSyncAt,
       lastSyncPeersReached: this.lastSyncPeersReached,
       lastSyncApplied: this.lastSyncApplied,
@@ -338,6 +362,7 @@ export class ClusterSshTargetStore {
   async markActivity(idOrDeviceId: string, ok: boolean, error?: string): Promise<void> {
     const id = normalizeSshTargetId(idOrDeviceId);
     let shouldScheduleDebounce = false;
+    let shouldNotifyPeers = false;
     await this.mutex.runExclusive(async () => {
       const existing = this.targets[id];
       if (!existing || existing.deleted) return;
@@ -350,7 +375,10 @@ export class ClusterSshTargetStore {
         online: ok,
         lastCheckedAtMs: now,
         lastSeenAtMs: ok ? now : existing.lastSeenAtMs,
-        lastError: nextError
+        lastError: nextError,
+        ...(onlineChanged || errorChanged
+          ? { updatedAtMs: Math.max(now, existing.updatedAtMs + 1) }
+          : {})
       };
       if (onlineChanged || errorChanged || this.activityPersistDebounceMs === 0) {
         if (this.activityPersistTimer) {
@@ -359,11 +387,17 @@ export class ClusterSshTargetStore {
         }
         this.activityPersistDirty = false;
         await this.persistUnlocked();
+        if (onlineChanged || errorChanged) {
+          shouldNotifyPeers = true;
+        }
       } else {
         this.activityPersistDirty = true;
         shouldScheduleDebounce = true;
       }
     });
+    if (shouldNotifyPeers) {
+      void this.notifyPeers();
+    }
     if (shouldScheduleDebounce) {
       this.scheduleActivityPersist();
     }

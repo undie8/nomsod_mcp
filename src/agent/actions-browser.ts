@@ -1,5 +1,10 @@
+import type { BrowserSemanticTarget, BrowserStep } from "../shared/browser-types.js";
 import { browserManager } from "./browser-manager.js";
 import { requiredString } from "./system-info-helper.js";
+
+function asSemanticTarget(value: unknown): BrowserSemanticTarget | undefined {
+  return value && typeof value === "object" ? (value as BrowserSemanticTarget) : undefined;
+}
 
 export type BrowserActionManager = Pick<
   typeof browserManager,
@@ -52,7 +57,7 @@ export async function executeBrowserAction(
     case "browser.hover":
       return manager.hover({
         selector: typeof params.selector === "string" ? params.selector : undefined,
-        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined
+        target: asSemanticTarget(params.target)
       });
     case "browser.keypress": {
       const key = requiredString(params, "key");
@@ -72,7 +77,7 @@ export async function executeBrowserAction(
     case "browser.wait":
       return manager.waitFor({
         selector: typeof params.selector === "string" ? params.selector : undefined,
-        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined,
+        target: asSemanticTarget(params.target),
         text: typeof params.text === "string" ? params.text : undefined,
         textGone: typeof params.textGone === "string" ? params.textGone : undefined,
         urlContains: typeof params.urlContains === "string" ? params.urlContains : undefined,
@@ -104,7 +109,7 @@ export async function executeBrowserAction(
 
     case "browser.click": {
       const selector = typeof params.selector === "string" ? params.selector : undefined;
-      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const target = asSemanticTarget(params.target);
       const frame = typeof params.frame === "string" || typeof params.frame === "number" ? params.frame : undefined;
       const x = typeof params.x === "number" ? params.x : undefined;
       const y = typeof params.y === "number" ? params.y : undefined;
@@ -117,7 +122,7 @@ export async function executeBrowserAction(
 
     case "browser.type": {
       const selector = typeof params.selector === "string" ? params.selector : undefined;
-      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const target = asSemanticTarget(params.target);
       const frame = typeof params.frame === "string" || typeof params.frame === "number" ? params.frame : undefined;
       const text = typeof params.text === "string" ? params.text : "";
       const clearFirst = typeof params.clearFirst === "boolean" ? params.clearFirst : true;
@@ -167,9 +172,9 @@ export async function executeBrowserAction(
 
     case "browser.upload_files": {
       const selector = typeof params.selector === "string" ? params.selector : undefined;
-      const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const target = asSemanticTarget(params.target);
       const triggerSelector = typeof params.triggerSelector === "string" ? params.triggerSelector : undefined;
-      const triggerTarget = params.triggerTarget && typeof params.triggerTarget === "object" ? (params.triggerTarget as any) : undefined;
+      const triggerTarget = asSemanticTarget(params.triggerTarget);
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
       const files = Array.isArray(params.files)
         ? params.files.filter((f): f is string => typeof f === "string" && f.length > 0)
@@ -178,7 +183,7 @@ export async function executeBrowserAction(
     }
 
     case "browser.run_steps": {
-      const steps = Array.isArray(params.steps) ? (params.steps as any[]) : [];
+      const steps = Array.isArray(params.steps) ? (params.steps as BrowserStep[]) : [];
       const stopOnError = typeof params.stopOnError === "boolean" ? params.stopOnError : true;
       const observe =
         params.observe === "compact" || params.observe === "interactive" || params.observe === "diff"
@@ -220,7 +225,7 @@ export async function executeBrowserAction(
         text: typeof params.text === "string" ? params.text : undefined,
         textGone: typeof params.textGone === "string" ? params.textGone : undefined,
         selector: typeof params.selector === "string" ? params.selector : undefined,
-        target: params.target && typeof params.target === "object" ? (params.target as any) : undefined,
+        target: asSemanticTarget(params.target),
         timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
         returnToHeadless: params.returnToHeadless === true
       });

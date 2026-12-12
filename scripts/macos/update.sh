@@ -35,10 +35,25 @@ if [ -z "$ROOT" ]; then
   ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 fi
 
+case "$MANIFEST_URL" in
+  https://*) ;;
+  *)
+    echo "ERROR invalid manifest url (must use https://): $MANIFEST_URL" >&2
+    exit 2
+    ;;
+esac
+
 PUBLIC_BASE=${MANIFEST_URL%/releases/latest/macos.json}
 if [ -z "$PUBLIC_BASE" ] || [ "$PUBLIC_BASE" = "$MANIFEST_URL" ]; then
   PUBLIC_BASE=https://mcp.nomsod.net
 fi
+case "$PUBLIC_BASE" in
+  https://*) ;;
+  *)
+    echo "ERROR invalid public base url (must use https://): $PUBLIC_BASE" >&2
+    exit 2
+    ;;
+esac
 
 LOCK_DIR="$ROOT/data/update.lock"
 LOG_DIR="$ROOT/data/logs"
@@ -180,7 +195,19 @@ fi
 TMP=$(mktemp -d "$ROOT/data/update.XXXXXX")
 
 MANIFEST="$TMP/manifest.json"
-/usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
+/usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
+
+NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] && [ -x /opt/homebrew/bin/node ]; then NODE_BIN=/opt/homebrew/bin/node; fi
+if [ -z "$NODE_BIN" ] && [ -x /usr/local/bin/node ]; then NODE_BIN=/usr/local/bin/node; fi
+SIGNING_SCRIPT="$ROOT/scripts/release/release-signing.mjs"
+SIGNING_PUB="$ROOT/scripts/release/release-public.pem"
+if [ -n "$NODE_BIN" ] && [ -f "$SIGNING_SCRIPT" ] && [ -f "$SIGNING_PUB" ]; then
+  if ! "$NODE_BIN" "$SIGNING_SCRIPT" verify --manifest "$MANIFEST" --public "$SIGNING_PUB" >/dev/null 2>&1; then
+    log "ERROR manifest Ed25519 signature verification failed"
+    exit 2
+  fi
+fi
 
 read_json() {
   KEY=$1
@@ -201,6 +228,13 @@ if ! printf '%s\n' "$LATEST" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
   exit 2
 fi
 
+case "$URL" in
+  https://*) ;;
+  *)
+    log "ERROR invalid manifest release url (must use https://): $URL"
+    exit 2
+    ;;
+esac
 case "$URL" in
   "${PUBLIC_BASE}/releases/${LATEST}/"*) ;;
   *)
@@ -263,7 +297,7 @@ wait_for_active_jobs_drain
 log "updating $CURRENT -> $LATEST"
 
 ARCHIVE="$TMP/release.tar.gz"
-/usr/bin/curl -fsS --retry 3 --connect-timeout 15 --max-time 300 "$URL" -o "$ARCHIVE"
+/usr/bin/curl -fsS --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 300 "$URL" -o "$ARCHIVE"
 ACTUAL=$(/usr/bin/shasum -a 256 "$ARCHIVE" | awk '{print $1}')
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   log "ERROR checksum mismatch expected=$EXPECTED actual=$ACTUAL"
