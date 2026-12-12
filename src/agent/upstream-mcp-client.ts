@@ -2,7 +2,6 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { readDotEnvFile } from "../bootstrap/env.js";
 import {
   isBlockedUpstreamEnvVar,
   resolveEnvPlaceholders,
@@ -360,6 +359,7 @@ export class UpstreamMcpManager {
     if (missingVars.length > 0) {
       let dotEnv: { file: string; values: Record<string, string> } | undefined;
       try {
+        const { readDotEnvFile } = await import("../bootstrap/env.js");
         dotEnv = await readDotEnvFile();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
