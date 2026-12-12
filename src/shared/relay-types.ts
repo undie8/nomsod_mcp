@@ -1,6 +1,6 @@
 export type RelayProvider = "telegram" | "webhook";
 
-export type RelayEventType = "session.close" | "session.checkpoint" | "manual";
+export type RelayEventType = "session.close" | "session.checkpoint" | "cluster.alert" | "manual";
 
 export type RelayMessageLevel = "info" | "success" | "warn" | "error";
 
@@ -121,6 +121,7 @@ const BLOCKED_RELAY_ENV_VAR_RE =
 export const ALLOWED_RELAY_EVENTS: ReadonlySet<RelayEventType> = new Set([
   "session.close",
   "session.checkpoint",
+  "cluster.alert",
   "manual"
 ]);
 
@@ -292,7 +293,9 @@ export function formatTelegramHtmlMessage(
       ? "งานเสร็จสิ้น"
       : payload.event === "session.checkpoint"
         ? "Checkpoint"
-        : "แจ้งเตือน";
+        : payload.event === "cluster.alert"
+          ? "Cluster Alert"
+          : "แจ้งเตือน";
 
   const headerLines: string[] = [];
   const rawTitle = payload.title?.trim() || "";

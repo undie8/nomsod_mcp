@@ -333,7 +333,12 @@ export class ClusterSshMeshStore {
           count += 1;
           continue;
         }
-        if (remote.updatedAtMs > existing.updatedAtMs) {
+        const remoteTieKey = `${remote.clientPublicKey}\0${remote.alias}\0${remote.hostname}\0${remote.tailscaleIp || ""}`;
+        const existingTieKey = `${existing.clientPublicKey}\0${existing.alias}\0${existing.hostname}\0${existing.tailscaleIp || ""}`;
+        if (
+          remote.updatedAtMs > existing.updatedAtMs ||
+          (remote.updatedAtMs === existing.updatedAtMs && remoteTieKey > existingTieKey)
+        ) {
           this.nodes[remote.deviceId] = remote;
           count += 1;
         }
@@ -434,7 +439,7 @@ export class ClusterSshMeshStore {
     return this.syncInFlight;
   }
 
-  private async notifyPeers(): Promise<void> {
+  async notifyPeers(): Promise<void> {
     if (!this.enabled || !this.options.clusterKey) return;
     try {
       const peers = await this.options.resolvePeers();

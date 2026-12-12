@@ -45,6 +45,7 @@ import {
 import { isUpstreamToolAllowed, type UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { ClusterRelayStore } from "./relay-store.js";
+import { ClusterEventBus } from "./cluster-events.js";
 import type { RelayEventType, RelayMessageLevel } from "../shared/relay-types.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
@@ -1624,6 +1625,7 @@ function scheduleClusterCatchUpSync(delayMs = 1_500): void {
       profileStore.syncWithPeers(),
       sessionStore.syncWithPeers(),
       memoryStore.syncWithPeers(),
+      sshMeshStore.syncWithPeers(),
       sshTargetStore.syncWithPeers(),
       upstreamMcpStore.syncWithPeers(),
       relayStore.syncWithPeers(),
@@ -1632,6 +1634,7 @@ function scheduleClusterCatchUpSync(delayMs = 1_500): void {
       profileStore.notifyPeers(),
       sessionStore.notifyPeers(),
       memoryStore.notifyPeers(),
+      sshMeshStore.notifyPeers(),
       sshTargetStore.notifyPeers(),
       upstreamMcpStore.notifyPeers(),
       relayStore.notifyPeers(),
@@ -1693,6 +1696,15 @@ const relayStore = new ClusterRelayStore({
   syncIntervalMs: envOptionalInt("NOMSOD_RELAY_SYNC_MS") ?? 30_000
 });
 await relayStore.initialize();
+const clusterEventBus = new ClusterEventBus({
+  nodeName,
+  relaySink: {
+    sendMessage: async params => {
+      const fallbackEnv = await clusterSecretsStore.getDecryptedMap().catch(() => ({}));
+      return relayStore.sendMessage(params, fallbackEnv);
+    }
+  }
+});
 const clusterSecretsStore = new ClusterSecretsStore({
   rootDir: root,
   nodeName,
@@ -2796,6 +2808,10 @@ const controlServer = http.createServer(async (req, res) => {
       const sessionsSt = sessionStore.status();
       const memoriesSt = memoryStore.status();
       const sshMeshSt = sshMeshStore.status();
+      const sshTargetsSt = sshTargetStore.status();
+      const upstreamMcpsSt = upstreamMcpStore.status();
+      const relaysSt = relayStore.status();
+      const secretsSt = clusterSecretsStore.status();
       const runtimeSt = runtimeManager.status();
       const alerts: string[] = [];
 
@@ -2805,12 +2821,25 @@ const controlServer = http.createServer(async (req, res) => {
       if (sessionsSt.lastSyncError) alerts.push(`Session sync error: ${sessionsSt.lastSyncError}`);
       if (memoriesSt.lastSyncError) alerts.push(`Memory sync error: ${memoriesSt.lastSyncError}`);
       if (sshMeshSt.lastSyncError) alerts.push(`SSH Mesh sync error: ${sshMeshSt.lastSyncError}`);
+      if (sshTargetsSt.lastSyncError) alerts.push(`SSH Targets sync error: ${sshTargetsSt.lastSyncError}`);
+      if (upstreamMcpsSt.lastSyncError) alerts.push(`Upstream MCP sync error: ${upstreamMcpsSt.lastSyncError}`);
+      if (relaysSt.lastSyncError) alerts.push(`Relay sync error: ${relaysSt.lastSyncError}`);
+      if (secretsSt.lastSyncError) alerts.push(`Secrets sync error: ${secretsSt.lastSyncError}`);
 
       const onlineVersions = Array.from(
         new Set(onlineDevices.map(d => d.version).filter(Boolean))
       );
       if (onlineVersions.length > 1) {
-        alerts.push(`Version mismatch across online nodes: ${onlineVersions.join(", ")}`);
+        const msg = `Version mismatch across online nodes: ${onlineVersions.join(", ")}`;
+        alerts.push(msg);
+        void clusterEventBus.emitAlert({
+          key: `version-mismatch:${onlineVersions.slice().sort().join(",")}`,
+          title: "Cluster Version Mismatch",
+          summary: msg,
+          level: "warn",
+          devices: onlineDevices.map(d => d.displayName),
+          dashboardUrl: `${publicBase}/dashboard`
+        });
       }
       const offlineDevices = devices.filter(d => !d.online);
       if (offlineDevices.length > 0) {
@@ -2835,7 +2864,11 @@ const controlServer = http.createServer(async (req, res) => {
         `  - Profile: ${profileSt.skillCount} skills (${profileSt.lastSyncError ? "ERR: " + profileSt.lastSyncError : "OK"})`,
         `  - Sessions: ${sessionsSt.activeSessions} active / ${sessionsSt.totalSessions} total (${sessionsSt.lastSyncError ? "ERR: " + sessionsSt.lastSyncError : "OK"})`,
         `  - Memories: ${memoriesSt.totalMemories} items (${memoriesSt.lastSyncError ? "ERR: " + memoriesSt.lastSyncError : "OK"})`,
-        `  - SSH Mesh: ${sshMeshSt.activeNodes} active nodes (${sshMeshSt.lastSyncError ? "ERR: " + sshMeshSt.lastSyncError : "OK"})`
+        `  - SSH Mesh: ${sshMeshSt.activeNodes} active nodes (${sshMeshSt.lastSyncError ? "ERR: " + sshMeshSt.lastSyncError : "OK"})`,
+        `  - SSH Targets: ${sshTargetsSt.onlineTargets}/${sshTargetsSt.totalTargets} online (${sshTargetsSt.lastSyncError ? "ERR: " + sshTargetsSt.lastSyncError : "OK"})`,
+        `  - Upstream MCPs: ${upstreamMcpsSt.enabledMcps}/${upstreamMcpsSt.totalMcps} enabled (${upstreamMcpsSt.lastSyncError ? "ERR: " + upstreamMcpsSt.lastSyncError : "OK"})`,
+        `  - Relays: ${relaysSt.enabledRelays}/${relaysSt.totalRelays} enabled (${relaysSt.lastSyncError ? "ERR: " + relaysSt.lastSyncError : "OK"})`,
+        `  - Secrets: ${secretsSt.totalSecrets} keys (${secretsSt.lastSyncError ? "ERR: " + secretsSt.lastSyncError : "OK"})`
       ];
       if (alerts.length > 0) {
         detailLines.push("", "Alerts:", ...alerts.map(a => `  ! ${a}`));
@@ -2867,7 +2900,11 @@ const controlServer = http.createServer(async (req, res) => {
         sessions: sessionStore.status(),
         memories: memoryStore.status(),
         sshMesh: sshMeshStore.status(),
+        sshTargets: sshTargetStore.status(),
+        upstreamMcps: upstreamMcpStore.status(),
         relays: relayStore.status(),
+        secrets: clusterSecretsStore.status(),
+        recentAlerts: clusterEventBus.recentAlerts(10),
         tunnelReady: localTunnelReady,
         ...runtimeManager.status()
       });
@@ -3186,7 +3223,11 @@ function createPeerServer(): http.Server {
 
       if (await enrollment.servePeerHttp(req, res, url)) return;
 
-      if (url.pathname.startsWith("/internal/support/") || url.pathname === "/internal/devices/inventory") {
+      if (
+        url.pathname.startsWith("/internal/support/") ||
+        url.pathname === "/internal/devices/inventory" ||
+        url.pathname === "/internal/sync/digest"
+      ) {
         if (!clusterKey) {
           sendJson(res, 503, { error: "cluster_key_unavailable" });
           return;
@@ -3270,6 +3311,72 @@ function createPeerServer(): http.Server {
             ok: true,
             nodeName,
             devices: hub.listDevices().filter(d => d.isSupportGuest)
+          });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/internal/sync/digest") {
+          const profileSt = profileStore.status();
+          const sessionsSt = sessionStore.status();
+          const memoriesSt = memoryStore.status();
+          const sshMeshSt = sshMeshStore.status();
+          const sshTargetsSt = sshTargetStore.status();
+          const upstreamMcpsSt = upstreamMcpStore.status();
+          const relaysSt = relayStore.status();
+          const secretsSt = clusterSecretsStore.status();
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            clusterId,
+            version,
+            generatedAtMs: Date.now(),
+            stores: {
+              profile: {
+                count: profileSt.skillCount,
+                lastSyncAt: profileSt.lastSyncAt,
+                lastSyncError: profileSt.lastSyncError
+              },
+              sessions: {
+                count: sessionsSt.totalSessions,
+                active: sessionsSt.activeSessions,
+                lastSyncAt: sessionsSt.lastSyncAt,
+                lastSyncError: sessionsSt.lastSyncError
+              },
+              memories: {
+                count: memoriesSt.totalMemories,
+                lastSyncAt: memoriesSt.lastSyncAt,
+                lastSyncError: memoriesSt.lastSyncError
+              },
+              sshMesh: {
+                count: sshMeshSt.activeNodes,
+                revoked: sshMeshSt.revokedNodes,
+                lastSyncAt: sshMeshSt.lastSyncAt,
+                lastSyncError: sshMeshSt.lastSyncError
+              },
+              sshTargets: {
+                count: sshTargetsSt.totalTargets,
+                online: sshTargetsSt.onlineTargets,
+                lastSyncAt: sshTargetsSt.lastSyncAt,
+                lastSyncError: sshTargetsSt.lastSyncError
+              },
+              upstreamMcps: {
+                count: upstreamMcpsSt.totalMcps,
+                enabled: upstreamMcpsSt.enabledMcps,
+                lastSyncAt: upstreamMcpsSt.lastSyncAt,
+                lastSyncError: upstreamMcpsSt.lastSyncError
+              },
+              relays: {
+                count: relaysSt.totalRelays,
+                enabled: relaysSt.enabledRelays,
+                lastSyncAt: relaysSt.lastSyncAt,
+                lastSyncError: relaysSt.lastSyncError
+              },
+              secrets: {
+                count: secretsSt.totalSecrets,
+                lastSyncAt: secretsSt.lastSyncAt,
+                lastSyncError: secretsSt.lastSyncError
+              }
+            }
           });
           return;
         }

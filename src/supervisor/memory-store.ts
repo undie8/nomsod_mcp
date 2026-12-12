@@ -236,6 +236,101 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function revisionHistoryKey(entry: {
+  revision?: string;
+  updatedAtMs: number;
+  originNode: string;
+  title: string;
+  category: string;
+  content: string;
+}): string {
+  return [
+    normalizeRevision(entry.revision),
+    String(entry.updatedAtMs),
+    entry.originNode,
+    sha256Utf8(`${entry.title}\0${entry.category}\0${entry.content}`)
+  ].join("\0");
+}
+
+export function mergeMemoryRevisionHistory(
+  winner: MemoryRecord,
+  loser: MemoryRecord | null,
+  maxRevisions: number
+): { history: MemoryRevisionEntry[]; changed: boolean } {
+  const cap = Math.max(0, Math.trunc(maxRevisions));
+  const winnerHistory = winner.history ?? [];
+  if (!loser || cap === 0) {
+    return { history: winnerHistory.slice(0, cap), changed: false };
+  }
+
+  const winnerCurrentKey = revisionHistoryKey({
+    revision: winner.revision,
+    updatedAtMs: winner.updatedAtMs,
+    originNode: winner.originNode,
+    title: winner.title,
+    category: winner.category,
+    content: winner.content
+  });
+
+  const byKey = new Map<string, MemoryRevisionEntry>();
+  const addEntry = (entry: MemoryRevisionEntry): void => {
+    const key = revisionHistoryKey(entry);
+    if (key === winnerCurrentKey || byKey.has(key)) return;
+    byKey.set(key, {
+      ...entry,
+      revision: normalizeRevision(entry.revision),
+      tags: [...entry.tags]
+    });
+  };
+
+  for (const item of winnerHistory) {
+    addEntry(item);
+  }
+
+  const differsFromWinner =
+    loser.title !== winner.title ||
+    loser.category !== winner.category ||
+    loser.content !== winner.content ||
+    !sameTagSet(loser.tags, winner.tags);
+  if (differsFromWinner) {
+    addEntry({
+      revision: normalizeRevision(loser.revision),
+      title: loser.title,
+      category: loser.category,
+      tags: [...loser.tags],
+      content: loser.content,
+      updatedAtMs: loser.updatedAtMs,
+      originNode: loser.originNode,
+      changeNote: loser.changeNote || `Merged concurrent edit from ${loser.originNode}`
+    });
+  }
+
+  for (const item of loser.history ?? []) {
+    addEntry(item);
+  }
+
+  const merged = Array.from(byKey.values())
+    .sort((a, b) => {
+      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+      const nodeCmp = compareCodeUnits(b.originNode, a.originNode);
+      if (nodeCmp !== 0) return nodeCmp;
+      const revCmp = compareCodeUnits(b.revision, a.revision);
+      if (revCmp !== 0) return revCmp;
+      return compareCodeUnits(revisionHistoryKey(b), revisionHistoryKey(a));
+    })
+    .slice(0, cap);
+
+  const prevKeys = winnerHistory.slice(0, cap).map(revisionHistoryKey);
+  const nextKeys = merged.map(revisionHistoryKey);
+  const changed =
+    prevKeys.length !== nextKeys.length || prevKeys.some((key, idx) => key !== nextKeys[idx]);
+  return { history: merged, changed };
+}
+
 export class ClusterMemoryStore {
   readonly memoriesDir: string;
   private readonly nodeName: string;
@@ -1699,25 +1794,83 @@ export class ClusterMemoryStore {
               }
               const targetPath = this.memoryFilePath(p.id);
               await assertNoSymlinkInside(targetPath, this.memoriesDir);
-              await atomicWriteUtf8(targetPath, p.raw);
-              const parsedRec = this.parseMemoryJson(p.raw, p.id);
+              let finalRaw = p.raw;
+              let finalSha = p.sha;
+              let finalUpdatedAtMs = p.entry.updatedAtMs;
+              let finalOriginNode = p.entry.originNode;
+              let parsedRec = this.parseMemoryJson(p.raw, p.id);
+              if (parsedRec && local && !local.deleted && local.sha256 !== p.sha && this.maxRevisions > 0) {
+                const existingLocal = await this.readMemoryRecord(p.id).catch(() => null);
+                if (existingLocal) {
+                  const merged = mergeMemoryRevisionHistory(
+                    parsedRec,
+                    existingLocal.record,
+                    this.maxRevisions
+                  );
+                  if (merged.changed) {
+                    const mergedAtMs = Math.max(this.now(), p.entry.updatedAtMs + 1);
+                    let hist = merged.history;
+                    let candidate: MemoryRecord = {
+                      ...parsedRec,
+                      updatedAtMs: mergedAtMs,
+                      originNode: this.nodeName,
+                      ...(hist.length > 0 ? { history: hist } : {})
+                    };
+                    let serialized = JSON.stringify(candidate, null, 2);
+                    while (
+                      Buffer.byteLength(serialized, "utf8") > this.maxFileBytes &&
+                      hist.length > 0
+                    ) {
+                      hist = hist.slice(0, -1);
+                      candidate = {
+                        ...parsedRec,
+                        updatedAtMs: mergedAtMs,
+                        originNode: this.nodeName
+                      };
+                      if (hist.length > 0) {
+                        candidate.history = hist;
+                      } else {
+                        delete candidate.history;
+                      }
+                      serialized = JSON.stringify(candidate, null, 2);
+                    }
+                    const remoteHistKeys = new Set(
+                      (parsedRec.history ?? []).map(revisionHistoryKey)
+                    );
+                    const survivingHasNewEntry = hist.some(
+                      entry => !remoteHistKeys.has(revisionHistoryKey(entry))
+                    );
+                    if (
+                      survivingHasNewEntry &&
+                      Buffer.byteLength(serialized, "utf8") <= this.maxFileBytes
+                    ) {
+                      parsedRec = candidate;
+                      finalRaw = serialized;
+                      finalSha = sha256Utf8(serialized);
+                      finalUpdatedAtMs = mergedAtMs;
+                      finalOriginNode = this.nodeName;
+                    }
+                  }
+                }
+              }
+              await atomicWriteUtf8(targetPath, finalRaw);
               const syncedStat = await fs.lstat(targetPath).catch(() => null);
               if (parsedRec) {
                 this.setCachedRecord(
                   parsedRec,
-                  p.sha,
-                  syncedStat?.mtimeMs ?? p.entry.updatedAtMs,
-                  syncedStat?.size ?? Buffer.byteLength(p.raw, "utf8")
+                  finalSha,
+                  syncedStat?.mtimeMs ?? finalUpdatedAtMs,
+                  syncedStat?.size ?? Buffer.byteLength(finalRaw, "utf8")
                 );
               } else {
                 this.recordCache.delete(p.id);
               }
               this.manifest.entries[p.id] = {
                 memoryId: p.id,
-                sha256: p.sha,
-                bytes: Buffer.byteLength(p.raw, "utf8"),
-                updatedAtMs: p.entry.updatedAtMs,
-                originNode: p.entry.originNode
+                sha256: finalSha,
+                bytes: Buffer.byteLength(finalRaw, "utf8"),
+                updatedAtMs: finalUpdatedAtMs,
+                originNode: finalOriginNode
               };
               if (isNewActive) {
                 activeCount += 1;
