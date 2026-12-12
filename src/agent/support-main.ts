@@ -181,7 +181,7 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     return;
   }
   // Never interrupt a running async command
-  if (jobManager.list().some(j => j.status === "running")) {
+  if (jobManager.listJobs().some(j => j.status === "running")) {
     return;
   }
 
