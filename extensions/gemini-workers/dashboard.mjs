@@ -46,15 +46,29 @@ const HOST = process.env.NOMSOD_WORKERS_DASHBOARD_HOST || "0.0.0.0";
 const SHARED_TOKEN = getOrCreateDashboardToken();
 const inFlightNudges = new Set();
 
+function hasValidWorkersToken(req) {
+  const provided = String(req.headers["x-workers-token"] || "").trim();
+  if (!provided || provided.length !== SHARED_TOKEN.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(SHARED_TOKEN, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 function isSafeOriginForMutation(req) {
   const sfs = String(req.headers["sec-fetch-site"] || "").toLowerCase();
   if (sfs === "cross-site") return false;
+  // Authenticated reverse proxy (e.g. Nomsod MCP /workers) already validates public CSRF and injects x-workers-token
+  if (hasValidWorkersToken(req)) return true;
   const origin = String(req.headers.origin || "").trim();
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
     const host = parsed.hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === String(req.headers.host || "").split(":")[0].toLowerCase();
+    const reqHost = String(req.headers.host || "").split(":")[0].toLowerCase();
+    const fwdHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim().split(":")[0].toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === reqHost || (Boolean(fwdHost) && host === fwdHost);
   } catch {
     return false;
   }
@@ -93,13 +107,7 @@ function isAuthorizedRequest(req) {
   const ip = normalizeRemoteIp(req.socket?.remoteAddress);
   if (isLoopback(ip)) return true;
   if (!isTailscaleCgnat(ip)) return false;
-  const provided = String(req.headers["x-workers-token"] || "").trim();
-  if (!provided || provided.length !== SHARED_TOKEN.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(SHARED_TOKEN, "utf8"));
-  } catch {
-    return false;
-  }
+  return hasValidWorkersToken(req);
 }
 
 function sendJson(res, status, data) {
@@ -1228,7 +1236,11 @@ const HTML = `<!doctype html>
     };
 
     window.removeThread = async (id) => {
-      await api("/api/threads/" + encodeURIComponent(id), { method: "DELETE" });
+      const res = await api("/api/threads/" + encodeURIComponent(id), { method: "DELETE" });
+      if (!res || res.ok === false) {
+        showToast("Error: " + (res?.error || "ลบห้องไม่สำเร็จ"));
+        return;
+      }
       if (activeThreadId === id) {
         activeThreadId = null;
         activeThreadMeta = null;
