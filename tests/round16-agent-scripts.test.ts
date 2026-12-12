@@ -115,7 +115,10 @@ describe("Round 16 Slice C — Agent, Boot Bridge, & Script Hardening", () => {
       await fs.unlink(`${upRes.path}.meta.json`).catch(() => undefined);
     }
 
-    const actionsSrc = await fs.readFile(path.resolve("src/agent/actions.ts"), "utf8");
+    const actionsSrc =
+      (await fs.readFile(path.resolve("src/agent/actions.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/actions-binary.ts"), "utf8"));
     expect(actionsSrc).toContain("mode: 0o700");
     expect(actionsSrc).toContain('randomBytes(8).toString("hex")');
     expect(actionsSrc).not.toContain("Math.random().toString(36)");

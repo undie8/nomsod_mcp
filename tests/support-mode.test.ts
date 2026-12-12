@@ -799,8 +799,12 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
       /url\.pathname === "\/cluster\/health"\) \{\s*const devices = hub\.listDevices\(\)\.filter\(d => !d\.isSupportGuest\);/
     );
 
-    // Public /health and Peer /health connectedDevices counts
-    const healthMatches = mainSource.match(
+    // Public /health (main.ts) and Peer /health (peer-http-server.ts) connectedDevices counts
+    const peerServerSource = readFileSync(
+      path.resolve("src/supervisor/peer-http-server.ts"),
+      "utf8"
+    );
+    const healthMatches = `${mainSource}\n${peerServerSource}`.match(
       /connectedDevices:\s*hub\.listDevices\(\)\.filter\(d => !d\.isSupportGuest\)\.length/g
     );
     expect(healthMatches?.length).toBeGreaterThanOrEqual(2);
