@@ -918,7 +918,9 @@ describe("6. Security review regressions & hardening", () => {
     const dashSource = readFileSync(path.resolve("src/supervisor/dashboard.ts"), "utf8");
     const scriptMatch = dashSource.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
-    const clientScript = scriptMatch![1];
+    const clientScript = scriptMatch![1].includes("DASHBOARD_CLIENT_SCRIPT")
+      ? readFileSync(path.resolve("src/supervisor/dashboard-client.ts"), "utf8")
+      : scriptMatch![1];
     expect(clientScript).not.toMatch(/\brenameSupportSession\s*\(/);
     expect(clientScript).toMatch(/renameSupportSessionUi\(d\.supportSessionId \|\| d\.deviceId, d\.displayName, rbtn\)/);
     expect(clientScript).toMatch(/revokeSupportSession\(d\.supportSessionId \|\| d\.deviceId, ebtn\)/);
