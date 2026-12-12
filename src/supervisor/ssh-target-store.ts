@@ -385,7 +385,7 @@ export class ClusterSshTargetStore {
     return true;
   }
 
-  private async notifyPeers(): Promise<void> {
+  async notifyPeers(): Promise<void> {
     if (!this.enabled || !this.options.clusterKey) return;
     let peers: string[];
     try {

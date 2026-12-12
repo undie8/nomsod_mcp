@@ -1316,7 +1316,7 @@ export class ClusterRelayStore {
     return { ok: failedCount === 0, sentCount, failedCount, results };
   }
 
-  private async notifyPeers(): Promise<number> {
+  async notifyPeers(): Promise<number> {
     if (this.stopped || !this.resolvePeers || !this.clusterId || !this.clusterKey) return 0;
     let peers: string[];
     try {

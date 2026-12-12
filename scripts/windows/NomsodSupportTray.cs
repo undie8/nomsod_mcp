@@ -46,6 +46,7 @@ namespace NomsodSupportLauncher
 
         private readonly LauncherConfig cfg;
         private readonly object procLock = new object();
+        private readonly object logLock = new object();
         private Process childProcess;
         private volatile bool stopRequested = false;
         private volatile bool restartRequested = false;
@@ -77,12 +78,14 @@ namespace NomsodSupportLauncher
 
         public void RequestRestart()
         {
+            LogEvent("User requested restart");
             restartRequested = true;
             KillChild();
         }
 
         public void RequestStop()
         {
+            LogEvent("User requested stop");
             stopRequested = true;
             KillChild();
         }
@@ -122,25 +125,32 @@ namespace NomsodSupportLauncher
 
         private void LogEvent(string message)
         {
-            try
+            lock (logLock)
             {
-                if (string.IsNullOrEmpty(cfg.TmpDir)) return;
-                Directory.CreateDirectory(cfg.TmpDir);
-                var logPath = Path.Combine(cfg.TmpDir, "support-tray.log");
                 try
                 {
-                    if (File.Exists(logPath) && new FileInfo(logPath).Length > 262144)
+                    if (string.IsNullOrEmpty(cfg.TmpDir)) return;
+                    Directory.CreateDirectory(cfg.TmpDir);
+                    var logPath = Path.Combine(cfg.TmpDir, "support-tray.log");
+                    try
                     {
-                        var bakPath = logPath + ".1";
-                        if (File.Exists(bakPath)) File.Delete(bakPath);
-                        File.Move(logPath, bakPath);
+                        if (File.Exists(logPath) && new FileInfo(logPath).Length > 262144)
+                        {
+                            var bakPath = logPath + ".1";
+                            if (File.Exists(bakPath)) File.Delete(bakPath);
+                            File.Move(logPath, bakPath);
+                        }
+                    }
+                    catch { }
+                    var line = "[" + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + "] " + message + Environment.NewLine;
+                    var bytes = Encoding.UTF8.GetBytes(line);
+                    using (var fs = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
                     }
                 }
                 catch { }
-                var line = "[" + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + "] " + message + Environment.NewLine;
-                File.AppendAllText(logPath, line, Encoding.UTF8);
             }
-            catch { }
         }
 
         private void NotifyStatus()
@@ -192,9 +202,12 @@ namespace NomsodSupportLauncher
                 return false;
             }
 
-            try { File.Delete(markerPath); } catch { }
-
-            if (string.IsNullOrEmpty(stageDir) || !Directory.Exists(stageDir)) return false;
+            if (string.IsNullOrEmpty(stageDir) || !Directory.Exists(stageDir))
+            {
+                LogEvent("ApplyPendingUpdate skipped: missing stageDir (" + stageDir + ")");
+                try { File.Delete(markerPath); } catch { }
+                return false;
+            }
 
             var appDir = Path.Combine(cfg.WorkDir, "app");
             var prevDir = Path.Combine(cfg.WorkDir, "app.prev");
@@ -225,18 +238,27 @@ namespace NomsodSupportLauncher
                     }
                 }
 
-                if (!moved) return false;
+                if (!moved)
+                {
+                    LogEvent("ApplyPendingUpdate failed: could not move app directory after retries");
+                    try { File.Delete(markerPath); } catch { }
+                    try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
+                    return false;
+                }
 
                 Directory.Move(stageDir, appDir);
+                try { File.Delete(markerPath); } catch { }
                 appliedPrevDir = prevDir;
                 appliedZipPath = zipPath;
                 CurrentVersion = ReadAppVersion();
                 LogEvent("ApplyPendingUpdate succeeded -> version=" + CurrentVersion);
+                TryUpgradeLauncherBinary(appDir);
                 return true;
             }
             catch (Exception ex)
             {
                 LogEvent("ApplyPendingUpdate failed: " + ex.Message);
+                try { File.Delete(markerPath); } catch { }
                 try
                 {
                     if (Directory.Exists(prevDir) && !Directory.Exists(appDir))
@@ -244,8 +266,67 @@ namespace NomsodSupportLauncher
                         Directory.Move(prevDir, appDir);
                     }
                 }
-                catch { }
+                catch (Exception rbEx)
+                {
+                    LogEvent("ApplyPendingUpdate rollback restore failed: " + rbEx.Message);
+                }
                 return false;
+            }
+        }
+
+        private void TryUpgradeLauncherBinary(string appDir)
+        {
+            try
+            {
+                var trayCs = Path.Combine(Path.Combine(Path.Combine(appDir, "scripts"), "windows"), "NomsodSupportTray.cs");
+                if (!File.Exists(trayCs)) return;
+                string newHash;
+                using (var sha = SHA256.Create())
+                {
+                    var hashBytes = sha.ComputeHash(File.ReadAllBytes(trayCs));
+                    var sb = new StringBuilder(hashBytes.Length * 2);
+                    for (int i = 0; i < hashBytes.Length; i++) sb.Append(hashBytes[i].ToString("x2"));
+                    newHash = sb.ToString();
+                }
+                var hashFile = Path.Combine(cfg.TmpDir, "launcher-src.sha256");
+                var curHash = File.Exists(hashFile) ? File.ReadAllText(hashFile, Encoding.UTF8).Trim() : "";
+                if (string.Equals(curHash, newHash, StringComparison.OrdinalIgnoreCase)) return;
+
+                var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                var csc64 = Path.Combine(winDir, "Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe");
+                var csc32 = Path.Combine(winDir, "Microsoft.NET\\Framework\\v4.0.30319\\csc.exe");
+                var csc = File.Exists(csc64) ? csc64 : (File.Exists(csc32) ? csc32 : null);
+                if (string.IsNullOrEmpty(csc)) return;
+
+                var launcherExe = Application.ExecutablePath;
+                var nextExe = launcherExe + ".next.exe";
+                var oldExe = launcherExe + ".old";
+                var iconFile = Path.Combine(Path.Combine(appDir, "assets"), "nomsod-mcp-transparent.ico");
+                var args = "/nologo /target:winexe /optimize+ /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll";
+                if (File.Exists(iconFile)) args += " \"/win32icon:" + iconFile + "\"";
+                args += " \"/out:" + nextExe + "\" \"" + trayCs + "\"";
+
+                var psi = new ProcessStartInfo(csc, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null || !p.WaitForExit(30000) || p.ExitCode != 0 || !File.Exists(nextExe))
+                    {
+                        LogEvent("Launcher self-upgrade compile failed (exitCode=" + (p != null && p.HasExited ? p.ExitCode.ToString() : "timeout") + ")");
+                        try { if (File.Exists(nextExe)) File.Delete(nextExe); } catch { }
+                        return;
+                    }
+                }
+                try { if (File.Exists(oldExe)) File.Delete(oldExe); } catch { }
+                File.Move(launcherExe, oldExe);
+                File.Move(nextExe, launcherExe);
+                File.WriteAllText(hashFile, newHash, new UTF8Encoding(false));
+                LogEvent("Launcher self-upgrade replaced NomsodSupportLauncher.exe (sha256=" + newHash.Substring(0, 12) + ")");
+            }
+            catch (Exception ex)
+            {
+                LogEvent("Launcher self-upgrade failed: " + ex.Message);
             }
         }
 
@@ -257,15 +338,34 @@ namespace NomsodSupportLauncher
             {
                 if (Directory.Exists(appDir))
                 {
-                    try { Directory.Delete(appDir, true); } catch { }
+                    for (int i = 0; i < 6; i++)
+                    {
+                        try
+                        {
+                            Directory.Delete(appDir, true);
+                            break;
+                        }
+                        catch (Exception delEx)
+                        {
+                            if (i == 5) LogEvent("RollbackUpdate could not delete broken appDir: " + delEx.Message);
+                            else Thread.Sleep(300);
+                        }
+                    }
                 }
                 if (!Directory.Exists(appDir))
                 {
                     Directory.Move(prevDir, appDir);
                     LogEvent("RollbackUpdate restored app.prev -> version=" + ReadAppVersion());
                 }
+                else
+                {
+                    LogEvent("RollbackUpdate skipped restore because appDir still exists");
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogEvent("RollbackUpdate failed: " + ex.Message);
+            }
         }
 
         private string ResolveNodeExe()
@@ -287,6 +387,7 @@ namespace NomsodSupportLauncher
             string pendingPrevDir = null;
             string pendingZipPath = null;
             LogEvent("SupportSupervisor started (workDir=" + cfg.WorkDir + ", version=" + CurrentVersion + ")");
+            try { var oldExe = Application.ExecutablePath + ".old"; if (File.Exists(oldExe)) File.Delete(oldExe); } catch { }
 
             while (!stopRequested)
             {
@@ -456,6 +557,7 @@ namespace NomsodSupportLauncher
         private readonly System.Windows.Forms.Timer timer;
         private readonly ToolStripMenuItem headerItem;
         private readonly ToolStripMenuItem statusItem;
+        private readonly SynchronizationContext uiSyncContext;
 
         public SupportTrayContext(LauncherConfig config, SupportSupervisor sup)
         {
@@ -525,6 +627,7 @@ namespace NomsodSupportLauncher
             menu.Items.Add(exitItem);
 
             tray.ContextMenuStrip = menu;
+            uiSyncContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 3000;
@@ -535,18 +638,22 @@ namespace NomsodSupportLauncher
             {
                 try
                 {
-                    if (menu.IsHandleCreated)
+                    if (uiSyncContext != null)
+                    {
+                        uiSyncContext.Post(delegate { CleanupAndExit(); }, null);
+                    }
+                    else if (menu.IsHandleCreated)
                     {
                         menu.BeginInvoke((MethodInvoker)delegate { CleanupAndExit(); });
                     }
                     else
                     {
-                        CleanupAndExit();
+                        Application.Exit();
                     }
                 }
                 catch
                 {
-                    CleanupAndExit();
+                    try { Application.Exit(); } catch { }
                 }
             };
 

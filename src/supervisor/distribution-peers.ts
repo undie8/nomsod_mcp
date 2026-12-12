@@ -65,18 +65,22 @@ export async function isClusterPeer(
   }
 }
 
+export type DistributionPeerResolver = (() => Promise<string[]>) & {
+  invalidate: () => void;
+};
+
 export function createDistributionPeerResolver(
   peerPort: number,
   clusterId: string,
   cacheMs = 5_000,
   clusterKey?: string,
   options?: PeerResolverOptions
-): () => Promise<string[]> {
+): DistributionPeerResolver {
   let cached: string[] = [];
   let validUntil = 0;
   let refreshing: Promise<string[]> | undefined;
 
-  return async () => {
+  const resolver = (async () => {
     if (Date.now() < validUntil) return cached;
     if (refreshing) return refreshing;
 
@@ -105,5 +109,11 @@ export function createDistributionPeerResolver(
     });
 
     return refreshing;
+  }) as DistributionPeerResolver;
+
+  resolver.invalidate = () => {
+    validUntil = 0;
   };
+
+  return resolver;
 }

@@ -137,7 +137,10 @@ async function probeSshTarget(
       deviceId: spec.deviceId,
       viaNode: viaNodeLabel,
       latencyMs,
-      error: (res.stderr || res.stdout || `SSH exited with code ${res.exitCode}`).trim().slice(0, 400)
+      error: (res.timedOut
+        ? `SSH probe timed out after ${latencyMs}ms`
+        : (res.stderr || res.stdout || `SSH exited with code ${res.exitCode}`)
+      ).trim().slice(0, 400)
     };
   }
 
@@ -186,7 +189,7 @@ function runWindowsPs(spec: SshTargetConnectionSpec, script: string, timeoutMs?:
   const encoded = psEncodedCommand(
     `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n${script}`
   );
-  return runSshCommand(spec, `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`, { timeoutMs });
+  return runSshCommand(spec, `powershell -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}`, { timeoutMs });
 }
 
 export async function executeSshTargetRpc(
@@ -438,24 +441,25 @@ export async function executeSshTargetRpc(
   if (method === "ssh.sync_keys") {
     const rawActive = Array.isArray(params.activeKeys) ? params.activeKeys : [];
     const rawRevoked = Array.isArray(params.revokedKeys) ? params.revokedKeys : [];
-    const activeKeys = Array.from(
-      new Set(
-        rawActive
-          .filter((k): k is string => typeof k === "string")
-          .map(k => normalizeOpenSshPublicKey(k, true))
-          .filter((k): k is string => Boolean(k))
-      )
-    );
-    const activeBodies = new Set(activeKeys.map(k => k.split(/\s+/).slice(0, 2).join(" ")));
-    const revokedKeys = Array.from(
-      new Set(
-        rawRevoked
-          .filter((k): k is string => typeof k === "string")
-          .map(k => normalizeOpenSshPublicKey(k, true))
-          .filter((k): k is string => Boolean(k))
-      )
-    ).filter(k => !activeBodies.has(k.split(/\s+/).slice(0, 2).join(" ")));
-    const revokedBodies = new Set(revokedKeys.map(k => k.split(/\s+/).slice(0, 2).join(" ")));
+    const activeByBody = new Map<string, string>();
+    for (const raw of rawActive) {
+      if (typeof raw !== "string") continue;
+      const full = normalizeOpenSshPublicKey(raw, true);
+      const body = normalizeOpenSshPublicKey(raw, false);
+      if (full && body && !activeByBody.has(body)) {
+        activeByBody.set(body, full);
+      }
+    }
+    const activeKeys = Array.from(activeByBody.values());
+    const activeBodies = new Set(activeByBody.keys());
+    const revokedBodies = new Set<string>();
+    for (const raw of rawRevoked) {
+      if (typeof raw !== "string") continue;
+      const body = normalizeOpenSshPublicKey(raw, false);
+      if (body && !activeBodies.has(body)) {
+        revokedBodies.add(body);
+      }
+    }
 
     if (activeKeys.length === 0) {
       throw new Error("Refusing to sync empty activeKeys list to SSH target.");
@@ -478,16 +482,18 @@ export async function executeSshTargetRpc(
         `$targetFile = if ($isAdmin) { 'C:\\ProgramData\\ssh\\administrators_authorized_keys' } else { Join-Path (Join-Path $env:USERPROFILE '.ssh') 'authorized_keys' }`,
         `$dir = Split-Path -Parent $targetFile`,
         `if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }`,
-        `$curLines = if (Test-Path -LiteralPath $targetFile) { @(Get-Content -LiteralPath $targetFile -ErrorAction SilentlyContinue) } else { @() }`,
+        `$existed = Test-Path -LiteralPath $targetFile`,
+        `$curLines = if ($existed) { [System.IO.File]::ReadAllLines($targetFile, [System.Text.Encoding]::UTF8) } else { @() }`,
         `$kept = New-Object System.Collections.Generic.List[string]`,
         `$seenBodies = New-Object 'System.Collections.Generic.HashSet[string]'`,
         `$removed = 0`,
         `foreach ($line in $curLines) {`,
+        `  if (-not $line) { continue }`,
         `  $t = $line.Trim()`,
         `  if (-not $t) { continue }`,
         `  $parts = $t -split '\\s+'`,
         `  $body = if ($parts.Length -ge 2) { $parts[0] + ' ' + $parts[1] } else { '' }`,
-        `  if ($body -and ($revoked -contains $body)) { $removed++; continue }`,
+        `  if ($body -and ($revoked -ccontains $body)) { $removed++; continue }`,
         `  if ($body) { [void]$seenBodies.Add($body) }`,
         `  $kept.Add($t)`,
         `}`,
@@ -501,16 +507,23 @@ export async function executeSshTargetRpc(
         `    $added++`,
         `  }`,
         `}`,
-        `$outText = ($kept -join "\`n") + "\`n"`,
-        `[System.IO.File]::WriteAllText($targetFile, $outText, [System.Text.Encoding]::ASCII)`,
-        `if ($isAdmin) { & icacls $targetFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' 2>$null | Out-Null }`,
+        `if ($added -gt 0 -or $removed -gt 0 -or (-not $existed)) {`,
+        `  $outText = ($kept -join "\`n") + "\`n"`,
+        `  $tmpFile = "$targetFile.$PID.tmp"`,
+        `  [System.IO.File]::WriteAllText($tmpFile, $outText, (New-Object System.Text.UTF8Encoding($false)))`,
+        `  Move-Item -LiteralPath $tmpFile -Destination $targetFile -Force`,
+        `  if ($isAdmin) { & icacls $targetFile /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" } }`,
+        `}`,
         `@{ ok = $true; added = $added; removed = $removed; totalClusterKeys = $active.Count; filePath = $targetFile } | ConvertTo-Json -Compress`
       ].join("; ");
       const res = await runWindowsPs(spec, script, 25_000);
+      if (res.timedOut) {
+        throw new Error("SSH key sync timed out on Windows target");
+      }
       if (res.exitCode !== 0) {
         throw new Error(res.stderr || res.stdout || "ssh.sync_keys failed on Windows target");
       }
-      return JSON.parse(res.stdout.trim());
+      return { ...JSON.parse(res.stdout.trim()), viaNode: viaNodeLabel };
     }
 
     // POSIX (Linux / macOS): read existing ~/.ssh/authorized_keys, merge in Node, write atomically via base64
@@ -519,6 +532,9 @@ export async function executeSshTargetRpc(
       `mkdir -p ~/.ssh && chmod 700 ~/.ssh && if [ -f ~/.ssh/authorized_keys ]; then base64 ~/.ssh/authorized_keys | tr -d '\\r\\n'; fi`,
       { timeoutMs: 15_000 }
     );
+    if (readRes.timedOut) {
+      throw new Error("SSH key sync timed out reading remote ~/.ssh/authorized_keys");
+    }
     if (readRes.exitCode !== 0) {
       throw new Error(readRes.stderr || readRes.stdout || "Failed to read remote ~/.ssh/authorized_keys");
     }
@@ -554,9 +570,12 @@ export async function executeSshTargetRpc(
       const nextB64 = Buffer.from(`${kept.join("\n")}\n`, "utf8").toString("base64");
       const writeRes = await runSshCommand(
         spec,
-        `base64 -d > ~/.ssh/authorized_keys.nomsod.tmp && chmod 600 ~/.ssh/authorized_keys.nomsod.tmp && mv -f ~/.ssh/authorized_keys.nomsod.tmp ~/.ssh/authorized_keys`,
+        `tmp=~/.ssh/authorized_keys.nomsod.$$.tmp && base64 -d > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" ~/.ssh/authorized_keys`,
         { stdin: nextB64, timeoutMs: 20_000 }
       );
+      if (writeRes.timedOut) {
+        throw new Error("SSH key sync timed out writing remote ~/.ssh/authorized_keys");
+      }
       if (writeRes.exitCode !== 0) {
         throw new Error(writeRes.stderr || writeRes.stdout || "Failed to update remote ~/.ssh/authorized_keys");
       }
@@ -566,7 +585,8 @@ export async function executeSshTargetRpc(
       added,
       removed,
       totalClusterKeys: activeKeys.length,
-      filePath: "~/.ssh/authorized_keys"
+      filePath: "~/.ssh/authorized_keys",
+      viaNode: viaNodeLabel
     };
   }
 

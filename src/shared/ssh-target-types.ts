@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { normalizeOpenSshPublicKey } from "./ssh-mesh-types.js";
+export { normalizeOpenSshPublicKey };
 
 export type SshTargetPlatform = "linux" | "macos" | "windows" | "unknown";
 
@@ -255,18 +256,17 @@ function psSingleQuote(s: string): string {
 }
 
 export function computeClusterKeysHash(activeKeys: string[], revokedKeys: string[] = []): string {
-  const normActive = Array.from(
-    new Set(
-      activeKeys
-        .map(k => normalizeOpenSshPublicKey(k, true))
-        .filter((k): k is string => Boolean(k))
-    )
-  ).sort();
+  const activeBodies = new Set(
+    activeKeys
+      .map(k => normalizeOpenSshPublicKey(k, false))
+      .filter((k): k is string => Boolean(k))
+  );
+  const normActive = Array.from(activeBodies).sort();
   const normRevoked = Array.from(
     new Set(
       revokedKeys
-        .map(k => normalizeOpenSshPublicKey(k, true))
-        .filter((k): k is string => Boolean(k))
+        .map(k => normalizeOpenSshPublicKey(k, false))
+        .filter((k): k is string => typeof k === "string" && k.length > 0 && !activeBodies.has(k))
     )
   ).sort();
   return createHash("sha256")
@@ -276,13 +276,15 @@ export function computeClusterKeysHash(activeKeys: string[], revokedKeys: string
 }
 
 export function buildSshKeySetupCommands(rawPublicKeys: string[]): SshTargetSetupCommands {
-  const publicKeys = Array.from(
-    new Set(
-      rawPublicKeys
-        .map(k => normalizeOpenSshPublicKey(k, true))
-        .filter((k): k is string => Boolean(k))
-    )
-  );
+  const byBody = new Map<string, string>();
+  for (const raw of rawPublicKeys) {
+    const full = normalizeOpenSshPublicKey(raw, true);
+    const body = normalizeOpenSshPublicKey(raw, false);
+    if (full && body && !byBody.has(body)) {
+      byBody.set(body, full);
+    }
+  }
+  const publicKeys = Array.from(byBody.values());
 
   if (publicKeys.length === 0) {
     const emptyMsg = "# No cluster SSH Mesh public keys found yet. Ensure SSH Mesh is enabled on at least one cluster node.";
@@ -296,7 +298,7 @@ export function buildSshKeySetupCommands(rawPublicKeys: string[]): SshTargetSetu
 
   const psKeysArray = `@(${publicKeys.map(psSingleQuote).join(", ")})`;
   const windowsAdmin =
-    `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; ` +
+    `$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; ` +
     `$keys=${psKeysArray}; ` +
     `if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { ` +
     `try { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null } catch {}; ` +
@@ -304,15 +306,17 @@ export function buildSshKeySetupCommands(rawPublicKeys: string[]): SshTargetSetu
     `$arch=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'OpenSSH-ARM64-*.msi'}else{'OpenSSH-Win64-*.msi'}; ` +
     `$rel=Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{'User-Agent'='Nomsod'}; ` +
     `$url=($rel.assets | Where-Object { $_.name -like $arch } | Select-Object -First 1).browser_download_url; ` +
+    `if (-not $url) { throw 'No Win32-OpenSSH MSI asset found' }; ` +
     `$msi=Join-Path $env:TEMP 'OpenSSH-Server.msi'; Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing; ` +
-    `Start-Process msiexec.exe -ArgumentList "/i \`"$msi\`" /qn" -Wait; Remove-Item $msi -Force -ErrorAction SilentlyContinue } }; ` +
+    `$p=Start-Process msiexec.exe -ArgumentList "/i \`"$msi\`" /qn /norestart" -Wait -PassThru; Remove-Item $msi -Force -ErrorAction SilentlyContinue; ` +
+    `if ($p.ExitCode -notin @(0, 3010)) { throw "msiexec failed ($($p.ExitCode))" } } }; ` +
     `Set-Service -Name sshd -StartupType Automatic; Start-Service sshd; ` +
     `if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) { ` +
     `New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any | Out-Null ` +
-    `} else { Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Any -ErrorAction SilentlyContinue }; ` +
+    `} else { Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Any -Program Any -ErrorAction SilentlyContinue }; ` +
     `$f='C:\\ProgramData\\ssh\\administrators_authorized_keys'; New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null; ` +
-    `$cur=if(Test-Path $f){Get-Content $f}else{@()}; foreach($k in $keys){if($cur -notcontains $k){Add-Content -Path $f -Value $k -Encoding ASCII}}; ` +
-    `icacls $f /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; ` +
+    `$cur=if(Test-Path $f){Get-Content $f}else{@()}; foreach($k in $keys){if($cur -notcontains $k){Add-Content -Path $f -Value $k -Encoding UTF8}}; ` +
+    `icacls $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null; ` +
     `Write-Output "Nomsod SSH Server ($((Get-Service sshd).Status)) & keys ready ($($keys.Count) keys)"`;
 
   const windowsUser =

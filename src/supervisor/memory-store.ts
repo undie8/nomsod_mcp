@@ -1111,7 +1111,7 @@ export class ClusterMemoryStore {
     return { peersReached, applied };
   }
 
-  private async notifyPeers(): Promise<number> {
+  async notifyPeers(): Promise<number> {
     if (!this.clusterKey) return 0;
 
     let reached = 0;

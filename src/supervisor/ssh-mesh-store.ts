@@ -149,13 +149,42 @@ export class ClusterSshMeshStore {
       .sort((a, b) => a.deviceId.localeCompare(b.deviceId));
   }
 
+  private static extractKeyBody(rawKey: string | undefined): string {
+    const trimmed = String(rawKey || "").trim();
+    if (!trimmed) return "";
+    const parts = trimmed.split(/\s+/);
+    return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : trimmed;
+  }
+
+  listDedupedNodes(includeRevoked = false): SshMeshNodeRecord[] {
+    const all = Object.values(this.nodes);
+    const activeByHostKey = new Map<string, SshMeshNodeRecord>();
+    const revokedList: SshMeshNodeRecord[] = [];
+    for (const n of all) {
+      if (n.revoked) {
+        if (includeRevoked) revokedList.push(n);
+        continue;
+      }
+      const keyBody = ClusterSshMeshStore.extractKeyBody(n.clientPublicKey) || n.deviceId;
+      const dedupeKey = `${(n.hostname || n.deviceId).trim().toLowerCase()}:${keyBody}`;
+      const prev = activeByHostKey.get(dedupeKey);
+      if (!prev || (n.updatedAtMs || 0) > (prev.updatedAtMs || 0)) {
+        activeByHostKey.set(dedupeKey, n);
+      }
+    }
+    return [...activeByHostKey.values(), ...revokedList].sort((a, b) =>
+      a.deviceId.localeCompare(b.deviceId)
+    );
+  }
+
   status(): SshMeshSyncStatus {
     const all = Object.values(this.nodes);
     const revokedNodes = all.filter(n => n.revoked).length;
+    const activeNodes = this.listDedupedNodes(false).length;
     return {
       enabled: this.enabled,
       nodeName: this.options.nodeName,
-      activeNodes: all.length - revokedNodes,
+      activeNodes,
       revokedNodes,
       lastSyncAt: this.lastSyncAt,
       lastSyncPeersReached: this.lastSyncPeersReached,
@@ -238,14 +267,30 @@ export class ClusterSshMeshStore {
       if (existing.revoked) {
         return { changed: false, node: existing };
       }
+      const now = Date.now();
+      const targetKeyBody = ClusterSshMeshStore.extractKeyBody(existing.clientPublicKey);
       const next: SshMeshNodeRecord = {
         ...existing,
-        clientPublicKey: "",
+        // Keep clientPublicKey so ssh.sync_keys can prune revoked keys from agentless SSH targets
         hostPublicKeys: [],
         revoked: true,
-        updatedAtMs: Math.max(Date.now(), existing.updatedAtMs + 1)
+        updatedAtMs: Math.max(now, existing.updatedAtMs + 1)
       };
       this.nodes[id] = next;
+      // Also revoke any duplicate active records sharing the exact same public key body
+      if (targetKeyBody) {
+        for (const [otherId, other] of Object.entries(this.nodes)) {
+          if (otherId === id || other.revoked) continue;
+          if (ClusterSshMeshStore.extractKeyBody(other.clientPublicKey) === targetKeyBody) {
+            this.nodes[otherId] = {
+              ...other,
+              hostPublicKeys: [],
+              revoked: true,
+              updatedAtMs: Math.max(now, other.updatedAtMs + 1)
+            };
+          }
+        }
+      }
       await this.persistUnlocked();
       return { changed: true, node: next };
     });
@@ -282,6 +327,7 @@ export class ClusterSshMeshStore {
           // Revocation is irreversible and wins unconditionally even under minor peer clock skew.
           this.nodes[remote.deviceId] = {
             ...remote,
+            clientPublicKey: remote.clientPublicKey || existing.clientPublicKey,
             updatedAtMs: Math.max(remote.updatedAtMs, existing.updatedAtMs + 1)
           };
           count += 1;

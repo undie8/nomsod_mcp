@@ -55,7 +55,11 @@ function Write-UpdaterLog {
 }
 
 try {
-  $hasLock = $mutex.WaitOne(0)
+  try {
+    $hasLock = $mutex.WaitOne(0)
+  } catch [System.Threading.AbandonedMutexException] {
+    $hasLock = $true
+  }
   if (-not $hasLock) { exit 0 }
 
   $lockDir = Split-Path -Parent $updaterLockFile
@@ -465,9 +469,9 @@ try {
         if ($supBlockers.Count -gt 0) { $canRestartSupervisor = $false }
       }
       if ($canRestartSupervisor) {
-        Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
         $restarted = Restart-NomsodTask "NomsodMCP-Supervisor" -AllowFailureWhenNonElevated
         if ($restarted) {
+          Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
           [void](Wait-NomsodSupervisorHealth -TimeoutSeconds 10)
         }
       } else {

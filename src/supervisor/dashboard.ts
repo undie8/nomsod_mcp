@@ -432,6 +432,8 @@ function renderDashboardPage(version: string, email: string): string {
     background: transparent; border: 1px solid transparent; padding: 2px 7px; border-radius: 999px; cursor: pointer;
   }
   .status-chip:hover { border-color: var(--border); background: var(--subtle); color: var(--text); }
+  .status-chip:focus-visible { outline: 2px solid var(--border-strong); outline-offset: 1px; }
+  .status-chip.warn { border-color: var(--warn); color: var(--warn); }
   .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text-3); flex-shrink: 0; }
   .dot.ok { background: var(--ok); }
   .dot.warn { background: var(--warn); }
@@ -439,6 +441,7 @@ function renderDashboardPage(version: string, email: string): string {
   .head-right { display: flex; align-items: center; gap: 6px; }
   .email { font-size: 12px; color: var(--text-3); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 560px) { .email { display: none; } }
+  @media (max-width: 480px) { .ver { display: none; } }
 
   main { max-width: 980px; margin: 0 auto; padding: 12px 14px 40px; display: grid; gap: 10px; }
 
@@ -518,6 +521,22 @@ function renderDashboardPage(version: string, email: string): string {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
     padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 12px;
   }
+  .sync-err { color: var(--err); word-break: break-word; }
+  .activity-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg);
+  }
+  .filter-pill {
+    padding: 3px 9px; font-size: 11px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  }
+  .filter-pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .filter-pill.active { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+  .install-wrap { padding: 12px; display: grid; gap: 14px; min-width: 0; }
+  .install-group { display: grid; gap: 8px; min-width: 0; }
+  .install-group-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); }
+  .install-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .install-desc { font-size: 12px; color: var(--text-3); }
   .btn-danger { background: transparent; border-color: var(--err); color: var(--err); padding: 3px 8px; font-size: 11px; }
   .btn-danger:hover { background: var(--subtle); }
 
@@ -532,8 +551,12 @@ function renderDashboardPage(version: string, email: string): string {
   .item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .item-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
   .item-title { font-weight: 500; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  @media (max-width: 640px) { .item-title { white-space: normal; line-height: 1.3; } }
   .item-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  @media (max-width: 640px) {
+    .item-top { flex-wrap: wrap; }
+    .item-title { white-space: normal; line-height: 1.3; }
+    .item-right { flex-wrap: wrap; }
+  }
   .item-desc {
     font-size: 12px; color: var(--text-2); margin-top: 3px;
     display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
@@ -596,6 +619,8 @@ function renderDashboardPage(version: string, email: string): string {
   @media (max-width: 640px) {
     .modal-backdrop { align-items: flex-end; padding: 0; }
     .modal { max-width: 100%; max-height: 88vh; border-radius: 12px 12px 0 0; border-bottom: 0; }
+    .modal-head { flex-wrap: wrap; }
+    .modal-actions { flex-wrap: wrap; }
   }
   .modal-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
@@ -637,7 +662,7 @@ function renderDashboardPage(version: string, email: string): string {
     <div class="brand">
       <h1>Nomsod MCP</h1>
       <span class="ver">v${escapeHtml(version)}</span>
-      <button id="statusChip" type="button" class="status-chip" title="Cluster Sync Status"><span class="dot"></span><span>Loading</span></button>
+      <button id="statusChip" type="button" class="status-chip" aria-haspopup="dialog" aria-label="Cluster sync status" title="Cluster Sync Status"><span class="dot"></span><span>Loading</span></button>
     </div>
     <div class="head-right">
       <span class="email">${escapeHtml(email)}</span>
@@ -1264,7 +1289,7 @@ function openDeviceModal(d) {
     const revBtn = el("button", "btn-danger", "Revoke SSH Key");
     revBtn.type = "button";
     revBtn.addEventListener("click", () => {
-      void revokeSshNode(d.sshMeshDeviceId, d.hostname || d.displayName);
+      void revokeSshNode(d.sshMeshDeviceId, d.hostname || d.displayName, revBtn);
     });
     actions.push(revBtn);
   }
@@ -1298,8 +1323,13 @@ function openAuditModal(entry) {
   openModal(entry.tool, (entry.ok ? "OK" : "ERROR") + " · " + (entry.durationMs || 0) + "ms", [], nodes);
 }
 
-async function revokeSshNode(deviceId, hostname) {
+async function revokeSshNode(deviceId, hostname, btnEl) {
   if (!confirm("Revoke SSH mesh access for " + (hostname || deviceId) + "?")) return;
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Revoking...";
+  }
   try {
     const res = await fetch("/dashboard/api/ssh-mesh/revoke", {
       method: "POST",
@@ -1314,10 +1344,15 @@ async function revokeSshNode(deviceId, hostname) {
       return;
     }
     showToast("Revoked " + (hostname || deviceId));
-    await loadOverview();
     closeModal();
+    await loadOverview();
   } catch {
     showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
   }
 }
 
@@ -1331,19 +1366,32 @@ async function openClusterSyncModal() {
     const stores = Array.isArray(data.stores) ? data.stores : [];
     const nodes = [];
 
+    if (lastData && Array.isArray(lastData.alerts) && lastData.alerts.length > 0) {
+      const alertSec = el("div");
+      alertSec.appendChild(el("div", "sec-label", "Active Alerts (" + lastData.alerts.length + ")"));
+      const al = el("ul", "sec-list");
+      for (const a of lastData.alerts) {
+        const li = el("li", "sync-err", a);
+        al.appendChild(li);
+      }
+      alertSec.appendChild(al);
+      nodes.push(alertSec);
+    }
+
     const syncSec = el("div");
     syncSec.appendChild(el("div", "sec-label", "Cluster Stores (" + stores.length + ")"));
     const sg = el("div", "sync-grid");
     for (const st of stores) {
       const r = el("div", "sync-row");
       const left = el("div", "item-title-wrap");
-      left.appendChild(el("span", "dot " + (st.lastSyncError ? "warn" : "ok")));
+      const dotCls = st.lastSyncError ? "warn" : (st.lastSyncAt ? "ok" : "");
+      left.appendChild(el("span", "dot " + dotCls));
       left.appendChild(el("span", "", st.name));
       r.appendChild(left);
       const rightText = st.lastSyncError
         ? "ERR: " + st.lastSyncError
         : (st.lastSyncPeersReached || 0) + " peer(s) · " + (st.lastSyncAt ? fmtShortTime(Date.parse(st.lastSyncAt)) : "pending");
-      r.appendChild(el("span", "mono-meta", rightText));
+      r.appendChild(el("span", "mono-meta" + (st.lastSyncError ? " sync-err" : ""), rightText));
       sg.appendChild(r);
     }
     syncSec.appendChild(sg);
@@ -1794,6 +1842,7 @@ async function syncSshTargetKeysUi(idOrDeviceId, btnEl, force) {
       headers: { "content-type": "application/json", "x-nomsod-action": "1" },
       body: JSON.stringify({ idOrDeviceId: idOrDeviceId || undefined, force: Boolean(force) })
     });
+    if (res.status === 401) { location.reload(); return; }
     const data = await res.json().catch(() => ({}));
     if (res.ok && data && typeof data.synced === "number") {
       if (data.failed > 0) {
@@ -1805,7 +1854,7 @@ async function syncSshTargetKeysUi(idOrDeviceId, btnEl, force) {
     } else {
       showToast("Key sync failed: " + ((data && data.error) || res.status));
     }
-    void loadOverview();
+    await loadOverview();
   } catch {
     showToast("Network error");
   } finally {
@@ -2045,7 +2094,7 @@ function renderInstallView(box) {
         testBtn.addEventListener("click", () => { void testSshTargetUi(lastSshRegistered.target.id, testBtn); });
       }
       rssh.appendChild(makeLinkRow("POSIX One-Liner (Linux / macOS / NAS)" + targetTag, cmds.posix, "POSIX SSH Key Command", testBtn));
-      const syncAllBtn = el("button", "btn-secondary", "Sync Cluster Keys");
+      const syncAllBtn = el("button", "status-btn", "Sync Cluster Keys");
       syncAllBtn.type = "button";
       syncAllBtn.addEventListener("click", () => { void syncSshTargetKeysUi(null, syncAllBtn, true); });
       rssh.appendChild(makeLinkRow("Windows Admin PowerShell One-Liner (installs OpenSSH + Firewall + Keys)", cmds.windowsAdmin, "Windows Admin SSH Command", syncAllBtn));
@@ -2132,7 +2181,9 @@ function renderDevicesView(box) {
       d.arch,
       d.version,
       d.category,
-      d.hostNode
+      d.hostNode,
+      d.sshMeshIp,
+      d.sshHost
     ].filter(Boolean).join(" ").toLowerCase();
     return hay.includes(q);
   });
@@ -2555,6 +2606,7 @@ async function loadOverview() {
 
   const chip = document.getElementById("statusChip");
   chip.innerHTML = "";
+  chip.classList.toggle("warn", !data.ok);
   chip.appendChild(el("span", "dot " + (data.ok ? "ok" : "warn")));
   chip.appendChild(el("span", "", data.ok ? "OK" : data.alerts.length + " Alert(s)"));
 
@@ -2571,13 +2623,19 @@ async function loadOverview() {
 
   const nr = document.getElementById("nodesRow");
   nr.innerHTML = "";
+  const invList = Array.isArray(data.deviceInventory) ? data.deviceInventory : [];
   for (const d of data.devices || []) {
     const chipBtn = el("button", "node-chip");
     chipBtn.type = "button";
     chipBtn.appendChild(el("span", "dot " + (d.online ? "ok" : "warn")));
     chipBtn.appendChild(el("span", "", d.displayName));
-    chipBtn.appendChild(el("span", "mono", "v" + (d.version || "?")));
-    chipBtn.addEventListener("click", () => openDeviceModal(d));
+    const verText = d.version ? (/^\\d/.test(String(d.version)) ? "v" + d.version : String(d.version)) : "?";
+    chipBtn.appendChild(el("span", "mono", verText));
+    const fullItem =
+      invList.find(x => d.deviceId && x.deviceId === d.deviceId) ||
+      invList.find(x => x.displayName === d.displayName) ||
+      d;
+    chipBtn.addEventListener("click", () => openDeviceModal(fullItem));
     nr.appendChild(chipBtn);
   }
 
@@ -2692,6 +2750,10 @@ export class ClusterDashboard {
       const sessionsSt = this.deps.sessionStore.status();
       const memoriesSt = this.deps.memoryStore.status();
       const sshMeshSt = this.deps.sshMeshStore.status();
+      const sshTargetsSt = this.deps.sshTargetStore?.status();
+      const upstreamSt = this.deps.upstreamMcpStore?.status();
+      const relaysSt = this.deps.relayStore?.status();
+      const secretsSt = this.deps.clusterSecretsStore?.status();
       const tunnelReady = this.deps.isTunnelReady();
       const runtimeAlive = this.deps.isRuntimeAlive();
 
@@ -2702,6 +2764,10 @@ export class ClusterDashboard {
       if (sessionsSt.lastSyncError) alerts.push(`Session sync: ${sessionsSt.lastSyncError}`);
       if (memoriesSt.lastSyncError) alerts.push(`Memory sync: ${memoriesSt.lastSyncError}`);
       if (sshMeshSt.lastSyncError) alerts.push(`SSH Mesh sync: ${sshMeshSt.lastSyncError}`);
+      if (sshTargetsSt?.lastSyncError) alerts.push(`SSH Targets sync: ${sshTargetsSt.lastSyncError}`);
+      if (upstreamSt?.lastSyncError) alerts.push(`Upstream MCP sync: ${upstreamSt.lastSyncError}`);
+      if (relaysSt?.lastSyncError) alerts.push(`Relays sync: ${relaysSt.lastSyncError}`);
+      if (secretsSt?.lastSyncError) alerts.push(`Secrets sync: ${secretsSt.lastSyncError}`);
       const onlineVersions = Array.from(new Set(onlineDevices.map(d => d.version).filter(Boolean)));
       if (onlineVersions.length > 1) {
         alerts.push(`Version mismatch: ${onlineVersions.join(", ")}`);
@@ -2770,6 +2836,7 @@ export class ClusterDashboard {
         tunnelReady,
         alerts,
         devices: devices.map(d => ({
+          deviceId: d.deviceId,
           displayName: d.displayName,
           platform: d.platform,
           arch: d.arch,
@@ -2791,7 +2858,7 @@ export class ClusterDashboard {
             lastSyncError: sessionsSt.lastSyncError
           },
           memories: { totalMemories: memoriesSt.totalMemories, lastSyncError: memoriesSt.lastSyncError },
-          sshMesh: { activeNodes: sshMeshSt.activeNodes, lastSyncError: sshMeshSt.lastSyncError }
+          sshMesh: { activeNodes: this.deps.sshMeshStore.listDedupedNodes(false).length, lastSyncError: sshMeshSt.lastSyncError }
         },
         skills: ctx.skills.map(s => ({
           name: s.name,
@@ -3032,19 +3099,8 @@ export class ClusterDashboard {
       const relaysSt = this.deps.relayStore?.status();
       const secretsSt = this.deps.clusterSecretsStore?.status();
 
-      // Deduplicate active SSH Mesh entries that share the same hostname + public key (keep newest)
-      const rawNodes = this.deps.sshMeshStore.listNodes(true);
-      const dedupedByHostKey = new Map<string, typeof rawNodes[number]>();
-      for (const n of rawNodes) {
-        const k = n.revoked
-          ? `revoked:${n.deviceId}`
-          : `${(n.hostname || n.deviceId).trim().toLowerCase()}:${(n.clientPublicKey || n.deviceId).trim()}`;
-        const prev = dedupedByHostKey.get(k);
-        if (!prev || (n.updatedAtMs || 0) > (prev.updatedAtMs || 0)) {
-          dedupedByHostKey.set(k, n);
-        }
-      }
-      const nodes = Array.from(dedupedByHostKey.values()).map(n => ({
+      // Deduplicate active SSH Mesh entries that share the same hostname + key body (keep newest)
+      const nodes = this.deps.sshMeshStore.listDedupedNodes(true).map(n => ({
         deviceId: n.deviceId,
         hostname: n.hostname,
         platform: n.platform,
