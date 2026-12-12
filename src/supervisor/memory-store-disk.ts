@@ -292,13 +292,13 @@ export async function readMemoryRecordCached(
 
 export async function reconcileMemoryDiskLocked(
   ctx: MemoryDiskContext
-): Promise<{ changed: boolean }> {
+): Promise<{ changed: boolean; scanned: boolean }> {
   await fs.mkdir(ctx.memoriesDir, { recursive: true });
   let dirents: import("node:fs").Dirent[] = [];
   try {
     dirents = await fs.readdir(ctx.memoriesDir, { withFileTypes: true });
   } catch {
-    return { changed: false };
+    return { changed: false, scanned: false };
   }
 
   const candidates: Array<{ validId: string; fullPath: string }> = [];
@@ -441,5 +441,5 @@ export async function reconcileMemoryDiskLocked(
     }
   }
 
-  return { changed };
+  return { changed, scanned: true };
 }

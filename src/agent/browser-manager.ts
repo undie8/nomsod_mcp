@@ -234,8 +234,11 @@ export class BrowserManager {
     return tryAutoApproveRemoteDebuggingDialogHelper(signal);
   }
 
+  private connectionContextCache: BrowserCdpConnectionContext | null = null;
+
   private getConnectionContext(): BrowserCdpConnectionContext {
-    return {
+    if (this.connectionContextCache) return this.connectionContextCache;
+    this.connectionContextCache = {
       getWs: () => this.ws,
       setWs: ws => { this.ws = ws; },
       getBrowser: () => this.browser,
@@ -296,6 +299,7 @@ export class BrowserManager {
       setLaunchPromise: p => { this.launchPromise = p; },
       getClosePromise: () => this.closePromise
     };
+    return this.connectionContextCache;
   }
 
   private async targetsViaBrowserWs(browserWsUrl: string): Promise<BrowserTargetInfo[]> {

@@ -106,9 +106,15 @@ export function extractSafeActionDetail(params: Record<string, unknown>): string
                   : "";
 }
 
-export function createAgentResilientLookup(dnsServers: string[]) {
+export function createAgentResilientLookup(
+  dnsServers: string[],
+  options?: { logPrefix?: string }
+) {
   const fallbackResolver = new dns.promises.Resolver();
-  fallbackResolver.setServers(dnsServers);
+  if (dnsServers.length > 0) {
+    fallbackResolver.setServers(dnsServers);
+  }
+  const logPrefix = options?.logPrefix !== undefined ? options.logPrefix : "[agent-guardian]";
 
   return function resilientLookup(
     hostname: string,
@@ -149,9 +155,11 @@ export function createAgentResilientLookup(dnsServers: string[]) {
           return;
         }
 
-        console.warn(
-          `[agent-guardian] system DNS failed for ${hostname}; using fallback DNS ${dnsServers.join(",")}`
-        );
+        if (logPrefix) {
+          console.warn(
+            `${logPrefix} system DNS failed for ${hostname}; using fallback DNS ${dnsServers.join(",")}`
+          );
+        }
 
         if (options && typeof options === "object" && options.all === true) {
           callback(null, addresses);

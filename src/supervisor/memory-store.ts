@@ -312,8 +312,10 @@ export class ClusterMemoryStore {
   }
 
   private async reconcileLocalDiskLocked(): Promise<void> {
-    const { changed } = await reconcileMemoryDiskLocked(this.getDiskContext());
-    this.lastReconcileMs = this.now();
+    const { changed, scanned } = await reconcileMemoryDiskLocked(this.getDiskContext());
+    if (scanned) {
+      this.lastReconcileMs = this.now();
+    }
     if (changed) {
       await this.saveManifestLocked();
     }

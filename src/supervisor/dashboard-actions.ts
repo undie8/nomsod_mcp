@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { URL } from "node:url";
 import { validateSessionId } from "./session-store.js";
 import type { SshTargetSaveParams } from "../shared/ssh-target-types.js";
-import type { DashboardDeps } from "./dashboard.js";
+import type { DashboardDeps } from "./dashboard-types.js";
 import { isSameOriginAction, readJsonBody, sendJson } from "./dashboard-html.js";
 
 function requireDashboardSession(

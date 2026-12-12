@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
-import dns from "node:dns";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { createAgentResilientLookup, extractSafeActionDetail } from "./agent-guardian-helpers.js";
+
+export { extractSafeActionDetail };
 
 export interface SupportStateFile {
   wsUrl: string;
@@ -12,76 +14,7 @@ export interface SupportStateFile {
 }
 
 export function createResilientLookup(dnsServers: string[]) {
-  const fallbackResolver = new dns.promises.Resolver();
-  if (dnsServers.length > 0) {
-    fallbackResolver.setServers(dnsServers);
-  }
-  return function resilientLookup(
-    hostname: string,
-    options: any,
-    callback: (...args: any[]) => void
-  ): void {
-    dns.lookup(hostname, options, async (error: NodeJS.ErrnoException | null, address: any, family: any) => {
-      if (!error) {
-        if (options && typeof options === "object" && options.all === true) {
-          callback(null, address);
-        } else {
-          callback(null, address, family);
-        }
-        return;
-      }
-
-      if (!["ENOTFOUND", "EAI_AGAIN"].includes(error.code || "")) {
-        callback(error);
-        return;
-      }
-
-      try {
-        const [v4, v6] = await Promise.allSettled([
-          fallbackResolver.resolve4(hostname),
-          fallbackResolver.resolve6(hostname)
-        ]);
-        const addresses: Array<{ address: string; family: 4 | 6 }> = [];
-        if (v4.status === "fulfilled") {
-          addresses.push(...v4.value.map(addr => ({ address: addr, family: 4 as const })));
-        }
-        if (v6.status === "fulfilled") {
-          addresses.push(...v6.value.map(addr => ({ address: addr, family: 6 as const })));
-        }
-        if (addresses.length === 0) {
-          callback(error);
-          return;
-        }
-        if (options && typeof options === "object" && options.all === true) {
-          callback(null, addresses);
-        } else {
-          callback(null, addresses[0].address, addresses[0].family);
-        }
-      } catch {
-        callback(error);
-      }
-    });
-  };
-}
-
-export function extractSafeActionDetail(params: Record<string, unknown>): string {
-  return typeof params.path === "string"
-    ? params.path
-    : typeof params.command === "string"
-      ? params.command
-      : typeof params.query === "string"
-        ? params.query
-        : typeof params.url === "string"
-          ? params.url
-          : typeof params.selector === "string"
-            ? params.selector
-            : typeof params.text === "string"
-              ? "[redacted]"
-              : typeof params.key === "string"
-                ? params.key
-                : typeof params.title === "string"
-                  ? params.title
-                  : "";
+  return createAgentResilientLookup(dnsServers, { logPrefix: "" });
 }
 
 export function isAllowedSupportMethod(method: string): boolean {

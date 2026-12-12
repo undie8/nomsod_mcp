@@ -40,7 +40,7 @@ import { ClusterEventBus } from "./cluster-events.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import { SupportRateLimiter, SupportSessionStore } from "./support-sessions.js";
 import type { SupportSessionRecord } from "../shared/support-types.js";
-import { startMacHousekeeping } from "./mac-housekeeping.js";
+import { startMacHousekeeping, type MacHousekeepingHandle } from "./mac-housekeeping.js";
 import {
   buildVirtualSshDevices as buildVirtualSshDevicesHelper,
   createPeerJsonRequester,
@@ -70,7 +70,7 @@ const clusterKey = resolveClusterKey();
 const controlKey = loadOrCreateControlKey(root);
 const macHousekeepingIntervalMs = Number(process.env.NOMSOD_HOUSEKEEPING_INTERVAL_MS || 60_000);
 const agentHealthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 3232);
-let macHousekeepingTimers: NodeJS.Timeout[] = [];
+let macHousekeeping: MacHousekeepingHandle = { stop: () => {} };
 const cloudflaredMetricsPort = Number(process.env.NOMSOD_CLOUDFLARED_METRICS_PORT || 34106);
 let localTunnelReady = false;
 
@@ -675,7 +675,7 @@ publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
 publicServer.requestTimeout = 330_000;
 
-macHousekeepingTimers = startMacHousekeeping({
+macHousekeeping = startMacHousekeeping({
   root,
   agentHealthPort,
   intervalMs: macHousekeepingIntervalMs,
@@ -701,14 +701,14 @@ async function shutdown(): Promise<void> {
 
   console.log("[supervisor] shutting down");
   tempMedia.stop();
-  for (const timer of macHousekeepingTimers) clearTimeout(timer);
+  macHousekeeping.stop();
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);
   clearInterval(supportSyncTimer);
   clearInterval(sshKeySyncTimer);
   sshTargetDispatcher.clearTimers();
   if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
-  macHousekeepingTimers = [];
+  macHousekeeping = { stop: () => {} };
   await peerListener.stop();
   await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
   await runtimeManager.shutdown();

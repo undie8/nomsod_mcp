@@ -53,8 +53,12 @@ export interface MacHousekeepingDeps {
   getDrainRecommended: () => boolean;
 }
 
-export function startMacHousekeeping(deps: MacHousekeepingDeps): NodeJS.Timeout[] {
-  if (process.platform !== "darwin") return [];
+export interface MacHousekeepingHandle {
+  stop: () => void;
+}
+
+export function startMacHousekeeping(deps: MacHousekeepingDeps): MacHousekeepingHandle {
+  if (process.platform !== "darwin") return { stop: () => {} };
 
   const {
     root,
@@ -151,5 +155,12 @@ export function startMacHousekeeping(deps: MacHousekeepingDeps): NodeJS.Timeout[
   const cleanupTimer = setTimeout(cleanupLegacyJobs, 30_000);
 
   for (const timer of [initial, updaterTimer, watchdogTimer, cleanupTimer]) timer.unref();
-  return [initial, updaterTimer, watchdogTimer, cleanupTimer];
+  return {
+    stop: () => {
+      clearTimeout(initial);
+      clearInterval(updaterTimer);
+      clearInterval(watchdogTimer);
+      clearTimeout(cleanupTimer);
+    }
+  };
 }
