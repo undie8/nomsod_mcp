@@ -40,14 +40,7 @@ import type {
   BrowserWaitResult
 } from "../shared/browser-types.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
-import {
-  acquireProfileLock,
-  assertProfileEnvironmentAllowed,
-  deleteBrowserProfile,
-  listBrowserProfiles,
-  resolveProfileDir,
-  type ProfileLockHandle
-} from "./browser-profiles.js";
+import type { ProfileLockHandle } from "./browser-profiles.js";
 import { BrowserRecorder, type RecordCaptureContext } from "./browser-recorder.js";
 import {
   normalizeTargetSpec,
@@ -95,6 +88,22 @@ import {
   executeBrowserType,
   type BrowserInputActionsContext
 } from "./browser-input-actions.js";
+import {
+  executeBrowserListTabs,
+  executeBrowserNavigate,
+  executeBrowserNewTab,
+  executeBrowserSelectTab,
+  type BrowserNavigationAndTabsContext
+} from "./browser-navigation-and-tabs.js";
+import {
+  executeBrowserProfile,
+  executeBrowserRecord,
+  launchAndConnectManagedBrowserHelper,
+  readCurrentUrlAndTitleHelper,
+  resolveNavigableCarryoverUrlHelper,
+  type BrowserManagedSessionContext,
+  type ManagedBrowserLaunchOptions
+} from "./browser-managed-sessions.js";
 
 import {
   devToolsActivePortCandidates,
@@ -719,103 +728,71 @@ export class BrowserManager {
     };
   }
 
+  private getNavigationAndTabsContext(): BrowserNavigationAndTabsContext {
+    return {
+      assertNavigableUrl: url => this.assertNavigableUrl(url),
+      assertLoopbackWsUrl: (rawWsUrl, expectedPort) => this.assertLoopbackWsUrl(rawWsUrl, expectedPort),
+      safeUrl: raw => this.safeUrl(raw),
+      safeDiagnosticText: raw => this.safeDiagnosticText(raw),
+      ensureBrowser: () => this.ensureBrowser(),
+      requireActivePort: context => this.requireActivePort(context),
+      getWs: () => this.ws,
+      getBrowser: () => this.browser,
+      getAttachedPort: () => this.attachedPort,
+      getBrowserWsUrl: () => this.browserWsUrl,
+      getActiveTargetId: () => this.activeTargetId,
+      getCloseGeneration: () => this.closeGeneration,
+      resetActiveSessionOnClose: reason => {
+        this.closeCurrentWs(reason);
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+      },
+      on: (event, listener) => this.on(event, listener),
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      sendRaw: (method, params, timeoutMs) => this.sendRaw(method, params, timeoutMs),
+      targets: port => this.targets(port),
+      connectTarget: (target, port) => this.connectTarget(target, port),
+      discoverBrowserWsUrl: port => this.discoverBrowserWsUrl(port),
+      createTargetViaBrowserWs: (wsUrl, url) => this.createTargetViaBrowserWs(wsUrl, url),
+      navigate: p => this.navigate(p),
+      recordStep: step => this.recordStep(step)
+    };
+  }
+
+  private getManagedSessionContext(): BrowserManagedSessionContext {
+    return {
+      assertNavigableUrl: url => this.assertNavigableUrl(url),
+      safeUrl: raw => this.safeUrl(raw),
+      getCloseGeneration: () => this.closeGeneration,
+      getLaunchPromise: () => this.launchPromise,
+      setLaunchPromise: p => { this.launchPromise = p; },
+      getClosePromise: () => this.closePromise,
+      getBrowser: () => this.browser,
+      setBrowser: b => { this.browser = b; },
+      getAttachedPort: () => this.attachedPort,
+      getHeadlessMode: () => this.headlessMode,
+      setHeadlessMode: v => { this.headlessMode = v; },
+      getActiveProfileName: () => this.activeProfileName,
+      setActiveProfileName: name => { this.activeProfileName = name; },
+      getActiveProfileLock: () => this.activeProfileLock,
+      setActiveProfileLock: lock => { this.activeProfileLock = lock; },
+      isTakeoverActive: () => Boolean(this.takeoverState?.active),
+      isRecordingActive: () => this.recorder.isActive(),
+      hasReadyPageSession: () => this.hasReadyPageSession(),
+      close: () => this.close(),
+      targets: port => this.targets(port),
+      connectTarget: (target, port) => this.connectTarget(target, port),
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      navigate: p => this.navigate(p),
+      scheduleHeadlessIdleClose: () => this.scheduleHeadlessIdleClose(),
+      readCurrentUrlAndTitle: () => this.readCurrentUrlAndTitle(),
+      launchAndConnectManagedBrowser: opts => this.launchAndConnectManagedBrowser(opts)
+    };
+  }
+
   public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
     this.assertNavigableUrl(params.url);
-    return this.withActiveOperation(async () => {
-      await this.ensureBrowser();
-      const timeoutMs = params.timeoutMs || 30000;
-      const deadline = Date.now() + timeoutMs;
-      const activeWs = this.ws;
-      const safeTargetUrl = this.safeUrl(params.url);
-
-      const readPageInfo = async (): Promise<BrowserNavigateResult> => {
-        try {
-          const remainingMs = Math.min(5_000, Math.max(500, deadline - Date.now()));
-          const evalRes = await this.send(
-            "Runtime.evaluate",
-            {
-              expression: "({ title: document.title, url: location.href })",
-              returnByValue: true
-            },
-            remainingMs
-          );
-          const val = evalRes?.result?.value || {};
-          return {
-            ok: true,
-            url: this.safeUrl(val.url || params.url),
-            title: val.title || ""
-          };
-        } catch {
-          return {
-            ok: true,
-            url: safeTargetUrl,
-            title: ""
-          };
-        }
-      };
-
-      const navResult = await new Promise<BrowserNavigateResult>(async (resolve, reject) => {
-        let settled = false;
-        const onWsClose = () => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            reject(new Error(`CDP connection closed while navigating to ${safeTargetUrl}`));
-          }
-        };
-
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            reject(new Error(`Navigation timeout after ${timeoutMs}ms for ${safeTargetUrl}`));
-          }
-        }, timeoutMs);
-
-        const removeListener = this.on("Page.loadEventFired", async () => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            resolve(await readPageInfo());
-          }
-        });
-
-        const cleanup = () => {
-          clearTimeout(timer);
-          removeListener();
-          activeWs?.off("close", onWsClose);
-        };
-
-        activeWs?.once("close", onWsClose);
-
-        try {
-          const navRes = await this.send("Page.navigate", { url: params.url }, timeoutMs);
-          if (navRes?.errorText) {
-            if (!settled) {
-              settled = true;
-              cleanup();
-              reject(new Error(`Navigation failed for ${safeTargetUrl}: ${this.safeDiagnosticText(navRes.errorText)}`));
-            }
-            return;
-          }
-          // Same-document navigation (e.g. hash change) has no loaderId and does not fire Page.loadEventFired.
-          if (!navRes?.loaderId && !settled) {
-            settled = true;
-            cleanup();
-            resolve(await readPageInfo());
-          }
-        } catch (err) {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            reject(err);
-          }
-        }
-      });
-
-      this.recordStep({ action: "navigate", url: params.url });
-      return navResult;
-    });
+    return this.withActiveOperation(() => executeBrowserNavigate(params, this.getNavigationAndTabsContext()));
   }
 
   private buildTargetSpecWithHealing(selector?: string, target?: BrowserSemanticTarget) {
@@ -977,51 +954,11 @@ export class BrowserManager {
     mode: "attached" | "headless";
     tabs: Array<{ id: string; title: string; url: string; selected: boolean }>;
   }> {
-    return this.withActiveOperation(async () => {
-      const gen = this.closeGeneration;
-      if (this.attachedPort === null && !this.browser) await this.ensureBrowser();
-      if (this.closeGeneration !== gen) {
-        throw new Error("Browser session closed during listTabs");
-      }
-      const port = this.requireActivePort("listTabs");
-      const tabs = await this.targets(port);
-      if (this.closeGeneration !== gen) {
-        this.closeCurrentWs("Browser session closed during listTabs");
-        this.activeSessionId = null;
-        this.activeTargetId = null;
-        throw new Error("Browser session closed during listTabs");
-      }
-      return {
-        mode: this.attachedPort !== null ? "attached" : "headless",
-        tabs: tabs.map(t => ({
-          id: t.id, title: t.title, url: this.safeUrl(t.url), selected: t.id === this.activeTargetId
-        }))
-      };
-    });
+    return this.withActiveOperation(() => executeBrowserListTabs(this.getNavigationAndTabsContext()));
   }
 
   public async selectTab(targetId: string): Promise<{ ok: boolean; targetId: string; url: string }> {
-    return this.withActiveOperation(async () => {
-      const gen = this.closeGeneration;
-      if (this.attachedPort === null && !this.browser) throw new Error("Connect to Chrome or navigate first");
-      const port = this.requireActivePort("selectTab");
-      const target = (await this.targets(port)).find(t => t.id === targetId);
-      if (this.closeGeneration !== gen) {
-        this.closeCurrentWs("Browser session closed during selectTab");
-        this.activeSessionId = null;
-        this.activeTargetId = null;
-        throw new Error("Browser session closed during tab selection");
-      }
-      if (!target) throw new Error("Requested tab not found");
-      await this.connectTarget(target, port);
-      if (this.closeGeneration !== gen) {
-        this.closeCurrentWs("Browser session closed during selectTab");
-        this.activeSessionId = null;
-        this.activeTargetId = null;
-        throw new Error("Browser session closed during tab selection");
-      }
-      return { ok: true, targetId, url: this.safeUrl(target.url) };
-    });
+    return this.withActiveOperation(() => executeBrowserSelectTab(targetId, this.getNavigationAndTabsContext()));
   }
 
   private async createTargetViaBrowserWs(wsUrl: string, url: string): Promise<string> {
@@ -1031,121 +968,7 @@ export class BrowserManager {
   public async newTab(params: BrowserNewTabParams = {}): Promise<BrowserNewTabResult> {
     const targetUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
     this.assertNavigableUrl(targetUrl);
-    return this.withActiveOperation(async () => {
-      const gen = this.closeGeneration;
-      const abortIfClosed = () => {
-        if (this.closeGeneration !== gen) {
-          this.closeCurrentWs("Browser session closed during newTab");
-          this.activeSessionId = null;
-          this.activeTargetId = null;
-          throw new Error("Browser session closed during newTab");
-        }
-      };
-
-      if (this.attachedPort === null && !this.browser) {
-        await this.ensureBrowser();
-        abortIfClosed();
-      }
-      const port = this.requireActivePort("newTab");
-      const shouldSelect = params.select !== false;
-      // When selecting and navigating to a real URL, open about:blank first, attach diagnostics, then navigate cleanly.
-      const createUrl = shouldSelect && targetUrl !== "about:blank" ? "about:blank" : targetUrl;
-
-      let targetId: string | null = null;
-      if (this.browserWsUrl && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        const created = await this.sendRaw("Target.createTarget", { url: createUrl }, 10_000);
-        abortIfClosed();
-        if (typeof created?.targetId === "string" && created.targetId) {
-          targetId = created.targetId;
-        }
-      } else {
-        try {
-          const created = await this.send("Target.createTarget", { url: createUrl }, 10_000);
-          if (typeof created?.targetId === "string" && created.targetId) {
-            targetId = created.targetId;
-          }
-        } catch {
-          // Page-level CDP session rejected Target.createTarget; fall back to browser-level WebSocket.
-        }
-        abortIfClosed();
-        if (!targetId) {
-          let bws = await this.discoverBrowserWsUrl(port);
-          abortIfClosed();
-          if (!bws) {
-            let rawBws: string | null = null;
-            try {
-              const verRes = await fetch(`http://127.0.0.1:${port}/json/version`, {
-                signal: AbortSignal.timeout(5000)
-              });
-              if (verRes.ok) {
-                const ver = (await verRes.json()) as { webSocketDebuggerUrl?: string };
-                if (typeof ver?.webSocketDebuggerUrl === "string") rawBws = ver.webSocketDebuggerUrl;
-              }
-            } catch {}
-            abortIfClosed();
-            if (rawBws) {
-              bws = this.assertLoopbackWsUrl(rawBws, port).toString();
-            }
-          }
-          if (!bws) {
-            throw new Error(`Unable to open new tab via CDP Target.createTarget on port ${port}`);
-          }
-          targetId = await this.createTargetViaBrowserWs(bws, createUrl);
-          abortIfClosed();
-        }
-      }
-
-      if (!targetId) {
-        throw new Error("Target.createTarget did not return a targetId");
-      }
-
-      if (!shouldSelect) {
-        return {
-          ok: true,
-          targetId,
-          url: this.safeUrl(targetUrl),
-          title: "",
-          selected: false
-        };
-      }
-
-      if (this.browserWsUrl) {
-        await this.connectTarget(
-          { id: targetId, type: "page", title: "", url: createUrl, viaBrowserSession: true },
-          port
-        );
-        abortIfClosed();
-      } else {
-        const available = await this.targets(port);
-        abortIfClosed();
-        const createdTarget = available.find(t => t.id === targetId);
-        if (!createdTarget) {
-          throw new Error(`Created tab ${targetId} was not found in Chrome targets`);
-        }
-        await this.connectTarget(createdTarget, port);
-        abortIfClosed();
-      }
-
-      if (targetUrl !== "about:blank") {
-        const nav = await this.navigate({ url: targetUrl, timeoutMs: params.timeoutMs });
-        abortIfClosed();
-        return {
-          ok: true,
-          targetId,
-          url: nav.url,
-          title: nav.title,
-          selected: true
-        };
-      }
-
-      return {
-        ok: true,
-        targetId,
-        url: "about:blank",
-        title: "",
-        selected: true
-      };
-    });
+    return this.withActiveOperation(() => executeBrowserNewTab(params, this.getNavigationAndTabsContext()));
   }
 
   public async hover(
@@ -1292,235 +1115,24 @@ export class BrowserManager {
   }
 
   private async readCurrentUrlAndTitle(): Promise<{ rawUrl: string; safeUrl: string; title: string }> {
-    try {
-      const res = await this.send("Runtime.evaluate", {
-        expression: "({ url: location.href, title: document.title })",
-        returnByValue: true
-      }, 5000);
-      const val = res?.result?.value || {};
-      const rawUrl = typeof val.url === "string" ? val.url : "about:blank";
-      return { rawUrl, safeUrl: this.safeUrl(rawUrl), title: typeof val.title === "string" ? val.title : "" };
-    } catch {
-      return { rawUrl: "about:blank", safeUrl: "about:blank", title: "" };
-    }
+    return readCurrentUrlAndTitleHelper({
+      send: (m, p, t) => this.send(m, p, t),
+      safeUrl: raw => this.safeUrl(raw)
+    });
   }
 
   private resolveNavigableCarryoverUrl(rawUrl?: string | null): string {
-    const candidate = typeof rawUrl === "string" ? rawUrl.trim() : "";
-    if (!candidate || candidate.toLowerCase() === "about:blank") {
-      return "about:blank";
-    }
-    try {
-      this.assertNavigableUrl(candidate);
-      return candidate;
-    } catch {
-      return "about:blank";
-    }
+    return resolveNavigableCarryoverUrlHelper(rawUrl, url => this.assertNavigableUrl(url));
   }
 
-  private async launchAndConnectManagedBrowser(options: {
-    headless: boolean;
-    profileName?: string | null;
-    browser?: "chrome" | "edge" | "chromium" | "any";
-    url?: string;
-    cookiesToRestore?: Array<Record<string, unknown>>;
-  }): Promise<{ url: string; title: string }> {
-    assertProfileEnvironmentAllowed({ headed: !options.headless });
-    if (options.url && options.url !== "about:blank") {
-      this.assertNavigableUrl(options.url);
-    }
-
-    const entryGen = this.closeGeneration;
-    while (this.launchPromise || this.closePromise) {
-      if (this.closePromise) {
-        await this.closePromise.catch(() => {});
-      }
-      if (this.launchPromise) {
-        await this.launchPromise.catch(() => {});
-      }
-    }
-    if (this.closeGeneration !== entryGen) {
-      throw new Error("Browser session closed during launch");
-    }
-
-    let result!: { url: string; title: string };
-    const task = (async () => {
-      if (this.browser || this.attachedPort !== null) {
-        await this.close();
-      }
-      const gen = this.closeGeneration;
-      let lock: ProfileLockHandle | null = null;
-      let launched: LaunchedBrowser | null = null;
-      let handedOff = false;
-
-      const assertStillCurrent = () => {
-        if (this.closeGeneration !== gen) {
-          throw new Error("Browser session closed during launch");
-        }
-      };
-
-      try {
-        if (options.profileName) {
-          const resolved = resolveProfileDir(options.profileName);
-          lock = await acquireProfileLock(resolved.name, { headless: options.headless });
-          assertStillCurrent();
-        }
-
-        launched = await launchBrowser({
-          headless: options.headless,
-          browser: options.browser,
-          userDataDir: lock?.profileDir
-        });
-        assertStillCurrent();
-
-        this.browser = launched;
-        this.headlessMode = options.headless;
-        this.activeProfileName = lock?.profileName ?? null;
-        this.activeProfileLock = lock;
-        handedOff = true;
-        if (lock) {
-          await lock.update({ browserPid: launched.pid, port: launched.port, headless: options.headless });
-          assertStillCurrent();
-        }
-
-        const available = await this.targets(launched.port);
-        assertStillCurrent();
-        const target = available[0];
-        if (!target) {
-          throw new Error("No Chrome page found in launched browser");
-        }
-        await this.connectTarget(target, launched.port);
-        assertStillCurrent();
-
-        if (Array.isArray(options.cookiesToRestore) && options.cookiesToRestore.length > 0) {
-          const sanitizedCookies = options.cookiesToRestore
-            .filter(c => c && typeof c.name === "string" && typeof c.value === "string")
-            .map(c => ({
-              name: c.name,
-              value: c.value,
-              domain: c.domain,
-              path: c.path,
-              secure: c.secure,
-              httpOnly: c.httpOnly,
-              sameSite: c.sameSite,
-              expires: c.expires
-            }));
-          if (sanitizedCookies.length > 0) {
-            await this.send("Network.setCookies", { cookies: sanitizedCookies }).catch(() => {});
-            assertStillCurrent();
-          }
-        }
-
-        if (options.url && options.url !== "about:blank") {
-          if (!this.hasReadyPageSession()) {
-            throw new Error("Browser session closed during launch");
-          }
-          const nav = await this.navigate({ url: options.url });
-          assertStillCurrent();
-          if (!options.headless) {
-            await this.send("Page.bringToFront").catch(() => {});
-            assertStillCurrent();
-          }
-          this.scheduleHeadlessIdleClose();
-          result = { url: nav.url, title: nav.title };
-          return;
-        }
-
-        if (!options.headless) {
-          await this.send("Page.bringToFront").catch(() => {});
-          assertStillCurrent();
-        }
-        this.scheduleHeadlessIdleClose();
-        const info = await this.readCurrentUrlAndTitle();
-        assertStillCurrent();
-        result = { url: info.safeUrl, title: info.title };
-      } catch (err) {
-        if (!handedOff) {
-          if (launched && this.browser !== launched) {
-            await launched.close().catch(() => {});
-          }
-          if (lock && this.activeProfileLock !== lock) {
-            await lock.release().catch(() => {});
-          }
-        }
-        if (this.closeGeneration === gen) {
-          await this.close().catch(() => {});
-        }
-        throw err;
-      }
-    })();
-
-    this.launchPromise = task;
-    try {
-      await task;
-      return result;
-    } finally {
-      if (this.launchPromise === task) {
-        this.launchPromise = null;
-      }
-    }
+  private async launchAndConnectManagedBrowser(
+    options: ManagedBrowserLaunchOptions
+  ): Promise<{ url: string; title: string }> {
+    return launchAndConnectManagedBrowserHelper(options, this.getManagedSessionContext());
   }
 
   public async profile(params: BrowserProfileParams): Promise<Record<string, unknown>> {
-    return this.withActiveOperation(async () => {
-      switch (params.action) {
-        case "list": {
-          const profiles = await listBrowserProfiles(this.activeProfileName);
-          return {
-            ok: true,
-            action: "list",
-            activeProfile: this.activeProfileName,
-            profiles
-          };
-        }
-        case "status": {
-          return {
-            ok: true,
-            action: "status",
-            activeProfile: this.activeProfileName,
-            mode: this.attachedPort !== null ? "attached" : this.browser ? (this.headlessMode ? "headless" : "headed") : "closed",
-            headless: this.headlessMode,
-            takeoverActive: Boolean(this.takeoverState?.active),
-            recording: this.recorder.isActive()
-          };
-        }
-        case "delete": {
-          if (!params.profile || !params.profile.trim()) {
-            throw new Error("profile name is required for action='delete'");
-          }
-          const res = await deleteBrowserProfile(params.profile, this.activeProfileName);
-          return { ...res, action: "delete" };
-        }
-        case "open": {
-          if (!params.profile || !params.profile.trim()) {
-            throw new Error("profile name is required for action='open'");
-          }
-          const headless = params.headless !== false;
-          const resolved = resolveProfileDir(params.profile);
-          assertProfileEnvironmentAllowed({ headed: !headless });
-          if (params.url && params.url !== "about:blank") {
-            this.assertNavigableUrl(params.url);
-          }
-          await this.close();
-          const opened = await this.launchAndConnectManagedBrowser({
-            headless,
-            profileName: resolved.name,
-            browser: params.browser,
-            url: params.url
-          });
-          return {
-            ok: true,
-            action: "open",
-            profile: resolved.name,
-            headless,
-            url: opened.url,
-            title: opened.title
-          };
-        }
-        default:
-          throw new Error(`Unsupported browser_profile action: ${String((params as any)?.action)}`);
-      }
-    });
+    return this.withActiveOperation(() => executeBrowserProfile(params, this.getManagedSessionContext()));
   }
 
   public async takeover(params: BrowserTakeoverParams): Promise<BrowserTakeoverResult> {
@@ -1551,22 +1163,7 @@ export class BrowserManager {
   }
 
   public async record(params: BrowserRecordParams): Promise<Record<string, unknown>> {
-    switch (params.action) {
-      case "start":
-        return { ...this.recorder.start({ redactAllInputs: params.redactAllInputs }), action: "start" };
-      case "stop":
-        return { ...this.recorder.stop(), action: "stop" };
-      case "status":
-        return { ...this.recorder.status(), action: "status" };
-      case "clear":
-        return { ...this.recorder.clear(), action: "clear" };
-      case "export":
-        return params.format === "skill_md"
-          ? { ...this.recorder.exportSkillMd(params.skillName), action: "export" }
-          : { ...this.recorder.exportStepsJson(), action: "export" };
-      default:
-        throw new Error(`Unsupported browser_record action: ${String((params as any)?.action)}`);
-    }
+    return executeBrowserRecord(params, this.recorder);
   }
 
   public async close(): Promise<BrowserCloseResult> {
