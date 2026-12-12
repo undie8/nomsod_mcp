@@ -173,7 +173,7 @@ try {
     $parsedManifestUri.Scheme -ne 'https' -or
     -not $parsedManifestUri.Host.Equals($expectedManifestOrigin.Host, [StringComparison]::OrdinalIgnoreCase) -or
     $parsedManifestUri.Port -ne $expectedManifestOrigin.Port -or
-    $parsedManifestUri.AbsolutePath.IndexOf("/releases/$($manifest.version)/", [StringComparison]::Ordinal) -lt 0
+    -not $parsedManifestUri.AbsolutePath.StartsWith("/releases/$($manifest.version)/", [StringComparison]::Ordinal)
   ) {
     throw "Invalid manifest release url (origin mismatch or invalid path): $($manifest.url)"
   }

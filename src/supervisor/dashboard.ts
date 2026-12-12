@@ -120,9 +120,9 @@ export class ClusterDashboard {
       if (offline.length > 0) {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
-      const incidents = this.deps.logDir ? readIncidentsSummary(this.deps.logDir, 10) : undefined;
+      const incidents = this.deps.logDir ? readIncidentsSummary(this.deps.logDir, 20) : undefined;
       if (incidents && incidents.totalLines > 0) {
-        alerts.push(`Unresolved incidents.log entries: ${incidents.totalLines}`);
+        alerts.push(`Unresolved incidents.log entries: ${incidents.totalLines}${incidents.truncated ? "+" : ""}`);
       }
 
       const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions, deviceInventory] = await Promise.all([

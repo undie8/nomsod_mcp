@@ -244,7 +244,7 @@ export function verifyPeerAuthRequest(
   }
   if (payload.bodySha256 !== undefined) {
     if (!SHA256_HEX_RE.test(payload.bodySha256)) return { ok: false };
-    if (body !== undefined && !safeEqualHex(payload.bodySha256, sha256Utf8(body))) {
+    if (body === undefined || !safeEqualHex(payload.bodySha256, sha256Utf8(body))) {
       return { ok: false };
     }
   }
@@ -613,7 +613,7 @@ export function normalizeOptionalHttpsUrl(raw?: string): string | undefined {
 export function getBlockedNomsodInternalPorts(): Set<number> {
   const ports = new Set<number>([
     3219, 3220, 3221, 3222, 3223, 3224, 3225, 3232,
-    34100, 34101, 34102, 34103, 34104, 34105, 34106, 34122
+    34100, 34101, 34102, 34103, 34104, 34105, 34106, 34120, 34121, 34122
   ]);
   for (const key of [
     "NOMSOD_GATEWAY_PORT",
@@ -623,6 +623,9 @@ export function getBlockedNomsodInternalPorts(): Set<number> {
     "NOMSOD_AGENT_PORT",
     "NOMSOD_RUNTIME_PORT_A",
     "NOMSOD_RUNTIME_PORT_B",
+    "NOMSOD_AGENT_WORKER_PORT",
+    "NOMSOD_AGENT_WORKER_PORT_A",
+    "NOMSOD_AGENT_WORKER_PORT_B",
     "NOMSOD_CLOUDFLARED_METRICS_PORT",
     "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
   ]) {

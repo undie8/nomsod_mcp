@@ -11,7 +11,7 @@ export function sendJson(res: ServerResponse, status: number, value: unknown): v
   res.end(JSON.stringify(value));
 }
 
-export async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
+export async function readRawBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
 
@@ -22,7 +22,11 @@ export async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1
     chunks.push(buffer);
   }
 
-  const raw = Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+export function parseJsonObjectBody(rawBuf: Buffer): any {
+  const raw = rawBuf.toString("utf8");
   if (!raw.trim()) return {};
   let parsed: unknown;
   try {
@@ -34,6 +38,10 @@ export async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1
     throw new Error("Invalid request body: expected JSON object");
   }
   return parsed;
+}
+
+export async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<any> {
+  return parseJsonObjectBody(await readRawBody(req, maxBytes));
 }
 
 export function psSingleQuote(value: string): string {

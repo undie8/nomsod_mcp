@@ -18,7 +18,7 @@ import type { ClusterRelayStore } from "./relay-store.js";
 import type { ClusterSessionStore } from "./session-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import type { ClusterSshTargetStore } from "./ssh-target-store.js";
-import { readJsonBody, sendJson } from "./supervisor-helpers.js";
+import { parseJsonObjectBody, readRawBody, sendJson } from "./supervisor-helpers.js";
 import type { SupportSessionStore } from "./support-sessions.js";
 import type { TempMediaStore } from "./temp-media.js";
 import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
@@ -163,7 +163,14 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
           return;
         }
         const requestTarget = url.pathname + url.search;
-        const auth = verifyPeerAuthRequest(req, requestTarget, clusterId, clusterKey);
+        const maxPostBytes =
+          url.pathname === "/internal/support/request"
+            ? 20 * 1024 * 1024
+            : url.pathname === "/internal/support/sync"
+              ? 4 * 1024 * 1024
+              : 32 * 1024;
+        const rawBody = req.method === "POST" ? await readRawBody(req, maxPostBytes) : undefined;
+        const auth = verifyPeerAuthRequest(req, requestTarget, clusterId, clusterKey, rawBody);
         if (!auth.ok) {
           sendJson(res, 401, { error: "unauthorized" });
           return;
@@ -189,7 +196,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
         }
 
         if (req.method === "POST" && url.pathname === "/internal/support/sync") {
-          const body = await readJsonBody(req, 4 * 1024 * 1024);
+          const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
           const merged = await supportSessions.mergePeerRecords(body.records);
           for (const revokedDeviceId of merged.newlyRevokedDeviceIds) {
             void hub.endSupportDevice(revokedDeviceId, "revoked_via_peer_sync");
@@ -211,7 +218,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
         }
 
         if (req.method === "POST" && url.pathname === "/internal/support/redeem") {
-          const body = await readJsonBody(req, 32 * 1024);
+          const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
           const rawToken = typeof body.redeemToken === "string" ? body.redeemToken : "";
           if (!rawToken) {
             sendSignedPeer(400, { ok: false, error: "missing_redeem_token" });
@@ -330,7 +337,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
         }
 
         if (req.method === "POST" && url.pathname === "/internal/support/request") {
-          const body = await readJsonBody(req, 20 * 1024 * 1024);
+          const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
           const targetDeviceId = String(body.deviceId || "");
           const method = String(body.method || "");
           const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
@@ -349,7 +356,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
         }
 
         if (req.method === "POST" && url.pathname === "/internal/support/end") {
-          const body = await readJsonBody(req, 32 * 1024);
+          const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
           const target = String(body.sessionIdOrDeviceId || "");
           const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
           const revoked = target ? await supportSessions.revokeSession(target) : null;

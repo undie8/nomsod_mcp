@@ -733,28 +733,6 @@ export class ClusterSecretsStore {
 
           if (!SHA256_HEX_RE.test(remoteEntry.sha256)) continue;
 
-          if (local && !local.deleted && local.sha256 === remoteEntry.sha256 && this.envelopes.has(key)) {
-            const didBump = await this.mutex.runExclusive(async () => {
-              const cur = this.manifest.entries[key];
-              if (!cur || cur.deleted || cur.sha256 !== remoteEntry.sha256) return false;
-              if (!isRemoteManifestEntryNewer(cur, remoteEntry)) return false;
-              this.manifest.entries[key] = {
-                key,
-                sha256: cur.sha256,
-                bytes: cur.bytes,
-                updatedAtMs: remoteEntry.updatedAtMs,
-                originNode: safeOriginNode
-              };
-              this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-              return true;
-            });
-            if (didBump) {
-              applied += 1;
-              peerApplied += 1;
-            }
-            continue;
-          }
-
           try {
             const fTarget = `/internal/cluster-secrets/file?key=${encodeURIComponent(key)}`;
             const fAuth = createPeerRequestAuth(this.clusterId, this.clusterKey, "GET", clean, fTarget);

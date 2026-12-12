@@ -38,8 +38,8 @@ export function createPeerJsonRequester(clusterId: string, clusterKey: string) {
     maxResponseBytes = 20 * 1024 * 1024
   ): Promise<{ status: number; json: any } | null> {
     if (!clusterKey) return null;
-    const auth = createPeerRequestAuth(clusterId, clusterKey, method, baseUrl, requestTarget);
     const payloadStr = method === "POST" ? JSON.stringify(bodyObj ?? {}) : undefined;
+    const auth = createPeerRequestAuth(clusterId, clusterKey, method, baseUrl, requestTarget, payloadStr);
     const targetUrl = baseUrl.replace(/\/+$/, "") + requestTarget;
 
     return new Promise(resolve => {

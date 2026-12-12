@@ -650,6 +650,7 @@ export class ClusterUpstreamMcpStore {
         peersReached += 1;
 
         const remoteEntries = Object.entries(remote.entries).slice(0, MAX_REMOTE_MANIFEST_ENTRIES);
+        let peerApplied = 0;
         for (const [id, remoteEntry] of remoteEntries) {
           if (this.stopped) break;
           if (!ID_RE.test(id) || isWindowsReservedSegment(id) || !remoteEntry || typeof remoteEntry !== "object") continue;
@@ -703,10 +704,12 @@ export class ClusterUpstreamMcpStore {
                 deleted: true
               };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-              await this.saveManifestLocked();
               return true;
             });
-            if (didApply) applied += 1;
+            if (didApply) {
+              applied += 1;
+              peerApplied += 1;
+            }
             continue;
           }
 
@@ -746,13 +749,20 @@ export class ClusterUpstreamMcpStore {
                 originNode: normalizedRemote.originNode
               };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-              await this.saveManifestLocked();
               return true;
             });
-            if (didApply) applied += 1;
+            if (didApply) {
+              applied += 1;
+              peerApplied += 1;
+            }
           } catch (err) {
             lastErr = err instanceof Error ? err.message : String(err);
           }
+        }
+        if (peerApplied > 0) {
+          await this.mutex.runExclusive(async () => {
+            await this.saveManifestLocked();
+          });
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

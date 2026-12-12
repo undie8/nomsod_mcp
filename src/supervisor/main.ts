@@ -711,21 +711,17 @@ async function shutdown(): Promise<void> {
   sshTargetDispatcher.clearTimers();
   if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
   macHousekeeping = { stop: () => {} };
-  await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
-  await runtimeManager.shutdown();
-  hub.close();
-
   const forceExitTimer = setTimeout(() => {
     console.warn("[supervisor] graceful shutdown timed out; forcing exit");
     process.exit(0);
   }, 8_000);
   forceExitTimer.unref();
 
+  // Stop accepting new HTTP requests and give in-flight requests a brief drain window
+  // BEFORE shutting down runtime workers and the agent hub so active requests do not get 502s.
   publicServer.closeIdleConnections?.();
   controlServer.closeIdleConnections?.();
 
-  // Give in-flight HTTP requests a brief grace window to complete cleanly before force-closing sockets.
   const closeGraceTimer = setTimeout(() => {
     publicServer.closeAllConnections?.();
     controlServer.closeAllConnections?.();
@@ -737,6 +733,11 @@ async function shutdown(): Promise<void> {
     new Promise<void>(resolve => controlServer.close(() => resolve()))
   ]);
   clearTimeout(closeGraceTimer);
+
+  await peerListener.stop();
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
+  await runtimeManager.shutdown();
+  hub.close();
   clearTimeout(forceExitTimer);
 }
 

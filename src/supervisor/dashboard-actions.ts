@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { URL } from "node:url";
 import { validateSessionId } from "./session-store.js";
+import { archiveIncidentsFile } from "../shared/incidents.js";
 import type { SshTargetSaveParams } from "../shared/ssh-target-types.js";
 import type { DashboardDeps } from "./dashboard-types.js";
 import { isSameOriginAction, readJsonBody, sendJson } from "./dashboard-html.js";
@@ -395,6 +396,20 @@ export async function handleDashboardActionRoute(
       sendJson(res, 200, result);
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "repo_sync_failed" });
+    }
+    return true;
+  }
+
+  if (method === "POST" && url.pathname === "/dashboard/api/incidents/archive") {
+    if (!requireActionGuard(req, res, url, deps)) return true;
+    try {
+      const result = archiveIncidentsFile(deps.logDir);
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : "incidents_archive_failed"
+      });
     }
     return true;
   }

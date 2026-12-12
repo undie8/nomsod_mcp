@@ -42,7 +42,7 @@ function Sync-Platform([string]$Platform, [string]$InstallerName) {
   $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $manifestTemp = Join-Path $temp ($Platform + ".json")
   $manifestUrl = "$PublicBaseUrl/releases/latest/$Platform.json?t=$stamp"
-  Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Headers $headers -Uri $manifestUrl -OutFile $manifestTemp
+  Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri $manifestUrl -OutFile $manifestTemp
 
   $manifest = [IO.File]::ReadAllText($manifestTemp) | ConvertFrom-Json
   $version = [string]$manifest.version
@@ -54,13 +54,16 @@ function Sync-Platform([string]$Platform, [string]$InstallerName) {
   }
   try { [void][version]$version } catch { throw "Invalid $Platform release version: $version" }
 
+  $expectedOriginUri = [Uri]$PublicBaseUrl
   $artifactUri = [Uri]$artifactUrl
   if (
     -not $artifactUri.IsAbsoluteUri -or
-    $artifactUri.Scheme -notin @("https", "http") -or
+    $artifactUri.Scheme -ne "https" -or
+    -not $artifactUri.Host.Equals($expectedOriginUri.Host, [StringComparison]::OrdinalIgnoreCase) -or
+    $artifactUri.Port -ne $expectedOriginUri.Port -or
     $artifactUri.AbsolutePath -notmatch ("^/releases/" + [regex]::Escape($version) + "/")
   ) {
-    throw "Invalid $Platform artifact URL: $artifactUrl"
+    throw "Invalid $Platform artifact URL (origin mismatch or invalid path): $artifactUrl"
   }
 
   $artifactName = [IO.Path]::GetFileName($artifactUri.AbsolutePath)
@@ -82,14 +85,14 @@ function Sync-Platform([string]$Platform, [string]$InstallerName) {
   }
 
   $artifactTemp = Join-Path $temp $artifactName
-  Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Headers $headers -Uri $artifactUrl -OutFile $artifactTemp
+  Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 300 -Headers $headers -Uri $artifactUrl -OutFile $artifactTemp
   $actualSha = (Get-FileHash -Algorithm SHA256 -Path $artifactTemp).Hash.ToLowerInvariant()
   if ($actualSha -ne $expectedSha) {
     throw "$Platform artifact checksum mismatch. Expected $expectedSha, got $actualSha"
   }
 
   $installerTemp = Join-Path $temp $InstallerName
-  Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Headers $headers -Uri "$PublicBaseUrl/install/${InstallerName}?t=$stamp" -OutFile $installerTemp
+  Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri "$PublicBaseUrl/install/${InstallerName}?t=$stamp" -OutFile $installerTemp
 
   New-Item -ItemType Directory -Force -Path $targetReleaseDir,(Split-Path $targetInstaller -Parent),(Split-Path $targetManifest -Parent) | Out-Null
 

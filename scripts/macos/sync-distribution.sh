@@ -26,7 +26,7 @@ sync_platform() {
   STAMP=$(date +%s)
   MANIFEST_TMP="$TMP/$PLATFORM.json"
 
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+  /usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/releases/latest/$PLATFORM.json?t=$STAMP" \
     -o "$MANIFEST_TMP"
@@ -40,8 +40,12 @@ sync_platform() {
     return 2
   fi
   case "$ARTIFACT_URL" in
-    http://*/releases/"$VERSION"/*|https://*/releases/"$VERSION"/*) ;;
-    *) echo "Invalid $PLATFORM artifact URL: $ARTIFACT_URL" >&2; return 2 ;;
+    https://*) ;;
+    *) echo "Invalid $PLATFORM artifact URL (must be https): $ARTIFACT_URL" >&2; return 2 ;;
+  esac
+  case "$ARTIFACT_URL" in
+    "$PUBLIC_BASE/releases/$VERSION/"*) ;;
+    *) echo "Invalid $PLATFORM artifact URL (origin mismatch or invalid path): $ARTIFACT_URL" >&2; return 2 ;;
   esac
   if ! printf '%s\n' "$EXPECTED" | /usr/bin/grep -Eq '^[0-9a-f]{64}$'; then
     echo "Invalid $PLATFORM checksum." >&2
@@ -67,7 +71,7 @@ sync_platform() {
   fi
 
   ARTIFACT_TMP="$TMP/$ARTIFACT_NAME"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
+  /usr/bin/curl -fsS --retry 3 --connect-timeout 15 --max-time 300 "$ARTIFACT_URL" -o "$ARTIFACT_TMP"
   ACTUAL=$(/usr/bin/shasum -a 256 "$ARTIFACT_TMP" | awk '{print $1}')
   if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "$PLATFORM artifact checksum mismatch. Expected $EXPECTED, got $ACTUAL" >&2
@@ -75,7 +79,7 @@ sync_platform() {
   fi
 
   INSTALLER_TMP="$TMP/$INSTALLER"
-  /usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+  /usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30 \
     -H 'Cache-Control: no-cache' \
     "$PUBLIC_BASE/install/$INSTALLER?t=$STAMP" \
     -o "$INSTALLER_TMP"

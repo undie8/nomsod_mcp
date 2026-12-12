@@ -107,7 +107,10 @@ export const DASHBOARD_STYLES = `
     display: none; padding: 7px 10px; border-radius: 7px; font-size: 12px;
     border: 1px solid var(--warn); color: var(--warn); background: var(--surface);
   }
-  .alert-bar.show { display: block; }
+  .alert-bar.show {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .alert-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
   /* Compact overview bar: 2 cols on PC, stacked on mobile */
   .overview-bar {

@@ -5,7 +5,7 @@
  * optional NOMSOD_DEV_REPO_DIR state, and local Supervisor/Guardian health.
  */
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,18 +192,42 @@ export async function runDoctor(options = {}) {
     }
   }
 
-  // 5b. Unresolved incidents.log check
-  const incidentsPath = path.join(runtimeRoot, "data", "logs", "incidents.log");
+  // 5b. Unresolved incidents.log check (bounded 128 KB tail read, honoring NOMSOD_LOG_DIR)
+  const resolvedLogDir =
+    activeEnvMap.get("NOMSOD_LOG_DIR")?.trim() ||
+    process.env.NOMSOD_LOG_DIR?.trim() ||
+    path.join(runtimeRoot, "data", "logs");
+  const incidentsPath = path.join(resolvedLogDir, "incidents.log");
   if (existsSync(incidentsPath)) {
     try {
-      const incRaw = readFileSync(incidentsPath, "utf8");
-      const incLines = incRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      if (incLines.length > 0) {
-        push(
-          "incidents-log",
-          "warn",
-          `${incLines.length} unresolved incident(s) in ${incidentsPath} (last: ${incLines[incLines.length - 1].slice(0, 120)})`
-        );
+      const st = statSync(incidentsPath);
+      if (st.isFile() && st.size > 0) {
+        const maxBytes = 128 * 1024;
+        const readSize = Math.min(st.size, maxBytes);
+        const offset = Math.max(0, st.size - readSize);
+        const buf = Buffer.allocUnsafe(readSize);
+        const fd = openSync(incidentsPath, "r");
+        try {
+          readSync(fd, buf, 0, readSize, offset);
+        } finally {
+          closeSync(fd);
+        }
+        let incRaw = buf.toString("utf8");
+        if (offset > 0) {
+          const firstNl = incRaw.indexOf("\n");
+          if (firstNl >= 0) incRaw = incRaw.slice(firstNl + 1);
+        }
+        const incLines = incRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        if (incLines.length > 0) {
+          const countLabel = `${incLines.length}${offset > 0 ? "+" : ""}`;
+          push(
+            "incidents-log",
+            "warn",
+            `${countLabel} unresolved incident(s) in ${incidentsPath} (last: ${incLines[incLines.length - 1].slice(0, 120)})`
+          );
+        } else {
+          push("incidents-log", "pass", "No unresolved incidents in incidents.log");
+        }
       } else {
         push("incidents-log", "pass", "No unresolved incidents in incidents.log");
       }
