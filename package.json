@@ -1,6 +1,6 @@
 {
   "name": "nomsod-mcp",
-  "version": "0.4.117",
+  "version": "0.4.118",
   "private": true,
   "type": "module",
   "description": "Cross-platform multi-computer MCP gateway, cluster sync hub, and agent for Gemini, ChatGPT, and Claude",

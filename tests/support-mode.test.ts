@@ -794,8 +794,12 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
       /listBackups:\s*async \(\) => \{\s*const devices = hub\.listDevices\(\)\.filter\(d => d\.online && !d\.isSupportGuest\);/
     );
 
-    // /cluster/health
-    expect(mainSource).toMatch(
+    // /cluster/health (control-http-server.ts)
+    const controlServerSource = readFileSync(
+      path.resolve("src/supervisor/control-http-server.ts"),
+      "utf8"
+    );
+    expect(controlServerSource).toMatch(
       /url\.pathname === "\/cluster\/health"\) \{\s*const devices = hub\.listDevices\(\)\.filter\(d => !d\.isSupportGuest\);/
     );
 
@@ -809,8 +813,8 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
     );
     expect(healthMatches?.length).toBeGreaterThanOrEqual(2);
 
-    // stdio upstream MCP auto-select (both /upstream-mcps/stop and stdio execution)
-    const stdioMatches = mainSource.match(
+    // stdio upstream MCP auto-select (both /upstream-mcps/stop and stdio execution in control-http-server.ts)
+    const stdioMatches = `${mainSource}\n${controlServerSource}`.match(
       /hub\.listDevices\(\)\.find\(d => d\.online && !d\.isSupportGuest\)\?\.deviceId/g
     );
     expect(stdioMatches?.length).toBeGreaterThanOrEqual(2);
