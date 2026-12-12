@@ -193,10 +193,12 @@ export async function connectTargetHelper(
     ctx.setActiveSessionId(attached.sessionId);
     ctx.setActiveTargetId(target.id);
     ctx.registerDiagnostics();
-    await ctx.send("Page.enable");
-    await ctx.send("Runtime.enable");
-    await ctx.send("DOM.enable");
-    await ctx.send("Network.enable", { maxTotalBufferSize: 1000000 });
+    await Promise.all([
+      ctx.send("Page.enable"),
+      ctx.send("Runtime.enable"),
+      ctx.send("DOM.enable"),
+      ctx.send("Network.enable", { maxTotalBufferSize: 1000000 })
+    ]);
     return;
   }
 
@@ -212,10 +214,12 @@ export async function connectTargetHelper(
   }
   ctx.setActiveTargetId(target.id);
   ctx.registerDiagnostics();
-  await ctx.send("Page.enable");
-  await ctx.send("Runtime.enable");
-  await ctx.send("DOM.enable");
-  await ctx.send("Network.enable", { maxTotalBufferSize: 1000000 });
+  await Promise.all([
+    ctx.send("Page.enable"),
+    ctx.send("Runtime.enable"),
+    ctx.send("DOM.enable"),
+    ctx.send("Network.enable", { maxTotalBufferSize: 1000000 })
+  ]);
 }
 
 export async function connectWsHelper(

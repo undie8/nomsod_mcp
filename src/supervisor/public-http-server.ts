@@ -170,8 +170,10 @@ export function createPublicHttpServer(deps: PublicHttpServerDeps): http.Server 
       }
 
       if (url.pathname === "/health") {
-        sendJson(res, 200, {
-          ok: true,
+        const activeRuntime = runtimeManager.status().active;
+        const healthy = Boolean(activeRuntime && activeRuntime.alive !== false);
+        sendJson(res, healthy ? 200 : 503, {
+          ok: healthy,
           service: "nomsod-supervisor",
           version,
           clusterId,
@@ -179,7 +181,7 @@ export function createPublicHttpServer(deps: PublicHttpServerDeps): http.Server 
           connectedDevices: hub.listDevices().filter(d => !d.isSupportGuest).length,
           transport: "streamable-http-stateless",
           publicBase,
-          runtime: runtimeManager.status().active,
+          runtime: activeRuntime,
           hubId: hub.id,
           deviceSetHash: deviceSetHash(deviceIds()),
           tunnelReady: getLocalTunnelReady(),

@@ -42,9 +42,13 @@ export {
   extractClientIp
 };
 
+const TOKEN_RATE_LIMIT_WINDOW_MS = 60_000;
+const TOKEN_RATE_LIMIT_MAX_REQUESTS = 60;
+
 export class OAuthService {
   private readonly failedAuthByIp = new Map<string, number[]>();
   private readonly registerByIp = new Map<string, number[]>();
+  private readonly tokenByIp = new Map<string, number[]>();
   private googleAuth?: GoogleAuthConfig;
   private readonly fetchImpl: typeof fetch;
 
@@ -56,6 +60,22 @@ export class OAuthService {
   ) {
     this.googleAuth = options.googleAuth;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private checkAndRecordTokenRateLimit(ip: string, now = Date.now()): boolean {
+    const cutoff = now - TOKEN_RATE_LIMIT_WINDOW_MS;
+    const recent = (this.tokenByIp.get(ip) || []).filter(ts => ts > cutoff);
+    if (recent.length >= TOKEN_RATE_LIMIT_MAX_REQUESTS) {
+      this.tokenByIp.set(ip, recent);
+      return true;
+    }
+    recent.push(now);
+    if (this.tokenByIp.size >= 4096 && !this.tokenByIp.has(ip)) {
+      const oldest = this.tokenByIp.keys().next().value;
+      if (oldest) this.tokenByIp.delete(oldest);
+    }
+    this.tokenByIp.set(ip, recent);
+    return false;
   }
 
   private checkAndRecordRegisterRateLimit(ip: string, now = Date.now()): boolean {
@@ -377,6 +397,16 @@ export class OAuthService {
     }
 
     if (req.method === "POST" && url.pathname === "/oauth/token") {
+      const clientIp = extractClientIp(req);
+      if (this.checkAndRecordTokenRateLimit(clientIp)) {
+        res.writeHead(429, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(Math.ceil(TOKEN_RATE_LIMIT_WINDOW_MS / 1000))
+        });
+        res.end(JSON.stringify({ error: "too_many_requests" }));
+        return true;
+      }
       return handleTokenRequest(req, res, {
         publicBase: this.publicBase,
         store: this.store

@@ -136,6 +136,7 @@ export interface DashboardDeps {
   version: string;
   publicBaseUrl?: string;
   auditLogPath?: string;
+  logDir?: string;
   createInstallCommand?: (platform: "windows" | "macos") => DashboardInstallInvite;
   createSupportSession?: (input: {
     label?: string;

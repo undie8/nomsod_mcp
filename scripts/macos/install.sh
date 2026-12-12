@@ -99,9 +99,13 @@ fi
 cd "$ROOT"
 "$NODE" --version
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] would run npm install, npm run build, and build-control.sh"
+  echo "[dry-run] would run npm ci --ignore-scripts, npm run build, and build-control.sh"
 else
-  "$NPM" install
+  if [ -f "$ROOT/package-lock.json" ]; then
+    "$NPM" ci --ignore-scripts --no-fund --no-audit
+  else
+    "$NPM" install --ignore-scripts --no-fund --no-audit
+  fi
   "$NPM" run build
 
   echo "Building Nomsod MCP Control..."

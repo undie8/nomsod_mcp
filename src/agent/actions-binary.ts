@@ -1,10 +1,170 @@
 import { createHash, randomBytes } from "node:crypto";
+import dns from "node:dns/promises";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { captureFileBackup } from "./file-backup.js";
 import { assertSafeSystemWritePath } from "./file-safety-and-lint.js";
 import { renameWithRetry, requiredString } from "./system-info-helper.js";
 import { resolveAgentTempDir } from "./temp-dir.js";
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data"
+]);
+
+function getNomsodInternalPorts(): Set<number> {
+  const ports = new Set<number>([
+    3219, 3220, 3221, 3222, 3223, 3224, 3225, 3230, 3231, 3232,
+    34100, 34101, 34102, 34103, 34104, 34105, 34106, 34122
+  ]);
+  for (const key of [
+    "NOMSOD_GATEWAY_PORT",
+    "NOMSOD_INTERNAL_PORT",
+    "NOMSOD_CONTROL_PORT",
+    "NOMSOD_PEER_PORT",
+    "NOMSOD_AGENT_PORT",
+    "NOMSOD_RUNTIME_PORT_A",
+    "NOMSOD_RUNTIME_PORT_B",
+    "NOMSOD_AGENT_WORKER_PORT",
+    "NOMSOD_CLOUDFLARED_METRICS_PORT",
+    "NOMSOD_AGENT_GUARDIAN_HEALTH_PORT"
+  ]) {
+    const val = Number(process.env[key]);
+    if (Number.isInteger(val) && val > 0 && val <= 65535) {
+      ports.add(val);
+      if (key === "NOMSOD_GATEWAY_PORT") {
+        for (const offset of [1, 2, 3, 5]) {
+          if (val + offset <= 65535) ports.add(val + offset);
+        }
+      }
+    }
+  }
+  return ports;
+}
+
+function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public" {
+  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+  if (ip.startsWith("::ffff:")) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) ip = mapped;
+  }
+
+  if (net.isIPv4(ip)) {
+    const parts = ip.split(".").map(Number);
+    const [a, b] = parts;
+    if (a === 0) return "blocked";
+    if (a === 169 && b === 254) return "blocked"; // Cloud metadata & link-local
+    if (a === 100 && b >= 64 && b <= 127) return "blocked"; // CGNAT / Tailscale
+    if (a >= 224) return "blocked"; // Multicast & reserved
+    if (a === 127) return "internal"; // Loopback
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return "internal"; // RFC1918 LAN
+    }
+    return "public";
+  }
+
+  if (net.isIPv6(ip)) {
+    if (ip === "::" || ip === "0:0:0:0:0:0:0:0") return "blocked";
+    if (ip === "::1") return "internal";
+    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) {
+      return "blocked"; // Link-local fe80::/10
+    }
+    if (ip.startsWith("fc") || ip.startsWith("fd")) return "blocked"; // ULA / AWS EC2 IMDSv2 fd00:ec2::254
+    if (ip.startsWith("ff")) return "blocked"; // Multicast
+    return "public";
+  }
+
+  return "blocked";
+}
+
+export async function assertSafeBinarySourceUrl(parsedUrl: URL): Promise<void> {
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`sourceUrl must use http:// or https:// protocol (got ${parsedUrl.protocol})`);
+  }
+  const hostname = parsedUrl.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!hostname) {
+    throw new Error("sourceUrl must specify a valid hostname");
+  }
+  if (BLOCKED_METADATA_HOSTS.has(hostname) || hostname.endsWith(".internal")) {
+    throw new Error(`Blocked sourceUrl metadata/internal host: ${hostname}`);
+  }
+  const effectivePort = parsedUrl.port
+    ? Number(parsedUrl.port)
+    : parsedUrl.protocol === "https:"
+      ? 443
+      : 80;
+  const blockedPorts = getNomsodInternalPorts();
+
+  const ips: string[] = [];
+  if (net.isIP(hostname)) {
+    ips.push(hostname);
+  } else {
+    try {
+      const records = await dns.lookup(hostname, { all: true, verbatim: true });
+      for (const r of records) {
+        if (r.address) ips.push(r.address);
+      }
+    } catch {
+      throw new Error(`Failed to resolve sourceUrl hostname: ${hostname}`);
+    }
+  }
+  if (ips.length === 0) {
+    throw new Error(`No IP addresses resolved for sourceUrl hostname: ${hostname}`);
+  }
+  for (const ip of ips) {
+    const kind = classifyBinarySourceIp(ip);
+    if (kind === "blocked") {
+      throw new Error(`Blocked sourceUrl address (${ip}) for host ${hostname}`);
+    }
+    if (kind === "internal" && blockedPorts.has(effectivePort)) {
+      throw new Error(
+        `Blocked sourceUrl targeting Nomsod internal port ${effectivePort} on ${hostname} (${ip})`
+      );
+    }
+  }
+}
+
+async function fetchValidatedSourceUrl(
+  initialUrl: URL,
+  timeoutMs: number
+): Promise<{ response: Response; finalUrl: URL }> {
+  const MAX_REDIRECTS = 5;
+  const deadline = Date.now() + timeoutMs;
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    await assertSafeBinarySourceUrl(currentUrl);
+    const remainingMs = Math.max(1_000, deadline - Date.now());
+    const response = await fetch(currentUrl.toString(), {
+      redirect: "manual",
+      signal: AbortSignal.timeout(remainingMs)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => undefined);
+      if (!location) {
+        throw new Error(`Redirect response (HTTP ${response.status}) missing Location header`);
+      }
+      if (hop >= MAX_REDIRECTS) {
+        throw new Error(`sourceUrl exceeded maximum redirects (${MAX_REDIRECTS})`);
+      }
+      try {
+        currentUrl = new URL(location, currentUrl);
+      } catch {
+        throw new Error(`Invalid redirect Location URL: ${location}`);
+      }
+      continue;
+    }
+    return { response, finalUrl: currentUrl };
+  }
+
+  throw new Error(`sourceUrl exceeded maximum redirects (${MAX_REDIRECTS})`);
+}
 
 export function isBinaryFsAction(method: string): boolean {
   return method === "fs.read_chunk" || method === "fs.write_chunk" || method === "fs.write_binary";
@@ -372,10 +532,7 @@ export async function executeBinaryFsAction(
           typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
             ? Math.min(Math.max(Math.trunc(params.timeoutMs), 1000), 300_000)
             : 120_000;
-        const response = await fetch(parsedSourceUrl.toString(), {
-          redirect: "follow",
-          signal: AbortSignal.timeout(timeoutMs)
-        });
+        const { response } = await fetchValidatedSourceUrl(parsedSourceUrl, timeoutMs);
         if (!response.ok) {
           await response.body?.cancel().catch(() => undefined);
           throw new Error(`Failed to download sourceUrl: HTTP ${response.status} ${response.statusText}`);

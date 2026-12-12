@@ -1,9 +1,10 @@
 import http from "node:http";
 import os from "node:os";
+import path from "node:path";
 import { AgentHub } from "../gateway/agent-hub.js";
 import { OAuthService, resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { DeviceRegistry } from "../gateway/registry.js";
-import { ReleaseManager } from "./release-manager.js";
+import { ReleaseManager } from "../shared/release-manager.js";
 import { RuntimeManager } from "./runtime-manager.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { createDistributionPeerResolver } from "./distribution-peers.js";
@@ -376,6 +377,7 @@ const dashboard = new ClusterDashboard({
   version,
   publicBaseUrl: publicBase,
   auditLogPath: resolveToolAuditPath(root),
+  logDir: process.env.NOMSOD_LOG_DIR?.trim() || path.join(root, "data", "logs"),
   createInstallCommand: platform => enrollment.createInvite(platform, 600),
   createSupportSession: async input => {
     const { session, redeemToken } = await supportSessions.createSession({
@@ -723,14 +725,18 @@ async function shutdown(): Promise<void> {
   publicServer.closeIdleConnections?.();
   controlServer.closeIdleConnections?.();
 
+  // Give in-flight HTTP requests a brief grace window to complete cleanly before force-closing sockets.
+  const closeGraceTimer = setTimeout(() => {
+    publicServer.closeAllConnections?.();
+    controlServer.closeAllConnections?.();
+  }, 2_500);
+  closeGraceTimer.unref();
+
   await Promise.all([
     new Promise<void>(resolve => publicServer.close(() => resolve())),
-    new Promise<void>(resolve => controlServer.close(() => resolve())),
-    Promise.resolve().then(() => {
-      publicServer.closeAllConnections?.();
-      controlServer.closeAllConnections?.();
-    })
+    new Promise<void>(resolve => controlServer.close(() => resolve()))
   ]);
+  clearTimeout(closeGraceTimer);
   clearTimeout(forceExitTimer);
 }
 

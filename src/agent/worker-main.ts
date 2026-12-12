@@ -31,9 +31,9 @@ function isAuthorizedExecuteRequest(req: http.IncomingMessage): { ok: true } | {
   }
   const header = String(req.headers.authorization || "");
   const expected = `Bearer ${workerAuthToken}`;
-  const a = Buffer.from(header, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  const ha = crypto.createHash("sha256").update(header, "utf8").digest();
+  const hb = crypto.createHash("sha256").update(expected, "utf8").digest();
+  if (!crypto.timingSafeEqual(ha, hb)) {
     return { ok: false, status: 401, error: "unauthorized" };
   }
   return { ok: true };

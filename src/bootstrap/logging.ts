@@ -1,10 +1,12 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import util from "node:util";
+export { readIncidentsSummary, type IncidentsSummary } from "../shared/incidents.js";
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const ROTATE_CHECK_INTERVAL_WRITES = 64;
 const INCIDENT_DEDUP_WINDOW_MS = 60_000;
+const INCIDENT_DEDUP_MAX_KEYS = 64;
 
 function rotate(logFile: string): void {
   try {
@@ -44,8 +46,28 @@ export function installFileLogging(role: string): string {
   };
 
   let writesSinceRotateCheck = 0;
-  let lastIncidentKey = "";
-  let lastIncidentAt = 0;
+  const recentIncidents = new Map<string, number>();
+
+  const shouldRecordIncident = (dedupKey: string, now: number): boolean => {
+    const prev = recentIncidents.get(dedupKey);
+    if (prev !== undefined && now - prev < INCIDENT_DEDUP_WINDOW_MS) {
+      return false;
+    }
+    if (recentIncidents.size >= INCIDENT_DEDUP_MAX_KEYS) {
+      for (const [k, ts] of recentIncidents.entries()) {
+        if (now - ts >= INCIDENT_DEDUP_WINDOW_MS) {
+          recentIncidents.delete(k);
+        }
+      }
+      while (recentIncidents.size >= INCIDENT_DEDUP_MAX_KEYS) {
+        const oldestKey = recentIncidents.keys().next().value;
+        if (oldestKey === undefined) break;
+        recentIncidents.delete(oldestKey);
+      }
+    }
+    recentIncidents.set(dedupKey, now);
+    return true;
+  };
 
   const write = (level: "INFO" | "WARN" | "ERROR", args: unknown[]) => {
     const now = Date.now();
@@ -65,9 +87,7 @@ export function installFileLogging(role: string): string {
     // so anomalies are preserved until explicitly inspected and archived.
     if (level === "WARN" || level === "ERROR") {
       const dedupKey = `${level}:${role}:${formatted}`;
-      if (dedupKey !== lastIncidentKey || now - lastIncidentAt >= INCIDENT_DEDUP_WINDOW_MS) {
-        lastIncidentKey = dedupKey;
-        lastIncidentAt = now;
+      if (shouldRecordIncident(dedupKey, now)) {
         const incidentLine = `[${new Date(now).toISOString()}] [${level}] [${role}] ${formatted}\n`;
         try { appendFileSync(incidentsFile, incidentLine, { encoding: "utf8" }); }
         catch {}

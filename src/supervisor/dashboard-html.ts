@@ -3,8 +3,12 @@ import { URL } from "node:url";
 import { DASHBOARD_CLIENT_SCRIPT } from "./dashboard-client.js";
 import { DASHBOARD_STYLES } from "./dashboard-styles.js";
 
-export const DASHBOARD_CSP =
-  "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+export function buildDashboardCsp(scriptNonce?: string): string {
+  const scriptSrc = scriptNonce ? `'self' 'nonce-${scriptNonce}'` : "'none'";
+  return `default-src 'self'; style-src 'unsafe-inline'; script-src ${scriptSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+}
+
+export const DASHBOARD_CSP = buildDashboardCsp();
 
 export function escapeHtml(raw: string): string {
   return raw
@@ -19,12 +23,13 @@ export function sendHtml(
   res: ServerResponse,
   status: number,
   html: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  cspNonce?: string
 ): void {
   res.writeHead(status, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
-    "content-security-policy": DASHBOARD_CSP,
+    "content-security-policy": buildDashboardCsp(cspNonce),
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
     ...(extraHeaders || {})
@@ -178,7 +183,7 @@ export function renderLoginPage(version: string, googleEnabled: boolean): string
 </html>`;
 }
 
-export function renderDashboardPage(version: string, email: string): string {
+export function renderDashboardPage(version: string, email: string, scriptNonce?: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -290,7 +295,7 @@ ${DASHBOARD_STYLES}
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-<script>
+<script${scriptNonce ? ` nonce="${escapeHtml(scriptNonce)}"` : ""}>
 ${DASHBOARD_CLIENT_SCRIPT}
 </script>
 </body>

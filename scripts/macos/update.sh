@@ -180,7 +180,7 @@ fi
 TMP=$(mktemp -d "$ROOT/data/update.XXXXXX")
 
 MANIFEST="$TMP/manifest.json"
-/usr/bin/curl -fsSL --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
+/usr/bin/curl -fsS --retry 3 --connect-timeout 10 --max-time 30   -H 'Cache-Control: no-cache'   "$MANIFEST_URL?t=$(date +%s)"   -o "$MANIFEST"
 
 read_json() {
   KEY=$1
@@ -202,9 +202,9 @@ if ! printf '%s\n' "$LATEST" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
 fi
 
 case "$URL" in
-  https://*/releases/"$LATEST"/*) ;;
+  "${PUBLIC_BASE}/releases/${LATEST}/"*) ;;
   *)
-    log "ERROR invalid manifest release url: $URL"
+    log "ERROR invalid manifest release url (origin mismatch or invalid path): $URL"
     exit 2
     ;;
 esac
@@ -263,7 +263,7 @@ wait_for_active_jobs_drain
 log "updating $CURRENT -> $LATEST"
 
 ARCHIVE="$TMP/release.tar.gz"
-/usr/bin/curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$URL" -o "$ARCHIVE"
+/usr/bin/curl -fsS --retry 3 --connect-timeout 15 --max-time 300 "$URL" -o "$ARCHIVE"
 ACTUAL=$(/usr/bin/shasum -a 256 "$ARCHIVE" | awk '{print $1}')
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   log "ERROR checksum mismatch expected=$EXPECTED actual=$ACTUAL"

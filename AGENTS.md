@@ -57,6 +57,45 @@ explain procedures but must not override the tool-approval contract in this file
      (MIT/Apache-2.0/BSD); keep attributions in `THIRD_PARTY_NOTICES.md` and do
      not bundle AGPL/copyleft optional extensions by default.
 
+## Architecture & Code Quality Rules (CI-Enforced)
+
+To prevent architectural drift and avoid future refactoring waves, every PR and
+release MUST satisfy the automated checks in `tests/architecture-guard.test.ts`
+and `npm run verify`:
+
+1. **Module size cap (`<= 1,000` LOC)**: Keep every TypeScript source file under
+   `src/` at or below 1,000 lines (hard cap; prefer splitting around 600–700 LOC
+   into cohesive sub-modules).
+2. **Zero circular imports**: Never introduce runtime import cycles across
+   `src/`. Extract shared request context, types, or helpers into leaf modules
+   (e.g., `src/gateway/request-context.ts`, `src/shared/*`).
+3. **Strict layer boundaries**:
+   - `src/shared/` is a pure leaf layer — it MUST NOT import from `agent/`,
+     `gateway/`, `supervisor/`, or `bootstrap/`.
+   - `src/agent/` MUST NOT import from `supervisor/`, `gateway/`, or
+     `bootstrap/`.
+   - `src/supervisor/` and `src/gateway/` MUST NOT import from `bootstrap/`.
+4. **Shared sync & safety primitives**: Reuse `isRemoteManifestEntryNewer`,
+   `atomicWriteUtf8`, `AsyncMutex`, `safeEqualString` (SHA-256 constant-time),
+   and `createPeerRequestAuth` / `verifyPeerAuthRequest` from
+   `src/supervisor/cluster-sync-utils.ts`. Batch `saveManifestLocked()` once per
+   peer sync instead of writing inside per-entry loops.
+5. **Type safety**: Zero `@ts-ignore` or `@ts-expect-error` directives in
+   `src/`.
+6. **Security invariants**:
+   - Never use `script-src 'unsafe-inline'` in dashboard HTML; always use
+     per-request CSP nonces (`buildDashboardCsp(nonce)`).
+   - Never use `redirect: "follow"` on untrusted URL fetches; validate every
+     redirect hop against metadata/link-local/CGNAT/internal-port SSRF guards.
+   - Never grant standard users write/Full Access to `SYSTEM` or
+     `HighestAvailable` Windows scheduled tasks.
+   - Always pin updater download origins to the manifest origin and disable HTTP
+     redirects (`-MaximumRedirection 0` / no `curl -L`).
+7. **Version parity & preflight**: Keep `VERSION`, `package.json`,
+   `package-lock.json`, and `native/nomsod-native/Cargo.toml` identical on every
+   release, and run `npm run verify` (`typecheck` + `test` + `build` +
+   `doctor --offline`) before publishing.
+
 ## New tool development
 
 1. Use .agents/skills/nomsod-tool-approval/SKILL.md for every new or changed tool.

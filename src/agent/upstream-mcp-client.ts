@@ -434,7 +434,7 @@ export class UpstreamMcpManager {
     if (missingVars.length > 0) {
       let dotEnv: { file: string; values: Record<string, string> } | undefined;
       try {
-        const { readDotEnvFile } = await import("../bootstrap/env.js");
+        const { readDotEnvFile } = await import("../shared/env.js");
         dotEnv = await readDotEnvFile();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

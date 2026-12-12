@@ -170,7 +170,6 @@ export async function pullRelaysFromPeer(
           deleted: true
         };
         manifest.updatedAtMs = Math.max(manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-        await ctx.saveManifestLocked();
         return true;
       });
       if (didApply) applied += 1;
@@ -218,7 +217,6 @@ export async function pullRelaysFromPeer(
           originNode: normalizedRemote.originNode
         };
         manifest.updatedAtMs = Math.max(manifest.updatedAtMs, normalizedRemote.updatedAtMs);
-        await ctx.saveManifestLocked();
         return true;
       });
       if (didApply) applied += 1;
@@ -230,6 +228,7 @@ export async function pullRelaysFromPeer(
 
   if (applied > 0) {
     await ctx.mutex.runExclusive(async () => {
+      await ctx.saveManifestLocked();
       await ctx.reconcileLocalFilesLocked();
     });
   }

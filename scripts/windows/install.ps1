@@ -232,8 +232,12 @@ if (-not $DryRun) {
   $ErrorActionPreference = "Continue"
   try {
     Write-Host "Installing dependencies..."
-    & $Npm install --no-fund --no-audit
-    if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+    if (Test-Path (Join-Path $Root "package-lock.json")) {
+      & $Npm ci --ignore-scripts --no-fund --no-audit
+    } else {
+      & $Npm install --ignore-scripts --no-fund --no-audit
+    }
+    if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
 
     Write-Host "Building immutable bootstrap..."
     & $Npm run build

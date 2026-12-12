@@ -1,7 +1,9 @@
+import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { validateSessionId } from "./session-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
+import { readIncidentsSummary } from "../shared/incidents.js";
 import {
   isSameOriginAction,
   renderDashboardPage,
@@ -48,7 +50,14 @@ export class ClusterDashboard {
         sendHtml(res, 200, renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled()));
         return true;
       }
-      sendHtml(res, 200, renderDashboardPage(this.deps.version, session.email));
+      const scriptNonce = randomBytes(16).toString("base64");
+      sendHtml(
+        res,
+        200,
+        renderDashboardPage(this.deps.version, session.email, scriptNonce),
+        undefined,
+        scriptNonce
+      );
       return true;
     }
 
@@ -111,6 +120,10 @@ export class ClusterDashboard {
       if (offline.length > 0) {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
+      const incidents = this.deps.logDir ? readIncidentsSummary(this.deps.logDir, 10) : undefined;
+      if (incidents && incidents.totalLines > 0) {
+        alerts.push(`Unresolved incidents.log entries: ${incidents.totalLines}`);
+      }
 
       const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions, deviceInventory] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
@@ -170,6 +183,7 @@ export class ClusterDashboard {
         deviceInventory: fallbackInventory,
         tunnelReady,
         alerts,
+        ...(incidents ? { incidents } : {}),
         devices: devices.map(d => ({
           deviceId: d.deviceId,
           displayName: d.displayName,

@@ -579,7 +579,10 @@ export function extractClientIp(req: IncomingMessage): string {
     if (typeof cf === "string" && cf.trim()) return cf.trim();
     const xff = req.headers["x-forwarded-for"];
     if (typeof xff === "string" && xff.trim()) {
-      return xff.split(",")[0].trim() || remote || "unknown";
+      // Use the rightmost entry appended by the trusted local reverse proxy (matches oauth-helpers.ts)
+      const parts = xff.split(",").map(s => s.trim()).filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (last) return last;
     }
   }
   return remote || "unknown";

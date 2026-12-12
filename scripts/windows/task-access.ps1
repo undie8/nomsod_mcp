@@ -201,6 +201,18 @@ function Grant-NomsodTaskUserAccess {
     $service.Connect()
     $folder = $service.GetFolder("\")
     $task = $folder.GetTask($TaskName)
+    # Never grant a standard user write/Full Access to a SYSTEM or HighestAvailable task
+    # (prevents non-elevated local privilege escalation via scheduled task modification).
+    try {
+      $principal = $task.Definition.Principal
+      $taskUserId = if ($principal) { [string]$principal.UserId } else { "" }
+      $taskRunLevel = if ($principal) { [int]$principal.RunLevel } else { 0 }
+      if (Test-TaskPrincipalRequiresElevation -UserId $taskUserId -RunLevel $taskRunLevel) {
+        return $false
+      }
+    } catch {
+      return $false
+    }
     $currentSddl = $task.GetSecurityDescriptor(0x7)
     if (Test-TaskSddlWritable -Sddl $currentSddl -Sids @($UserSid)) {
       return $true

@@ -57,10 +57,9 @@ export function loadOrCreateAgentControlKey(baseDir: string): string {
 
 export function safeEqualControlKey(a: string, b: string): boolean {
   if (!a || !b) return false;
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const ha = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hb = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 export function isAuthorizedControlRequest(

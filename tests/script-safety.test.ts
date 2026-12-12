@@ -102,7 +102,7 @@ describe("background script safety", () => {
 
   it("protects Windows npm commands from PowerShell 5.1 stderr ErrorRecord failures", () => {
     const winInstall = read("scripts/windows/install.ps1");
-    expect(winInstall).toMatch(/\$ErrorActionPreference = "Continue"[\s\S]*& \$Npm install --no-fund --no-audit[\s\S]*& \$Npm run build[\s\S]*finally/);
+    expect(winInstall).toMatch(/\$ErrorActionPreference = "Continue"[\s\S]*& \$Npm (?:ci|install) --ignore-scripts --no-fund --no-audit[\s\S]*& \$Npm run build[\s\S]*finally/);
   });
 
   it("compiles Windows helper binaries to temp files and tolerates locked same-version helpers", () => {

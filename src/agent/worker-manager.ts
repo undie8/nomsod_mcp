@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ReleaseManager, type RuntimeRelease } from "../supervisor/release-manager.js";
+import { ReleaseManager, type RuntimeRelease } from "../shared/release-manager.js";
 
 const execFileAsync = promisify(execFile);
 

@@ -89,23 +89,34 @@ export async function runDoctor(options = {}) {
     push("node-version", "fail", `Node.js v${process.versions.node} is below required >= 22.0.0`);
   }
 
-  // 2. Version parity: VERSION == package.json == package-lock.json
+  // 2. Version parity: VERSION == package.json == package-lock.json == Cargo.toml
   try {
     const verFile = readFileSync(path.join(repoRoot, "VERSION"), "utf8").trim();
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
     const lockPath = path.join(repoRoot, "package-lock.json");
     const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : null;
+    const cargoPath = path.join(repoRoot, "native", "nomsod-native", "Cargo.toml");
+    const cargoMatch = existsSync(cargoPath)
+      ? readFileSync(cargoPath, "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)
+      : null;
     const pkgVer = String(pkg.version || "").trim();
     const lockVer = lock ? String(lock.version || "").trim() : verFile;
     const lockRootVer = lock?.packages?.[""]?.version ? String(lock.packages[""].version).trim() : lockVer;
+    const cargoVer = cargoMatch ? cargoMatch[1].trim() : verFile;
 
-    if (verFile && verFile === pkgVer && verFile === lockVer && verFile === lockRootVer) {
-      push("version-parity", "pass", `VERSION, package.json, and package-lock.json all match (${verFile})`);
+    if (
+      verFile &&
+      verFile === pkgVer &&
+      verFile === lockVer &&
+      verFile === lockRootVer &&
+      verFile === cargoVer
+    ) {
+      push("version-parity", "pass", `VERSION, package.json, package-lock.json, and Cargo.toml all match (${verFile})`);
     } else {
       push(
         "version-parity",
         "fail",
-        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}`
+        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}, Cargo.toml=${cargoVer}`
       );
     }
   } catch (err) {
@@ -179,6 +190,28 @@ export async function runDoctor(options = {}) {
         `NOMSOD_DEV_REPO_DIR (${devRepoDir}) branch=${branch}${dirty ? ", working tree dirty (auto ff-only sync will skip)" : ""}`
       );
     }
+  }
+
+  // 5b. Unresolved incidents.log check
+  const incidentsPath = path.join(runtimeRoot, "data", "logs", "incidents.log");
+  if (existsSync(incidentsPath)) {
+    try {
+      const incRaw = readFileSync(incidentsPath, "utf8");
+      const incLines = incRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      if (incLines.length > 0) {
+        push(
+          "incidents-log",
+          "warn",
+          `${incLines.length} unresolved incident(s) in ${incidentsPath} (last: ${incLines[incLines.length - 1].slice(0, 120)})`
+        );
+      } else {
+        push("incidents-log", "pass", "No unresolved incidents in incidents.log");
+      }
+    } catch {
+      push("incidents-log", "warn", `Could not read ${incidentsPath}`);
+    }
+  } else {
+    push("incidents-log", "pass", "No unresolved incidents.log");
   }
 
   // 6. Local Supervisor & Guardian health probes

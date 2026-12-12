@@ -46,12 +46,14 @@ export async function startAgentHealthServer(deps: AgentHealthServerDeps): Promi
 
     if (req.method === "GET" && url.pathname === "/health") {
       const connectedCount = getConnectedGatewayCount();
-      res.writeHead(200, {
+      const activeWorker = workerManager.status().active;
+      const healthy = Boolean(activeWorker && activeWorker.alive !== false);
+      res.writeHead(healthy ? 200 : 503, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store"
       });
       res.end(JSON.stringify({
-        ok: true,
+        ok: healthy,
         service: "nomsod-agent-guardian",
         version,
         clusterId,
@@ -59,7 +61,7 @@ export async function startAgentHealthServer(deps: AgentHealthServerDeps): Promi
         gatewayConnected: connectedCount > 0,
         connectedGateways: connectedCount,
         configuredGateways: getConfiguredGatewayCount(),
-        worker: workerManager.status().active,
+        worker: activeWorker,
         activeJobs: jobManager.listJobs().filter(j => j.status === "running").length,
         lastAction: jobManager.getLastAction(),
         sshMesh: sshMeshSummary

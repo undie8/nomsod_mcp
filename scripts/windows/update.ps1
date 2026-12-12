@@ -151,7 +151,7 @@ try {
     "Pragma" = "no-cache"
     "User-Agent" = "Nomsod-MCP-Updater/$current"
   }
-  $manifest = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  $manifest = Invoke-RestMethod -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -Headers $headers -Uri ($ManifestUrl + "?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
 
   if (-not $manifest.version -or -not $manifest.url -or -not $manifest.sha256) {
     throw "Invalid Nomsod MCP update manifest."
@@ -164,12 +164,18 @@ try {
     throw "Invalid manifest sha256."
   }
   try {
+    $expectedManifestOrigin = [uri]$ManifestUrl
     $parsedManifestUri = [uri]$manifest.url
   } catch {
     throw "Invalid manifest release url: $($manifest.url)"
   }
-  if ($parsedManifestUri.Scheme -ne 'https' -or $parsedManifestUri.AbsolutePath.IndexOf("/releases/$($manifest.version)/", [StringComparison]::Ordinal) -lt 0) {
-    throw "Invalid manifest release url: $($manifest.url)"
+  if (
+    $parsedManifestUri.Scheme -ne 'https' -or
+    -not $parsedManifestUri.Host.Equals($expectedManifestOrigin.Host, [StringComparison]::OrdinalIgnoreCase) -or
+    $parsedManifestUri.Port -ne $expectedManifestOrigin.Port -or
+    $parsedManifestUri.AbsolutePath.IndexOf("/releases/$($manifest.version)/", [StringComparison]::Ordinal) -lt 0
+  ) {
+    throw "Invalid manifest release url (origin mismatch or invalid path): $($manifest.url)"
   }
 
   try {
@@ -252,7 +258,7 @@ try {
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
   try {
-    Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Headers $headers -Uri ([string]$manifest.url) -OutFile $archive
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 300 -Headers $headers -Uri ([string]$manifest.url) -OutFile $archive
     $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
     $expected = ([string]$manifest.sha256).ToLowerInvariant()
     if ($actual -ne $expected) {

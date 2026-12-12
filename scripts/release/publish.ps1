@@ -4,7 +4,8 @@ param(
   [string]$DistributionTarget = "",
   [switch]$NoPromote,
   [switch]$Push,
-  [switch]$SyncPeers
+  [switch]$SyncPeers,
+  [switch]$AllowDirty
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,11 +32,44 @@ if ($packageVersion -ne $version) {
   throw "VERSION ($version) must match package.json version ($packageVersion)"
 }
 
+$lockPath = Join-Path $Root "package-lock.json"
+if (Test-Path $lockPath) {
+  $lockPair = (& node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log((l.version||'')+'|'+((l.packages&&l.packages['']&&l.packages[''].version)||l.version||''));" $lockPath | Out-String).Trim()
+  $lockParts = $lockPair -split '\|', 2
+  $lockVer = if ($lockParts.Count -ge 1) { $lockParts[0] } else { "" }
+  $lockRootVer = if ($lockParts.Count -ge 2) { $lockParts[1] } else { $lockVer }
+  if ($lockVer -ne $version -or $lockRootVer -ne $version) {
+    throw "VERSION ($version) must match package-lock.json version ($lockVer / $lockRootVer)"
+  }
+}
+
+$cargoPath = Join-Path $Root "native\nomsod-native\Cargo.toml"
+if (Test-Path $cargoPath) {
+  $cargoRaw = [IO.File]::ReadAllText($cargoPath)
+  if ($cargoRaw -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
+    $cargoVer = $Matches[1].Trim()
+    if ($cargoVer -ne $version) {
+      throw "VERSION ($version) must match native/nomsod-native/Cargo.toml version ($cargoVer)"
+    }
+  }
+}
+
 Set-Location $Root
 
+if (-not $AllowDirty -and (Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $Root ".git"))) {
+  $dirtyStatus = (& git status --porcelain 2>$null | Out-String).Trim()
+  if ($dirtyStatus) {
+    throw "Refusing to publish from a dirty git working tree. Commit/stash changes first, or pass -AllowDirty to override."
+  }
+}
+
 Write-Host "Validating Nomsod MCP v$version..."
-npm install
-if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+if (Test-Path $lockPath) {
+  npm ci --no-fund --no-audit
+} else {
+  npm install --no-fund --no-audit
+}
+if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
 npm run typecheck
 if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
 npm test

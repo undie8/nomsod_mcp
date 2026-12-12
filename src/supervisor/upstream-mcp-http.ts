@@ -3,7 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { URL } from "node:url";
-import { readDotEnvFile } from "../bootstrap/env.js";
+import { readDotEnvFile } from "../shared/env.js";
 import {
   isUpstreamToolAllowed,
   resolveEnvPlaceholders,

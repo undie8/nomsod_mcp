@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
-import { readDotEnvFile } from "../bootstrap/env.js";
+import { readDotEnvFile } from "../shared/env.js";
 import {
   AsyncMutex,
   SHA256_HEX_RE,
@@ -13,6 +13,7 @@ import {
   decodeStrictUtf8Buffer,
   httpRequestBuffer,
   isConfirmedMissing,
+  isRemoteManifestEntryNewer,
   isValidRemoteTimestamp,
   isWindowsReservedSegment,
   nullProtoRecord,
@@ -214,18 +215,6 @@ function isValidEnvelope(v: unknown, expectedKey: string): v is ClusterSecretEnv
     typeof r.updatedAtMs === "number" &&
     typeof r.originNode === "string"
   );
-}
-
-function isRemoteNewer(
-  local: ClusterSecretsManifestEntry | undefined,
-  remote: ClusterSecretsManifestEntry
-): boolean {
-  if (!local) return true;
-  if (remote.updatedAtMs !== local.updatedAtMs) return remote.updatedAtMs > local.updatedAtMs;
-  if (Boolean(remote.deleted) !== Boolean(local.deleted)) return Boolean(remote.deleted);
-  if (remote.originNode !== local.originNode) return remote.originNode > local.originNode;
-  if (remote.sha256 !== local.sha256) return remote.sha256 > local.sha256;
-  return false;
 }
 
 export class ClusterSecretsStore {
@@ -698,13 +687,14 @@ export class ClusterSecretsStore {
         peersReached += 1;
 
         const remoteEntries = Object.entries(remote.entries).slice(0, MAX_MANIFEST_ENTRIES);
+        let peerApplied = 0;
         for (const [key, remoteEntry] of remoteEntries) {
           if (this.stopped) break;
           if (!isAllowedClusterSecretKey(key) || !remoteEntry || typeof remoteEntry !== "object") continue;
           if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) continue;
           const safeOriginNode = typeof remoteEntry.originNode === "string" ? remoteEntry.originNode.slice(0, 128) : "";
           const local = this.manifest.entries[key];
-          if (!isRemoteNewer(local, remoteEntry)) continue;
+          if (!isRemoteManifestEntryNewer(local, remoteEntry)) continue;
 
           if (remoteEntry.deleted) {
             const hasActiveLocal = Boolean(local && !local.deleted);
@@ -715,7 +705,7 @@ export class ClusterSecretsStore {
               const cur = Object.hasOwn(this.manifest.entries, key)
                 ? this.manifest.entries[key]
                 : undefined;
-              if (!isRemoteNewer(cur, remoteEntry)) return false;
+              if (!isRemoteManifestEntryNewer(cur, remoteEntry)) return false;
               const curActive = Boolean(cur && !cur.deleted);
               if (!curActive && nowMs - remoteEntry.updatedAtMs > TOMBSTONE_RETENTION_MS) {
                 return false;
@@ -732,10 +722,12 @@ export class ClusterSecretsStore {
                 deleted: true
               };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-              await this.saveManifestLocked();
               return true;
             });
-            if (didApply) applied += 1;
+            if (didApply) {
+              applied += 1;
+              peerApplied += 1;
+            }
             continue;
           }
 
@@ -745,7 +737,7 @@ export class ClusterSecretsStore {
             const didBump = await this.mutex.runExclusive(async () => {
               const cur = this.manifest.entries[key];
               if (!cur || cur.deleted || cur.sha256 !== remoteEntry.sha256) return false;
-              if (!isRemoteNewer(cur, remoteEntry)) return false;
+              if (!isRemoteManifestEntryNewer(cur, remoteEntry)) return false;
               this.manifest.entries[key] = {
                 key,
                 sha256: cur.sha256,
@@ -754,10 +746,12 @@ export class ClusterSecretsStore {
                 originNode: safeOriginNode
               };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-              await this.saveManifestLocked();
               return true;
             });
-            if (didBump) applied += 1;
+            if (didBump) {
+              applied += 1;
+              peerApplied += 1;
+            }
             continue;
           }
 
@@ -781,7 +775,7 @@ export class ClusterSecretsStore {
             }
 
             const didApply = await this.mutex.runExclusive(async () => {
-              if (!isRemoteNewer(this.manifest.entries[key], remoteEntry)) return false;
+              if (!isRemoteManifestEntryNewer(this.manifest.entries[key], remoteEntry)) return false;
               const localExisting = this.manifest.entries[key];
               const isNewActive = !localExisting || Boolean(localExisting.deleted);
               if (isNewActive && this.envelopes.size >= MAX_SECRETS) {
@@ -798,13 +792,20 @@ export class ClusterSecretsStore {
                 originNode: safeOriginNode
               };
               this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, remoteEntry.updatedAtMs);
-              await this.saveManifestLocked();
               return true;
             });
-            if (didApply) applied += 1;
+            if (didApply) {
+              applied += 1;
+              peerApplied += 1;
+            }
           } catch (err) {
             lastErr = err instanceof Error ? err.message : String(err);
           }
+        }
+        if (peerApplied > 0) {
+          await this.mutex.runExclusive(async () => {
+            await this.saveManifestLocked();
+          });
         }
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);

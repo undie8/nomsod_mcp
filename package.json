@@ -1,6 +1,6 @@
 {
   "name": "nomsod-mcp",
-  "version": "0.4.135",
+  "version": "0.4.136",
   "private": true,
   "type": "module",
   "description": "Cross-platform multi-computer MCP gateway, cluster sync hub, and agent for Gemini, ChatGPT, and Claude",
@@ -17,10 +17,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "doctor": "node scripts/doctor.mjs",
+    "verify": "npm run typecheck && npm test && npm run build && node scripts/doctor.mjs --offline",
     "sync:repos": "node scripts/release/sync-cluster-repos.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "^2.1.2",

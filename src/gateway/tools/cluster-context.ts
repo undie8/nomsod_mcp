@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { getMcpRequestContext } from "../mcp.js";
+import { getMcpRequestContext } from "../request-context.js";
 import { textResult, type ToolRegistrationContext } from "../tool-security.js";
 
 export function registerClusterContextTools(ctx: ToolRegistrationContext): void {

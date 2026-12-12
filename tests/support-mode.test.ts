@@ -892,7 +892,7 @@ describe("6. Security review regressions & hardening", () => {
           "x-forwarded-for": "203.0.113.77, 10.0.0.1"
         })
       )
-    ).toBe("203.0.113.77");
+    ).toBe("10.0.0.1");
   });
 
   it("updates live support guest displayName with control-char sanitization", async () => {
@@ -928,7 +928,7 @@ describe("6. Security review regressions & hardening", () => {
 
   it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", async () => {
     const dashSource = readFileSync(path.resolve("src/supervisor/dashboard-html.ts"), "utf8");
-    const scriptMatch = dashSource.match(/<script>([\s\S]*?)<\/script>/);
+    const scriptMatch = dashSource.match(/<script[^>]*>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
     const clientScript = scriptMatch![1].includes("DASHBOARD_CLIENT_SCRIPT")
       ? (await import("../src/supervisor/dashboard-client.js")).DASHBOARD_CLIENT_SCRIPT

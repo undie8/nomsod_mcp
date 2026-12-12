@@ -739,6 +739,26 @@ export class OAuthStore {
     return { ...next, scope: record.scope, resource: record.resource };
   }
 
+  async revokeAccessToken(accessToken: string): Promise<boolean> {
+    if (!accessToken) return false;
+    await this.load();
+    const tokenHash = this.hash(accessToken);
+    if (this.clusterKey && accessToken.startsWith("nma2.")) {
+      const record = verifyClusterToken<ClusterTokenPayload>(accessToken, "nma2", this.clusterKey);
+      if (!record || record.expiresAt <= Date.now()) return false;
+      if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+      this.data.revokedClusterTokens[tokenHash] = record.expiresAt;
+      await this.persist();
+      return true;
+    }
+    if (Object.hasOwn(this.data.accessTokens, tokenHash)) {
+      delete this.data.accessTokens[tokenHash];
+      await this.persist();
+      return true;
+    }
+    return false;
+  }
+
   async verifyAccessToken(
     accessToken: string,
     resource?: string,
@@ -747,14 +767,19 @@ export class OAuthStore {
     await this.load();
 
     let record: TokenRecord | undefined;
+    const now = Date.now();
 
     if (this.clusterKey && accessToken.startsWith("nma2.")) {
+      const tokenHash = this.hash(accessToken);
+      if (this.data.revokedClusterTokens && (this.data.revokedClusterTokens[tokenHash] ?? 0) > now) {
+        return undefined;
+      }
       record = verifyClusterToken<ClusterTokenPayload>(accessToken, "nma2", this.clusterKey);
     } else {
       record = this.data.accessTokens[this.hash(accessToken)];
     }
 
-    if (!record || record.expiresAt <= Date.now()) return undefined;
+    if (!record || record.expiresAt <= now) return undefined;
     if (resource && record.resource !== resource) return undefined;
 
     const granted = new Set(record.scope.split(/\s+/).filter(Boolean));

@@ -59,12 +59,11 @@ export function nullProtoRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
-/** Constant-time comparison for UTF-8 strings; never throws RangeError on length mismatch. */
+/** Constant-time, length-hiding comparison for UTF-8 strings via SHA-256 digest comparison. */
 export function safeEqualString(a: string, b: string): boolean {
-  const ab = Buffer.from(a, "utf8");
-  const bb = Buffer.from(b, "utf8");
-  if (ab.length !== bb.length) return false;
-  return timingSafeEqual(ab, bb);
+  const ha = createHash("sha256").update(a, "utf8").digest();
+  const hb = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(ha, hb);
 }
 
 /** Constant-time comparison for 64-hex digests; never throws RangeError on non-ASCII input. */
@@ -137,6 +136,7 @@ export interface PeerSyncTokenPayload {
   requestTarget: string;
   reqNonce: string;
   expAt: number;
+  bodySha256?: string;
 }
 
 /** Bounded short-lived replay cache for peer request nonces. */
@@ -172,11 +172,13 @@ export function createPeerRequestAuth(
   clusterKey: string,
   method: "GET" | "POST",
   baseUrl: string,
-  requestTarget: string
+  requestTarget: string,
+  body?: string | Buffer
 ): { headers: Record<string, string>; reqNonce: string } {
   const targetHost = normalizeUrlHostPort(baseUrl) || new URL(baseUrl).host;
   const reqNonce = randomBytes(12).toString("base64url");
   const ttlSeconds = PEER_SYNC_TOKEN_TTL_SECONDS;
+  const bodySha256 = body !== undefined ? sha256Utf8(body) : undefined;
   const token = signClusterToken<PeerSyncTokenPayload>(
     PEER_SYNC_TOKEN_PREFIX,
     {
@@ -186,7 +188,8 @@ export function createPeerRequestAuth(
       targetHost,
       requestTarget,
       reqNonce,
-      expAt: Math.floor(Date.now() / 1000) + ttlSeconds
+      expAt: Math.floor(Date.now() / 1000) + ttlSeconds,
+      ...(bodySha256 ? { bodySha256 } : {})
     },
     clusterKey,
     ttlSeconds
@@ -200,13 +203,14 @@ export function createPeerRequestAuth(
   };
 }
 
-/** Fail-closed peer request verification bound to targetHost, method, requestTarget (path+query), and replay-checked nonce. */
+/** Fail-closed peer request verification bound to targetHost, method, requestTarget (path+query), optional bodySha256, and replay-checked nonce. */
 export function verifyPeerAuthRequest(
   req: IncomingMessage,
   requestTarget: string,
   clusterId: string | undefined,
-  clusterKey: string | undefined
-): { ok: true; reqNonce: string } | { ok: false } {
+  clusterKey: string | undefined,
+  body?: string | Buffer
+): { ok: true; reqNonce: string; bodySha256?: string } | { ok: false } {
   if (!clusterKey || !clusterId) return { ok: false };
   const auth = String(req.headers.authorization || "");
   const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -238,10 +242,20 @@ export function verifyPeerAuthRequest(
   ) {
     return { ok: false };
   }
+  if (payload.bodySha256 !== undefined) {
+    if (!SHA256_HEX_RE.test(payload.bodySha256)) return { ok: false };
+    if (body !== undefined && !safeEqualHex(payload.bodySha256, sha256Utf8(body))) {
+      return { ok: false };
+    }
+  }
   if (!recordAndCheckReplay(headerNonce, Date.now())) {
     return { ok: false };
   }
-  return { ok: true, reqNonce: headerNonce };
+  return {
+    ok: true,
+    reqNonce: headerNonce,
+    ...(payload.bodySha256 ? { bodySha256: payload.bodySha256 } : {})
+  };
 }
 
 export function signPeerResponse(
