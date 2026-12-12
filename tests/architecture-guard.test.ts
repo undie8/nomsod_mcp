@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -134,25 +135,47 @@ describe("Architecture guardrails (AGENTS.md)", () => {
     expect(violations).toEqual([]);
   });
 
-  it("forbids @ts-ignore and @ts-expect-error directives in src/", () => {
+  it("forbids @ts-ignore, @ts-expect-error, and @ts-nocheck directives in src/", () => {
     const violations: string[] = [];
     for (const file of allFiles) {
       const src = readFileSync(file, "utf8");
-      if (/@ts-(?:ignore|expect-error)\b/.test(src)) {
+      if (/@ts-(?:ignore|expect-error|nocheck)\b/.test(src)) {
         violations.push(toRel(file));
       }
     }
     expect(violations).toEqual([]);
   });
 
-  it(`keeps explicit 'any' annotations across src/ at or below ${MAX_EXPLICIT_ANY_COUNT} (ratchet)`, () => {
+  it(`keeps explicit 'any' AST nodes across src/ at or below ${MAX_EXPLICIT_ANY_COUNT} (ratchet)`, () => {
     let total = 0;
+    const visit = (node: ts.Node) => {
+      if (node.kind === ts.SyntaxKind.AnyKeyword) total += 1;
+      ts.forEachChild(node, visit);
+    };
     for (const file of allFiles) {
-      const src = readFileSync(file, "utf8");
-      const matches = src.match(/:\s*any\b|\bas\s+any\b|<any>/g);
-      if (matches) total += matches.length;
+      const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+      visit(sf);
     }
     expect(total).toBeLessThanOrEqual(MAX_EXPLICIT_ANY_COUNT);
+  });
+
+  it("forbids mid-file static import declarations across src/", () => {
+    const violations: string[] = [];
+    for (const file of allFiles) {
+      const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+      let seenNonImport = false;
+      for (const stmt of sf.statements) {
+        if (ts.isImportDeclaration(stmt)) {
+          if (seenNonImport) {
+            violations.push(toRel(file));
+            break;
+          }
+        } else {
+          seenNonImport = true;
+        }
+      }
+    }
+    expect(violations).toEqual([]);
   });
 
   it("maintains strict version parity across VERSION, package.json, package-lock.json, and Cargo.toml", () => {

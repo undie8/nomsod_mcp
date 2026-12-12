@@ -40,6 +40,7 @@ import { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { ClusterRelayStore } from "./relay-store.js";
 import { ClusterEventBus } from "./cluster-events.js";
+import { createCoalescedSyncController } from "./cluster-store-sync-core.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import { SupportRateLimiter, SupportSessionStore } from "./support-sessions.js";
 import type { SupportSessionRecord } from "../shared/support-types.js";
@@ -115,7 +116,8 @@ async function broadcastOAuthRevocation(tokenKey: string, expiresAtMs: number): 
         "POST",
         "/internal/oauth/revocations",
         { revocations: { [tokenKey]: expiresAtMs } },
-        5_000
+        5_000,
+        256 * 1024
       );
       if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
         const remoteRevocations = res.json.revocations;
@@ -138,7 +140,8 @@ async function syncOAuthRevocationsFromPeers(): Promise<void> {
         "GET",
         "/internal/oauth/revocations",
         undefined,
-        5_000
+        5_000,
+        256 * 1024
       );
       if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
         const remoteRevocations = res.json.revocations;
@@ -149,6 +152,14 @@ async function syncOAuthRevocationsFromPeers(): Promise<void> {
     })
   );
 }
+
+const oauthRevocationSync = createCoalescedSyncController<void>({
+  runOnce: syncOAuthRevocationsFromPeers,
+  emptyResult: () => undefined,
+  intervalMs: 60_000,
+  initialDelayMs: 4_000,
+  canRun: () => Boolean(clusterKey)
+});
 
 const oauth = new OAuthService(publicBase, ownerKey, undefined, {
   googleAuth,
@@ -335,6 +346,7 @@ function scheduleClusterCatchUpSync(delayMs = 1_500): void {
       relayStore.syncWithPeers(),
       clusterSecretsStore.syncWithPeers(),
       syncSupportSessionsWithPeers(),
+      oauthRevocationSync.runNow(),
       profileStore.notifyPeers(),
       sessionStore.notifyPeers(),
       memoryStore.notifyPeers(),
@@ -750,14 +762,7 @@ macHousekeeping = startMacHousekeeping({
   getDrainRecommended: () => clusterMonitor.current().drainRecommended
 });
 
-const oauthRevocationStartupTimer = setTimeout(() => {
-  void syncOAuthRevocationsFromPeers();
-}, 4_000);
-oauthRevocationStartupTimer.unref?.();
-const oauthRevocationSyncTimer = setInterval(() => {
-  void syncOAuthRevocationsFromPeers();
-}, 60_000);
-oauthRevocationSyncTimer.unref?.();
+oauthRevocationSync.start();
 
 publicServer.on("error", exitOnServerError("public"));
 publicServer.listen(port, host, () => {
@@ -779,8 +784,6 @@ const shutdown = createCoalescedShutdownRunner(async () => {
       clearInterval(tunnelReadyTimer);
       clearInterval(supportSyncTimer);
       clearInterval(sshKeySyncTimer);
-      clearTimeout(oauthRevocationStartupTimer);
-      clearInterval(oauthRevocationSyncTimer);
       sshTargetDispatcher.clearTimers();
       if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
       macHousekeeping = { stop: () => {} };
@@ -794,7 +797,8 @@ const shutdown = createCoalescedShutdownRunner(async () => {
       { label: "sshTargetStore", stop: () => sshTargetStore.stop() },
       { label: "upstreamMcpStore", stop: () => upstreamMcpStore.stop() },
       { label: "relayStore", stop: () => relayStore.stop() },
-      { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() }
+      { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() },
+      { label: "oauthRevocationSync", stop: () => oauthRevocationSync.stop() }
     ],
     shutdownRuntime: () => runtimeManager.shutdown(),
     closeHub: () => hub.close()

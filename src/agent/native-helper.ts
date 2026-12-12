@@ -316,11 +316,11 @@ export async function summarizeDirectoryTree(
 
   const recordLargest = (relPath: string, bytes: number) => {
     if (topLargest === 0) return;
-    if (
-      summary.topLargestFiles.length === topLargest &&
-      bytes <= summary.topLargestFiles[summary.topLargestFiles.length - 1]!.bytes
-    ) {
-      return;
+    if (summary.topLargestFiles.length === topLargest) {
+      const last = summary.topLargestFiles[summary.topLargestFiles.length - 1]!;
+      if (bytes < last.bytes || (bytes === last.bytes && relPath >= last.path)) {
+        return;
+      }
     }
     summary.topLargestFiles.push({ path: relPath, bytes });
     summary.topLargestFiles.sort(

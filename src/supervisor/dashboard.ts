@@ -152,6 +152,7 @@ export class ClusterDashboard {
             proxyRes => {
               const resHeaders = { ...proxyRes.headers };
               delete resHeaders["set-cookie"];
+              delete resHeaders["www-authenticate"];
               res.writeHead(proxyRes.statusCode || 502, resHeaders);
               proxyRes.pipe(res);
               proxyRes.once("end", () => finish("ok"));

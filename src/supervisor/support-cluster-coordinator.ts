@@ -70,6 +70,33 @@ export interface SupportClusterCoordinatorDeps {
   getResolveAuthenticatedPeers: () => () => Promise<string[]>;
 }
 
+const VALID_SUPPORT_REDEEM_REASONS = new Set<"invalid" | "expired" | "revoked" | "already_redeemed">([
+  "invalid",
+  "expired",
+  "revoked",
+  "already_redeemed"
+]);
+
+function parseSupportRedeemReason(raw: unknown): "invalid" | "expired" | "revoked" | "already_redeemed" {
+  if (typeof raw === "string" && VALID_SUPPORT_REDEEM_REASONS.has(raw as "invalid" | "expired" | "revoked" | "already_redeemed")) {
+    return raw as "invalid" | "expired" | "revoked" | "already_redeemed";
+  }
+  return "invalid";
+}
+
+function parsePeerDeviceInventoryPayload(raw: Record<string, unknown>): PeerDeviceInventoryPayload {
+  return {
+    ok: typeof raw.ok === "boolean" ? raw.ok : undefined,
+    nodeName: typeof raw.nodeName === "string" ? raw.nodeName : undefined,
+    localDeviceId: typeof raw.localDeviceId === "string" ? raw.localDeviceId : undefined,
+    version: typeof raw.version === "string" ? raw.version : undefined,
+    liveDevices: Array.isArray(raw.liveDevices) ? (raw.liveDevices as SupportLiveDevice[]) : undefined,
+    knownDevices: Array.isArray(raw.knownDevices)
+      ? (raw.knownDevices as PeerDeviceInventoryPayload["knownDevices"])
+      : undefined
+  };
+}
+
 export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorDeps) {
   const {
     root,
@@ -190,7 +217,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
         if (res.status === 401 && typeof res.json?.reason === "string") {
           return {
             ok: false,
-            reason: res.json.reason as "invalid" | "expired" | "revoked" | "already_redeemed"
+            reason: parseSupportRedeemReason(res.json.reason)
           };
         }
       }
@@ -220,7 +247,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
       peers.map(async baseUrl => {
         const res = await peerJsonRequest(baseUrl, "GET", "/internal/devices/inventory", undefined, 3_000, 2 * 1024 * 1024);
         if (!res || res.status !== 200 || !res.json?.ok) return null;
-        return res.json as unknown as PeerDeviceInventoryPayload;
+        return parsePeerDeviceInventoryPayload(res.json);
       })
     );
     return results.filter((r): r is PeerDeviceInventoryPayload => Boolean(r));

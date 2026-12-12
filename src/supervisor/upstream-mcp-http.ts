@@ -15,7 +15,10 @@ import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
 import {
   extractMappedIpv4,
   isBlockedTransitionIpv6,
+  isIpv6LinkLocal,
   isIpv6Loopback,
+  isIpv6Multicast,
+  isIpv6UniqueLocal,
   isIpv6Unspecified
 } from "../shared/ssrf-ip.js";
 
@@ -194,8 +197,9 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
     host === "metadata.google.internal" ||
     host === "169.254.169.254" ||
     host.startsWith("169.254.") ||
-    /^fe[89ab][0-9a-f]:/i.test(host) ||
-    /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    isIpv6LinkLocal(host) ||
+    isIpv6UniqueLocal(host) ||
+    isIpv6Multicast(host) ||
     isBlockedTransitionIpv6(host) ||
     isTailscaleCgnatIp(host)
   ) {

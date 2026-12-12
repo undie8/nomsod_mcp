@@ -51,6 +51,7 @@ interface OAuthStoreFile {
 
 const MAX_DYNAMIC_CLIENTS = 256;
 const MAX_REVOKED_CLUSTER_TOKENS = 4096;
+const MAX_REVOKED_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const MAX_NON_CLUSTER_EPHEMERAL = 4096;
 
 export interface CsrfTokenBinding {
@@ -270,14 +271,16 @@ export class OAuthStore {
     if (!entries || typeof entries !== "object" || Array.isArray(entries)) return 0;
     this.ensureLoadedSync();
     if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+    const maxExp = now + MAX_REVOKED_TTL_MS;
     let applied = 0;
     for (const [key, rawExp] of Object.entries(entries as Record<string, unknown>)) {
       if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
       if (key.length > 160) continue;
       if (typeof rawExp !== "number" || !Number.isFinite(rawExp) || rawExp <= now) continue;
+      const clampedExp = Math.min(rawExp, maxExp);
       const existing = this.data.revokedClusterTokens[key] ?? 0;
-      if (rawExp > existing) {
-        this.data.revokedClusterTokens[key] = rawExp;
+      if (clampedExp > existing) {
+        this.data.revokedClusterTokens[key] = clampedExp;
         applied += 1;
       }
     }

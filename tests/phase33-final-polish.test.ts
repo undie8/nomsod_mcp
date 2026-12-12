@@ -73,7 +73,8 @@ describe("phase33 final polish", () => {
         receivedCookie = req.headers.cookie;
         res.writeHead(200, {
           "content-type": "application/json",
-          "set-cookie": "upstream_session=leak; Path=/; HttpOnly"
+          "set-cookie": "upstream_session=leak; Path=/; HttpOnly",
+          "www-authenticate": "Basic realm=\"upstream\""
         });
         res.end(JSON.stringify({ ok: true, path: req.url }));
       });
@@ -111,6 +112,7 @@ describe("phase33 final polish", () => {
         expect(getRes.status).toBe(200);
         expect(receivedCookie).toBeUndefined();
         expect(getRes.headers.get("set-cookie")).toBeNull();
+        expect(getRes.headers.get("www-authenticate")).toBeNull();
         const body = (await getRes.json()) as { ok: boolean; path: string };
         expect(body.ok).toBe(true);
         expect(body.path).toBe("/api/ping");
@@ -165,12 +167,14 @@ describe("phase33 final polish", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           id: "test-relay",
-          type: "webhook",
+          provider: "webhook",
           url: "https://hooks.example.test/abc",
           events: ["totally_invalid_event"]
         })
       });
       expect(saveRes.status).toBe(400);
+      const saveBody = (await saveRes.json()) as { error?: string };
+      expect(saveBody.error || "").toMatch(/invalid relay event/i);
       expect(saveSpy).not.toHaveBeenCalled();
 
       const sendRes = await fetch(`http://127.0.0.1:${port}/relays/send`, {
@@ -182,6 +186,8 @@ describe("phase33 final polish", () => {
         })
       });
       expect(sendRes.status).toBe(400);
+      const sendBody = (await sendRes.json()) as { error?: string };
+      expect(sendBody.error || "").toMatch(/invalid relay event/i);
       expect(sendSpy).not.toHaveBeenCalled();
     });
   });

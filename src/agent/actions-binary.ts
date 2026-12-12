@@ -85,12 +85,6 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
     if (isIpv6Unspecified(ip)) return "blocked";
     if (isIpv6Loopback(ip)) return "internal";
     if (isBlockedTransitionIpv6(ip)) return "blocked";
-    if (ip.startsWith("::") && ip !== "::1") {
-      return "blocked";
-    }
-    if (ip.startsWith("0:0:0:0:0:0:")) {
-      return "blocked";
-    }
     if (isIpv6LinkLocal(ip)) {
       return "blocked"; // Link-local fe80::/10
     }

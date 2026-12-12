@@ -126,7 +126,11 @@ fn record_largest(top: &mut Vec<LargestFileEntry>, limit: usize, rel_path: Strin
     if limit == 0 {
         return;
     }
-    if top.len() == limit && top.last().is_some_and(|last| bytes <= last.bytes) {
+    if top.len() == limit
+        && top.last().is_some_and(|last| {
+            bytes < last.bytes || (bytes == last.bytes && rel_path.as_str() >= last.path.as_str())
+        })
+    {
         return;
     }
     top.push(LargestFileEntry {
@@ -286,4 +290,30 @@ pub fn run_tree() -> Result<(), String> {
     let summary = summarize_directory(&req)?;
     println!("{}", format_tree_json(&summary));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_largest_displaces_equal_size_with_smaller_path() {
+        let mut top = Vec::new();
+        record_largest(&mut top, 2, "z.txt".to_string(), 100);
+        record_largest(&mut top, 2, "m.txt".to_string(), 100);
+        record_largest(&mut top, 2, "a.txt".to_string(), 100);
+        assert_eq!(
+            top,
+            vec![
+                LargestFileEntry {
+                    path: "a.txt".to_string(),
+                    bytes: 100
+                },
+                LargestFileEntry {
+                    path: "m.txt".to_string(),
+                    bytes: 100
+                },
+            ]
+        );
+    }
 }
