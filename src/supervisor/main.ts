@@ -11,25 +11,22 @@ import { DeviceRegistry } from "../gateway/registry.js";
 import { ReleaseManager } from "./release-manager.js";
 import { RuntimeManager } from "./runtime-manager.js";
 import { getNomsodVersion } from "../shared/version.js";
-import { serveDistribution } from "./distribution.js";
 import { createDistributionPeerResolver } from "./distribution-peers.js";
-import { EnrollmentService, type EnrollmentPlatform } from "./enrollment.js";
+import { EnrollmentService } from "./enrollment.js";
 import { resolveClusterId } from "../shared/single-cluster.js";
 import { resolveClusterKey } from "../shared/cluster-token.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
-import { ClusterMonitor, deviceSetHash, isLocalTunnelReady } from "./cluster-consistency.js";
+import { ClusterMonitor, isLocalTunnelReady } from "./cluster-consistency.js";
 import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
-import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
+import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import {
   psSingleQuote,
-  readJsonBody,
   renderSupportCmd as renderSupportCmdHelper,
-  renderSupportRunPs1 as renderSupportRunPs1Helper,
-  sendJson
+  renderSupportRunPs1 as renderSupportRunPs1Helper
 } from "./supervisor-helpers.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import { ClusterSshTargetStore } from "./ssh-target-store.js";
@@ -37,36 +34,27 @@ import { createSshTargetDispatcher } from "./ssh-target-dispatcher.js";
 import { createSupportClusterCoordinator, type SupportLiveDevice } from "./support-cluster-coordinator.js";
 import { createPeerHttpServer } from "./peer-http-server.js";
 import { createControlHttpServer } from "./control-http-server.js";
+import { createPublicHttpServer } from "./public-http-server.js";
 import {
   type SshTargetProbeResult,
   type SshTargetSaveParams
 } from "../shared/ssh-target-types.js";
 import {
-  ClusterUpstreamMcpStore,
-  callHttpUpstreamMcp,
-  resolveUpstreamFileBase64Fields,
-  type RemoteFileChunkResponse
+  ClusterUpstreamMcpStore
 } from "./upstream-mcp-store.js";
-import { isUpstreamToolAllowed, type UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { ClusterRelayStore } from "./relay-store.js";
 import { ClusterEventBus } from "./cluster-events.js";
-import type { RelayEventType, RelayMessageLevel } from "../shared/relay-types.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   createPeerRequestAuth,
-  mapControlErrorStatus,
-  safeEqualString,
   verifyPeerResponseSig
 } from "./cluster-sync-utils.js";
 import {
   SupportRateLimiter,
-  SupportSessionStore,
-  extractClientIp,
-  toPublicSupportSessionView
+  SupportSessionStore
 } from "./support-sessions.js";
 import type {
-  SupportSessionCreateResult,
   SupportSessionRecord
 } from "../shared/support-types.js";
 
@@ -974,231 +962,28 @@ controlServer.listen(controlPort, "127.0.0.1", () => {
   console.log(`[supervisor] internal control: http://127.0.0.1:${controlPort}`);
 });
 
-const publicServer = http.createServer(async (req, res) => {
-  try {
-    let url: URL;
-    try {
-      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    } catch {
-      sendJson(res, 400, { error: "invalid_url" });
-      return;
-    }
-
-    if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET,POST,OPTIONS",
-      "access-control-allow-headers": "Authorization,Content-Type,MCP-Protocol-Version,Mcp-Method,Mcp-Name"
-    });
-    res.end();
-    return;
-  }
-
-  if (await serveDistribution(req, res, url, root, resolveDistributionPeers)) return;
-
-  if (await tempMedia.serveHttp(req, res, url, resolveDistributionPeers)) return;
-
-  if (
-    (req.method === "GET" || req.method === "HEAD") &&
-    url.pathname.startsWith("/support/")
-  ) {
-    const supportSecurityHeaders: Record<string, string> = {
-      "cache-control": "private, no-store, max-age=0",
-      "x-content-type-options": "nosniff",
-      "x-robots-tag": "noindex, nofollow",
-      "referrer-policy": "no-referrer"
-    };
-    const clientIp = extractClientIp(req);
-    if (!supportRateLimiter.allow(clientIp)) {
-      res.writeHead(429, {
-        ...supportSecurityHeaders,
-        "content-type": "application/json; charset=utf-8",
-        "retry-after": "60"
-      });
-      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "rate_limited" }));
-      return;
-    }
-
-    const match = url.pathname.match(/^\/support\/([^/]+)\/(NomsodSupport\.cmd|run\.ps1)$/);
-    if (!match) {
-      res.writeHead(404, {
-        ...supportSecurityHeaders,
-        "content-type": "application/json; charset=utf-8"
-      });
-      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "not_found" }));
-      return;
-    }
-
-    let redeemToken = "";
-    try {
-      redeemToken = decodeURIComponent(match[1]);
-    } catch {
-      res.writeHead(400, {
-        ...supportSecurityHeaders,
-        "content-type": "application/json; charset=utf-8"
-      });
-      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "invalid_token" }));
-      return;
-    }
-    const artifact = match[2];
-
-    let pending = supportSessions.findPendingByRedeemToken(redeemToken);
-    if (!pending && clusterKey) {
-      await syncSupportSessionsWithPeers();
-      pending = supportSessions.findPendingByRedeemToken(redeemToken);
-    }
-
-    if (!pending) {
-      res.writeHead(404, {
-        ...supportSecurityHeaders,
-        "content-type": "text/plain; charset=utf-8"
-      });
-      res.end(req.method === "HEAD" ? undefined : "Invalid or expired support link.");
-      return;
-    }
-
-    if (artifact === "NomsodSupport.cmd") {
-      const body = renderSupportCmd(redeemToken);
-      res.writeHead(200, {
-        ...supportSecurityHeaders,
-        "content-type": "application/octet-stream",
-        "content-disposition": 'attachment; filename="NomsodSupport.cmd"',
-        "content-length": String(Buffer.byteLength(body, "utf8"))
-      });
-      res.end(req.method === "HEAD" ? undefined : body);
-      return;
-    }
-
-    const body = renderSupportRunPs1(redeemToken, pending);
-    res.writeHead(200, {
-      ...supportSecurityHeaders,
-      "content-type": "text/plain; charset=utf-8",
-      "content-length": String(Buffer.byteLength(body, "utf8"))
-    });
-    res.end(req.method === "HEAD" ? undefined : body);
-    return;
-  }
-
-  if (url.pathname === "/health") {
-    sendJson(res, 200, {
-      ok: true,
-      service: "nomsod-supervisor",
-      version,
-      clusterId,
-      supervisorPid: process.pid,
-      connectedDevices: hub.listDevices().filter(d => !d.isSupportGuest).length,
-      transport: "streamable-http-stateless",
-      publicBase,
-      runtime: runtimeManager.status().active,
-      hubId: hub.id,
-      deviceSetHash: deviceSetHash(deviceIds()),
-      tunnelReady: localTunnelReady,
-      peer: peerListener.publicStatus(),
-      cluster: (({ consistent, missingDevices, drainRecommended, checkedAt, peers }) => ({
-        consistent,
-        missingDevices,
-        drainRecommended,
-        checkedAt,
-        readyTunnelPeers: peers.filter(p => p.reachable && p.tunnelReady).length
-      }))(clusterMonitor.current())
-    });
-    return;
-  }
-
-  if (req.method === "GET" && url.pathname === "/enroll/bootstrap") {
-    const auth = String(req.headers.authorization || "");
-    const match = auth.match(/^Bearer\s+(.+)$/i);
-    if (!match) {
-      sendJson(res, 401, { error: "invalid_enrollment_token" });
-      return;
-    }
-
-    const platform = (url.searchParams.get("platform") || "").toLowerCase();
-    const bundle = await enrollment.bootstrap(match[1], platform);
-    if (!bundle) {
-      sendJson(res, 401, { error: "invalid_or_expired_enrollment_token" });
-      return;
-    }
-
-    sendJson(res, 200, bundle);
-    return;
-  }
-
-  if (await oauth.handle(req, res, url)) return;
-
-  if (await dashboard.handle(req, res, url)) return;
-
-  if (url.pathname === "/devices" && req.method === "GET") {
-    if (!(await oauth.isAuthorized(req))) {
-      oauth.challenge(res);
-      return;
-    }
-    sendJson(res, 200, { devices: hub.listDevices() });
-    return;
-  }
-
-  if (url.pathname === "/jobs" && req.method === "GET") {
-    if (!(await oauth.isAuthorized(req))) {
-      oauth.challenge(res);
-      return;
-    }
-    const devices = hub.listDevices();
-    const results = await Promise.all(
-      devices.map(async d => {
-        try {
-          const res = (await hub.request(d.deviceId, "job.list", undefined, 3000)) as { jobs?: unknown[] };
-          return { deviceId: d.deviceId, hostname: d.hostname, jobs: res?.jobs || [] };
-        } catch {
-          return { deviceId: d.deviceId, hostname: d.hostname, jobs: [] };
-        }
-      })
-    );
-    sendJson(res, 200, { ok: true, devicesCount: devices.length, devices: results });
-    return;
-  }
-
-  if (url.pathname === "/mcp") {
-    const verified = await oauth.verifyBearerRequest(req);
-    if (!verified) {
-      oauth.challenge(res);
-      return;
-    }
-    delete req.headers["x-nomsod-account-email"];
-    delete req.headers["x-nomsod-token-key"];
-    if (verified.email) {
-      req.headers["x-nomsod-account-email"] = verified.email;
-    }
-    req.headers["x-nomsod-token-key"] = verified.tokenKey;
-    runtimeManager.proxy(req, res);
-    return;
-  }
-
-  sendJson(res, 404, { error: "not_found" });
-  } catch (error) {
-    console.error(`[supervisor] publicServer error: ${error instanceof Error ? error.message : String(error)}`);
-    if (!res.headersSent) {
-      sendJson(res, 500, { error: "internal_server_error" });
-    } else {
-      res.destroy();
-    }
-  }
-});
-
-publicServer.on("upgrade", (req, socket, head) => {
-  let url: URL;
-  try {
-    url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  } catch {
-    socket.destroy();
-    return;
-  }
-
-  if (url.pathname !== "/agent") {
-    socket.destroy();
-    return;
-  }
-
-  hub.handleUpgrade(req, socket, head);
+const publicServer = createPublicHttpServer({
+  root,
+  version,
+  clusterId,
+  clusterKey,
+  publicBase,
+  getLocalTunnelReady: () => localTunnelReady,
+  deviceIds,
+  resolveDistributionPeers,
+  syncSupportSessionsWithPeers,
+  renderSupportCmd,
+  renderSupportRunPs1,
+  getPeerPublicStatus: () => peerListener.publicStatus(),
+  hub,
+  oauth,
+  dashboard,
+  enrollment,
+  tempMedia,
+  runtimeManager,
+  clusterMonitor,
+  supportRateLimiter,
+  supportSessions
 });
 
 const createPeerServer = (): http.Server =>
