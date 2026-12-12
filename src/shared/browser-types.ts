@@ -36,6 +36,7 @@ export interface BrowserNewTabResult {
 export interface BrowserClickParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   x?: number;
   y?: number;
   button?: "left" | "right" | "middle";
@@ -56,6 +57,7 @@ export interface BrowserClickResult {
 export interface BrowserTypeParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   text: string;
   clearFirst?: boolean;
   pressEnter?: boolean;
@@ -81,6 +83,7 @@ export type BrowserSnapshotMode = "compact" | "interactive" | "full";
 export interface BrowserSnapshotParams {
   maxDepth?: number;
   selector?: string;
+  frame?: string | number;
   textOnly?: boolean;
   maxChars?: number;
   mode?: BrowserSnapshotMode;
@@ -109,6 +112,7 @@ export interface BrowserSnapshotResult {
   consoleLogs?: BrowserConsoleLog[];
   consoleCount?: number;
   hasErrors: boolean;
+  frame?: { id: string; name?: string; url: string };
 }
 
 export interface BrowserWaitParams {
@@ -220,6 +224,7 @@ export type BrowserStep =
       action: "click";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       x?: number;
       y?: number;
       button?: "left" | "right" | "middle";
@@ -238,6 +243,7 @@ export type BrowserStep =
       action: "type";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       text: string;
       clearFirst?: boolean;
       pressEnter?: boolean;

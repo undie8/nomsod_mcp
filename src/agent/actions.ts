@@ -1641,7 +1641,9 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "browser.network":
       return browserManager.networkMessages({
         failuresOnly: params.failuresOnly === true,
-        limit: typeof params.limit === "number" ? params.limit : undefined
+        limit: typeof params.limit === "number" ? params.limit : undefined,
+        includeBodies: params.includeBodies === true,
+        maxBodyBytes: typeof params.maxBodyBytes === "number" ? params.maxBodyBytes : undefined
       });
     case "browser.audit":
       return browserManager.audit();
@@ -1655,18 +1657,20 @@ export async function executeAction(method: string, rawParams: unknown): Promise
     case "browser.click": {
       const selector = typeof params.selector === "string" ? params.selector : undefined;
       const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const frame = typeof params.frame === "string" || typeof params.frame === "number" ? params.frame : undefined;
       const x = typeof params.x === "number" ? params.x : undefined;
       const y = typeof params.y === "number" ? params.y : undefined;
       const button = params.button === "right" || params.button === "middle" ? params.button : "left";
       const clickCount = typeof params.clickCount === "number" ? params.clickCount : undefined;
       const synthetic = params.synthetic === true;
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-      return browserManager.click({ selector, target, x, y, button, clickCount, synthetic, timeoutMs });
+      return browserManager.click({ selector, target, frame, x, y, button, clickCount, synthetic, timeoutMs });
     }
 
     case "browser.type": {
       const selector = typeof params.selector === "string" ? params.selector : undefined;
       const target = params.target && typeof params.target === "object" ? (params.target as any) : undefined;
+      const frame = typeof params.frame === "string" || typeof params.frame === "number" ? params.frame : undefined;
       const text = typeof params.text === "string" ? params.text : "";
       const clearFirst = typeof params.clearFirst === "boolean" ? params.clearFirst : true;
       const pressEnter = params.pressEnter === true;
@@ -1674,7 +1678,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         params.inputMode === "insertText" || params.inputMode === "dom" || params.inputMode === "auto"
           ? params.inputMode
           : "auto";
-      return browserManager.type({ selector, target, text, clearFirst, pressEnter, inputMode });
+      return browserManager.type({ selector, target, frame, text, clearFirst, pressEnter, inputMode });
     }
 
     case "browser.snapshot": {
@@ -1682,6 +1686,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const selector = typeof params.selector === "string" && params.selector.trim()
         ? params.selector.trim()
         : undefined;
+      const frame = typeof params.frame === "string" || typeof params.frame === "number" ? params.frame : undefined;
       const textOnly = typeof params.textOnly === "boolean" ? params.textOnly : undefined;
       const maxChars = typeof params.maxChars === "number" ? params.maxChars : undefined;
       const mode =
@@ -1691,7 +1696,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       const diff = params.diff === true;
       const query = typeof params.query === "string" ? params.query : undefined;
       const includeConsole = params.includeConsole === true;
-      return browserManager.snapshot({ maxDepth, selector, textOnly, maxChars, mode, diff, query, includeConsole });
+      return browserManager.snapshot({ maxDepth, selector, frame, textOnly, maxChars, mode, diff, query, includeConsole });
     }
 
     case "browser.screenshot": {

@@ -60,8 +60,55 @@ import { cuaManager } from "./cua-helper.js";
 
 type BrowserNetworkRecord = {
   requestId: string; method?: string; url: string; type?: string;
-  status?: number; error?: string; timestamp: number;
+  mimeType?: string; status?: number; error?: string; timestamp: number;
+  body?: string; bodyTruncated?: boolean;
 };
+
+type FrameTreeNode = {
+  frame: { id: string; name?: string; url?: string };
+  childFrames?: FrameTreeNode[];
+};
+
+function flattenFrameTree(
+  node: FrameTreeNode | undefined,
+  out: Array<{ id: string; parentId?: string; name?: string; url: string }> = [],
+  parentId?: string
+): Array<{ id: string; parentId?: string; name?: string; url: string }> {
+  if (!node?.frame?.id) return out;
+  const id = String(node.frame.id);
+  out.push({
+    id,
+    parentId,
+    name: typeof node.frame.name === "string" && node.frame.name ? node.frame.name : undefined,
+    url: typeof node.frame.url === "string" ? node.frame.url : ""
+  });
+  if (Array.isArray(node.childFrames)) {
+    for (const child of node.childFrames) {
+      flattenFrameTree(child, out, id);
+    }
+  }
+  return out;
+}
+
+function isTextualMimeType(mimeType: string | undefined, resourceType: string | undefined): boolean {
+  const mime = (mimeType || "").toLowerCase().trim();
+  if (mime) {
+    if (
+      mime.startsWith("text/") ||
+      mime.includes("json") ||
+      mime.includes("xml") ||
+      mime.includes("javascript") ||
+      mime.includes("ecmascript") ||
+      mime.includes("graphql") ||
+      mime.includes("x-www-form-urlencoded")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const type = (resourceType || "").toLowerCase();
+  return type === "xhr" || type === "fetch" || type === "document";
+}
 
 const NAMED_BROWSER_KEYS: Record<string, string> = {
   enter: "Enter",
@@ -629,6 +676,7 @@ export class BrowserManager {
       this.rememberRequest(requestId, {
         url: this.safeUrl(params.response?.url || ""),
         status: params.response?.status,
+        mimeType: typeof params.response?.mimeType === "string" ? params.response.mimeType : undefined,
         type: params.type || "Other"
       });
     });
@@ -1161,6 +1209,128 @@ export class BrowserManager {
     }
   }
 
+  private async resolveFrameContext(frame?: string | number): Promise<{
+    executionContextId?: number;
+    frameInfo?: { id: string; name?: string; url: string };
+    offsetX: number;
+    offsetY: number;
+    offsetResolved: boolean;
+  }> {
+    if (frame === undefined || (typeof frame === "string" && !frame.trim())) {
+      return { offsetX: 0, offsetY: 0, offsetResolved: true };
+    }
+    const treeRes = await this.send("Page.getFrameTree", {});
+    const frames = flattenFrameTree(treeRes?.frameTree);
+    if (frames.length === 0) {
+      throw new Error("No frames available in the current browser page.");
+    }
+
+    let matchedIndex = -1;
+    if (typeof frame === "number" && Number.isInteger(frame)) {
+      if (frame >= 0 && frame < frames.length) matchedIndex = frame;
+    } else if (typeof frame === "string") {
+      const trimmed = frame.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const idx = Number(trimmed);
+        if (idx >= 0 && idx < frames.length) matchedIndex = idx;
+      }
+      if (matchedIndex === -1) {
+        const lower = trimmed.toLowerCase();
+        matchedIndex = frames.findIndex(
+          f =>
+            f.id === trimmed ||
+            (f.name && f.name.toLowerCase() === lower) ||
+            f.url.toLowerCase().includes(lower)
+        );
+      }
+    }
+
+    if (matchedIndex < 0) {
+      const summary = frames
+        .slice(0, 10)
+        .map((f, i) => `[${i}] ${f.name ? `name="${f.name}" ` : ""}${this.safeUrl(f.url)}`)
+        .join(", ");
+      throw new Error(`Frame not found: ${JSON.stringify(frame)}. Available frames (${frames.length}): ${summary}`);
+    }
+
+    const matched = frames[matchedIndex];
+    const frameInfo = {
+      id: matched.id,
+      ...(matched.name ? { name: matched.name } : {}),
+      url: this.safeUrl(matched.url)
+    };
+    if (matchedIndex === 0) {
+      return { frameInfo, offsetX: 0, offsetY: 0, offsetResolved: true };
+    }
+
+    const worldRes = await this.send("Page.createIsolatedWorld", {
+      frameId: matched.id,
+      worldName: "nomsod_frame"
+    });
+    const executionContextId = typeof worldRes?.executionContextId === "number" ? worldRes.executionContextId : undefined;
+    if (!executionContextId) {
+      throw new Error(`Failed to create execution context for frame ${matched.id}`);
+    }
+
+    let offsetX = 0;
+    let offsetY = 0;
+    let offsetResolved = true;
+    const byId = new Map(frames.map(f => [f.id, f]));
+    const rootId = frames[0].id;
+    let curId: string | undefined = matched.id;
+    const visited = new Set<string>();
+    try {
+      while (curId && curId !== rootId && !visited.has(curId)) {
+        visited.add(curId);
+        const owner = await this.send("DOM.getFrameOwner", { frameId: curId }, 5000);
+        if (typeof owner?.backendNodeId !== "number") {
+          offsetResolved = false;
+          break;
+        }
+        let stepX: number | undefined;
+        let stepY: number | undefined;
+        const resolved = await this.send("DOM.resolveNode", { backendNodeId: owner.backendNodeId }, 5000).catch(() => null);
+        const objectId = resolved?.object?.objectId;
+        if (typeof objectId === "string" && objectId) {
+          const rectRes = await this.send(
+            "Runtime.callFunctionOn",
+            {
+              objectId,
+              functionDeclaration:
+                "function() { const r = this.getBoundingClientRect(); return { left: r.left, top: r.top }; }",
+              returnByValue: true
+            },
+            5000
+          ).catch(() => null);
+          const v = rectRes?.result?.value;
+          if (v && typeof v.left === "number" && typeof v.top === "number") {
+            stepX = v.left;
+            stepY = v.top;
+          }
+        }
+        if (stepX === undefined || stepY === undefined) {
+          const box = await this.send("DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, 5000).catch(() => null);
+          const content = box?.model?.content;
+          if (Array.isArray(content) && content.length >= 2 && typeof content[0] === "number" && typeof content[1] === "number") {
+            stepX = content[0];
+            stepY = content[1];
+          }
+        }
+        if (stepX === undefined || stepY === undefined) {
+          offsetResolved = false;
+          break;
+        }
+        offsetX += stepX;
+        offsetY += stepY;
+        curId = byId.get(curId)?.parentId;
+      }
+    } catch {
+      offsetResolved = false;
+    }
+
+    return { executionContextId, frameInfo, offsetX, offsetY, offsetResolved };
+  }
+
   public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
@@ -1180,8 +1350,9 @@ export class BrowserManager {
         };
       }
 
+      const frameCtx = await this.resolveFrameContext(params.frame);
       const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
-      const synthetic = params.synthetic === true;
+      const synthetic = params.synthetic === true || (Boolean(frameCtx.executionContextId) && !frameCtx.offsetResolved);
       const expr = `
       (function() {
         ${IN_PAGE_FINDER_JS}
@@ -1220,30 +1391,40 @@ export class BrowserManager {
       })()
     `;
 
-      const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true }, params.timeoutMs || 30000);
+      const res = await this.send(
+        "Runtime.evaluate",
+        {
+          expression: expr,
+          returnByValue: true,
+          ...(frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {})
+        },
+        params.timeoutMs || 30000
+      );
       const val = res?.result?.value;
       if (!val || !val.success) {
         throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
       }
 
       if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
-        await this.dispatchTrustedMouseClick(val.x, val.y, button, clickCount);
+        const clickX = val.x + frameCtx.offsetX;
+        const clickY = val.y + frameCtx.offsetY;
+        await this.dispatchTrustedMouseClick(clickX, clickY, button, clickCount);
         this.recordStep(
-          { action: "click", selector: params.selector, target: params.target, button, clickCount },
+          { action: "click", selector: params.selector, target: params.target, ...(params.frame !== undefined ? { frame: params.frame } : {}), button, clickCount },
           { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
         );
         return {
           ok: true,
           selector: spec.cssSelector ?? spec.rawLabel,
-          x: Math.round(val.x),
-          y: Math.round(val.y),
+          x: Math.round(clickX),
+          y: Math.round(clickY),
           trusted: true,
           ...(val.healedRef ? { healedRef: true } : {})
         };
       }
 
       this.recordStep(
-        { action: "click", selector: params.selector, target: params.target, button, clickCount },
+        { action: "click", selector: params.selector, target: params.target, ...(params.frame !== undefined ? { frame: params.frame } : {}), button, clickCount },
         { refMeta: spec.refId ? this.refMetadata.get(spec.refId) : undefined }
       );
       return {
@@ -1259,6 +1440,8 @@ export class BrowserManager {
     return this.withActiveOperation(async () => {
       await this.ensureBrowser();
       this.assertNoActiveDialog();
+      const frameCtx = await this.resolveFrameContext(params.frame);
+      const evalContext = frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {};
       const { text, clearFirst = true, pressEnter = false, inputMode = "auto" } = params;
       const { spec, fallbackSemantic } = this.buildTargetSpecWithHealing(params.selector, params.target);
 
@@ -1339,7 +1522,7 @@ export class BrowserManager {
       })()
     `;
 
-      const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true });
+      const probeRes = await this.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true, ...evalContext });
       const probe = probeRes?.result?.value;
       if (!probe || !probe.found) {
         throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
@@ -1359,7 +1542,8 @@ export class BrowserManager {
           if (!el) return ${text.length};
           return el.isContentEditable ? (el.textContent || '').length : String(el.value ?? '').length;
         })()`,
-          returnByValue: true
+          returnByValue: true,
+          ...evalContext
         });
         if (typeof lenRes?.result?.value === "number") {
           finalLength = lenRes.result.value;
@@ -1447,7 +1631,7 @@ export class BrowserManager {
         })()
       `;
 
-        const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+        const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true, ...evalContext });
         const val = res?.result?.value;
         if (!val || !val.success) {
           throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
@@ -1464,6 +1648,7 @@ export class BrowserManager {
           action: "type",
           selector: params.selector,
           target: params.target,
+          ...(params.frame !== undefined ? { frame: params.frame } : {}),
           text,
           clearFirst,
           pressEnter,
@@ -1493,6 +1678,7 @@ export class BrowserManager {
     return this.withActiveOperation(async () => {
     await this.ensureBrowser();
     this.assertNoActiveDialog();
+    const frameCtx = await this.resolveFrameContext(params.frame);
     const maxDepth = params.maxDepth || 6;
     const textOnly = params.textOnly === true;
     const mode: BrowserSnapshotMode = params.mode ?? "compact";
@@ -1709,11 +1895,16 @@ export class BrowserManager {
       })()
     `;
 
-    const res = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+    const res = await this.send("Runtime.evaluate", {
+      expression: expr,
+      returnByValue: true,
+      ...(frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {})
+    });
     const val = res?.result?.value || {};
     const currentUrl = this.safeUrl(typeof val.url === "string" ? val.url : "");
 
-    if (!selector) {
+    const isMainFrame = frameCtx.executionContextId === undefined;
+    if (!selector && isMainFrame) {
       this.refMetadata.clear();
     }
     if (Array.isArray(val.refs)) {
@@ -1743,12 +1934,12 @@ export class BrowserManager {
       if (query) {
         lines = filterSnapshotLinesByQuery(lines, query);
       }
-      if (diff && this.lastSnapshotUrl === currentUrl && this.lastSnapshotLines.length > 0) {
+      if (diff && isMainFrame && this.lastSnapshotUrl === currentUrl && this.lastSnapshotLines.length > 0) {
         const diffRes = computeSnapshotDiff(this.lastSnapshotLines, lines);
         lines = diffRes.lines;
         diffStats = diffRes.stats;
       }
-      if (!selector && !query) {
+      if (isMainFrame && !selector && !query) {
         this.lastSnapshotUrl = currentUrl;
         this.lastSnapshotLines = baseLinesForHistory;
       }
@@ -1767,7 +1958,8 @@ export class BrowserManager {
       consoleCount: this.consoleLogs.length,
       ...(Array.isArray(val.refs) ? { refCount: val.refs.length } : {}),
       ...(includeConsole ? { consoleLogs: [...this.consoleLogs] } : {}),
-      ...(diffStats ? { diffStats } : {})
+      ...(diffStats ? { diffStats } : {}),
+      ...(frameCtx.frameInfo ? { frame: frameCtx.frameInfo } : {})
     };
     if (textOnly) {
       result.textContent = typeof val.textContent === "string" ? val.textContent : "";
@@ -2407,7 +2599,12 @@ export class BrowserManager {
     return { count: messages.length, messages: messages.slice(-limit) };
   }
 
-  public async networkMessages(params: { failuresOnly?: boolean; limit?: number } = {}): Promise<{
+  public async networkMessages(params: {
+    failuresOnly?: boolean;
+    limit?: number;
+    includeBodies?: boolean;
+    maxBodyBytes?: number;
+  } = {}): Promise<{
     count: number; requests: BrowserNetworkRecord[];
   }> {
     await this.ensureBrowser();
@@ -2415,7 +2612,38 @@ export class BrowserManager {
       ? this.networkRequests.filter(x => (x.status ?? 0) >= 400 || Boolean(x.error))
       : this.networkRequests;
     const limit = Math.min(Math.max(params.limit || 50, 1), 200);
-    return { count: requests.length, requests: requests.slice(-limit) };
+    const sliced = requests.slice(-limit).map(item => ({ ...item }));
+
+    if (params.includeBodies) {
+      const rawMax =
+        typeof params.maxBodyBytes === "number" && Number.isFinite(params.maxBodyBytes)
+          ? params.maxBodyBytes
+          : 4096;
+      const maxBodyBytes = Math.min(Math.max(Math.trunc(rawMax), 256), 16_384);
+      const maxBodiesToFetch = 20;
+      let fetched = 0;
+      for (let i = sliced.length - 1; i >= 0 && fetched < maxBodiesToFetch; i -= 1) {
+        const rec = sliced[i];
+        if (!rec.requestId || rec.error || !isTextualMimeType(rec.mimeType, rec.type)) {
+          continue;
+        }
+        fetched += 1;
+        try {
+          const bodyRes = await this.send("Network.getResponseBody", { requestId: rec.requestId }, 3000);
+          if (bodyRes && !bodyRes.base64Encoded && typeof bodyRes.body === "string") {
+            const preCap = Math.max(maxBodyBytes * 4, 65_536);
+            const wasPreCapped = bodyRes.body.length > preCap;
+            const safe = this.safeDiagnosticText(wasPreCapped ? bodyRes.body.slice(0, preCap) : bodyRes.body);
+            rec.bodyTruncated = wasPreCapped || safe.length > maxBodyBytes;
+            rec.body = safe.slice(0, maxBodyBytes);
+          }
+        } catch {
+          // Response body may have been evicted by Chromium or unavailable for redirects/preflights.
+        }
+      }
+    }
+
+    return { count: requests.length, requests: sliced };
   }
 
   /** Lightweight, read-only accessibility, responsive and navigation performance check. */

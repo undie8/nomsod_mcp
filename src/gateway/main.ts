@@ -9,6 +9,7 @@ import { getNomsodVersion } from "../shared/version.js";
 import {
   createNomsodMcpHandler,
   MCP_MAX_REQUEST_BODY_BYTES,
+  parseMcpToolsets,
   runWithMcpRequestContext
 } from "./mcp.js";
 import { createToolAuditLogger, isToolAuditEnabled } from "./audit-log.js";
@@ -69,7 +70,12 @@ export function createGatewayHttpServer(options: {
           typeof rawTokenKey === "string" && rawTokenKey.trim()
             ? rawTokenKey.trim()
             : undefined;
-        await runWithMcpRequestContext({ accountEmail, tokenKey }, () =>
+        const rawToolsets =
+          url.searchParams.get("tools")?.trim() ||
+          url.searchParams.get("toolsets")?.trim() ||
+          req.headers["x-nomsod-toolsets"];
+        const toolsets = parseMcpToolsets(rawToolsets);
+        await runWithMcpRequestContext({ accountEmail, tokenKey, toolsets }, () =>
           mcpNodeHandler(req, res)
         );
         return;

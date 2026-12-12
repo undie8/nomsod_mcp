@@ -19,11 +19,11 @@ Baseline: `v0.4.108` (`a688c87`) — Overall 3-Agent Review Score: **7.9 / 10**
 - [x] Unit tests + Subagent Review + Release `v0.4.109`.
 
 ## Phase 2 — MCP Toolsets / Slim Mode, Transfer Pipelining, Browser `iframe` & Cross-OS Polish (`v0.4.110`)
-- [ ] Add `/mcp?tools=core,browser,desktop,admin` toolset filtering (default `all` for backward compatibility; `core` cuts `tools/list` from ~24K to ~6K tokens) + `nomsod_list_toolsets` helper or header support.
-- [ ] Pipeline `transfer_file` chunks (concurrent read/write pipelining) to cut cross-WAN latency.
-- [ ] Fix `src/agent/shell-helper.ts` Linux async `-lc` login shell parity & `src/gateway/oauth.ts` trailing-slash `resource` normalization.
-- [ ] Add `iframe` targeting (`frame` param via CDP `Page.getFrameTree` / isolated execution context) to `browser_snapshot`, `browser_click`, `browser_type`, `browser_run_steps`, plus opt-in bounded JSON body capture in `browser_network`.
-- [ ] Unit tests + Subagent Review + Release `v0.4.110`.
+- [x] Add `/mcp?tools=core,browser,desktop,admin` toolset filtering (default `all` for backward compatibility; `core` cuts `tools/list` from ~24K to ~6K tokens) + `nomsod_list_toolsets` helper or header support.
+- [x] Pipeline `transfer_file` chunks (concurrent read/write pipelining) to cut cross-WAN latency.
+- [x] Fix `src/agent/shell-helper.ts` Linux async `-lc` login shell parity & `src/gateway/oauth.ts` trailing-slash `resource` normalization.
+- [x] Add `iframe` targeting (`frame` param via CDP `Page.getFrameTree` / isolated execution context) to `browser_snapshot`, `browser_click`, `browser_type`, `browser_run_steps`, plus opt-in bounded JSON body capture in `browser_network`.
+- [x] Unit tests + Subagent Review + Release `v0.4.110`.
 
 ## Phase 3 — Dashboard UX Upgrade, Smart Polling, Command Palette (`⌘K`) & Release Cockpit (`v0.4.111`)
 - [ ] Fix 15s polling form-focus loss in `src/supervisor/dashboard.ts` (skip `listContainer` re-render while an input/select/textarea inside it has focus; pause polling when `document.hidden`).

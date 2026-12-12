@@ -35,6 +35,11 @@ export function resolveGoogleAuthConfig(
   };
 }
 
+export function normalizeOAuthResource(raw: string | null | undefined, fallback: string): string {
+  const stripped = (raw || "").trim().replace(/\/+$/, "");
+  return stripped || fallback.trim().replace(/\/+$/, "");
+}
+
 function parseCookies(req: IncomingMessage): Record<string, string> {
   const header = req.headers.cookie || "";
   const out: Record<string, string> = {};
@@ -411,7 +416,8 @@ ${authControls}
       json(res, 400, { error: "invalid_request" });
       return;
     }
-    if (opts.resource !== `${this.publicBase}/mcp` || !opts.scope.split(/\s+/).includes("mcp")) {
+    const normalizedResource = normalizeOAuthResource(opts.resource, `${this.publicBase}/mcp`);
+    if (normalizedResource !== `${this.publicBase}/mcp` || !opts.scope.split(/\s+/).includes("mcp")) {
       json(res, 400, { error: "invalid_target" });
       return;
     }
@@ -421,7 +427,7 @@ ${authControls}
       redirectUri: opts.redirectUri,
       codeChallenge: opts.codeChallenge || undefined,
       scope: opts.scope,
-      resource: opts.resource,
+      resource: normalizedResource,
       ...(opts.email ? { email: opts.email } : {}),
       expiresAt: Date.now() + 5 * 60_000
     });
@@ -676,7 +682,7 @@ ${authControls}
       const codeChallenge = url.searchParams.get("code_challenge") || "";
       const codeChallengeMethod = url.searchParams.get("code_challenge_method") || "";
       const scope = url.searchParams.get("scope") || "mcp offline_access";
-      const resource = url.searchParams.get("resource") || `${this.publicBase}/mcp`;
+      const resource = normalizeOAuthResource(url.searchParams.get("resource"), `${this.publicBase}/mcp`);
 
       const client = await this.store.getClient(clientId);
       if (!isClientRedirectAllowed(client, clientId, redirectUri)) {
@@ -754,7 +760,7 @@ ${authControls}
       const state = params.get("state") || "";
       const codeChallenge = params.get("code_challenge") || "";
       const scope = params.get("scope") || "mcp offline_access";
-      const resource = params.get("resource") || `${this.publicBase}/mcp`;
+      const resource = normalizeOAuthResource(params.get("resource"), `${this.publicBase}/mcp`);
 
       const preClient = await this.store.getClient(clientId);
       const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
@@ -919,7 +925,7 @@ ${authControls}
       const state = params.get("state") || "";
       const codeChallenge = params.get("code_challenge") || "";
       const scope = params.get("scope") || "mcp offline_access";
-      const resource = params.get("resource") || `${this.publicBase}/mcp`;
+      const resource = normalizeOAuthResource(params.get("resource"), `${this.publicBase}/mcp`);
 
       const preClient = await this.store.getClient(clientId);
       const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
@@ -1304,7 +1310,7 @@ ${authControls}
         }
       }
 
-      const resource = params.get("resource") || `${this.publicBase}/mcp`;
+      const resource = normalizeOAuthResource(params.get("resource"), `${this.publicBase}/mcp`);
 
       if (resource !== `${this.publicBase}/mcp`) {
         json(res, 400, { error: "invalid_target" });

@@ -11,6 +11,8 @@ const semanticTargetSchema = z.object({
   index: z.number().int().min(0).max(500).optional()
 });
 
+const frameTargetSchema = z.union([z.string().min(1).max(500), z.number().int().min(0).max(100)]);
+
 const browserStepSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("navigate"),
@@ -21,6 +23,7 @@ const browserStepSchema = z.discriminatedUnion("action", [
     action: z.literal("click"),
     selector: z.string().min(1).optional(),
     target: semanticTargetSchema.optional(),
+    frame: frameTargetSchema.optional(),
     x: z.number().optional(),
     y: z.number().optional(),
     button: z.enum(["left", "right", "middle"]).optional(),
@@ -39,6 +42,7 @@ const browserStepSchema = z.discriminatedUnion("action", [
     action: z.literal("type"),
     selector: z.string().min(1).optional(),
     target: semanticTargetSchema.optional(),
+    frame: frameTargetSchema.optional(),
     text: z.string().max(100_000),
     clearFirst: z.boolean().optional(),
     pressEnter: z.boolean().optional(),
@@ -273,8 +277,14 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
     securedToolConfig(
       {
         title: "Inspect browser network diagnostics",
-        description: "Read request URL paths, status codes and failures only. No headers, cookies, query strings or bodies are returned.",
-        inputSchema: z.object({ deviceId: z.string().min(1), failuresOnly: z.boolean().optional(), limit: z.number().int().min(1).max(200).optional() })
+        description: "Read request URL paths, status codes and failures; optionally include bounded, redacted text/JSON response bodies via includeBodies=true.",
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          failuresOnly: z.boolean().optional(),
+          limit: z.number().int().min(1).max(200).optional(),
+          includeBodies: z.boolean().optional(),
+          maxBodyBytes: z.number().int().min(256).max(16384).optional()
+        })
       },
       readOnlyAnnotations
     ),
@@ -337,6 +347,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1),
           selector: z.string().min(1).optional(),
           target: semanticTargetSchema.optional(),
+          frame: frameTargetSchema.optional(),
           x: z.number().optional(),
           y: z.number().optional(),
           button: z.enum(["left", "right", "middle"]).optional(),
@@ -369,6 +380,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1),
           selector: z.string().min(1).optional(),
           target: semanticTargetSchema.optional(),
+          frame: frameTargetSchema.optional(),
           text: z.string().max(100_000),
           clearFirst: z.boolean().optional(),
           pressEnter: z.boolean().optional(),
@@ -377,11 +389,12 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       },
       writeAnnotations
     ),
-    async ({ deviceId, selector, target, text, clearFirst, pressEnter, inputMode }) =>
+    async ({ deviceId, selector, target, frame, text, clearFirst, pressEnter, inputMode }) =>
       textResult(
         await hub.request(deviceId, "browser.type", {
           selector,
           target,
+          frame,
           text,
           clearFirst: clearFirst ?? true,
           pressEnter,
@@ -401,6 +414,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1),
           maxDepth: z.number().int().min(1).max(10).optional(),
           selector: z.string().min(1).optional(),
+          frame: frameTargetSchema.optional(),
           textOnly: z.boolean().optional(),
           maxChars: z.number().int().min(200).max(100000).optional(),
           mode: z.enum(["compact", "interactive", "full"]).optional(),

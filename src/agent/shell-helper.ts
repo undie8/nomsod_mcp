@@ -247,6 +247,7 @@ export async function prepareShellInvocation(options: {
       shellFlag = "-lc";
     } else {
       executable = "/bin/bash";
+      shellFlag = "-lc";
     }
     try {
       await fs.access(executable);

@@ -548,24 +548,30 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
       let finalWrite: any = null;
       let writeAttempted = false;
 
+      type ChunkReadResult = {
+        bytesRead: number;
+        nextOffset: number;
+        totalBytes: number;
+        eof: boolean;
+        dataBase64: string;
+        fileSha256?: string;
+      };
+      const requestChunk = (chunkOffset: number): Promise<ChunkReadResult> =>
+        hub.request(
+          sourceDeviceId,
+          "fs.read_chunk",
+          { path: sourcePath, offset: chunkOffset, length: 512 * 1024 },
+          60_000
+        ) as Promise<ChunkReadResult>;
+      let prefetchedRead: Promise<ChunkReadResult> | null = null;
+
       try {
         while (true) {
           if (abortSignal?.aborted) {
             throw new Error("transfer_file cancelled by client");
           }
-          const readRes = (await hub.request(
-            sourceDeviceId,
-            "fs.read_chunk",
-            { path: sourcePath, offset, length: 512 * 1024 },
-            60_000
-          )) as {
-            bytesRead: number;
-            nextOffset: number;
-            totalBytes: number;
-            eof: boolean;
-            dataBase64: string;
-            fileSha256?: string;
-          };
+          const readRes = prefetchedRead ? await prefetchedRead : await requestChunk(offset);
+          prefetchedRead = null;
 
           if (offset === 0) {
             totalBytes = readRes.totalBytes;
@@ -587,6 +593,23 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
           if (abortSignal?.aborted) {
             throw new Error("transfer_file cancelled by client");
           }
+
+          let nextOffset = 0;
+          if (!readRes.eof) {
+            if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
+              throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
+            }
+            if (chunksTransferred + 1 >= maxChunks) {
+              throw new Error(`Transfer exceeded maximum chunk count (${maxChunks}) for "${sourcePath}"`);
+            }
+            nextOffset = readRes.nextOffset;
+            // Start pipelining read-ahead of chunk N+1 once chunk 0 has validated the target.
+            if (offset > 0) {
+              prefetchedRead = requestChunk(nextOffset);
+              prefetchedRead.catch(() => undefined);
+            }
+          }
+
           writeAttempted = true;
           const writeRes = await hub.request(
             targetDeviceId,
@@ -609,15 +632,13 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
             finalWrite = writeRes;
             break;
           }
-          if (typeof readRes.nextOffset !== "number" || !Number.isFinite(readRes.nextOffset) || readRes.nextOffset <= offset) {
-            throw new Error(`Invalid chunk progress while transferring "${sourcePath}" (nextOffset=${readRes.nextOffset}, offset=${offset})`);
-          }
-          if (chunksTransferred >= maxChunks) {
-            throw new Error(`Transfer exceeded maximum chunk count (${maxChunks}) for "${sourcePath}"`);
-          }
-          offset = readRes.nextOffset;
+          offset = nextOffset;
         }
       } catch (err) {
+        if (prefetchedRead) {
+          prefetchedRead.catch(() => undefined);
+          prefetchedRead = null;
+        }
         if (writeAttempted) {
           await hub
             .request(targetDeviceId, "fs.write_chunk", { path: targetPath, tempId, abort: true }, 10_000)
