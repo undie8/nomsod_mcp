@@ -211,6 +211,7 @@ describe("Round 5 hardening regressions", () => {
       read("src/supervisor/distribution.ts"),
       Promise.all([
         read("src/supervisor/memory-store.ts"),
+        read("src/supervisor/memory-store-disk.ts"),
         read("src/supervisor/memory-store-peer-sync.ts")
       ]).then(parts => parts.join("\n")),
       read("src/supervisor/runtime-manager.ts"),
