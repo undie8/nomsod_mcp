@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkGeminiUsage, killPidTree, launchProfileBrowser } from "./cdp-driver.mjs";
@@ -18,7 +19,9 @@ import {
   createTask,
   createThread,
   deleteThread,
+  exportAccountRegistry,
   getAccount,
+  getLocalNodeName,
   getMaxConcurrentWorkers,
   getOrCreateDashboardToken,
   getPoolBoard,
@@ -28,6 +31,7 @@ import {
   getUploadsDir,
   getWorkerHealthReport,
   listAccounts,
+  mergeAccountRegistry,
   pickAvailableAccount,
   reconcileStaleTasks,
   recordAccountUsage,
@@ -1019,6 +1023,17 @@ const HTML = `<!doctype html>
         const curPct = typeof u.currentUsedPct === "number" ? u.currentUsedPct : null;
         const wkPct = typeof u.weeklyUsedPct === "number" ? u.weeklyUsedPct : null;
         const isBusy = a.status === "busy";
+        const nodeStateEntries = Object.entries(a.nodeStates || {});
+        const nodePillsHtml = nodeStateEntries.length
+          ? '<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">' +
+              nodeStateEntries.map(([nodeName, ns]) => {
+                const pct = typeof ns?.currentUsedPct === "number" ? " · " + ns.currentUsedPct + "%" : "";
+                const isSelf = nodeName === board.hostNode;
+                return '<span class="pill ' + esc(ns?.status || "needs_auth") + '" title="สถานะบนเครื่อง ' + esc(nodeName) + '">' +
+                  esc(nodeName) + (isSelf ? " (นี้)" : "") + ": " + esc(ns?.status || "needs_auth") + pct + '</span>';
+              }).join("") +
+            '</div>'
+          : '';
         return \`
           <div class="card">
             <div class="row">
@@ -1031,6 +1046,7 @@ const HTML = `<!doctype html>
                 <span class="pill role \${a.liveRole === "working" ? "role-working" : a.liveRole === "controller" ? "role-controller" : ""}">\${esc(a.liveRole || "pool")}</span>
               </div>
             </div>
+            \${nodePillsHtml}
             <div class="meter-block">
               <div class="row"><span class="brand-sub">Current Window</span><span class="meta">\${curPct !== null ? curPct + "%" : "N/A"}</span></div>
               <div class="bar"><div class="\${barClass(curPct || 0)}" style="width:\${curPct || 0}%"></div></div>
@@ -1511,7 +1527,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/health") {
       reconcileStaleTasks();
       const stalledMs = Number(url.searchParams.get("stalledMs")) || 180_000;
-      sendJson(res, 200, { ok: true, ...getWorkerHealthReport({ stalledMs }) });
+      sendJson(res, 200, { ok: true, hostNode: getLocalNodeName(), ...getWorkerHealthReport({ stalledMs }) });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/cluster/registry") {
+      sendJson(res, 200, { ok: true, ...exportAccountRegistry() });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/cluster/registry/merge") {
+      const body = await readBody(req);
+      const merged = mergeAccountRegistry(body.accounts, { remoteNodeName: body.hostNode });
+      sendJson(res, 200, { ok: true, ...merged });
       return;
     }
 
@@ -1904,6 +1932,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/account-status") {
       const body = await readBody(req);
       const updated = upsertAccount({ id: body.accountId, status: body.status, role: body.role });
+      void syncClusterRegistryWithPeers();
       sendJson(res, 200, { ok: true, account: updated });
       return;
     }
@@ -1957,6 +1986,84 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+function resolveClusterRegistryPeers() {
+  const raw = [
+    process.env.NOMSOD_WORKERS_PEERS || "",
+    process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "",
+    process.env.NOMSOD_WORKERS_DASHBOARD_URL || "",
+  ].join(",");
+  const localIps = new Set(["127.0.0.1", "localhost", "::1", "0.0.0.0"]);
+  try {
+    for (const ifaces of Object.values(os.networkInterfaces() || {})) {
+      for (const iface of ifaces || []) {
+        if (iface?.address) localIps.add(iface.address);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const out = new Set();
+  for (const token of raw.split(/[;,\s]+/)) {
+    const trimmed = token.trim().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (localIps.has(u.hostname)) continue;
+      out.add(`${u.protocol}//${u.host}`);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return Array.from(out);
+}
+
+let registrySyncInFlight = false;
+async function syncClusterRegistryWithPeers() {
+  if (registrySyncInFlight) return;
+  const peers = resolveClusterRegistryPeers();
+  if (!peers.length) return;
+  registrySyncInFlight = true;
+  try {
+    const localExport = exportAccountRegistry();
+    for (const peerBase of peers) {
+      try {
+        const pullRes = await fetch(`${peerBase}/api/cluster/registry`, {
+          headers: { "x-workers-token": SHARED_TOKEN },
+          signal: AbortSignal.timeout(6_000),
+        });
+        if (pullRes.ok) {
+          const remote = await pullRes.json();
+          if (remote?.ok && Array.isArray(remote.accounts)) {
+            mergeAccountRegistry(remote.accounts, { remoteNodeName: remote.hostNode });
+          }
+        }
+      } catch {
+        // peer may be offline; ignore
+      }
+      try {
+        await fetch(`${peerBase}/api/cluster/registry/merge`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-workers-token": SHARED_TOKEN,
+          },
+          body: JSON.stringify(localExport),
+          signal: AbortSignal.timeout(6_000),
+        });
+      } catch {
+        // peer may be offline; ignore
+      }
+    }
+  } finally {
+    registrySyncInFlight = false;
+  }
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`Nomsod Gemini Workers Dashboard listening at http://${HOST}:${PORT}`);
+  const initialSync = setTimeout(() => void syncClusterRegistryWithPeers(), 5_000);
+  initialSync.unref();
+  const periodicSync = setInterval(() => void syncClusterRegistryWithPeers(), 60_000);
+  periodicSync.unref();
 });

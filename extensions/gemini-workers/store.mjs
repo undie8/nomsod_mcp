@@ -6,6 +6,66 @@ import { DatabaseSync } from "node:sqlite";
 
 const MAX_EVENTS_PER_TASK = 100;
 const MAX_TASKS_KEPT = 300;
+const VALID_NODE_STATUSES = new Set(["idle", "busy", "cooldown", "needs_auth", "error", "disabled"]);
+
+export function getLocalNodeName() {
+  const override = process.env.NOMSOD_NODE_NAME?.trim();
+  return override || os.hostname();
+}
+
+function sanitizeNodeName(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, 80);
+}
+
+function normalizeNodeStateEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const status = VALID_NODE_STATUSES.has(entry.status) ? entry.status : "needs_auth";
+  return {
+    status,
+    cooldownUntil: typeof entry.cooldownUntil === "string" && entry.cooldownUntil ? entry.cooldownUntil : null,
+    currentUsedPct: typeof entry.currentUsedPct === "number" ? entry.currentUsedPct : null,
+    weeklyUsedPct: typeof entry.weeklyUsedPct === "number" ? entry.weeklyUsedPct : null,
+    plan: typeof entry.plan === "string" && entry.plan ? entry.plan : null,
+    lastUsedAt: typeof entry.lastUsedAt === "string" && entry.lastUsedAt ? entry.lastUsedAt : null,
+    lastError: typeof entry.lastError === "string" && entry.lastError ? entry.lastError.slice(0, 240) : null,
+    updatedAt: typeof entry.updatedAt === "string" && entry.updatedAt ? entry.updatedAt : new Date().toISOString(),
+  };
+}
+
+function normalizeNodeStates(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw)) {
+    const node = sanitizeNodeName(key);
+    if (!node) continue;
+    const norm = normalizeNodeStateEntry(val);
+    if (norm) out[node] = norm;
+  }
+  return out;
+}
+
+function buildLocalNodeSnapshot(acc, nowIso) {
+  return normalizeNodeStateEntry({
+    status: acc.status || "needs_auth",
+    cooldownUntil: acc.cooldownUntil || null,
+    currentUsedPct: typeof acc.usage?.currentUsedPct === "number" ? acc.usage.currentUsedPct : null,
+    weeklyUsedPct: typeof acc.usage?.weeklyUsedPct === "number" ? acc.usage.weeklyUsedPct : null,
+    plan: acc.usage?.plan || null,
+    lastUsedAt: acc.lastUsedAt || null,
+    lastError: acc.lastError || null,
+    updatedAt: nowIso || acc.updatedAt || new Date().toISOString(),
+  });
+}
+
+function withUpdatedLocalNodeState(existingNodeStates, acc, nowIso) {
+  const node = getLocalNodeName();
+  const next = { ...normalizeNodeStates(existingNodeStates) };
+  next[node] = buildLocalNodeSnapshot(acc, nowIso);
+  return next;
+}
 
 export function getDataDir() {
   const override = process.env.NOMSOD_GEMINI_WORKERS_DIR?.trim();
@@ -139,6 +199,7 @@ function initSchema(db) {
       last_error TEXT,
       note TEXT DEFAULT '',
       usage_json TEXT,
+      node_states_json TEXT DEFAULT '{}',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -242,6 +303,10 @@ function initSchema(db) {
   const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
   if (!taskCols.includes("started_at")) {
     db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT");
+  }
+  const accCols = db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name);
+  if (!accCols.includes("node_states_json")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN node_states_json TEXT DEFAULT '{}'");
   }
 }
 
@@ -443,6 +508,7 @@ function rowToAccount(r) {
     lastError: r.last_error || null,
     note: r.note || "",
     usage: safeJsonParse(r.usage_json, null),
+    nodeStates: normalizeNodeStates(safeJsonParse(r.node_states_json, {})),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -590,7 +656,7 @@ export function upsertAccount({
       profileName: resolvedProfile,
       profileDir: path.join(getProfilesBaseDir(), resolvedProfile),
       role: resolvedRole,
-      hostNode: os.hostname(),
+      hostNode: getLocalNodeName(),
       headless: typeof headless === "boolean" ? headless : (existing.headless ?? true),
       status: status || existing.status || "needs_auth",
       cooldownUntil,
@@ -602,12 +668,13 @@ export function upsertAccount({
       createdAt: existing.createdAt || now,
       updatedAt: now,
     };
+    record.nodeStates = withUpdatedLocalNodeState(existing.nodeStates, record, now);
 
     db.prepare(`
       INSERT OR REPLACE INTO accounts (
         id, email, profile_name, profile_dir, role, host_node, headless, status,
-        cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.id,
       record.email,
@@ -623,6 +690,7 @@ export function upsertAccount({
       record.lastError,
       record.note,
       record.usage ? JSON.stringify(record.usage) : null,
+      JSON.stringify(record.nodeStates),
       record.createdAt,
       record.updatedAt
     );
@@ -641,11 +709,16 @@ function expireCooldownsInTx(db, nowMs) {
       if (usage?.currentResetAt && Date.parse(usage.currentResetAt) <= nowMs) {
         usage.currentUsedPct = 0;
       }
+      const nextNodeStates = withUpdatedLocalNodeState(
+        safeJsonParse(r.node_states_json, {}),
+        { status: "idle", cooldownUntil: null, usage, lastUsedAt: r.last_used_at, lastError: r.last_error },
+        nowIso
+      );
       db.prepare(`
         UPDATE accounts
-        SET status = 'idle', cooldown_until = NULL, manual_cooldown = 0, usage_json = ?, updated_at = ?
+        SET status = 'idle', cooldown_until = NULL, manual_cooldown = 0, usage_json = ?, node_states_json = ?, updated_at = ?
         WHERE id = ?
-      `).run(usage ? JSON.stringify(usage) : r.usage_json, nowIso, r.id);
+      `).run(usage ? JSON.stringify(usage) : r.usage_json, JSON.stringify(nextNodeStates), nowIso, r.id);
     }
   }
 }
@@ -718,9 +791,11 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
   }
 
   const nowIso = new Date(nowMs).toISOString();
-  db.prepare("UPDATE accounts SET status = 'busy', last_used_at = ?, last_error = NULL, updated_at = ? WHERE id = ?")
-    .run(nowIso, nowIso, chosen.id);
-  return { ...chosen, status: "busy", lastUsedAt: nowIso, lastError: null, updatedAt: nowIso };
+  const nextChosen = { ...chosen, status: "busy", lastUsedAt: nowIso, lastError: null, updatedAt: nowIso };
+  nextChosen.nodeStates = withUpdatedLocalNodeState(chosen.nodeStates, nextChosen, nowIso);
+  db.prepare("UPDATE accounts SET status = 'busy', last_used_at = ?, last_error = NULL, node_states_json = ?, updated_at = ? WHERE id = ?")
+    .run(nowIso, JSON.stringify(nextChosen.nodeStates), nowIso, chosen.id);
+  return nextChosen;
 }
 
 export function pickAvailableAccount(preferredAccountId, excludeIds = [], options = {}) {
@@ -863,6 +938,7 @@ export function setAccountState(accountId, patch) {
     if (!existing) return null;
     const now = new Date().toISOString();
     const next = { ...existing, ...patch, updatedAt: now };
+    next.nodeStates = withUpdatedLocalNodeState(existing.nodeStates, next, now);
     const manualCooldown =
       patch.status === "idle"
         ? 0
@@ -872,7 +948,7 @@ export function setAccountState(accountId, patch) {
 
     db.prepare(`
       UPDATE accounts
-      SET status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, note = ?, headless = ?, role = ?, updated_at = ?
+      SET status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, note = ?, headless = ?, role = ?, node_states_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       next.status,
@@ -882,6 +958,7 @@ export function setAccountState(accountId, patch) {
       next.note || "",
       next.headless ? 1 : 0,
       next.role || "worker",
+      JSON.stringify(next.nodeStates),
       now,
       id
     );
@@ -922,13 +999,136 @@ export function recordAccountUsage(accountId, usage) {
       nextCooldown = null;
     }
 
+    const nextAcc = { ...acc, usage, status: nextStatus, cooldownUntil: nextCooldown, updatedAt: nowIso };
+    nextAcc.nodeStates = withUpdatedLocalNodeState(acc.nodeStates, nextAcc, nowIso);
+
     db.prepare(`
       UPDATE accounts
-      SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, updated_at = ?
+      SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, node_states_json = ?, updated_at = ?
       WHERE id = ?
-    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, nowIso, id);
+    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, JSON.stringify(nextAcc.nodeStates), nowIso, id);
 
-    return { ...acc, usage, status: nextStatus, cooldownUntil: nextCooldown, updatedAt: nowIso };
+    return nextAcc;
+  });
+}
+
+/**
+ * Export safe cluster-syncable account registry (metadata + per-node statuses only;
+ * NEVER includes Chrome profileDir, cookies, or auth tokens).
+ */
+export function exportAccountRegistry() {
+  const localNode = getLocalNodeName();
+  const nowIso = new Date().toISOString();
+  const accounts = listAccounts().map((a) => {
+    const nodeStates = withUpdatedLocalNodeState(a.nodeStates, a, a.updatedAt || nowIso);
+    return {
+      id: a.id,
+      email: a.email || "",
+      profileName: a.profileName,
+      role: a.role || "pool",
+      headless: Boolean(a.headless),
+      note: a.note || "",
+      updatedAt: a.updatedAt || nowIso,
+      nodeStates,
+    };
+  });
+  return {
+    hostNode: localNode,
+    exportedAt: nowIso,
+    accounts,
+  };
+}
+
+/**
+ * Merge account registry metadata + per-node statuses received from a peer cluster node.
+ * - Unknown accounts are created locally as status='needs_auth' (never blocks peer's 'idle' status).
+ * - Existing accounts NEVER have their local status, cooldown, usage, or nodeStates[localNode] overwritten.
+ * - Remote node entries in nodeStates are merged by newest updatedAt timestamp.
+ */
+export function mergeAccountRegistry(remoteAccounts, options = {}) {
+  if (!Array.isArray(remoteAccounts)) {
+    return { hostNode: getLocalNodeName(), inserted: 0, updated: 0, total: listAccounts().length };
+  }
+  const localNode = getLocalNodeName();
+  const remoteNodeHint = sanitizeNodeName(options.remoteNodeName || "");
+  return withTransaction((db) => {
+    const nowIso = new Date().toISOString();
+    let inserted = 0;
+    let updated = 0;
+
+    for (const raw of remoteAccounts) {
+      if (!raw || typeof raw !== "object") continue;
+      const accountId = sanitizeId(raw.id || (raw.email ? String(raw.email).split("@")[0] : ""), "");
+      if (!accountId) continue;
+
+      const remoteStates = normalizeNodeStates(raw.nodeStates);
+      if (remoteNodeHint && !remoteStates[remoteNodeHint] && raw.status) {
+        const fallbackEntry = normalizeNodeStateEntry({
+          status: raw.status,
+          updatedAt: raw.updatedAt || nowIso,
+        });
+        if (fallbackEntry) remoteStates[remoteNodeHint] = fallbackEntry;
+      }
+
+      const existing = rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(accountId));
+      if (!existing) {
+        const resolvedProfile = sanitizeId(raw.profileName || `gw-${accountId}`, `gw-${accountId}`);
+        const resolvedRole = ["pool", "worker", "controller", "both"].includes(raw.role) ? raw.role : "pool";
+        const mergedStates = { ...remoteStates };
+        mergedStates[localNode] = buildLocalNodeSnapshot({ status: "needs_auth" }, nowIso);
+        db.prepare(`
+          INSERT INTO accounts (
+            id, email, profile_name, profile_dir, role, host_node, headless, status,
+            cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'needs_auth', NULL, 0, NULL, NULL, ?, NULL, ?, ?, ?)
+        `).run(
+          accountId,
+          typeof raw.email === "string" ? raw.email.trim() : "",
+          resolvedProfile,
+          path.join(getProfilesBaseDir(), resolvedProfile),
+          resolvedRole,
+          localNode,
+          raw.headless === false ? 0 : 1,
+          typeof raw.note === "string" ? raw.note.trim() : "",
+          JSON.stringify(mergedStates),
+          nowIso,
+          nowIso
+        );
+        inserted += 1;
+        continue;
+      }
+
+      const mergedStates = withUpdatedLocalNodeState(existing.nodeStates, existing, existing.updatedAt || nowIso);
+      let changed = false;
+      for (const [peerNode, peerState] of Object.entries(remoteStates)) {
+        if (peerNode === localNode) continue;
+        const currentPeer = mergedStates[peerNode];
+        const curMs = currentPeer?.updatedAt ? Date.parse(currentPeer.updatedAt) : -1;
+        const incMs = peerState.updatedAt ? Date.parse(peerState.updatedAt) : 0;
+        if (!currentPeer || (Number.isFinite(incMs) && incMs > curMs)) {
+          mergedStates[peerNode] = peerState;
+          changed = true;
+        }
+      }
+
+      const nextEmail = existing.email || (typeof raw.email === "string" ? raw.email.trim() : "");
+      const nextNote = existing.note || (typeof raw.note === "string" ? raw.note.trim() : "");
+      if (nextEmail !== existing.email || nextNote !== existing.note) {
+        changed = true;
+      }
+
+      if (changed) {
+        db.prepare(`
+          UPDATE accounts
+          SET email = ?, note = ?, node_states_json = ?
+          WHERE id = ?
+        `).run(nextEmail, nextNote, JSON.stringify(mergedStates), accountId);
+        updated += 1;
+      }
+    }
+
+    const total = db.prepare("SELECT COUNT(*) AS c FROM accounts").get().c;
+    return { hostNode: localNode, inserted, updated, total };
   });
 }
 
@@ -1810,6 +2010,7 @@ export function getPoolBoard(limitTasks = 15) {
       lastUsedAt: a.lastUsedAt,
       lastError: a.lastError,
       profileExists: fs.existsSync(a.profileDir),
+      nodeStates: withUpdatedLocalNodeState(a.nodeStates, { ...a, status: effectiveStatus }, a.updatedAt),
     };
   });
 
@@ -1835,7 +2036,7 @@ export function getPoolBoard(limitTasks = 15) {
   });
 
   return {
-    hostNode: os.hostname(),
+    hostNode: getLocalNodeName(),
     stateFile: getDbPath(),
     accounts,
     recentTasks: tasks,

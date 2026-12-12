@@ -82,9 +82,29 @@ export class ClusterDashboard {
         }
       }
 
+      const workersPort = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOMSOD_WORKERS_UI_PORT || 8771) || 8771;
+      const localWorkersUrl = `http://127.0.0.1:${workersPort}`;
+      const onlineDeviceIds = new Set(
+        typeof this.deps.listDevices === "function"
+          ? this.deps
+              .listDevices()
+              .filter(d => d.online)
+              .map(d => d.deviceId)
+          : []
+      );
+      const discoveredPeerWorkersUrls =
+        typeof this.deps.sshMeshStore?.listDedupedNodes === "function"
+          ? this.deps.sshMeshStore
+              .listDedupedNodes(false)
+              .filter(node => Boolean(node.tailscaleIp) && onlineDeviceIds.has(node.deviceId))
+              .map(node => `http://${node.tailscaleIp}:${workersPort}`)
+          : [];
+
       const targets = [
-        process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771",
-        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || ""
+        process.env.NOMSOD_WORKERS_DASHBOARD_URL || localWorkersUrl,
+        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "",
+        localWorkersUrl,
+        ...discoveredPeerWorkersUrls
       ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
       // Resolve shared token for Tailscale auth (env or local data dir)
@@ -191,13 +211,13 @@ export class ClusterDashboard {
           sendJson(res, 503, {
             ok: false,
             error: "workers_dashboard_offline",
-            hint: "Start the local Gemini Workers dashboard via worker_dashboard_start on Undie."
+            hint: "No online Cluster Agent is currently serving Gemini Workers Dashboard."
           });
         } else {
           sendHtml(
             res,
             503,
-            "<!doctype html><html><body style='font-family:system-ui;padding:32px;background:#09090b;color:#fafafa;'><h3>Gemini Workers Dashboard is offline</h3><p>Start it via <code>worker_dashboard_start</code> on Undie or return to <a href='/' style='color:#fafafa;'>Nomsod MCP</a>.</p></body></html>"
+            "<!doctype html><html><body style='font-family:system-ui;padding:32px;background:#09090b;color:#fafafa;'><h3>Gemini Workers Dashboard is offline</h3><p>Ensure at least one Cluster Agent node is online with Gemini Workers enabled, or return to <a href='/' style='color:#fafafa;'>Nomsod MCP</a>.</p></body></html>"
           );
         }
       }

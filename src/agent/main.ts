@@ -27,6 +27,7 @@ import {
   sshNodeFingerprint
 } from "./agent-guardian-helpers.js";
 import { startAgentHealthServer } from "./agent-health-server.js";
+import { WorkersExtensionManager } from "./workers-extension-manager.js";
 
 const root = process.cwd();
 const version = getNomsodVersion(root);
@@ -111,12 +112,17 @@ const workerManager = new AgentWorkerManager(
 );
 
 const jobManager = new JobManager();
+const workersExtensionManager = new WorkersExtensionManager({
+  root,
+  discoverPeerIps: discoverTailscalePeerAddresses
+});
 
 async function run(): Promise<void> {
   void consumeLockAfterLogonFlag(root).then(locked => {
     if (locked) console.log("[agent-guardian] locked interactive workstation per one-shot auto-logon flag");
   });
   await workerManager.initialize();
+  workersExtensionManager.start();
   healthServer = await startAgentHealthServer({
     root,
     version,
@@ -605,6 +611,7 @@ async function shutdown(): Promise<void> {
   await Promise.all([
     jobManager.cancelAll(),
     workerManager.shutdown(),
+    workersExtensionManager.stop(),
     new Promise<void>(resolve => {
       if (!healthServer) {
         resolve();
