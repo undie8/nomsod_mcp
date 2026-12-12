@@ -74,6 +74,20 @@ explain procedures but must not override the tool-approval contract in this file
    dialogs on connected machines (set `NOMSOD_DISABLE_CDP_AUTO_APPROVE=1` to
    opt out).
 
+## Multi-node dev repo registration & release sync
+
+- Never sync `.git/` via file-level cluster sync; use Git (`--ff-only`) only.
+- When cloning this repo onto a new cluster node for development, register
+  `NOMSOD_DEV_REPO_DIR="<absolute-repo-path>"` in that node's local Nomsod MCP
+  `.env` (`%LOCALAPPDATA%\Nomsod MCP\.env` on Windows,
+  `~/Library/Application Support/Nomsod MCP/.env` on macOS). Leave it unset on
+  runtime-only / Support Mode nodes so updaters and peer sync skip them safely.
+- Release & sync in one command from the primary dev machine:
+  `.\scripts\release\publish.ps1 -DistributionTarget "$env:LOCALAPPDATA\Nomsod MCP\data\distribution" -Push -SyncPeers`
+  (or standalone peer sync via `.\scripts\release\sync-cluster-repos.ps1`).
+  Both updaters (`update.ps1`/`update.sh`) and `sync-cluster-repos.ps1` only
+  fast-forward when on `main` with a clean working tree.
+
 ## Deployment and host confirmations
 
 - The owner requests fast approvals but still controls authorization for
