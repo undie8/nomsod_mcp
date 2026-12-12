@@ -79,7 +79,8 @@ describe("Round 9 hardening", () => {
     });
     expect(legacyToken.startsWith("ndt_")).toBe(true);
     expect(await legacyRegistry.verify("dev-legacy", legacyToken)).toBe(true);
-    expect(await legacyRegistry.verify("dev-legacy", legacyToken.slice(0, -1) + "0")).toBe(false);
+    const badLastChar = legacyToken.endsWith("0") ? "1" : "0";
+    expect(await legacyRegistry.verify("dev-legacy", legacyToken.slice(0, -1) + badLastChar)).toBe(false);
     expect(await legacyRegistry.verify("dev-legacy", "short")).toBe(false);
   });
 
