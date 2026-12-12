@@ -87,12 +87,12 @@ describe("Round 17 Slice C — Agent & Script Hardening", () => {
   });
 
   it("3. creates control.key atomically with flag 'wx' and returns winning key on EEXIST race", async () => {
-    const mainSrc = await fs.readFile(path.resolve("src/agent/main.ts"), "utf8");
+    const mainSrc = await fs.readFile(path.resolve("src/agent/agent-guardian-helpers.ts"), "utf8");
     const fnMatch = mainSrc.match(
-      /function loadOrCreateAgentControlKey\(baseDir: string\): string \{[\s\S]*?\r?\n\}/
+      /(?:export )?function loadOrCreateAgentControlKey\(baseDir: string\): string \{[\s\S]*?\r?\n\}/
     );
     expect(fnMatch, "loadOrCreateAgentControlKey should exist").not.toBeNull();
-    const fnSrc = fnMatch![0];
+    const fnSrc = fnMatch![0].replace(/^export /, "");
 
     expect(fnSrc).toContain('flag: "wx"');
     expect(fnSrc).toContain("mode: 0o600");

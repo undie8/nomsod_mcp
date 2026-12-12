@@ -146,10 +146,15 @@ describe("Round 16 Slice C — Agent, Boot Bridge, & Script Hardening", () => {
   });
 
   it("4. enforces X-Nomsod-Control-Key auth on /jobs and /jobs/cancel and redacts params.text in lastAction.detail", async () => {
-    const mainSrc = await fs.readFile(path.resolve("src/agent/main.ts"), "utf8");
+    const mainSrc =
+      (await fs.readFile(path.resolve("src/agent/main.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/agent-guardian-helpers.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/agent-health-server.ts"), "utf8"));
     expect(mainSrc).toContain("crypto.timingSafeEqual");
     expect(mainSrc).toContain('req.headers["x-nomsod-control-key"]');
-    expect(mainSrc).toContain("isAuthorizedControlRequest(req, root)");
+    expect(mainSrc).toContain("isAuthorizedControlRequest(req, root");
     expect(mainSrc).toContain('? "[redacted]"');
     // Public /health endpoint schema remains intact
     expect(mainSrc).toContain('service: "nomsod-agent-guardian"');

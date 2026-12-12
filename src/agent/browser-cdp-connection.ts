@@ -1,0 +1,488 @@
+import WebSocket from "ws";
+import type { BrowserCloseResult, BrowserDialogInfo } from "../shared/browser-types.js";
+import type { LaunchedBrowser } from "./browser-launcher.js";
+import type { ProfileLockHandle } from "./browser-profiles.js";
+import {
+  fetchHttpDevToolsTargets,
+  type BrowserTargetInfo
+} from "./browser-chrome-discovery.js";
+
+export interface PendingCdpRequest {
+  resolve: (val: any) => void;
+  reject: (err: any) => void;
+  timer: NodeJS.Timeout;
+  method: string;
+  sessionId?: string;
+}
+
+export interface BrowserCdpConnectionContext {
+  getWs: () => WebSocket | null;
+  setWs: (ws: WebSocket | null) => void;
+  getBrowser: () => LaunchedBrowser | null;
+  setBrowser: (b: LaunchedBrowser | null) => void;
+  getAttachedPort: () => number | null;
+  setAttachedPort: (port: number | null) => void;
+  getActiveTargetId: () => string | null;
+  setActiveTargetId: (id: string | null) => void;
+  getBrowserWsUrl: () => string | null;
+  setBrowserWsUrl: (url: string | null) => void;
+  getActiveSessionId: () => string | null;
+  setActiveSessionId: (id: string | null) => void;
+  getCloseGeneration: () => number;
+  bumpCloseGeneration: () => number;
+  getPendingRequests: () => Map<number, PendingCdpRequest>;
+  getEventListeners: () => Map<string, Set<(params: any) => void>>;
+  setActiveDialog: (dialog: BrowserDialogInfo | null) => void;
+  clearInflightRequests: () => void;
+  getActiveProfileLock: () => ProfileLockHandle | null;
+  setActiveProfileLock: (lock: ProfileLockHandle | null) => void;
+  resetAllRuntimeState: () => void;
+  clearIdleTimer: () => void;
+  registerDiagnostics: () => void;
+  discoverBrowserWsUrl: (port: number) => Promise<string | null>;
+  tryAutoApproveRemoteDebuggingDialog: (signal: AbortSignal) => Promise<boolean>;
+  assertLoopbackWsUrl: (wsUrl: string, port: number) => URL;
+  safeUrl: (raw: string) => string;
+  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
+  sendRaw: (
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+    sessionId?: string
+  ) => Promise<any>;
+  closeCurrentWs: (reason?: string) => void;
+  connectWs: (url: string, timeoutMs?: number) => Promise<void>;
+  handleMessage: (data: string) => void;
+  connectTarget: (target: BrowserTargetInfo, port: number) => Promise<void>;
+  targets: (port: number) => Promise<BrowserTargetInfo[]>;
+  close: () => Promise<BrowserCloseResult>;
+  getLaunchPromise: () => Promise<void> | null;
+  setLaunchPromise: (p: Promise<void> | null) => void;
+  getClosePromise: () => Promise<BrowserCloseResult> | null;
+}
+
+export function closeCurrentWsHelper(
+  ctx: BrowserCdpConnectionContext,
+  reason = "CDP WebSocket closed"
+): void {
+  const previous = ctx.getWs();
+  ctx.setWs(null);
+  const pendingRequests = ctx.getPendingRequests();
+  for (const [id, pending] of pendingRequests.entries()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(`${reason} while waiting for ${pending.method}`));
+    pendingRequests.delete(id);
+  }
+  if (previous) {
+    try {
+      previous.close();
+    } catch {}
+  }
+}
+
+export async function targetsViaBrowserWsHelper(
+  ctx: BrowserCdpConnectionContext,
+  wsUrl: string
+): Promise<BrowserTargetInfo[]> {
+  const ws = ctx.getWs();
+  const canReuseWs = ctx.getBrowserWsUrl() === wsUrl && ws && ws.readyState === WebSocket.OPEN;
+  if (canReuseWs) {
+    const res = await ctx.sendRaw("Target.getTargets", {}, 10000);
+    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+    return infos
+      .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
+      .map((item: any) => ({
+        id: item.targetId,
+        type: item.type,
+        title: typeof item.title === "string" ? item.title : "",
+        url: typeof item.url === "string" ? item.url : "",
+        viaBrowserSession: true
+      }));
+  }
+
+  // Open and REUSE a single persistent browser-level WebSocket so Chrome 136+
+  // remote debugging only prompts once (and can be auto-approved while pending).
+  if (ctx.getWs()) {
+    ctx.closeCurrentWs("replacing browser websocket");
+  }
+  ctx.setActiveSessionId(null);
+
+  const abortController = new AbortController();
+  const autoApprovePromise = ctx.tryAutoApproveRemoteDebuggingDialog(abortController.signal).catch(() => false);
+  try {
+    await ctx.connectWs(wsUrl, 15000);
+    ctx.setBrowserWsUrl(wsUrl);
+    const res = await ctx.sendRaw("Target.getTargets", {}, 15000);
+    const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
+    return infos
+      .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
+      .map((item: any) => ({
+        id: item.targetId,
+        type: item.type,
+        title: typeof item.title === "string" ? item.title : "",
+        url: typeof item.url === "string" ? item.url : "",
+        viaBrowserSession: true
+      }));
+  } catch (err: any) {
+    if (ctx.getWs()) {
+      ctx.closeCurrentWs("replacing browser websocket");
+    }
+    ctx.setBrowserWsUrl(null);
+    ctx.setActiveSessionId(null);
+    const msg = String(err?.message || err || "");
+    if (/timeout/i.test(msg)) {
+      throw new Error(
+        "Timeout querying Chrome DevTools targets via DevToolsActivePort (Chrome 136+ may be waiting for the 'Allow remote debugging?' confirmation dialog; auto-approval was attempted)."
+      );
+    }
+    throw err;
+  } finally {
+    abortController.abort();
+    void autoApprovePromise;
+  }
+}
+
+export async function fetchTargetsHelper(
+  ctx: BrowserCdpConnectionContext,
+  port: number
+): Promise<BrowserTargetInfo[]> {
+  const httpTargets = await fetchHttpDevToolsTargets(port);
+  if (httpTargets) return httpTargets;
+
+  const browserWsUrl = await ctx.discoverBrowserWsUrl(port);
+  if (browserWsUrl) {
+    const targets = await targetsViaBrowserWsHelper(ctx, browserWsUrl);
+    ctx.setBrowserWsUrl(browserWsUrl);
+    return targets;
+  }
+
+  throw new Error("Chrome DevTools not responding on localhost port " + port);
+}
+
+export async function connectTargetHelper(
+  ctx: BrowserCdpConnectionContext,
+  target: BrowserTargetInfo,
+  port: number
+): Promise<void> {
+  const gen = ctx.getCloseGeneration();
+  const browserWsUrl = ctx.getBrowserWsUrl();
+  if (target.viaBrowserSession && browserWsUrl) {
+    const endpoint = ctx.assertLoopbackWsUrl(browserWsUrl, port);
+    const ws = ctx.getWs();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      ctx.closeCurrentWs();
+      await ctx.connectWs(endpoint.toString());
+    } else if (ctx.getActiveSessionId()) {
+      try {
+        await ctx.sendRaw("Target.detachFromTarget", { sessionId: ctx.getActiveSessionId() }, 5000);
+      } catch {}
+      ctx.setActiveSessionId(null);
+    }
+    if (ctx.getCloseGeneration() !== gen) {
+      ctx.closeCurrentWs("Browser session closed during target attach");
+      throw new Error("Browser session closed while attaching target");
+    }
+    const attached = await ctx.sendRaw("Target.attachToTarget", { targetId: target.id, flatten: true }, 10000);
+    if (ctx.getCloseGeneration() !== gen) {
+      ctx.closeCurrentWs("Browser session closed during target attach");
+      throw new Error("Browser session closed while attaching target");
+    }
+    if (!attached?.sessionId || typeof attached.sessionId !== "string") {
+      throw new Error("Failed to attach CDP session to selected Chrome tab");
+    }
+    ctx.setActiveSessionId(attached.sessionId);
+    ctx.setActiveTargetId(target.id);
+    ctx.registerDiagnostics();
+    await ctx.send("Page.enable");
+    await ctx.send("Runtime.enable");
+    await ctx.send("DOM.enable");
+    await ctx.send("Network.enable", { maxTotalBufferSize: 1000000 });
+    return;
+  }
+
+  if (!target.webSocketDebuggerUrl) throw new Error("Selected Chrome tab does not expose a CDP endpoint");
+  const endpoint = ctx.assertLoopbackWsUrl(target.webSocketDebuggerUrl, port);
+  ctx.setBrowserWsUrl(null);
+  ctx.setActiveSessionId(null);
+  ctx.closeCurrentWs();
+  await ctx.connectWs(endpoint.toString());
+  if (ctx.getCloseGeneration() !== gen) {
+    ctx.closeCurrentWs("Browser session closed during target attach");
+    throw new Error("Browser session closed while attaching target");
+  }
+  ctx.setActiveTargetId(target.id);
+  ctx.registerDiagnostics();
+  await ctx.send("Page.enable");
+  await ctx.send("Runtime.enable");
+  await ctx.send("DOM.enable");
+  await ctx.send("Network.enable", { maxTotalBufferSize: 1000000 });
+}
+
+export async function connectWsHelper(
+  ctx: BrowserCdpConnectionContext,
+  url: string,
+  timeoutMs = 10000
+): Promise<void> {
+  const gen = ctx.getCloseGeneration();
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { ws.terminate(); } catch {}
+      reject(new Error("Timeout connecting to browser WebSocket debugger"));
+    }, timeoutMs);
+
+    ws.on("open", () => {
+      clearTimeout(timer);
+      if (settled) {
+        try { ws.terminate(); } catch {}
+        return;
+      }
+      if (ctx.getCloseGeneration() !== gen) {
+        settled = true;
+        try { ws.close(); } catch {
+          try { ws.terminate(); } catch {}
+        }
+        reject(new Error("Browser session closed while connecting WebSocket"));
+        return;
+      }
+      settled = true;
+      ctx.setWs(ws);
+      resolve();
+    });
+
+    ws.on("error", (err) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
+    ws.on("message", (raw) => {
+      if (ctx.getWs() !== ws) return;
+      ctx.handleMessage(raw.toString());
+    });
+
+    ws.on("close", () => {
+      if (!settled) {
+        clearTimeout(timer);
+        settled = true;
+        reject(new Error("CDP WebSocket closed before connection opened"));
+        return;
+      }
+      if (ctx.getWs() !== ws) return;
+      const pendingRequests = ctx.getPendingRequests();
+      for (const [, pending] of pendingRequests.entries()) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error(`CDP connection closed while waiting for ${pending.method}`));
+      }
+      pendingRequests.clear();
+      ctx.setWs(null);
+      ctx.setActiveSessionId(null);
+      ctx.setActiveTargetId(null);
+    });
+  });
+}
+
+export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: string): void {
+  let msg: any;
+  try {
+    msg = JSON.parse(data);
+  } catch {
+    return;
+  }
+
+  const pendingRequests = ctx.getPendingRequests();
+  if (msg.id !== undefined) {
+    const pending = pendingRequests.get(msg.id);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingRequests.delete(msg.id);
+      if (msg.error) {
+        pending.reject(new Error(`CDP Error [${pending.method}]: ${msg.error.message}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+    }
+    return;
+  }
+
+  if (msg.method) {
+    if (msg.method === "Target.detachedFromTarget") {
+      const detachedSessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : null;
+      const detachedTargetId = typeof msg.params?.targetId === "string" ? msg.params.targetId : null;
+      const currentSessionId = ctx.getActiveSessionId();
+      const matchesSession = Boolean(detachedSessionId && detachedSessionId === currentSessionId);
+      const matchesTarget = Boolean(detachedTargetId && detachedTargetId === ctx.getActiveTargetId());
+      if (matchesSession || matchesTarget) {
+        const matchedSessionId = currentSessionId ?? detachedSessionId;
+        ctx.setActiveSessionId(null);
+        ctx.setActiveTargetId(null);
+        ctx.setActiveDialog(null);
+        ctx.clearInflightRequests();
+        for (const [id, pending] of pendingRequests.entries()) {
+          const belongsToDetachedSession = matchedSessionId
+            ? pending.sessionId === matchedSessionId || (detachedSessionId !== null && pending.sessionId === detachedSessionId)
+            : ctx.getBrowserWsUrl() === null;
+          if (belongsToDetachedSession) {
+            clearTimeout(pending.timer);
+            pendingRequests.delete(id);
+            pending.reject(new Error(`CDP target detached while waiting for ${pending.method}`));
+          }
+        }
+      }
+    }
+    const activeSessionId = ctx.getActiveSessionId();
+    if (activeSessionId && msg.sessionId && msg.sessionId !== activeSessionId) {
+      return;
+    }
+    const listeners = ctx.getEventListeners().get(msg.method);
+    if (listeners) {
+      for (const cb of listeners) {
+        try {
+          cb(msg.params);
+        } catch {}
+      }
+    }
+  }
+}
+
+export async function connectAttachedChromeHelper(
+  ctx: BrowserCdpConnectionContext,
+  params: { port: number; urlContains?: string }
+): Promise<{
+  ok: boolean;
+  mode: "attached";
+  port: number;
+  targetId: string;
+  url: string;
+  title: string;
+}> {
+  const port = params.port;
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error("CDP port must be an integer between 1024 and 65535");
+  }
+  const entryGen = ctx.getCloseGeneration();
+  while (ctx.getLaunchPromise() || ctx.getClosePromise()) {
+    const closeP = ctx.getClosePromise();
+    if (closeP) {
+      await closeP.catch(() => {});
+    }
+    const launchP = ctx.getLaunchPromise();
+    if (launchP) {
+      await launchP.catch(() => {});
+    }
+  }
+  if (ctx.getCloseGeneration() !== entryGen) {
+    throw new Error("Browser session closed during connect");
+  }
+  let connectResult!: {
+    ok: boolean;
+    mode: "attached";
+    port: number;
+    targetId: string;
+    url: string;
+    title: string;
+  };
+  const task = (async () => {
+    if (ctx.getBrowser()) await ctx.close();
+    const gen = ctx.getCloseGeneration();
+    try {
+      const available = await ctx.targets(port);
+      if (ctx.getCloseGeneration() !== gen) {
+        throw new Error("Browser session closed during connect");
+      }
+      const target = params.urlContains
+        ? available.find(t => t.url.includes(params.urlContains!))
+        : available[0];
+      if (!target) {
+        throw new Error(
+          available.length === 0
+            ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
+            : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
+        );
+      }
+      ctx.clearIdleTimer();
+      ctx.setAttachedPort(port);
+      await ctx.connectTarget(target, port);
+      if (ctx.getCloseGeneration() !== gen) {
+        throw new Error("Browser session closed during connect");
+      }
+      connectResult = {
+        ok: true,
+        mode: "attached",
+        port,
+        targetId: target.id,
+        url: ctx.safeUrl(target.url),
+        title: target.title
+      };
+    } catch (err) {
+      ctx.closeCurrentWs("Browser connect failed");
+      ctx.setBrowserWsUrl(null);
+      ctx.setActiveSessionId(null);
+      ctx.setActiveTargetId(null);
+      ctx.setAttachedPort(null);
+      throw err;
+    }
+  })();
+  ctx.setLaunchPromise(task);
+  try {
+    await task;
+    return connectResult;
+  } finally {
+    if (ctx.getLaunchPromise() === task) {
+      ctx.setLaunchPromise(null);
+    }
+  }
+}
+
+export async function closeBrowserInternalHelper(
+  ctx: BrowserCdpConnectionContext
+): Promise<BrowserCloseResult> {
+  const myCloseGen = ctx.bumpCloseGeneration();
+  ctx.clearIdleTimer();
+  const wasAttached = ctx.getAttachedPort() !== null;
+  const browserToClose = ctx.getBrowser();
+  ctx.setBrowser(null);
+  const lockToRelease = ctx.getActiveProfileLock();
+  ctx.setActiveProfileLock(null);
+
+  try {
+    if (browserToClose) {
+      const gracefulClose = async () => {
+        const ws = ctx.getWs();
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          await ctx.sendRaw("Browser.close", {}, 3000);
+        }
+      };
+      try {
+        await browserToClose.close({ gracefulClose });
+      } catch {}
+    }
+  } finally {
+    if (lockToRelease) {
+      try {
+        await lockToRelease.release();
+      } catch {}
+    }
+  }
+
+  if (ctx.getCloseGeneration() === myCloseGen) {
+    const pendingRequests = ctx.getPendingRequests();
+    for (const [id, pending] of pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Browser session closed"));
+      pendingRequests.delete(id);
+    }
+    ctx.closeCurrentWs();
+    ctx.resetAllRuntimeState();
+  }
+  return {
+    ok: true,
+    message: wasAttached
+      ? "Detached from Chrome; user browser remains running"
+      : "Headless browser closed"
+  };
+}

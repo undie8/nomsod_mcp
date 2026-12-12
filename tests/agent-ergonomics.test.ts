@@ -221,7 +221,10 @@ describe("searchFiles large-file visibility", () => {
 
 describe("agent Guardian/Worker shell routing boundary", () => {
   it("routes shell.exec through the replaceable worker while keeping async job.* methods in Guardian", async () => {
-    const mainSource = await fs.readFile(path.resolve(process.cwd(), "src/agent/main.ts"), "utf8");
+    const mainSource =
+      (await fs.readFile(path.resolve(process.cwd(), "src/agent/main.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve(process.cwd(), "src/agent/agent-guardian-helpers.ts"), "utf8"));
     expect(mainSource).not.toContain('if (request.method === "shell.exec")');
     expect(mainSource).toContain('if (request.method === "job.start")');
     expect(mainSource).toContain('if (request.method === "job.list")');

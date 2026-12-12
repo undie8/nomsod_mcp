@@ -1,10 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import path from "node:path";
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import http from "node:http";
 import os from "node:os";
-import { URL } from "node:url";
 import { AgentHub } from "../gateway/agent-hub.js";
 import { OAuthService, resolveGoogleAuthConfig } from "../gateway/oauth.js";
 import { DeviceRegistry } from "../gateway/registry.js";
@@ -17,7 +12,6 @@ import { resolveClusterId } from "../shared/single-cluster.js";
 import { resolveClusterKey } from "../shared/cluster-token.js";
 import { PeerListener, detectTailscaleIpv4 } from "./peer-listener.js";
 import { ClusterMonitor, isLocalTunnelReady } from "./cluster-consistency.js";
-import { decideTunnelAction, initialTunnelWatchdogState } from "./tunnel-watchdog.js";
 import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore } from "./session-store.js";
@@ -31,7 +25,7 @@ import {
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import { ClusterSshTargetStore } from "./ssh-target-store.js";
 import { createSshTargetDispatcher } from "./ssh-target-dispatcher.js";
-import { createSupportClusterCoordinator, type SupportLiveDevice } from "./support-cluster-coordinator.js";
+import { createSupportClusterCoordinator } from "./support-cluster-coordinator.js";
 import { createPeerHttpServer } from "./peer-http-server.js";
 import { createControlHttpServer } from "./control-http-server.js";
 import { createPublicHttpServer } from "./public-http-server.js";
@@ -39,44 +33,22 @@ import {
   type SshTargetProbeResult,
   type SshTargetSaveParams
 } from "../shared/ssh-target-types.js";
-import {
-  ClusterUpstreamMcpStore
-} from "./upstream-mcp-store.js";
+import { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 import { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { ClusterRelayStore } from "./relay-store.js";
 import { ClusterEventBus } from "./cluster-events.js";
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
+import { SupportRateLimiter, SupportSessionStore } from "./support-sessions.js";
+import type { SupportSessionRecord } from "../shared/support-types.js";
+import { startMacHousekeeping } from "./mac-housekeeping.js";
 import {
-  createPeerRequestAuth,
-  verifyPeerResponseSig
-} from "./cluster-sync-utils.js";
-import {
-  SupportRateLimiter,
-  SupportSessionStore
-} from "./support-sessions.js";
-import type {
-  SupportSessionRecord
-} from "../shared/support-types.js";
+  buildVirtualSshDevices as buildVirtualSshDevicesHelper,
+  createPeerJsonRequester,
+  loadOrCreateControlKey,
+  seedOrLoadGoogleAuthFromClusterSecrets,
+  syncClusterReposAction
+} from "./supervisor-peer-client.js";
 
-function loadOrCreateControlKey(rootDir: string): string {
-  const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
-  if (configured) return configured;
-
-  const keyPath = process.env.NOMSOD_CONTROL_KEY_PATH || path.resolve(rootDir, "data", "control.key");
-
-  try {
-    if (existsSync(keyPath)) {
-      const existing = readFileSync(keyPath, "utf8").trim();
-      if (existing) return existing;
-    }
-  } catch {}
-
-  const generated = "nsc_" + randomBytes(32).toString("base64url");
-  mkdirSync(path.dirname(keyPath), { recursive: true });
-  writeFileSync(keyPath, generated + "\n", { encoding: "utf8", mode: 0o600 });
-  try { chmodSync(keyPath, 0o600); } catch {}
-  return generated;
-}
 const root = process.cwd();
 const version = getNomsodVersion(root);
 const host = process.env.NOMSOD_GATEWAY_HOST || "127.0.0.1";
@@ -101,139 +73,6 @@ const agentHealthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 
 let macHousekeepingTimers: NodeJS.Timeout[] = [];
 const cloudflaredMetricsPort = Number(process.env.NOMSOD_CLOUDFLARED_METRICS_PORT || 34106);
 let localTunnelReady = false;
-
-function launchDetached(command: string, args: string[]): void {
-  try {
-    const child = spawn(command, args, {
-      cwd: root,
-      detached: true,
-      stdio: "ignore",
-      env: process.env
-    });
-    child.on("error", (error) => {
-      console.warn(`[supervisor] detached process error: ${command}: ${String(error)}`);
-    });
-    child.unref();
-  } catch (error) {
-    console.warn(`[supervisor] detached launch failed: ${command}: ${String(error)}`);
-  }
-}
-
-function isHealthy(url: string, timeoutMs = 5_000): Promise<boolean> {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = (value: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-
-    const req = http.get(url, res => {
-      res.resume();
-      finish(Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 400));
-    });
-
-    req.on("error", () => finish(false));
-    req.setTimeout(timeoutMs, () => {
-      req.destroy();
-      finish(false);
-    });
-  });
-}
-
-function startMacHousekeeping(): void {
-  if (process.platform !== "darwin") return;
-
-  const updaterRunner = path.resolve(root, "scripts", "macos", "Nomsod MCP Updater");
-  const domain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "";
-
-  const runUpdater = () => {
-    if (!existsSync(updaterRunner)) return;
-    launchDetached("/bin/sh", [updaterRunner, root]);
-  };
-
-  let agentCheckInFlight = false;
-  const checkAgent = async () => {
-    if (agentCheckInFlight) return;
-    agentCheckInFlight = true;
-    try {
-      const healthy = await isHealthy(`http://127.0.0.1:${agentHealthPort}/health`);
-      if (healthy || !domain) return;
-      console.warn("[supervisor] agent health check failed; requesting launchd restart");
-      launchDetached("/bin/launchctl", ["kickstart", "-k", `${domain}/com.nomsod.mcp.agent`]);
-    } finally {
-      agentCheckInFlight = false;
-    }
-  };
-
-  const tunnelLabel = "com.nomsod.mcp.cloudflared";
-  const tunnelPlist = path.join(os.homedir(), "Library", "LaunchAgents", `${tunnelLabel}.plist`);
-  let tunnelState = initialTunnelWatchdogState();
-  const launchctl = (args: string[]) => new Promise<string>(resolve => {
-    execFile("/bin/launchctl", args, { timeout: 10_000 }, (error, stdout) => resolve(error ? "" : String(stdout)));
-  });
-
-  let tunnelCheckInFlight = false;
-  const checkTunnel = async () => {
-    if (tunnelCheckInFlight) return;
-    tunnelCheckInFlight = true;
-    try {
-      if (!domain || !process.env.NOMSOD_TUNNEL_ID || !existsSync(tunnelPlist)) return;
-      const updateLockDir = path.join(root, "data", "update.lock");
-      try {
-        const lockStat = statSync(updateLockDir);
-        if (Date.now() - lockStat.mtimeMs < 10 * 60_000) return;
-      } catch {
-        // No active update lock.
-      }
-      await refreshTunnelReady();
-      const printed = await launchctl(["print", `${domain}/${tunnelLabel}`]);
-      const decision = decideTunnelAction(tunnelState, {
-        now: Date.now(),
-        processRunning: /\bstate = running\b/.test(printed),
-        ready: localTunnelReady,
-        originHealthy: true,
-        drainRecommended: clusterMonitor.current().drainRecommended
-      });
-      tunnelState = decision.state;
-      if (decision.action === "none") return;
-      console.warn(`[supervisor] tunnel watchdog: ${decision.action} (${decision.reason})`);
-      if (decision.action === "drain") {
-        await launchctl(["bootout", `${domain}/${tunnelLabel}`]);
-      } else if (decision.action === "restart") {
-        await launchctl(["kickstart", "-k", `${domain}/${tunnelLabel}`]);
-      } else {
-        await launchctl(["bootstrap", domain, tunnelPlist]);
-        await launchctl(["kickstart", `${domain}/${tunnelLabel}`]);
-      }
-    } finally {
-      tunnelCheckInFlight = false;
-    }
-  };
-
-  const cleanupLegacyJobs = () => {
-    if (!domain) return;
-    for (const label of ["com.nomsod.mcp.updater", "com.nomsod.mcp.watchdog"]) {
-      launchDetached("/bin/launchctl", ["bootout", `${domain}/${label}`]);
-    }
-  };
-
-  const initial = setTimeout(() => {
-    runUpdater();
-    void checkAgent();
-  }, 15_000);
-  const updaterTimer = setInterval(runUpdater, macHousekeepingIntervalMs);
-  const watchdogTimer = setInterval(() => {
-    void checkAgent();
-    void checkTunnel();
-  }, macHousekeepingIntervalMs);
-  const cleanupTimer = setTimeout(cleanupLegacyJobs, 30_000);
-
-  for (const timer of [initial, updaterTimer, watchdogTimer, cleanupTimer]) timer.unref();
-  macHousekeepingTimers = [initial, updaterTimer, watchdogTimer, cleanupTimer];
-}
-
-// sendJson and readJsonBody are imported from ./supervisor-helpers.js
 
 if (!pairingToken) {
   console.warn("[supervisor] NOMSOD_PAIRING_TOKEN is empty; new devices cannot pair.");
@@ -268,99 +107,7 @@ const supportSessions = new SupportSessionStore({
 await supportSessions.initialize();
 const supportRateLimiter = new SupportRateLimiter(30, 60_000);
 
-async function peerJsonRequest(
-  baseUrl: string,
-  method: "GET" | "POST",
-  requestTarget: string,
-  bodyObj?: unknown,
-  timeoutMs = 10_000,
-  maxResponseBytes = 20 * 1024 * 1024
-): Promise<{ status: number; json: any } | null> {
-  if (!clusterKey) return null;
-  const auth = createPeerRequestAuth(clusterId, clusterKey, method, baseUrl, requestTarget);
-  const payloadStr = method === "POST" ? JSON.stringify(bodyObj ?? {}) : undefined;
-  const targetUrl = baseUrl.replace(/\/+$/, "") + requestTarget;
-
-  return new Promise(resolve => {
-    let settled = false;
-    let req: http.ClientRequest | undefined;
-    const finish = (value: { status: number; json: any } | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(wallTimer);
-      resolve(value);
-    };
-
-    const wallTimer = setTimeout(() => {
-      try { req?.destroy(); } catch {}
-      finish(null);
-    }, timeoutMs);
-    wallTimer.unref();
-
-    try {
-      const headers: Record<string, string> = {
-        ...auth.headers
-      };
-      if (payloadStr !== undefined) {
-        headers["content-type"] = "application/json; charset=utf-8";
-        headers["content-length"] = String(Buffer.byteLength(payloadStr, "utf8"));
-      }
-      req = http.request(targetUrl, { method, timeout: timeoutMs, headers }, res => {
-        const declaredLen = Number(res.headers["content-length"] || "");
-        if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
-          req?.destroy();
-          res.destroy();
-          finish(null);
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on("data", chunk => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          size += buf.length;
-          if (size > maxResponseBytes) {
-            req?.destroy();
-            res.destroy();
-            finish(null);
-            return;
-          }
-          chunks.push(buf);
-        });
-        res.on("end", () => {
-          const bodyBuf = Buffer.concat(chunks);
-          const status = res.statusCode || 0;
-          const sig =
-            typeof res.headers["x-nomsod-peer-sig"] === "string"
-              ? res.headers["x-nomsod-peer-sig"]
-              : undefined;
-          if (!verifyPeerResponseSig(clusterId, clusterKey, auth.reqNonce, status, bodyBuf, sig)) {
-            finish(null);
-            return;
-          }
-          try {
-            const parsed = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString("utf8")) : {};
-            finish({ status, json: parsed });
-          } catch {
-            finish(null);
-          }
-        });
-        res.on("error", () => finish(null));
-        res.on("close", () => {
-          if (!settled) finish(null);
-        });
-      });
-      req.on("timeout", () => {
-        req?.destroy();
-        finish(null);
-      });
-      req.on("error", () => finish(null));
-      if (payloadStr !== undefined) req.write(payloadStr);
-      req.end();
-    } catch {
-      finish(null);
-    }
-  });
-}
+const peerJsonRequest = createPeerJsonRequester(clusterId, clusterKey);
 
 let resolveAuthenticatedPeersRef: () => Promise<string[]> = async () => [];
 
@@ -548,38 +295,9 @@ function scheduleClusterCatchUpSync(delayMs = 1_500): void {
 }
 
 function buildVirtualSshDevices() {
-  return sshTargetStore.listTargets().map(t => ({
-    deviceId: t.deviceId,
-    displayName: t.label,
-    hostname: t.remoteHostname || t.host,
-    platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : "linux",
-    arch: "ssh",
-    version: "agentless-ssh",
-    capabilities: [
-      "system.info",
-      "fs.list",
-      "fs.read",
-      "fs.read_range",
-      "fs.write",
-      "fs.patch",
-      "fs.info",
-      "fs.mkdir",
-      "fs.move",
-      "shell.exec",
-      "system.processes",
-      "ssh.agentless"
-    ],
-    online: t.online,
-    isSshTarget: true,
-    sshHost: t.host,
-    sshPort: t.port,
-    sshUsername: t.username,
-    sshPlatform: t.platform,
-    viaNode: t.viaNode || nodeName,
-    lastSeenAt: t.lastSeenAtMs ? new Date(t.lastSeenAtMs).toISOString() : undefined,
-    ...(t.lastError ? { lastError: t.lastError } : {})
-  }));
+  return buildVirtualSshDevicesHelper(sshTargetStore, nodeName);
 }
+
 const upstreamMcpStore = new ClusterUpstreamMcpStore({
   rootDir: root,
   nodeName,
@@ -628,38 +346,8 @@ const clusterSecretsStore = new ClusterSecretsStore({
   }
 });
 await clusterSecretsStore.initialize();
-// Auto-seed cluster-wide Google Email Sign-In keys from local .env into encrypted cluster secrets
-// so every node behind the shared public URL receives them automatically.
-if (clusterKey) {
-  const localGoogleAuth = resolveGoogleAuthConfig(process.env);
-  if (localGoogleAuth) {
-    const existingSecrets = await clusterSecretsStore.getDecryptedMap();
-    const desired: Array<[string, string]> = [
-      ["NOMSOD_GOOGLE_AUTH_CLIENT_ID", localGoogleAuth.clientId],
-      ["NOMSOD_GOOGLE_AUTH_CLIENT_SECRET", localGoogleAuth.clientSecret],
-      ["NOMSOD_OWNER_EMAILS", localGoogleAuth.allowedEmails.join(",")]
-    ];
-    for (const [k, v] of desired) {
-      if (!existingSecrets[k]) {
-        try {
-          await clusterSecretsStore.set(k, v);
-        } catch (err) {
-          console.warn(
-            `[supervisor] failed to auto-seed cluster secret ${k}: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      }
-    }
-  } else {
-    const syncedGoogleAuth = resolveGoogleAuthConfig(process.env, await clusterSecretsStore.getDecryptedMap());
-    if (syncedGoogleAuth) {
-      oauth.setGoogleAuth(syncedGoogleAuth);
-      console.log(
-        `[supervisor] Google email auth loaded from encrypted cluster secrets for ${syncedGoogleAuth.allowedEmails.length} owner email(s)`
-      );
-    }
-  }
-}
+await seedOrLoadGoogleAuthFromClusterSecrets(clusterKey, clusterSecretsStore, oauth);
+
 if (sshMeshEnabled) {
   hub.setSshMeshHooks({
     onPublish: async (_deviceId, node) => {
@@ -815,66 +503,7 @@ const dashboard = new ClusterDashboard({
       peers: cl.peers
     };
   },
-  syncClusterRepos: async () => {
-    const mjsScript = path.join(root, "scripts", "release", "sync-cluster-repos.mjs");
-    const ps1Script = path.join(root, "scripts", "release", "sync-cluster-repos.ps1");
-    const runExec = (file: string, args: string[], cwdDir?: string) =>
-      new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
-        execFile(
-          file,
-          args,
-          { cwd: cwdDir || root, timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true },
-          (err, stdout, stderr) => {
-            const code = err && typeof (err as NodeJS.ErrnoException).code === "number"
-              ? Number((err as NodeJS.ErrnoException).code)
-              : err
-                ? 1
-                : 0;
-            resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-          }
-        );
-      });
-    if (existsSync(mjsScript)) {
-      const r = await runExec(process.execPath, [mjsScript, "--json"]);
-      try {
-        const parsed = JSON.parse(r.stdout.trim()) as {
-          ok?: boolean;
-          results?: Array<{ node: string; status: string; detail?: string }>;
-        };
-        if (Array.isArray(parsed.results)) {
-          return { ok: parsed.ok ?? r.code === 0, results: parsed.results };
-        }
-      } catch {
-        // Fallback to plain line summary below.
-      }
-      return {
-        ok: r.code === 0,
-        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
-      };
-    }
-    if (process.platform === "win32" && existsSync(ps1Script)) {
-      const pwsh = existsSync("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
-        ? "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
-        : "powershell.exe";
-      const r = await runExec(pwsh, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1Script]);
-      return {
-        ok: r.code === 0,
-        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
-      };
-    }
-    const devRepoDir = (process.env.NOMSOD_DEV_REPO_DIR || "").trim();
-    if (devRepoDir && existsSync(path.join(devRepoDir, ".git"))) {
-      const r = await runExec("git", ["pull", "--ff-only"], devRepoDir);
-      return {
-        ok: r.code === 0,
-        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
-      };
-    }
-    return {
-      ok: true,
-      results: [{ node: nodeName, status: "skipped", detail: "No sync script or NOMSOD_DEV_REPO_DIR configured" }]
-    };
-  },
+  syncClusterRepos: () => syncClusterReposAction(root, nodeName),
   profileStore,
   sessionStore,
   memoryStore,
@@ -1046,7 +675,14 @@ publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
 publicServer.requestTimeout = 330_000;
 
-startMacHousekeeping();
+macHousekeepingTimers = startMacHousekeeping({
+  root,
+  agentHealthPort,
+  intervalMs: macHousekeepingIntervalMs,
+  refreshTunnelReady,
+  getLocalTunnelReady: () => localTunnelReady,
+  getDrainRecommended: () => clusterMonitor.current().drainRecommended
+});
 
 publicServer.on("error", exitOnServerError("public"));
 publicServer.listen(port, host, () => {

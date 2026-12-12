@@ -1,6 +1,3 @@
-import { promises as fs } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import WebSocket from "ws";
 import type {
   BrowserClickParams,
@@ -25,11 +22,9 @@ import type {
   BrowserSelectParams,
   BrowserSelectResult,
   BrowserSemanticTarget,
-  BrowserSnapshotMode,
   BrowserSnapshotParams,
   BrowserSnapshotResult,
   BrowserStep,
-  BrowserStepOutcome,
   BrowserTakeoverParams,
   BrowserTakeoverResult,
   BrowserTypeParams,
@@ -52,7 +47,6 @@ import {
   assertNavigableUrl as assertNavigableUrlHelper,
   createTargetViaBrowserWs as createTargetViaBrowserWsHelper,
   discoverBrowserWsUrl as discoverBrowserWsUrlHelper,
-  fetchHttpDevToolsTargets,
   safeUrl as safeUrlHelper,
   tryAutoApproveRemoteDebuggingDialog as tryAutoApproveRemoteDebuggingDialogHelper,
   type BrowserTargetInfo
@@ -104,10 +98,20 @@ import {
   type BrowserManagedSessionContext,
   type ManagedBrowserLaunchOptions
 } from "./browser-managed-sessions.js";
+import {
+  closeBrowserInternalHelper,
+  closeCurrentWsHelper,
+  connectAttachedChromeHelper,
+  connectTargetHelper,
+  connectWsHelper,
+  fetchTargetsHelper,
+  handleCdpMessageHelper,
+  targetsViaBrowserWsHelper,
+  type BrowserCdpConnectionContext,
+  type PendingCdpRequest
+} from "./browser-cdp-connection.js";
 
 import {
-  devToolsActivePortCandidates,
-  isTextualMimeType,
   normalizeBrowserKey,
   parseDevToolsActivePort,
   resolveBrowserSelector
@@ -118,10 +122,7 @@ export class BrowserManager {
   private browser: LaunchedBrowser | null = null;
   private ws: WebSocket | null = null;
   private nextId = 1;
-  private pendingRequests = new Map<
-    number,
-    { resolve: (val: any) => void; reject: (err: any) => void; timer: NodeJS.Timeout; method: string; sessionId?: string }
-  >();
+  private pendingRequests = new Map<number, PendingCdpRequest>();
   private eventListeners = new Map<string, Set<(params: any) => void>>();
   private consoleLogs: BrowserConsoleLog[] = [];
   private hasErrors = false;
@@ -154,6 +155,7 @@ export class BrowserManager {
   } | null = null;
   private recorder = new BrowserRecorder();
   private recordSuppressDepth = 0;
+  private closeGeneration = 0;
 
   private recordStep(rawStep: BrowserStep, ctx?: RecordCaptureContext): void {
     if (this.recordSuppressDepth > 0) return;
@@ -232,76 +234,76 @@ export class BrowserManager {
     return tryAutoApproveRemoteDebuggingDialogHelper(signal);
   }
 
-  private async targetsViaBrowserWs(wsUrl: string): Promise<BrowserTargetInfo[]> {
-    const canReuseWs = this.browserWsUrl === wsUrl && this.ws && this.ws.readyState === WebSocket.OPEN;
-    if (canReuseWs) {
-      const res = await this.sendRaw("Target.getTargets", {}, 10000);
-      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-      return infos
-        .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
-        .map((item: any) => ({
-          id: item.targetId,
-          type: item.type,
-          title: typeof item.title === "string" ? item.title : "",
-          url: typeof item.url === "string" ? item.url : "",
-          viaBrowserSession: true
-        }));
-    }
+  private getConnectionContext(): BrowserCdpConnectionContext {
+    return {
+      getWs: () => this.ws,
+      setWs: ws => { this.ws = ws; },
+      getBrowser: () => this.browser,
+      setBrowser: b => { this.browser = b; },
+      getAttachedPort: () => this.attachedPort,
+      setAttachedPort: port => { this.attachedPort = port; },
+      getActiveTargetId: () => this.activeTargetId,
+      setActiveTargetId: id => { this.activeTargetId = id; },
+      getBrowserWsUrl: () => this.browserWsUrl,
+      setBrowserWsUrl: url => { this.browserWsUrl = url; },
+      getActiveSessionId: () => this.activeSessionId,
+      setActiveSessionId: id => { this.activeSessionId = id; },
+      getCloseGeneration: () => this.closeGeneration,
+      bumpCloseGeneration: () => {
+        this.closeGeneration += 1;
+        return this.closeGeneration;
+      },
+      getPendingRequests: () => this.pendingRequests,
+      getEventListeners: () => this.eventListeners,
+      setActiveDialog: dialog => { this.activeDialog = dialog; },
+      clearInflightRequests: () => { this.inflightRequests.clear(); },
+      getActiveProfileLock: () => this.activeProfileLock,
+      setActiveProfileLock: lock => { this.activeProfileLock = lock; },
+      resetAllRuntimeState: () => {
+        this.activeProfileName = null;
+        this.headlessMode = true;
+        this.takeoverState = null;
+        this.attachedPort = null;
+        this.activeTargetId = null;
+        this.browserWsUrl = null;
+        this.activeSessionId = null;
+        this.eventListeners.clear();
+        this.consoleLogs = [];
+        this.networkRequests = [];
+        this.inflightRequests.clear();
+        this.lastNetworkActivityAt = Date.now();
+        this.refMetadata.clear();
+        this.lastSnapshotUrl = null;
+        this.lastSnapshotLines = [];
+        this.hasErrors = false;
+        this.activeDialog = null;
+      },
+      clearIdleTimer: () => this.clearIdleTimer(),
+      registerDiagnostics: () => this.registerDiagnostics(),
+      discoverBrowserWsUrl: port => this.discoverBrowserWsUrl(port),
+      tryAutoApproveRemoteDebuggingDialog: signal => this.tryAutoApproveRemoteDebuggingDialog(signal),
+      assertLoopbackWsUrl: (wsUrl, port) => this.assertLoopbackWsUrl(wsUrl, port),
+      safeUrl: raw => this.safeUrl(raw),
+      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      sendRaw: (method, params, timeoutMs, sessionId) => this.sendRaw(method, params, timeoutMs, sessionId),
+      closeCurrentWs: reason => this.closeCurrentWs(reason),
+      connectWs: (url, timeoutMs) => this.connectWs(url, timeoutMs),
+      handleMessage: data => this.handleMessage(data),
+      connectTarget: (target, port) => this.connectTarget(target, port),
+      targets: port => this.targets(port),
+      close: () => this.close(),
+      getLaunchPromise: () => this.launchPromise,
+      setLaunchPromise: p => { this.launchPromise = p; },
+      getClosePromise: () => this.closePromise
+    };
+  }
 
-    // Open and REUSE a single persistent browser-level WebSocket so Chrome 136+
-    // remote debugging only prompts once (and can be auto-approved while pending).
-    if (this.ws) {
-      this.closeCurrentWs("replacing browser websocket");
-    }
-    this.activeSessionId = null;
-
-    const abortController = new AbortController();
-    const autoApprovePromise = this.tryAutoApproveRemoteDebuggingDialog(abortController.signal).catch(() => false);
-    try {
-      await this.connectWs(wsUrl, 15000);
-      this.browserWsUrl = wsUrl;
-      const res = await this.sendRaw("Target.getTargets", {}, 15000);
-      const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
-      return infos
-        .filter((item: any) => item && item.type === "page" && typeof item.targetId === "string")
-        .map((item: any) => ({
-          id: item.targetId,
-          type: item.type,
-          title: typeof item.title === "string" ? item.title : "",
-          url: typeof item.url === "string" ? item.url : "",
-          viaBrowserSession: true
-        }));
-    } catch (err: any) {
-      if (this.ws) {
-        this.closeCurrentWs("replacing browser websocket");
-      }
-      this.browserWsUrl = null;
-      this.activeSessionId = null;
-      const msg = String(err?.message || err || "");
-      if (/timeout/i.test(msg)) {
-        throw new Error(
-          "Timeout querying Chrome DevTools targets via DevToolsActivePort (Chrome 136+ may be waiting for the 'Allow remote debugging?' confirmation dialog; auto-approval was attempted)."
-        );
-      }
-      throw err;
-    } finally {
-      abortController.abort();
-      void autoApprovePromise;
-    }
+  private async targetsViaBrowserWs(browserWsUrl: string): Promise<BrowserTargetInfo[]> {
+    return targetsViaBrowserWsHelper(this.getConnectionContext(), browserWsUrl);
   }
 
   private async targets(port: number): Promise<BrowserTargetInfo[]> {
-    const httpTargets = await fetchHttpDevToolsTargets(port);
-    if (httpTargets) return httpTargets;
-
-    const browserWsUrl = await this.discoverBrowserWsUrl(port);
-    if (browserWsUrl) {
-      const targets = await this.targetsViaBrowserWs(browserWsUrl);
-      this.browserWsUrl = browserWsUrl;
-      return targets;
-    }
-
-    throw new Error("Chrome DevTools not responding on localhost port " + port);
+    return fetchTargetsHelper(this.getConnectionContext(), port);
   }
 
   private safeUrl(raw: string): string {
@@ -386,71 +388,11 @@ export class BrowserManager {
   }
 
   private closeCurrentWs(reason = "CDP WebSocket closed"): void {
-    const previous = this.ws;
-    this.ws = null;
-    for (const [id, pending] of this.pendingRequests.entries()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error(`${reason} while waiting for ${pending.method}`));
-      this.pendingRequests.delete(id);
-    }
-    if (previous) {
-      try {
-        previous.close();
-      } catch {}
-    }
+    closeCurrentWsHelper(this.getConnectionContext(), reason);
   }
 
   private async connectTarget(target: BrowserTargetInfo, port: number): Promise<void> {
-    const gen = this.closeGeneration;
-    if (target.viaBrowserSession && this.browserWsUrl) {
-      const endpoint = this.assertLoopbackWsUrl(this.browserWsUrl, port);
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        this.closeCurrentWs();
-        await this.connectWs(endpoint.toString());
-      } else if (this.activeSessionId) {
-        try {
-          await this.sendRaw("Target.detachFromTarget", { sessionId: this.activeSessionId }, 5000);
-        } catch {}
-        this.activeSessionId = null;
-      }
-      if (this.closeGeneration !== gen) {
-        this.closeCurrentWs("Browser session closed during target attach");
-        throw new Error("Browser session closed while attaching target");
-      }
-      const attached = await this.sendRaw("Target.attachToTarget", { targetId: target.id, flatten: true }, 10000);
-      if (this.closeGeneration !== gen) {
-        this.closeCurrentWs("Browser session closed during target attach");
-        throw new Error("Browser session closed while attaching target");
-      }
-      if (!attached?.sessionId || typeof attached.sessionId !== "string") {
-        throw new Error("Failed to attach CDP session to selected Chrome tab");
-      }
-      this.activeSessionId = attached.sessionId;
-      this.activeTargetId = target.id;
-      this.registerDiagnostics();
-      await this.send("Page.enable");
-      await this.send("Runtime.enable");
-      await this.send("DOM.enable");
-      await this.send("Network.enable", { maxTotalBufferSize: 1000000 });
-      return;
-    }
-
-    if (!target.webSocketDebuggerUrl) throw new Error("Selected Chrome tab does not expose a CDP endpoint");
-    const endpoint = this.assertLoopbackWsUrl(target.webSocketDebuggerUrl, port);
-    this.browserWsUrl = null;
-    this.activeSessionId = null;
-    this.closeCurrentWs();
-    await this.connectWs(endpoint.toString());
-    if (this.closeGeneration !== gen) {
-      this.closeCurrentWs("Browser session closed during target attach");
-      throw new Error("Browser session closed while attaching target");
-    }
-    this.activeTargetId = target.id;
-    this.registerDiagnostics();
-    await this.send("Page.enable");
-    await this.send("Runtime.enable");
-    await this.send("DOM.enable");
-    await this.send("Network.enable", { maxTotalBufferSize: 1000000 });
+    return connectTargetHelper(this.getConnectionContext(), target, port);
   }
 
   private async ensureBrowser(): Promise<void> {
@@ -557,129 +499,12 @@ export class BrowserManager {
     }
   }
 
-  private closeGeneration = 0;
-
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
-    const gen = this.closeGeneration;
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { ws.terminate(); } catch {}
-        reject(new Error("Timeout connecting to browser WebSocket debugger"));
-      }, timeoutMs);
-
-      ws.on("open", () => {
-        clearTimeout(timer);
-        if (settled) {
-          try { ws.terminate(); } catch {}
-          return;
-        }
-        if (this.closeGeneration !== gen) {
-          settled = true;
-          try { ws.close(); } catch {
-            try { ws.terminate(); } catch {}
-          }
-          reject(new Error("Browser session closed while connecting WebSocket"));
-          return;
-        }
-        settled = true;
-        this.ws = ws;
-        resolve();
-      });
-
-      ws.on("error", (err) => {
-        clearTimeout(timer);
-        if (settled) return;
-        settled = true;
-        reject(err);
-      });
-
-      ws.on("message", (raw) => {
-        if (this.ws !== ws) return;
-        this.handleMessage(raw.toString());
-      });
-
-      ws.on("close", () => {
-        if (!settled) {
-          clearTimeout(timer);
-          settled = true;
-          reject(new Error("CDP WebSocket closed before connection opened"));
-          return;
-        }
-        if (this.ws !== ws) return;
-        for (const [, pending] of this.pendingRequests.entries()) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error(`CDP connection closed while waiting for ${pending.method}`));
-        }
-        this.pendingRequests.clear();
-        this.ws = null;
-        this.activeSessionId = null;
-        this.activeTargetId = null;
-      });
-    });
+    return connectWsHelper(this.getConnectionContext(), url, timeoutMs);
   }
 
   private handleMessage(data: string): void {
-    let msg: any;
-    try {
-      msg = JSON.parse(data);
-    } catch {
-      return;
-    }
-
-    if (msg.id !== undefined) {
-      const pending = this.pendingRequests.get(msg.id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this.pendingRequests.delete(msg.id);
-        if (msg.error) {
-          pending.reject(new Error(`CDP Error [${pending.method}]: ${msg.error.message}`));
-        } else {
-          pending.resolve(msg.result);
-        }
-      }
-      return;
-    }
-
-    if (msg.method) {
-      if (msg.method === "Target.detachedFromTarget") {
-        const detachedSessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : null;
-        const detachedTargetId = typeof msg.params?.targetId === "string" ? msg.params.targetId : null;
-        const matchesSession = Boolean(detachedSessionId && detachedSessionId === this.activeSessionId);
-        const matchesTarget = Boolean(detachedTargetId && detachedTargetId === this.activeTargetId);
-        if (matchesSession || matchesTarget) {
-          const matchedSessionId = this.activeSessionId ?? detachedSessionId;
-          this.activeSessionId = null;
-          this.activeTargetId = null;
-          this.activeDialog = null;
-          this.inflightRequests.clear();
-          for (const [id, pending] of this.pendingRequests.entries()) {
-            const belongsToDetachedSession = matchedSessionId
-              ? pending.sessionId === matchedSessionId || (detachedSessionId !== null && pending.sessionId === detachedSessionId)
-              : this.browserWsUrl === null;
-            if (belongsToDetachedSession) {
-              clearTimeout(pending.timer);
-              this.pendingRequests.delete(id);
-              pending.reject(new Error(`CDP target detached while waiting for ${pending.method}`));
-            }
-          }
-        }
-      }
-      if (this.activeSessionId && msg.sessionId && msg.sessionId !== this.activeSessionId) {
-        return;
-      }
-      const listeners = this.eventListeners.get(msg.method);
-      if (listeners) {
-        for (const cb of listeners) {
-          try {
-            cb(msg.params);
-          } catch {}
-        }
-      }
-    }
+    handleCdpMessageHelper(this.getConnectionContext(), data);
   }
 
   private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<any> {
@@ -878,76 +703,11 @@ export class BrowserManager {
     return this.withActiveOperation(() => executeBrowserScreenshot(params, this.getFrameAndSnapshotContext()));
   }
 
-
   /** Attach only to a user-enabled local debugging port. Does not read cookies or passwords. */
   public async connect(params: { port: number; urlContains?: string }): Promise<{
     ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string;
   }> {
-    const port = params.port;
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-      throw new Error("CDP port must be an integer between 1024 and 65535");
-    }
-    const entryGen = this.closeGeneration;
-    while (this.launchPromise || this.closePromise) {
-      if (this.closePromise) {
-        await this.closePromise.catch(() => {});
-      }
-      if (this.launchPromise) {
-        await this.launchPromise.catch(() => {});
-      }
-    }
-    if (this.closeGeneration !== entryGen) {
-      throw new Error("Browser session closed during connect");
-    }
-    let connectResult!: {
-      ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string;
-    };
-    const task = (async () => {
-      if (this.browser) await this.close();
-      const gen = this.closeGeneration;
-      try {
-        const available = await this.targets(port);
-        if (this.closeGeneration !== gen) {
-          throw new Error("Browser session closed during connect");
-        }
-        const target = params.urlContains
-          ? available.find(t => t.url.includes(params.urlContains!))
-          : available[0];
-        if (!target) {
-          throw new Error(
-            available.length === 0
-              ? `No debuggable Chrome tabs exposed on CDP port ${port}. Ensure Chrome was launched with --remote-debugging-port=${port} or remote debugging is enabled.`
-              : `No Chrome tab matched urlContains="${params.urlContains}" on CDP port ${port}.`
-          );
-        }
-        this.clearIdleTimer();
-        this.attachedPort = port;
-        await this.connectTarget(target, port);
-        if (this.closeGeneration !== gen) {
-          throw new Error("Browser session closed during connect");
-        }
-        connectResult = {
-          ok: true, mode: "attached", port, targetId: target.id,
-          url: this.safeUrl(target.url), title: target.title
-        };
-      } catch (err) {
-        this.closeCurrentWs("Browser connect failed");
-        this.browserWsUrl = null;
-        this.activeSessionId = null;
-        this.activeTargetId = null;
-        this.attachedPort = null;
-        throw err;
-      }
-    })();
-    this.launchPromise = task;
-    try {
-      await task;
-      return connectResult;
-    } finally {
-      if (this.launchPromise === task) {
-        this.launchPromise = null;
-      }
-    }
+    return connectAttachedChromeHelper(this.getConnectionContext(), params);
   }
 
   public async listTabs(): Promise<{
@@ -1170,7 +930,7 @@ export class BrowserManager {
     if (this.closePromise) {
       return this.closePromise;
     }
-    const task = this.closeInternal();
+    const task = closeBrowserInternalHelper(this.getConnectionContext());
     this.closePromise = task;
     try {
       return await task;
@@ -1179,65 +939,6 @@ export class BrowserManager {
         this.closePromise = null;
       }
     }
-  }
-
-  private async closeInternal(): Promise<BrowserCloseResult> {
-    this.closeGeneration += 1;
-    const myCloseGen = this.closeGeneration;
-    this.clearIdleTimer();
-    const wasAttached = this.attachedPort !== null;
-    const browserToClose = this.browser;
-    this.browser = null;
-    const lockToRelease = this.activeProfileLock;
-    this.activeProfileLock = null;
-
-    try {
-      if (browserToClose) {
-        const gracefulClose = async () => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            await this.sendRaw("Browser.close", {}, 3000);
-          }
-        };
-        try {
-          await browserToClose.close({ gracefulClose });
-        } catch {}
-      }
-    } finally {
-      if (lockToRelease) {
-        try {
-          await lockToRelease.release();
-        } catch {}
-      }
-    }
-
-    if (this.closeGeneration === myCloseGen) {
-      for (const [id, pending] of this.pendingRequests.entries()) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error("Browser session closed"));
-        this.pendingRequests.delete(id);
-      }
-      this.closeCurrentWs();
-
-      this.activeProfileName = null;
-      this.headlessMode = true;
-      this.takeoverState = null;
-
-      this.attachedPort = null;
-      this.activeTargetId = null;
-      this.browserWsUrl = null;
-      this.activeSessionId = null;
-      this.eventListeners.clear();
-      this.consoleLogs = [];
-      this.networkRequests = [];
-      this.inflightRequests.clear();
-      this.lastNetworkActivityAt = Date.now();
-      this.refMetadata.clear();
-      this.lastSnapshotUrl = null;
-      this.lastSnapshotLines = [];
-      this.hasErrors = false;
-      this.activeDialog = null;
-    }
-    return { ok: true, message: wasAttached ? "Detached from Chrome; user browser remains running" : "Headless browser closed" };
   }
 }
 

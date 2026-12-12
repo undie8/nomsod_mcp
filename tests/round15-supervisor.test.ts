@@ -447,6 +447,7 @@ describe("Round 15 Slice B: Supervisor, RuntimeManager & Cluster Stores", () => 
 
   it("P2-4 & P2-7: supervisor main.ts sets controlServer timeouts before listen and guards Mac housekeeping ticks", async () => {
     const mainSource = await fs.readFile(path.resolve("src/supervisor/main.ts"), "utf8");
+    const housekeepingSource = await fs.readFile(path.resolve("src/supervisor/mac-housekeeping.ts"), "utf8");
 
     const keepAliveIdx = mainSource.indexOf("controlServer.keepAliveTimeout = 65_000;");
     const headersTimeoutIdx = mainSource.indexOf("controlServer.headersTimeout = 70_000;");
@@ -458,12 +459,12 @@ describe("Round 15 Slice B: Supervisor, RuntimeManager & Cluster Stores", () => 
     expect(requestTimeoutIdx).toBeGreaterThan(-1);
     expect(listenIdx).toBeGreaterThan(requestTimeoutIdx);
 
-    expect(mainSource).toContain("let agentCheckInFlight = false;");
-    expect(mainSource).toContain("if (agentCheckInFlight) return;");
-    expect(mainSource).toContain("agentCheckInFlight = false;");
+    expect(housekeepingSource).toContain("let agentCheckInFlight = false;");
+    expect(housekeepingSource).toContain("if (agentCheckInFlight) return;");
+    expect(housekeepingSource).toContain("agentCheckInFlight = false;");
 
-    expect(mainSource).toContain("let tunnelCheckInFlight = false;");
-    expect(mainSource).toContain("if (tunnelCheckInFlight) return;");
-    expect(mainSource).toContain("tunnelCheckInFlight = false;");
+    expect(housekeepingSource).toContain("let tunnelCheckInFlight = false;");
+    expect(housekeepingSource).toContain("if (tunnelCheckInFlight) return;");
+    expect(housekeepingSource).toContain("tunnelCheckInFlight = false;");
   });
 });

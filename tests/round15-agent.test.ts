@@ -159,8 +159,11 @@ describe("Round 15 Slice C — Agent, Worker, Browser, CUA, File Safety & Update
   }, 20_000);
 
   it("4. uses closeCurrentWs in targetsViaBrowserWs and holds activeOperations across navigate()", async () => {
-    const browserSrc = await fs.readFile(path.resolve("src/agent/browser-manager.ts"), "utf8");
-    expect(browserSrc).toContain('this.closeCurrentWs("replacing browser websocket")');
+    const browserSrc =
+      (await fs.readFile(path.resolve("src/agent/browser-manager.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/browser-cdp-connection.ts"), "utf8"));
+    expect(browserSrc).toContain('closeCurrentWs("replacing browser websocket")');
 
     // 4a. targetsViaBrowserWs rejects pending requests on the replaced socket immediately
     const mgr = new BrowserManager() as any;
