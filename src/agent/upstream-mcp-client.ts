@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   isBlockedUpstreamEnvVar,
@@ -123,6 +124,80 @@ export function buildWinBatchCommandLine(executable: string, args: string[]): st
   const parts = [quoteWinCmdToken(executable), ...args.map(quoteWinCmdToken)];
   // With cmd.exe /s /c and windowsVerbatimArguments: true, cmd.exe strips the outer pair of quotes.
   return `"${parts.join(" ")}"`;
+}
+
+/**
+ * Enrich PATH on macOS/Linux so stdio upstream MCPs spawned under launchd/systemd
+ * (which inherit a minimal PATH like /usr/bin:/bin) can locate user-installed CLIs
+ * in ~/.local/bin, Homebrew, NVM/local Node installs, etc.
+ */
+export function buildPosixUpstreamPath(currentPath?: string): string {
+  const home = os.homedir();
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  const add = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    dirs.push(trimmed);
+  };
+
+  for (const part of (currentPath || "").split(":")) {
+    add(part);
+  }
+
+  const candidateDirs: string[] = [
+    path.posix.join(home, ".local", "bin"),
+    path.posix.join(home, ".nomsod", "bin"),
+    path.posix.join(home, ".npm-global", "bin"),
+    path.posix.join(home, ".volta", "bin"),
+    path.posix.join(home, ".cargo", "bin"),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin"
+  ];
+
+  // Include user-installed Node.js bins under ~/.local/lib/nodejs/*/bin (used on macOS)
+  try {
+    const localNodeRoot = path.posix.join(home, ".local", "lib", "nodejs");
+    if (existsSync(localNodeRoot)) {
+      const entries = readdirSync(localNodeRoot).sort().reverse();
+      for (const entry of entries) {
+        const binDir = path.posix.join(localNodeRoot, entry, "bin");
+        if (existsSync(binDir)) {
+          candidateDirs.unshift(binDir);
+        }
+      }
+    }
+  } catch {
+    // ignore filesystem errors
+  }
+
+  for (const dir of candidateDirs) {
+    try {
+      if (existsSync(dir)) add(dir);
+    } catch {
+      // ignore
+    }
+  }
+  return dirs.join(":");
+}
+
+function resolvePosixExecutable(command: string, env: NodeJS.ProcessEnv): string {
+  if (command.includes("/")) return command;
+  const pathEnv = env.PATH || "";
+  for (const dir of pathEnv.split(":").map(d => d.trim()).filter(Boolean)) {
+    const full = path.posix.join(dir, command);
+    try {
+      if (existsSync(full)) return full;
+    } catch {}
+  }
+  return command;
 }
 
 export class UpstreamMcpManager {
@@ -395,7 +470,11 @@ export class UpstreamMcpManager {
     }
     const childEnv: NodeJS.ProcessEnv = { ...sanitizedBaseEnv, ...resolved };
     const isWin = process.platform === "win32";
+    if (!isWin) {
+      childEnv.PATH = buildPosixUpstreamPath(childEnv.PATH);
+    }
     const winResolved = isWin ? resolveWindowsExecutable(spec.command, childEnv) : undefined;
+    const posixExecutable = !isWin ? resolvePosixExecutable(spec.command, childEnv) : spec.command;
     const child = isWin && winResolved?.isBatchShim
       ? spawn("cmd.exe", ["/d", "/s", "/c", buildWinBatchCommandLine(winResolved.executable, spec.args || [])], {
           stdio: ["pipe", "pipe", "pipe"],
@@ -403,7 +482,7 @@ export class UpstreamMcpManager {
           windowsHide: true,
           windowsVerbatimArguments: true
         })
-      : spawn(winResolved ? winResolved.executable : spec.command, spec.args || [], {
+      : spawn(winResolved ? winResolved.executable : posixExecutable, spec.args || [], {
           stdio: ["pipe", "pipe", "pipe"],
           env: childEnv,
           detached: !isWin,
