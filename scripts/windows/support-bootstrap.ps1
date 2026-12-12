@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -18,6 +19,7 @@ try {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $preElevationUserSid = ""
 $cleanupElevDir = ""
+$statusLogFile = ""
 
 if ($PayloadFile -and (Test-Path -LiteralPath $PayloadFile)) {
   try {
@@ -31,9 +33,73 @@ if ($PayloadFile -and (Test-Path -LiteralPath $PayloadFile)) {
     if ($payloadObj.SelfDeletePath) { $SelfDeletePath = [string]$payloadObj.SelfDeletePath }
     if ($payloadObj.UserSid) { $preElevationUserSid = [string]$payloadObj.UserSid }
     if ($payloadObj.CleanupDir) { $cleanupElevDir = [string]$payloadObj.CleanupDir }
+    if ($payloadObj.StatusLogFile) { $statusLogFile = [string]$payloadObj.StatusLogFile }
   } finally {
     Remove-Item -LiteralPath $PayloadFile -Force -ErrorAction SilentlyContinue
   }
+}
+
+function Write-SupportStatus([string]$Message) {
+  if ($statusLogFile) {
+    try {
+      $fs = New-Object System.IO.FileStream($statusLogFile, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+      try {
+        $sw = New-Object System.IO.StreamWriter($fs, $utf8NoBom)
+        try {
+          $sw.WriteLine($Message)
+        } finally {
+          $sw.Dispose()
+        }
+      } finally {
+        $fs.Dispose()
+      }
+      return
+    } catch {}
+  }
+  Write-Host $Message
+}
+
+function Read-StatusLogLines([string]$Path) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+    return @()
+  }
+  try {
+    $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      $sr = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
+      try {
+        $text = $sr.ReadToEnd()
+      } finally {
+        $sr.Dispose()
+      }
+    } finally {
+      $fs.Dispose()
+    }
+    if (-not $text) { return @() }
+    return ($text -split "`r?`n")
+  } catch {
+    return @()
+  }
+}
+
+function Download-SupportFile([string]$Url, [string]$OutFile, [hashtable]$Headers) {
+  $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+  if ($curlCmd -and $curlCmd.Source) {
+    $curlArgs = @("-fsSL", "--retry", "2", "--connect-timeout", "15", "-o", $OutFile)
+    if ($Headers) {
+      foreach ($k in $Headers.Keys) {
+        $curlArgs += @("-H", "${k}: $($Headers[$k])")
+      }
+    }
+    $curlArgs += $Url
+    & $curlCmd.Source @curlArgs 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile)) {
+      return
+    }
+    Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+  }
+
+  Invoke-WebRequest -UseBasicParsing -Headers $Headers -Uri $Url -OutFile $OutFile
 }
 
 $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -50,6 +116,7 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
 
   $tempPs1 = Join-Path $elevDir "support-bootstrap.ps1"
   $tempPayload = Join-Path $elevDir "payload.json"
+  $tempStatusLog = Join-Path $elevDir "status.log"
 
   try {
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
@@ -58,8 +125,10 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
       [IO.File]::WriteAllText($tempPs1, [string]$MyInvocation.MyCommand.ScriptContents, $utf8NoBom)
     } else {
       $bootstrapUrl = $PublicBaseUrl.TrimEnd("/") + "/install/support-bootstrap.ps1"
-      Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "Nomsod-MCP-Support"; "Cache-Control" = "no-cache" } -Uri $bootstrapUrl -OutFile $tempPs1
+      Download-SupportFile -Url $bootstrapUrl -OutFile $tempPs1 -Headers @{ "User-Agent" = "Nomsod-MCP-Support"; "Cache-Control" = "no-cache" }
     }
+
+    [IO.File]::WriteAllText($tempStatusLog, "", $utf8NoBom)
 
     $payloadData = [ordered]@{
       WsUrl = $WsUrl
@@ -70,12 +139,14 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
       TaskName = $TaskName
       SelfDeletePath = $SelfDeletePath
       UserSid = $currentUserSid
-      CleanupDir = $elevDir
+      CleanupDir = ""
+      StatusLogFile = $tempStatusLog
     } | ConvertTo-Json -Compress
 
     [IO.File]::WriteAllText($tempPayload, $payloadData, $utf8NoBom)
     & icacls.exe $tempPs1 /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
     & icacls.exe $tempPayload /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+    & icacls.exe $tempStatusLog /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
 
     $argList = @(
       "-NoLogo",
@@ -85,12 +156,51 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
       "-PayloadFile", $tempPayload
     )
 
-    $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru -Wait
+    Write-Host "Requesting Administrator permission (UAC)..."
+    try {
+      $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru
+    } catch {
+      Write-Host ""
+      Write-Host "[FAILED] Administrator permission was cancelled or denied."
+      Write-Host ("Reason: " + $_.Exception.Message)
+      exit 1
+    }
+
+    $printedCount = 0
+    while ($proc -and -not $proc.HasExited) {
+      $lines = Read-StatusLogLines -Path $tempStatusLog
+      if ($lines.Count -gt 0) {
+        $completeCount = $lines.Count - 1
+        while ($printedCount -lt $completeCount) {
+          Write-Host $lines[$printedCount]
+          $printedCount++
+        }
+      }
+      Start-Sleep -Milliseconds 200
+    }
+
+    if ($proc) {
+      $proc.WaitForExit()
+    }
+
+    $finalLines = Read-StatusLogLines -Path $tempStatusLog
+    while ($printedCount -lt $finalLines.Count) {
+      $line = $finalLines[$printedCount]
+      if ($line -ne "" -or $printedCount -lt ($finalLines.Count - 1)) {
+        Write-Host $line
+      }
+      $printedCount++
+    }
+
     $exitCode = 1
     if ($proc) {
       $exitCode = $proc.ExitCode
     }
     if ($exitCode -ne 0) {
+      if ($printedCount -eq 0) {
+        Write-Host ""
+        Write-Host "[FAILED] Nomsod Support installation failed (exit code $exitCode)."
+      }
       exit $exitCode
     }
     exit 0
@@ -140,6 +250,7 @@ function Resolve-NodeExecutable([string]$WorkDir, [string]$TmpDir) {
         if ($verOut -and ($verOut.Trim() -match '^v(\d+)\.')) {
           $major = [int]$Matches[1]
           if ($major -ge 20) {
+            Write-SupportStatus ("Using existing Node.js " + $verOut.Trim())
             return [IO.Path]::GetFullPath($cand)
           }
         }
@@ -169,8 +280,9 @@ function Resolve-NodeExecutable([string]$WorkDir, [string]$TmpDir) {
     $sumPath = Join-Path $dlDir "SHASUMS256.txt"
     $headers = @{ "User-Agent" = "Nomsod-MCP-Support" }
 
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/$archiveName" -OutFile $archivePath
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/SHASUMS256.txt" -OutFile $sumPath
+    Write-SupportStatus "Downloading Node.js v$nodeVersion ($arch)..."
+    Download-SupportFile -Url "$base/$archiveName" -OutFile $archivePath -Headers $headers
+    Download-SupportFile -Url "$base/SHASUMS256.txt" -OutFile $sumPath -Headers $headers
 
     $expectedLine = Get-Content -LiteralPath $sumPath | Where-Object { $_ -match ("\s+" + [Regex]::Escape($archiveName) + "$") } | Select-Object -First 1
     if (-not $expectedLine) {
@@ -182,6 +294,7 @@ function Resolve-NodeExecutable([string]$WorkDir, [string]$TmpDir) {
       throw "Node.js checksum mismatch. Expected $expectedSha, got $actualSha."
     }
 
+    Write-SupportStatus "Extracting Node.js runtime..."
     $extractDir = Join-Path $dlDir "extract"
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
     $extractedNodeDir = Join-Path $extractDir ("node-v" + $nodeVersion + "-win-" + $arch)
@@ -285,6 +398,7 @@ function Build-SupportLauncherExe(
   return $launcherExe
 }
 
+$installFailed = $false
 try {
   $isPersistent = $false
   if ($Persistent -match '^(?i)(true|1|yes)$') {
@@ -301,6 +415,7 @@ try {
     $TaskName = "NomsodSupport-" + $cleanSessionId.Substring(0, $shortLen)
   }
 
+  Write-SupportStatus "[1/5] Preparing Nomsod Support workspace..."
   $programData = if ($env:ProgramData) { $env:ProgramData } else { "C:\ProgramData" }
   $supportRoot = Join-Path $programData "NomsodSupport"
   $workDir = Join-Path $supportRoot $cleanSessionId
@@ -311,8 +426,10 @@ try {
   New-Item -ItemType Directory -Force -Path $workDir, $tmpDir, $profilesDir, $appDir | Out-Null
   & icacls.exe $workDir /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" 1>$null 2>$null
 
+  Write-SupportStatus "[2/5] Checking Node.js runtime..."
   $nodeExe = Resolve-NodeExecutable -WorkDir $workDir -TmpDir $tmpDir
 
+  Write-SupportStatus "[3/5] Downloading Nomsod Support package..."
   $baseUrl = $PublicBaseUrl.TrimEnd("/")
   $headers = @{
     "User-Agent" = "Nomsod-MCP-Support"
@@ -327,7 +444,7 @@ try {
 
   $bundleZip = Join-Path $tmpDir ("support-windows-" + [guid]::NewGuid().ToString("N") + ".zip")
   try {
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri ([string]$manifest.url) -OutFile $bundleZip
+    Download-SupportFile -Url ([string]$manifest.url) -OutFile $bundleZip -Headers $headers
     $actualSha = (Get-FileHash -Algorithm SHA256 -Path $bundleZip).Hash.ToLowerInvariant()
     $expectedSha = ([string]$manifest.sha256).ToLowerInvariant()
     if ($actualSha -ne $expectedSha) {
@@ -346,6 +463,7 @@ try {
 
   $sessionType = "interactive"
   if ($isPersistent) {
+    Write-SupportStatus "[4/5] Registering background auto-start task..."
     $isAdminUser = Test-SidInLocalAdministrators -SidValue $preElevationUserSid
     if ($isAdminUser) {
       $sessionType = "interactive"
@@ -396,8 +514,11 @@ try {
       -Settings $settings `
       -Description "Nomsod MCP Support Mode temporary guest agent" `
       -Force | Out-Null
+  } else {
+    Write-SupportStatus "[4/5] Temporary mode (no auto-start task needed)."
   }
 
+  Write-SupportStatus "[5/5] Starting Nomsod Support background agent..."
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $nodeExe
   $psi.Arguments = '"' + $entryJs + '"'
@@ -421,6 +542,20 @@ try {
   $psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = $sessionType
 
   [System.Diagnostics.Process]::Start($psi) | Out-Null
+
+  Write-SupportStatus ""
+  Write-SupportStatus "[SUCCESS] Nomsod Support installed and running in the background."
+  if ($isPersistent) {
+    Write-SupportStatus "Mode: Permanent support (auto-reconnects after reboot)"
+  } else {
+    Write-SupportStatus "Mode: Temporary support session"
+  }
+  Write-SupportStatus "You can safely close this window now."
+} catch {
+  $installFailed = $true
+  Write-SupportStatus ""
+  Write-SupportStatus "[FAILED] Nomsod Support installation failed."
+  Write-SupportStatus ("Reason: " + $_.Exception.Message)
 } finally {
   if ($SelfDeletePath -and (Test-Path -LiteralPath $SelfDeletePath)) {
     Remove-Item -LiteralPath $SelfDeletePath -Force -ErrorAction SilentlyContinue
@@ -428,4 +563,8 @@ try {
   if ($cleanupElevDir -and (Test-Path -LiteralPath $cleanupElevDir)) {
     Remove-Item -LiteralPath $cleanupElevDir -Recurse -Force -ErrorAction SilentlyContinue
   }
+}
+
+if ($installFailed) {
+  exit 1
 }
