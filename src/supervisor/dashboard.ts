@@ -467,8 +467,8 @@ function renderDashboardPage(version: string, email: string): string {
   .search:focus { border-color: var(--border-strong); }
   @media (max-width: 640px) {
     .toolbar { flex-direction: column; align-items: stretch; }
-    .tabs { width: 100%; display: grid; grid-template-columns: repeat(5, 1fr); }
-    .tab { text-align: center; padding: 5px 2px; font-size: 11px; }
+    .tabs { width: 100%; display: flex; flex-wrap: wrap; gap: 2px; }
+    .tab { flex: 1 1 auto; text-align: center; padding: 5px 6px; font-size: 11px; }
     .search { width: 100%; }
   }
   .act-bar {
@@ -640,6 +640,7 @@ function renderDashboardPage(version: string, email: string): string {
         <button class="tab" data-tab="devices" type="button">Devices</button>
         <button class="tab" data-tab="memories" type="button">Memories</button>
         <button class="tab" data-tab="skills" type="button">Profile</button>
+        <button class="tab" data-tab="integrations" type="button">Integrations</button>
         <button class="tab" data-tab="activity" type="button">Activity</button>
         <button class="tab" data-tab="install" type="button">Install</button>
       </div>
@@ -671,6 +672,7 @@ let activityData = null;
 let backupsData = null;
 let activityMode = "all"; // "all" | "errors" | "backups"
 let deviceFilter = "all"; // "all" | "online" | "offline"
+let integrationFilter = "all"; // "all" | "mcp" | "relay"
 const busySessions = new Set();
 let activeModalSessionId = null;
 let toastTimer = null;
@@ -1932,6 +1934,144 @@ function renderDevicesView(box) {
   box.appendChild(wrap);
 }
 
+function renderIntegrationsView(box) {
+  const allMcps = Array.isArray(lastData && lastData.upstreamMcps) ? lastData.upstreamMcps : [];
+  const allRelays = Array.isArray(lastData && lastData.relays) ? lastData.relays : [];
+  const q = document.getElementById("searchBox").value.trim().toLowerCase();
+
+  const filterBar = el("div", "activity-bar");
+  const filterDefs = [
+    ["all", "All (" + (allMcps.length + allRelays.length) + ")"],
+    ["mcp", "MCP Servers (" + allMcps.length + ")"],
+    ["relay", "Relays (" + allRelays.length + ")"]
+  ];
+  for (const [mode, label] of filterDefs) {
+    const b = el("button", "filter-pill" + (integrationFilter === mode ? " active" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      integrationFilter = mode;
+      renderList();
+    });
+    filterBar.appendChild(b);
+  }
+  box.appendChild(filterBar);
+
+  const mcps = (integrationFilter === "relay" ? [] : allMcps).filter(m =>
+    !q ||
+    (m.id || "").toLowerCase().includes(q) ||
+    (m.name || "").toLowerCase().includes(q) ||
+    (m.description || "").toLowerCase().includes(q) ||
+    (m.command || "").toLowerCase().includes(q) ||
+    (m.url || "").toLowerCase().includes(q) ||
+    (m.transport || "").toLowerCase().includes(q) ||
+    "mcp".includes(q)
+  );
+  const relays = (integrationFilter === "mcp" ? [] : allRelays).filter(r =>
+    !q ||
+    (r.id || "").toLowerCase().includes(q) ||
+    (r.name || "").toLowerCase().includes(q) ||
+    (r.provider || "").toLowerCase().includes(q) ||
+    (r.description || "").toLowerCase().includes(q) ||
+    "relay".includes(q)
+  );
+
+  if (!mcps.length && !relays.length) {
+    box.appendChild(el("div", "empty", "No integrations matched."));
+    return;
+  }
+
+  const wrap = el("div", "install-wrap");
+
+  if (integrationFilter !== "relay" && (mcps.length || (!q && integrationFilter === "all"))) {
+    const enabledMcps = allMcps.filter(m => m.enabled).length;
+    const sec = el("div", "install-group");
+    sec.appendChild(el("div", "install-group-title", "UPSTREAM MCP SERVERS · " + enabledMcps + "/" + allMcps.length + " enabled"));
+    if (!mcps.length) {
+      const emptyCard = el("div", "install-card");
+      emptyCard.appendChild(el("div", "install-desc", "No upstream MCP servers configured yet."));
+      sec.appendChild(emptyCard);
+    } else {
+      for (const m of mcps) {
+        const card = el("div", "item");
+        card.style.border = "1px solid var(--border)";
+        card.style.borderRadius = "8px";
+        card.addEventListener("click", () => openUpstreamMcpModal(m));
+        const mtop = el("div", "item-top");
+        const tw = el("div", "item-title-wrap");
+        tw.appendChild(el("span", "dot " + (m.enabled ? "ok" : "")));
+        tw.appendChild(el("div", "item-title", m.name || m.id));
+        tw.appendChild(el("span", "tag", "MCP · " + m.transport));
+        mtop.appendChild(tw);
+        const right = el("div", "item-right");
+        const tbtn = el("button", "status-btn " + (m.enabled ? "status-btn-reopen" : "status-btn-done"), m.enabled ? "Disable" : "Enable");
+        tbtn.type = "button";
+        tbtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void toggleUpstreamMcp(m.id, !m.enabled);
+        });
+        right.appendChild(tbtn);
+        mtop.appendChild(right);
+        card.appendChild(mtop);
+        if (m.description) card.appendChild(el("div", "item-desc", m.description));
+        const foot = el("div", "item-foot");
+        foot.appendChild(el("span", "mono-meta", m.id + " · " + (m.transport === "stdio" ? (m.command || "") : (m.url || ""))));
+        card.appendChild(foot);
+        sec.appendChild(card);
+      }
+    }
+    wrap.appendChild(sec);
+  }
+
+  if (integrationFilter !== "mcp" && (relays.length || (!q && integrationFilter === "all"))) {
+    const enabledRelays = allRelays.filter(r => r.enabled).length;
+    const sec = el("div", "install-group");
+    sec.appendChild(el("div", "install-group-title", "NOTIFICATION RELAYS · " + enabledRelays + "/" + allRelays.length + " enabled"));
+    if (!relays.length) {
+      const emptyCard = el("div", "install-card");
+      emptyCard.appendChild(el("div", "install-desc", "No notification relays configured yet."));
+      sec.appendChild(emptyCard);
+    } else {
+      for (const r of relays) {
+        const card = el("div", "item");
+        card.style.border = "1px solid var(--border)";
+        card.style.borderRadius = "8px";
+        card.addEventListener("click", () => openRelayModal(r));
+        const rtop = el("div", "item-top");
+        const tw = el("div", "item-title-wrap");
+        tw.appendChild(el("span", "dot " + (r.enabled ? "ok" : "")));
+        tw.appendChild(el("div", "item-title", r.name || r.id));
+        tw.appendChild(el("span", "tag", "Relay · " + r.provider));
+        rtop.appendChild(tw);
+        const right = el("div", "item-right");
+        const testBtn = el("button", "status-btn", "Test");
+        testBtn.type = "button";
+        testBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void testRelayChannel(r.id);
+        });
+        right.appendChild(testBtn);
+        const tbtn = el("button", "status-btn " + (r.enabled ? "status-btn-reopen" : "status-btn-done"), r.enabled ? "Disable" : "Enable");
+        tbtn.type = "button";
+        tbtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void toggleRelay(r.id, !r.enabled);
+        });
+        right.appendChild(tbtn);
+        rtop.appendChild(right);
+        card.appendChild(rtop);
+        if (r.description) card.appendChild(el("div", "item-desc", r.description));
+        const foot = el("div", "item-foot");
+        foot.appendChild(el("span", "mono-meta", r.id + " · events: " + ((r.events && r.events.length) ? r.events.join(", ") : "manual")));
+        card.appendChild(foot);
+        sec.appendChild(card);
+      }
+    }
+    wrap.appendChild(sec);
+  }
+
+  box.appendChild(wrap);
+}
+
 function renderList() {
   const box = document.getElementById("listContainer");
   box.innerHTML = "";
@@ -1943,6 +2083,10 @@ function renderList() {
   }
   if (currentTab === "devices") {
     renderDevicesView(box);
+    return;
+  }
+  if (currentTab === "integrations") {
+    renderIntegrationsView(box);
     return;
   }
   if (currentTab === "activity") {
@@ -2031,22 +2175,7 @@ function renderList() {
     const items = (lastData.skills || []).filter(sk =>
       !q || sk.name.toLowerCase().includes(q) || (sk.description || "").toLowerCase().includes(q)
     );
-    const mcps = (lastData.upstreamMcps || []).filter(m =>
-      !q ||
-      (m.id || "").toLowerCase().includes(q) ||
-      (m.name || "").toLowerCase().includes(q) ||
-      (m.description || "").toLowerCase().includes(q) ||
-      "mcp".includes(q)
-    );
-    const relays = (lastData.relays || []).filter(r =>
-      !q ||
-      (r.id || "").toLowerCase().includes(q) ||
-      (r.name || "").toLowerCase().includes(q) ||
-      (r.provider || "").toLowerCase().includes(q) ||
-      (r.description || "").toLowerCase().includes(q) ||
-      "relay".includes(q)
-    );
-    if (!showPolicy && !items.length && !mcps.length && !relays.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
+    if (!showPolicy && !items.length) { box.appendChild(el("div", "empty", "No profile entries matched.")); return; }
     if (showPolicy) {
       const prow = el("div", "item");
       prow.addEventListener("click", () => { void openPolicyModal(); });
@@ -2056,61 +2185,6 @@ function renderList() {
       prow.appendChild(ptop);
       prow.appendChild(el("div", "item-desc", "Cluster-synced global instructions & rules for all agents."));
       list.appendChild(prow);
-    }
-    for (const m of mcps) {
-      const mrow = el("div", "item");
-      mrow.addEventListener("click", () => openUpstreamMcpModal(m));
-      const mtop = el("div", "item-top");
-      const tw = el("div", "item-title-wrap");
-      tw.appendChild(el("span", "dot " + (m.enabled ? "ok" : "")));
-      tw.appendChild(el("div", "item-title", m.name || m.id));
-      mtop.appendChild(tw);
-      const right = el("div", "item-right");
-      right.appendChild(el("span", "tag", "MCP · " + m.transport));
-      const tbtn = el("button", "status-btn " + (m.enabled ? "status-btn-reopen" : "status-btn-done"), m.enabled ? "Disable" : "Enable");
-      tbtn.type = "button";
-      tbtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        void toggleUpstreamMcp(m.id, !m.enabled);
-      });
-      right.appendChild(tbtn);
-      mtop.appendChild(right);
-      mrow.appendChild(mtop);
-      if (m.description) mrow.appendChild(el("div", "item-desc", m.description));
-      mrow.appendChild(el("div", "item-foot", ""));
-      mrow.lastChild.appendChild(el("span", "mono-meta", m.id + " · " + (m.transport === "stdio" ? (m.command || "") : (m.url || ""))));
-      list.appendChild(mrow);
-    }
-    for (const r of relays) {
-      const rrow = el("div", "item");
-      rrow.addEventListener("click", () => openRelayModal(r));
-      const rtop = el("div", "item-top");
-      const tw = el("div", "item-title-wrap");
-      tw.appendChild(el("span", "dot " + (r.enabled ? "ok" : "")));
-      tw.appendChild(el("div", "item-title", r.name || r.id));
-      rtop.appendChild(tw);
-      const right = el("div", "item-right");
-      right.appendChild(el("span", "tag", "Relay · " + r.provider));
-      const testBtn = el("button", "status-btn", "Test");
-      testBtn.type = "button";
-      testBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        void testRelayChannel(r.id);
-      });
-      right.appendChild(testBtn);
-      const tbtn = el("button", "status-btn " + (r.enabled ? "status-btn-reopen" : "status-btn-done"), r.enabled ? "Disable" : "Enable");
-      tbtn.type = "button";
-      tbtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        void toggleRelay(r.id, !r.enabled);
-      });
-      right.appendChild(tbtn);
-      rtop.appendChild(right);
-      rrow.appendChild(rtop);
-      if (r.description) rrow.appendChild(el("div", "item-desc", r.description));
-      rrow.appendChild(el("div", "item-foot", ""));
-      rrow.lastChild.appendChild(el("span", "mono-meta", r.id + " · events: " + ((r.events && r.events.length) ? r.events.join(", ") : "manual")));
-      list.appendChild(rrow);
     }
     for (const sk of items) {
       const row = el("div", "item");
@@ -2172,6 +2246,7 @@ async function loadOverview() {
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
     ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
+    ["Integrations", String((data.upstreamMcps || []).length + (data.relays || []).length), "integrations"],
     ["SSH", String(data.stores.sshMesh.activeNodes), "ssh"]
   ];
   for (const [k, v, tab] of stats) {
@@ -2213,7 +2288,7 @@ let searchTimer = null;
 document.getElementById("searchBox").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
-    if (currentTab === "skills" || currentTab === "activity" || currentTab === "devices") renderList();
+    if (currentTab === "skills" || currentTab === "integrations" || currentTab === "activity" || currentTab === "devices") renderList();
     else void loadOverview();
   }, 220);
 });
