@@ -1046,7 +1046,8 @@ const HTML = `<!doctype html>
         sel.innerHTML = '<option value="">Auto (โควตาเหลือน้อยสุด)</option>' +
           workers.map(a => {
             const pct = typeof a.usage?.currentUsedPct === "number" ? " · " + a.usage.currentUsedPct + "%" : "";
-            return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(a.status) + pct + ')</option>';
+            const stLabel = a.status === "busy" ? "กำลังทำงาน" : a.status;
+            return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(stLabel) + pct + ')</option>';
           }).join("");
         sel.value = prevSel;
       }
@@ -2186,7 +2187,21 @@ const server = http.createServer(async (req, res) => {
             const remotePool = listClusterRemoteCandidates([]);
             if (remotePool.length > 0) remoteTarget = remotePool[0];
           }
-          if (!remoteTarget) throw localErr;
+          if (!remoteTarget) {
+            if (requestedAcc) {
+              const busyNodes = Object.entries(requestedAcc.nodeStates || {})
+                .filter(([, ns]) => ns?.status === "busy")
+                .map(([node]) => node);
+              if (busyNodes.length > 0) {
+                const busyErr = new Error(
+                  `ไอดี "${requestedAcc.id}" กำลังรันงานอื่นอยู่บนเครื่อง ${busyNodes.join(", ")} (รอสักครู่หรือเลือก Auto / ไอดีอื่น)`
+                );
+                busyErr.statusCode = 409;
+                throw busyErr;
+              }
+            }
+            throw localErr;
+          }
         }
       }
 
