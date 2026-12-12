@@ -48,6 +48,12 @@ import type {
   SupportSessionRenameResult,
   SupportSessionListResult
 } from "../shared/support-types.js";
+import type {
+  SshTargetProbeResult,
+  SshTargetRecord,
+  SshTargetSaveParams,
+  SshTargetSetupCommands
+} from "../shared/ssh-target-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -109,6 +115,10 @@ export interface ComputerHub {
   listSupportSessions?(): Promise<SupportSessionListResult>;
   endSupportSession?(params: SupportSessionEndParams): Promise<SupportSessionEndResult>;
   renameSupportSession?(params: SupportSessionRenameParams): Promise<SupportSessionRenameResult>;
+  listSshTargets?(): Promise<{ targets: SshTargetRecord[]; setupCommands: SshTargetSetupCommands }>;
+  saveSshTarget?(params: SshTargetSaveParams): Promise<{ ok: boolean; target: SshTargetRecord; setupCommands: SshTargetSetupCommands }>;
+  testSshTarget?(params: { idOrDeviceId: string; viaNode?: string }): Promise<SshTargetProbeResult>;
+  deleteSshTarget?(params: { idOrDeviceId: string }): Promise<{ ok: boolean; id: string; deviceId: string }>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -398,6 +408,31 @@ export class RemoteComputerHub implements ComputerHub {
 
   async renameSupportSession(params: SupportSessionRenameParams): Promise<SupportSessionRenameResult> {
     return this.call("/support/sessions/rename", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async listSshTargets(): Promise<{ targets: SshTargetRecord[]; setupCommands: SshTargetSetupCommands }> {
+    return this.call("/ssh-targets");
+  }
+
+  async saveSshTarget(params: SshTargetSaveParams): Promise<{ ok: boolean; target: SshTargetRecord; setupCommands: SshTargetSetupCommands }> {
+    return this.call("/ssh-targets", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async testSshTarget(params: { idOrDeviceId: string; viaNode?: string }): Promise<SshTargetProbeResult> {
+    return this.call("/ssh-targets/test", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteSshTarget(params: { idOrDeviceId: string }): Promise<{ ok: boolean; id: string; deviceId: string }> {
+    return this.call("/ssh-targets/delete", {
       method: "POST",
       body: JSON.stringify(params)
     });

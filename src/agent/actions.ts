@@ -40,6 +40,7 @@ import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
 import { isEphemeralSupportMode, resolveAgentTempDir } from "./temp-dir.js";
+import { executeSshTargetRpc, type SshTargetConnectionSpec } from "./ssh-target-runner.js";
 import type { UpstreamMcpManager } from "./upstream-mcp-client.js";
 
 let upstreamMcpManagerInstance: UpstreamMcpManager | null = null;
@@ -1448,6 +1449,30 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         crossDevice,
         ...(backup ? { backupId: backup.backupId } : {})
       };
+    }
+
+    case "ssh_target.exec_rpc": {
+      if (isEphemeralSupportMode()) {
+        throw new Error("SSH target relay is disabled in Support Mode.");
+      }
+      const target = params.target as SshTargetConnectionSpec | undefined;
+      if (!target || typeof target !== "object") {
+        throw new Error("target spec is required for ssh_target.exec_rpc.");
+      }
+      const rpcMethod = requiredString(params, "method");
+      const rpcParams =
+        params.params && typeof params.params === "object"
+          ? (params.params as Record<string, unknown>)
+          : {};
+      const viaNodeLabel =
+        typeof params.viaNodeLabel === "string" && params.viaNodeLabel.trim()
+          ? params.viaNodeLabel.trim()
+          : os.hostname();
+      const timeoutMs =
+        typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+          ? params.timeoutMs
+          : undefined;
+      return executeSshTargetRpc(target, rpcMethod, rpcParams, viaNodeLabel, timeoutMs);
     }
 
     case "shell.exec": {

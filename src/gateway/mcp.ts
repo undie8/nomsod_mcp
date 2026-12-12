@@ -21,6 +21,7 @@ import { registerDesktopTools } from "./tools/desktop.js";
 import { registerCommandsRuntimeTools } from "./tools/commands-runtime.js";
 import { registerRelayTools } from "./tools/relay.js";
 import { registerSupportTools } from "./tools/support.js";
+import { registerSshTargetTools } from "./tools/ssh-targets.js";
 
 export {
   applyToolApprovalPolicy,
@@ -321,6 +322,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     registerCommandsRuntimeTools(ctx);
     registerRelayTools(ctx);
     registerSupportTools(ctx);
+    registerSshTargetTools(ctx);
 
     return server;
   }, {

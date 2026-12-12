@@ -25,6 +25,13 @@ import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { ClusterDashboard, type DashboardDeviceInventoryItem } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import { ClusterSshTargetStore } from "./ssh-target-store.js";
+import {
+  buildSshKeySetupCommands,
+  type SshTargetProbeResult,
+  type SshTargetSaveParams,
+  type SshTargetSetupCommands
+} from "../shared/ssh-target-types.js";
 import {
   ClusterUpstreamMcpStore,
   callHttpUpstreamMcp,
@@ -768,8 +775,48 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
       };
     });
 
-  const all = [...dedupedStandard, ...supportItems];
-  const catOrder = { cluster: 0, agent: 1, support: 2 } as const;
+  // 4. Agentless SSH Targets
+  const sshTargetItems: DashboardDeviceInventoryItem[] = sshTargetStore.listTargets().map(t => ({
+    deviceId: t.deviceId,
+    displayName: t.label,
+    hostname: t.remoteHostname || t.host,
+    category: "ssh",
+    platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : t.platform === "linux" ? "linux" : "ssh",
+    arch: "ssh",
+    version: "agentless-ssh",
+    online: t.online,
+    lastSeenAt: t.lastSeenAtMs
+      ? new Date(t.lastSeenAtMs).toISOString()
+      : t.lastCheckedAtMs
+        ? new Date(t.lastCheckedAtMs).toISOString()
+        : undefined,
+    firstPairedAt: t.createdAtMs ? new Date(t.createdAtMs).toISOString() : undefined,
+    capabilities: [
+      "system.info",
+      "fs.list",
+      "fs.read",
+      "fs.read_range",
+      "fs.write",
+      "fs.patch",
+      "fs.info",
+      "fs.mkdir",
+      "fs.move",
+      "shell.exec",
+      "system.processes",
+      "ssh.agentless"
+    ],
+    hostNode: t.viaNode || nodeName,
+    sshTargetId: t.id,
+    sshHost: t.host,
+    sshPort: t.port,
+    sshUsername: t.username,
+    sshPlatform: t.platform,
+    sshViaNode: t.viaNode,
+    sshLastError: t.lastError || undefined
+  }));
+
+  const all = [...dedupedStandard, ...supportItems, ...sshTargetItems];
+  const catOrder = { cluster: 0, agent: 1, support: 2, ssh: 3 } as const;
   all.sort((a, b) => {
     if (catOrder[a.category] !== catOrder[b.category]) return catOrder[a.category] - catOrder[b.category];
     if (a.online !== b.online) return a.online ? -1 : 1;
@@ -1107,6 +1154,150 @@ const sshMeshStore = new ClusterSshMeshStore({
   onChange: nodes => hub.broadcastSshMeshState(nodes)
 });
 await sshMeshStore.initialize();
+const sshTargetStore = new ClusterSshTargetStore({
+  rootDir: root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  resolvePeers: resolveAuthenticatedPeers,
+  syncIntervalMs: envOptionalInt("NOMSOD_SSH_TARGET_SYNC_MS") ?? 30_000
+});
+await sshTargetStore.initialize();
+
+function getSshTargetSetupCommands(): SshTargetSetupCommands {
+  const keys: string[] = [];
+  for (const node of sshMeshStore.listNodes(false)) {
+    if (node.clientPublicKey) keys.push(node.clientPublicKey);
+  }
+  try {
+    const localPubPath = path.join(os.homedir(), ".ssh", "nomsod_mesh_ed25519.pub");
+    if (existsSync(localPubPath)) {
+      const pub = readFileSync(localPubPath, "utf8").trim();
+      if (pub) keys.push(pub);
+    }
+  } catch {}
+  return buildSshKeySetupCommands(keys);
+}
+
+function resolveSshRelayAgent(preferredViaNode?: string) {
+  const onlineAgents = hub.listDevices().filter(d => d.online && !d.isSupportGuest);
+  if (onlineAgents.length === 0) return undefined;
+  const pref = preferredViaNode?.trim().toLowerCase();
+  if (pref) {
+    const exact = onlineAgents.find(
+      d =>
+        d.deviceId.toLowerCase() === pref ||
+        d.displayName.toLowerCase() === pref ||
+        d.hostname.toLowerCase() === pref
+    );
+    if (exact) return exact;
+  }
+  const localMatch = onlineAgents.find(
+    d =>
+      d.displayName.toLowerCase() === nodeName.toLowerCase() ||
+      d.hostname.toLowerCase() === nodeName.toLowerCase()
+  );
+  return localMatch || onlineAgents[0];
+}
+
+async function dispatchSshTargetRequest(
+  targetDeviceId: string,
+  method: string,
+  params: unknown,
+  timeoutMs?: number,
+  overrideViaNode?: string
+): Promise<unknown> {
+  const target = sshTargetStore.getTarget(targetDeviceId);
+  if (!target) {
+    throw new Error(`Unknown SSH target: ${targetDeviceId}`);
+  }
+  const relay = resolveSshRelayAgent(overrideViaNode || target.viaNode);
+  if (!relay) {
+    throw new Error(
+      `No online Nomsod cluster agent available to relay SSH request to ${target.deviceId} (${target.host}).`
+    );
+  }
+  const viaNodeLabel = relay.displayName || relay.hostname || nodeName;
+  const rpcTimeout = timeoutMs ? Math.min(timeoutMs + 5_000, 310_000) : 90_000;
+  try {
+    const result = await hub.request(
+      relay.deviceId,
+      "ssh_target.exec_rpc",
+      {
+        target: {
+          id: target.id,
+          deviceId: target.deviceId,
+          host: target.host,
+          port: target.port,
+          username: target.username,
+          platform: target.platform,
+          identityFile: target.identityFile
+        },
+        method,
+        params: params && typeof params === "object" ? params : {},
+        viaNodeLabel,
+        timeoutMs
+      },
+      rpcTimeout
+    );
+    if (method === "ssh.probe" && result && typeof result === "object") {
+      await sshTargetStore.recordProbeResult(target.id, result as SshTargetProbeResult);
+    } else {
+      void sshTargetStore.markActivity(target.id, true);
+    }
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (method === "ssh.probe") {
+      const failProbe: SshTargetProbeResult = {
+        ok: false,
+        id: target.id,
+        deviceId: target.deviceId,
+        viaNode: viaNodeLabel,
+        latencyMs: 0,
+        error: msg
+      };
+      await sshTargetStore.recordProbeResult(target.id, failProbe);
+      return failProbe;
+    }
+    void sshTargetStore.markActivity(target.id, false, msg);
+    throw err;
+  }
+}
+
+function buildVirtualSshDevices() {
+  return sshTargetStore.listTargets().map(t => ({
+    deviceId: t.deviceId,
+    displayName: t.label,
+    hostname: t.remoteHostname || t.host,
+    platform: t.platform === "windows" ? "win32" : t.platform === "macos" ? "darwin" : "linux",
+    arch: "ssh",
+    version: "agentless-ssh",
+    capabilities: [
+      "system.info",
+      "fs.list",
+      "fs.read",
+      "fs.read_range",
+      "fs.write",
+      "fs.patch",
+      "fs.info",
+      "fs.mkdir",
+      "fs.move",
+      "shell.exec",
+      "system.processes",
+      "ssh.agentless"
+    ],
+    online: t.online,
+    isSshTarget: true,
+    sshHost: t.host,
+    sshPort: t.port,
+    sshUsername: t.username,
+    sshPlatform: t.platform,
+    viaNode: t.viaNode || nodeName,
+    lastSeenAt: t.lastSeenAtMs ? new Date(t.lastSeenAtMs).toISOString() : undefined,
+    ...(t.lastError ? { lastError: t.lastError } : {})
+  }));
+}
 const upstreamMcpStore = new ClusterUpstreamMcpStore({
   rootDir: root,
   nodeName,
@@ -1255,6 +1446,24 @@ const dashboard = new ClusterDashboard({
     endSupportSessionAcrossCluster(sessionIdOrDeviceId, reason),
   renameSupportSession: async (sessionIdOrDeviceId, label) =>
     renameSupportSessionAcrossCluster(sessionIdOrDeviceId, label),
+  listSshTargets: () => ({
+    targets: sshTargetStore.listTargets(),
+    setupCommands: getSshTargetSetupCommands()
+  }),
+  saveSshTarget: async (params: SshTargetSaveParams) => {
+    const target = await sshTargetStore.saveTarget(params);
+    return {
+      ok: true,
+      target,
+      setupCommands: getSshTargetSetupCommands()
+    };
+  },
+  testSshTarget: async (idOrDeviceId: string, viaNode?: string) =>
+    (await dispatchSshTargetRequest(idOrDeviceId, "ssh.probe", {}, 20_000, viaNode)) as SshTargetProbeResult,
+  deleteSshTarget: async (idOrDeviceId: string) => {
+    const res = await sshTargetStore.deleteTarget(idOrDeviceId);
+    return { ok: res.deleted, id: res.id, deviceId: `ssh_${res.id}` };
+  },
   listDevices: () => hub.listDevices(),
   listDeviceInventory: buildDeviceInventoryAcrossCluster,
   listJobs: async () => {
@@ -1365,6 +1574,12 @@ const controlServer = http.createServer(async (req, res) => {
           merged.push(peerDev);
         }
       }
+      for (const sshDev of buildVirtualSshDevices()) {
+        if (!localIds.has(sshDev.deviceId)) {
+          localIds.add(sshDev.deviceId);
+          merged.push(sshDev as unknown as SupportLiveDevice);
+        }
+      }
       sendJson(res, 200, { devices: merged });
       return;
     }
@@ -1400,11 +1615,56 @@ const controlServer = http.createServer(async (req, res) => {
       const targetDeviceId = String(body.deviceId || "");
       const method = String(body.method || body.action || "");
       const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
-      const result =
-        targetDeviceId.startsWith("support_") && !hub.hasDevice(targetDeviceId)
+      const result = targetDeviceId.startsWith("ssh_")
+        ? await dispatchSshTargetRequest(targetDeviceId, method, body.params, timeoutMs)
+        : targetDeviceId.startsWith("support_") && !hub.hasDevice(targetDeviceId)
           ? await forwardSupportRequestToPeers(targetDeviceId, method, body.params, timeoutMs)
           : await hub.request(targetDeviceId, method, body.params, timeoutMs);
       sendJson(res, 200, { result });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/ssh-targets") {
+      sendJson(res, 200, {
+        targets: sshTargetStore.listTargets(),
+        setupCommands: getSshTargetSetupCommands()
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-targets") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const target = await sshTargetStore.saveTarget(body as SshTargetSaveParams);
+      sendJson(res, 200, {
+        ok: true,
+        target,
+        setupCommands: getSshTargetSetupCommands()
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-targets/test") {
+      const body = await readJsonBody(req, 16 * 1024);
+      const idOrDeviceId = String(body.idOrDeviceId || body.id || body.deviceId || "").trim();
+      if (!idOrDeviceId) {
+        sendJson(res, 400, { error: "idOrDeviceId is required" });
+        return;
+      }
+      const viaNode = typeof body.viaNode === "string" && body.viaNode.trim() ? body.viaNode.trim() : undefined;
+      const probe = await dispatchSshTargetRequest(idOrDeviceId, "ssh.probe", {}, 20_000, viaNode);
+      sendJson(res, 200, probe);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-targets/delete") {
+      const body = await readJsonBody(req, 16 * 1024);
+      const idOrDeviceId = String(body.idOrDeviceId || body.id || body.deviceId || "").trim();
+      if (!idOrDeviceId) {
+        sendJson(res, 400, { error: "idOrDeviceId is required" });
+        return;
+      }
+      const deleted = await sshTargetStore.deleteTarget(idOrDeviceId);
+      sendJson(res, 200, { ok: deleted.deleted, id: deleted.id, deviceId: `ssh_${deleted.id}` });
       return;
     }
 
@@ -2515,6 +2775,8 @@ function createPeerServer(): http.Server {
 
       if (await sshMeshStore.servePeerHttp(req, res, url)) return;
 
+      if (await sshTargetStore.servePeerHttp(req, res, url)) return;
+
       if (await upstreamMcpStore.servePeerHttp(req, res, url)) return;
 
       if (await relayStore.servePeerHttp(req, res, url)) return;
@@ -2715,6 +2977,7 @@ profileStore.start();
 sessionStore.start();
 memoryStore.start();
 sshMeshStore.start();
+sshTargetStore.start();
 upstreamMcpStore.start();
 relayStore.start();
 clusterSecretsStore.start();
@@ -2754,7 +3017,7 @@ async function shutdown(): Promise<void> {
   clearInterval(supportSyncTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
-  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
+  await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);
   await runtimeManager.shutdown();
   hub.close();
 

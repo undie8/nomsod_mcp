@@ -9,6 +9,12 @@ import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 import type { ClusterRelayStore } from "./relay-store.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
+import type {
+  SshTargetProbeResult,
+  SshTargetRecord,
+  SshTargetSaveParams,
+  SshTargetSetupCommands
+} from "../shared/ssh-target-types.js";
 
 export interface DashboardDeviceJobs {
   deviceId: string;
@@ -72,7 +78,7 @@ export interface DashboardDeviceInventoryItem {
   deviceId: string;
   displayName: string;
   hostname?: string;
-  category: "cluster" | "agent" | "support";
+  category: "cluster" | "agent" | "support" | "ssh";
   platform: string;
   arch: string;
   version?: string;
@@ -85,6 +91,13 @@ export interface DashboardDeviceInventoryItem {
   supportMode?: "ephemeral" | "persistent";
   supportStatus?: string;
   expiresAt?: string | null;
+  sshTargetId?: string;
+  sshHost?: string;
+  sshPort?: number;
+  sshUsername?: string;
+  sshPlatform?: string;
+  sshViaNode?: string;
+  sshLastError?: string;
 }
 
 export interface DashboardDeps {
@@ -109,6 +122,12 @@ export interface DashboardDeps {
     sessionIdOrDeviceId: string,
     label: string
   ) => Promise<{ ok: boolean; sessionId?: string; deviceId?: string; label?: string; error?: string }>;
+  listSshTargets?: () => { targets: SshTargetRecord[]; setupCommands: SshTargetSetupCommands };
+  saveSshTarget?: (
+    params: SshTargetSaveParams
+  ) => Promise<{ ok: boolean; target: SshTargetRecord; setupCommands: SshTargetSetupCommands }>;
+  testSshTarget?: (idOrDeviceId: string, viaNode?: string) => Promise<SshTargetProbeResult>;
+  deleteSshTarget?: (idOrDeviceId: string) => Promise<{ ok: boolean; id: string; deviceId: string }>;
   listJobs?: () => Promise<DashboardDeviceJobs[]>;
   listBackups?: () => Promise<DashboardBackupEntry[]>;
   listDevices: () => Array<{
@@ -678,6 +697,8 @@ let activeModalSessionId = null;
 let toastTimer = null;
 let lastEnroll = { windows: null, macos: null };
 let lastSupportInvite = null;
+let sshFormState = { label: "", host: "", username: "", port: "22", platform: "linux", viaNode: "" };
+let lastSshRegistered = null;
 let lastSupportLabel = "";
 let lastSupportMode = "permanent";
 
@@ -1156,11 +1177,18 @@ function openDeviceModal(d) {
   activeModalSessionId = null;
   const roleLabel = d.category === "cluster"
     ? "Cluster Node (Hub)"
-    : (d.category === "support" ? "Remote Support" : "Agent Computer");
+    : d.category === "support"
+      ? "Remote Support"
+      : d.category === "ssh"
+        ? "SSH Target (Agentless)"
+        : "Agent Computer";
   const lines = [
     "Role: " + roleLabel,
     d.deviceId ? ("Device ID: " + d.deviceId) : null,
     d.hostname && d.hostname !== d.displayName ? ("Hostname: " + d.hostname) : null,
+    d.sshHost ? ("SSH Endpoint: " + (d.sshUsername || "?") + "@" + d.sshHost + ":" + (d.sshPort || 22)) : null,
+    d.sshViaNode ? ("Via Node: " + d.sshViaNode) : null,
+    d.sshLastError ? ("Last Error: " + d.sshLastError) : null,
     "Platform: " + (d.platform || "unknown") + " / " + (d.arch || "unknown"),
     "Version: v" + (d.version || "?"),
     "Status: " + (d.online ? "ONLINE" : "OFFLINE"),
@@ -1191,6 +1219,21 @@ function openDeviceModal(d) {
       void renameSupportSessionUi(d.supportSessionId || d.deviceId, d.displayName, null);
     });
     actions.push(renameBtn);
+  }
+  if (d.category === "ssh") {
+    const tbtn = el("button", "status-btn", "Test SSH");
+    tbtn.type = "button";
+    tbtn.addEventListener("click", () => {
+      void testSshTargetUi(d.sshTargetId || d.deviceId, tbtn);
+    });
+    actions.push(tbtn);
+    const kbtn = el("button", "status-btn", "Key Cmd");
+    kbtn.type = "button";
+    kbtn.addEventListener("click", () => {
+      closeModal();
+      openSshKeyCmdModal(d.displayName);
+    });
+    actions.push(kbtn);
   }
   openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · " + roleLabel, actions, nodes);
 }
@@ -1641,6 +1684,128 @@ async function revokeSupportSession(sessionId, btnEl) {
   }
 }
 
+function openSshKeyCmdModal(title) {
+  const cmds = (lastSshRegistered && lastSshRegistered.setupCommands) || (lastData && lastData.sshSetupCommands);
+  if (!cmds) {
+    showToast("No SSH key setup commands available");
+    return;
+  }
+  const nodes = [];
+  const wrap = el("div", "link-rows");
+  wrap.appendChild(makeLinkRow("POSIX One-Liner (Linux / macOS / NAS)", cmds.posix, "POSIX SSH Command"));
+  wrap.appendChild(makeLinkRow("Windows Admin PowerShell One-Liner (OpenSSH + Firewall + Keys)", cmds.windowsAdmin, "Windows Admin SSH Command"));
+  if (cmds.windowsUser) {
+    wrap.appendChild(makeLinkRow("Windows Standard User One-Liner (~/.ssh/authorized_keys)", cmds.windowsUser, "Windows User SSH Command"));
+  }
+  nodes.push(wrap);
+  openModal("SSH Key Setup", title || "Authorize Cluster Keys", [], nodes);
+}
+
+async function saveSshTargetUi(btnEl) {
+  const label = (sshFormState.label || "").trim();
+  const host = (sshFormState.host || "").trim();
+  const username = (sshFormState.username || "").trim();
+  const port = Number(sshFormState.port || 22) || 22;
+  const platform = sshFormState.platform || "linux";
+  const viaNode = (sshFormState.viaNode || "").trim() || undefined;
+  if (!label || !host || !username) {
+    showToast("Please fill Label, Host, and SSH User");
+    return;
+  }
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Saving...";
+  }
+  try {
+    const res = await fetch("/dashboard/api/ssh-targets", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ label, host, username, port, platform, viaNode })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    lastSshRegistered = data;
+    showToast("Registered " + (data.target && data.target.deviceId ? data.target.deviceId : label));
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+}
+
+async function testSshTargetUi(idOrDeviceId, btnEl) {
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Testing...";
+  }
+  try {
+    const res = await fetch("/dashboard/api/ssh-targets/test", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ idOrDeviceId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      showToast("SSH OK (" + (data.latencyMs || 0) + "ms via " + (data.viaNode || "hub") + ")");
+    } else {
+      showToast("SSH failed: " + (data.error || res.status));
+    }
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+}
+
+async function deleteSshTargetUi(idOrDeviceId, displayName, btnEl) {
+  if (!window.confirm("Remove SSH target " + (displayName || idOrDeviceId) + "?")) return;
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Removing...";
+  }
+  try {
+    const res = await fetch("/dashboard/api/ssh-targets/delete", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ idOrDeviceId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    if (lastSshRegistered && lastSshRegistered.target && (lastSshRegistered.target.id === idOrDeviceId || lastSshRegistered.target.deviceId === idOrDeviceId)) {
+      lastSshRegistered = null;
+    }
+    showToast("Removed SSH target");
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+}
+
 function renderInstallView(box) {
   const base = (lastData && lastData.publicBaseUrl) || location.origin;
   const wrap = el("div", "links-wrap");
@@ -1763,6 +1928,86 @@ function renderInstallView(box) {
     wrap.appendChild(gs);
   }
 
+  if (lastData && lastData.sshTargetsEnabled) {
+    const gssh = el("div", "link-group");
+    gssh.appendChild(el("h3", "", "Add SSH Target (Linux / NAS / Windows — No Agent)"));
+    const rssh = el("div", "link-rows");
+
+    const mkIn = (placeholder, key, width) => {
+      const inp = el("input");
+      inp.type = "text";
+      inp.placeholder = placeholder;
+      inp.value = sshFormState[key] || "";
+      inp.style.flex = width || "1 1 130px";
+      inp.style.minWidth = "90px";
+      inp.style.padding = "7px 10px";
+      inp.style.borderRadius = "7px";
+      inp.style.border = "1px solid var(--border)";
+      inp.style.background = "var(--bg)";
+      inp.style.color = "var(--text)";
+      inp.style.fontSize = "12.5px";
+      inp.addEventListener("input", () => { sshFormState[key] = inp.value; });
+      return inp;
+    };
+
+    const fRow = el("div", "link-row stack-mobile");
+    fRow.style.gap = "8px";
+    fRow.style.flexWrap = "wrap";
+
+    const inLabel = mkIn("Label (e.g. NAS-KKSM)", "label", "1 1 140px");
+    const inHost = mkIn("Host / IP (e.g. 192.168.1.96)", "host", "1 1 150px");
+    const inUser = mkIn("SSH User (e.g. office)", "username", "1 1 120px");
+    const inPort = mkIn("Port (22)", "port", "0 1 70px");
+
+    const platSel = el("select");
+    platSel.style.padding = "7px 10px";
+    platSel.style.borderRadius = "7px";
+    platSel.style.border = "1px solid var(--border)";
+    platSel.style.background = "var(--bg)";
+    platSel.style.color = "var(--text)";
+    platSel.style.fontSize = "12.5px";
+    for (const [val, txt] of [["linux", "Linux / NAS"], ["windows", "Windows (OpenSSH)"], ["macos", "macOS"]]) {
+      const opt = el("option", "", txt);
+      opt.value = val;
+      if (val === sshFormState.platform) opt.selected = true;
+      platSel.appendChild(opt);
+    }
+    platSel.addEventListener("change", () => { sshFormState.platform = platSel.value; });
+
+    const inVia = mkIn("Via Node (optional, e.g. Undie)", "viaNode", "1 1 140px");
+
+    const regBtn = el("button", "btn-primary", "Register & Get Key Command");
+    regBtn.type = "button";
+    regBtn.addEventListener("click", () => { void saveSshTargetUi(regBtn); });
+
+    fRow.appendChild(inLabel);
+    fRow.appendChild(inHost);
+    fRow.appendChild(inUser);
+    fRow.appendChild(inPort);
+    fRow.appendChild(platSel);
+    fRow.appendChild(inVia);
+    fRow.appendChild(regBtn);
+    rssh.appendChild(fRow);
+
+    const cmds = (lastSshRegistered && lastSshRegistered.setupCommands) || (lastData && lastData.sshSetupCommands);
+    if (cmds) {
+      const targetTag = lastSshRegistered && lastSshRegistered.target
+        ? " — " + lastSshRegistered.target.label + " (" + lastSshRegistered.target.deviceId + ")"
+        : "";
+      let testBtn = null;
+      if (lastSshRegistered && lastSshRegistered.target) {
+        testBtn = el("button", "btn-primary", "Test SSH");
+        testBtn.type = "button";
+        testBtn.addEventListener("click", () => { void testSshTargetUi(lastSshRegistered.target.id, testBtn); });
+      }
+      rssh.appendChild(makeLinkRow("POSIX One-Liner (Linux / macOS / NAS)" + targetTag, cmds.posix, "POSIX SSH Key Command", testBtn));
+      rssh.appendChild(makeLinkRow("Windows Admin PowerShell One-Liner (installs OpenSSH + Firewall + Keys)", cmds.windowsAdmin, "Windows Admin SSH Command"));
+    }
+
+    gssh.appendChild(rssh);
+    wrap.appendChild(gssh);
+  }
+
   if (lastData && lastData.installEnabled) {
     const g2 = el("div", "link-group");
     g2.appendChild(el("h3", "", "Add New Computer (10-Min Tokenized Install)"));
@@ -1854,7 +2099,8 @@ function renderDevicesView(box) {
   const groups = [
     { key: "cluster", title: "CLUSTER NODES (HUB)", badge: "Cluster" },
     { key: "agent", title: "AGENT COMPUTERS", badge: "Agent" },
-    { key: "support", title: "REMOTE SUPPORT", badge: "Remote Support" }
+    { key: "support", title: "REMOTE SUPPORT", badge: "Remote Support" },
+    { key: "ssh", title: "SSH TARGETS (AGENTLESS)", badge: "SSH Target" }
   ];
 
   for (const grp of groups) {
@@ -1906,6 +2152,31 @@ function renderDevicesView(box) {
           });
           right.appendChild(ebtn);
         }
+        if (d.category === "ssh") {
+          const tbtn = el("button", "status-btn", "Test");
+          tbtn.type = "button";
+          tbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void testSshTargetUi(d.sshTargetId || d.deviceId, tbtn);
+          });
+          right.appendChild(tbtn);
+
+          const kbtn = el("button", "status-btn", "Key Cmd");
+          kbtn.type = "button";
+          kbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openSshKeyCmdModal(d.displayName);
+          });
+          right.appendChild(kbtn);
+
+          const dbtn = el("button", "status-btn status-btn-reopen", "Remove");
+          dbtn.type = "button";
+          dbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void deleteSshTargetUi(d.sshTargetId || d.deviceId, d.displayName, dbtn);
+          });
+          right.appendChild(dbtn);
+        }
         top.appendChild(right);
         card.appendChild(top);
 
@@ -1918,6 +2189,10 @@ function renderDevicesView(box) {
         }
         if (d.category === "support" && d.hostNode && d.online) {
           parts.push("via " + d.hostNode);
+        }
+        if (d.category === "ssh" && d.sshHost) {
+          parts.push((d.sshUsername || "?") + "@" + d.sshHost + ":" + (d.sshPort || 22));
+          if (d.hostNode) parts.push("via " + d.hostNode);
         }
         const seenStr = d.online
           ? "Active now"
@@ -2416,6 +2691,13 @@ export class ClusterDashboard {
         installEnabled: typeof this.deps.createInstallCommand === "function",
         supportEnabled: typeof this.deps.createSupportSession === "function",
         supportSessions,
+        sshTargetsEnabled: typeof this.deps.saveSshTarget === "function",
+        ...(this.deps.listSshTargets
+          ? (() => {
+              const s = this.deps.listSshTargets();
+              return { sshTargets: s.targets, sshSetupCommands: s.setupCommands };
+            })()
+          : {}),
         deviceInventory: fallbackInventory,
         tunnelReady,
         alerts,
@@ -2974,6 +3256,124 @@ export class ClusterDashboard {
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : "support_revoke_failed" });
+      }
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/ssh-targets") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!this.deps.listSshTargets) {
+        sendJson(res, 501, { error: "ssh_targets_unavailable" });
+        return true;
+      }
+      sendJson(res, 200, this.deps.listSshTargets());
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/ssh-targets") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.saveSshTarget) {
+        sendJson(res, 501, { error: "ssh_targets_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      try {
+        const result = await this.deps.saveSshTarget(body as unknown as SshTargetSaveParams);
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_target_save_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/ssh-targets/test") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.testSshTarget) {
+        sendJson(res, 501, { error: "ssh_targets_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const target = typeof body.idOrDeviceId === "string" ? body.idOrDeviceId.trim() : "";
+      if (!target) {
+        sendJson(res, 400, { error: "invalid_target" });
+        return true;
+      }
+      const viaNode = typeof body.viaNode === "string" && body.viaNode.trim() ? body.viaNode.trim() : undefined;
+      try {
+        const result = await this.deps.testSshTarget(target, viaNode);
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_target_test_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/ssh-targets/delete") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.deleteSshTarget) {
+        sendJson(res, 501, { error: "ssh_targets_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const target = typeof body.idOrDeviceId === "string" ? body.idOrDeviceId.trim() : "";
+      if (!target) {
+        sendJson(res, 400, { error: "invalid_target" });
+        return true;
+      }
+      try {
+        const result = await this.deps.deleteSshTarget(target);
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_target_delete_failed" });
       }
       return true;
     }

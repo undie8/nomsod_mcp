@@ -278,7 +278,9 @@ export class AgentHub {
     }
     if (
       device.descriptor.isSupportGuest &&
-      (BLOCKED_SUPPORT_GUEST_METHODS.has(method) || method.startsWith("upstream_mcp."))
+      (BLOCKED_SUPPORT_GUEST_METHODS.has(method) ||
+        method.startsWith("upstream_mcp.") ||
+        method.startsWith("ssh_target."))
     ) {
       throw new Error(`Method "${method}" is not permitted on support guest device: ${deviceId}`);
     }
