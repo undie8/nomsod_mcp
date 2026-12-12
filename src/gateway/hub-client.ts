@@ -232,8 +232,6 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.repo) query.set("repo", params.repo);
     if (params?.device) query.set("device", params.device);
     if (params?.query) query.set("query", params.query);
-    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
-    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
     return this.call(`/sessions${qs ? `?${qs}` : ""}`);
@@ -273,10 +271,6 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.category) query.set("category", params.category);
     if (params?.tag) query.set("tag", params.tag);
     if (params?.accountEmail) query.set("accountEmail", params.accountEmail);
-    if (params?.observationType) query.set("observationType", params.observationType);
-    if (params?.needsReview !== undefined) query.set("needsReview", params.needsReview ? "1" : "0");
-    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
-    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     if (params?.includeContent) query.set("includeContent", "1");
     const qs = query.toString();
