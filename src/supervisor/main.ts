@@ -23,7 +23,7 @@ import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore, parseSessionGetQuery } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
-import { ClusterDashboard } from "./dashboard.js";
+import { ClusterDashboard, type DashboardDeviceInventoryItem } from "./dashboard.js";
 import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import {
   ClusterUpstreamMcpStore,
@@ -497,6 +497,292 @@ async function redeemSupportTokenAuthoritative(rawToken: string): Promise<Suppor
 }
 
 type SupportLiveDevice = ReturnType<AgentHub["listDevices"]>[number] & { hostNode?: string };
+
+let cachedLocalDeviceId: string | undefined;
+function getLocalDeviceId(): string | undefined {
+  if (cachedLocalDeviceId) return cachedLocalDeviceId;
+  try {
+    const raw = readFileSync(path.join(root, "data", "device.json"), "utf8");
+    const parsed = JSON.parse(raw) as { deviceId?: string };
+    if (typeof parsed?.deviceId === "string" && parsed.deviceId.trim()) {
+      cachedLocalDeviceId = parsed.deviceId.trim();
+      return cachedLocalDeviceId;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+interface PeerDeviceInventoryPayload {
+  ok?: boolean;
+  nodeName?: string;
+  localDeviceId?: string;
+  version?: string;
+  liveDevices?: SupportLiveDevice[];
+  knownDevices?: Array<{
+    deviceId: string;
+    firstPairedAt?: string;
+    lastSeenAt?: string;
+    nodeRole?: "cluster" | "agent";
+    lastDescriptor?: {
+      deviceId?: string;
+      displayName?: string;
+      hostname?: string;
+      platform?: string;
+      arch?: string;
+      version?: string;
+      capabilities?: string[];
+    };
+  }>;
+}
+
+async function fetchPeerDeviceInventories(): Promise<PeerDeviceInventoryPayload[]> {
+  if (!clusterKey) return [];
+  let peers: string[];
+  try {
+    peers = await resolveAuthenticatedPeersRef();
+  } catch {
+    return [];
+  }
+  if (peers.length === 0) return [];
+  const results = await Promise.all(
+    peers.map(async baseUrl => {
+      const res = await peerJsonRequest(baseUrl, "GET", "/internal/devices/inventory", undefined, 1_500, 2 * 1024 * 1024);
+      if (!res || res.status !== 200 || !res.json?.ok) return null;
+      return res.json as PeerDeviceInventoryPayload;
+    })
+  );
+  return results.filter((r): r is PeerDeviceInventoryPayload => Boolean(r));
+}
+
+async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInventoryItem[]> {
+  const localDevId = getLocalDeviceId();
+  const [peerInventories, peerSupportLive] = await Promise.all([
+    fetchPeerDeviceInventories(),
+    fetchPeerSupportDevices()
+  ]);
+
+  const clusterDeviceIds = new Set<string>();
+  const clusterNodeNames = new Set<string>();
+  if (localDevId) clusterDeviceIds.add(localDevId);
+  if (nodeName) clusterNodeNames.add(nodeName.trim().toLowerCase());
+  for (const peer of peerInventories) {
+    if (peer.localDeviceId) clusterDeviceIds.add(peer.localDeviceId);
+    if (peer.nodeName) clusterNodeNames.add(peer.nodeName.trim().toLowerCase());
+  }
+
+  const byId = new Map<string, DashboardDeviceInventoryItem>();
+
+  const pickLatestIso = (a?: string, b?: string): string | undefined => {
+    if (!a) return b;
+    if (!b) return a;
+    const am = Date.parse(a);
+    const bm = Date.parse(b);
+    if (!Number.isFinite(am)) return b;
+    if (!Number.isFinite(bm)) return a;
+    return bm > am ? b : a;
+  };
+
+  const upsertStandard = (item: Omit<DashboardDeviceInventoryItem, "category"> & { explicitCluster?: boolean }) => {
+    const existing = byId.get(item.deviceId);
+    const isCluster = Boolean(
+      item.explicitCluster ||
+      existing?.category === "cluster" ||
+      clusterDeviceIds.has(item.deviceId) ||
+      clusterNodeNames.has((item.displayName || "").trim().toLowerCase()) ||
+      clusterNodeNames.has((item.hostname || "").trim().toLowerCase())
+    );
+    const category: "cluster" | "agent" = isCluster ? "cluster" : "agent";
+    if (!existing) {
+      byId.set(item.deviceId, {
+        deviceId: item.deviceId,
+        displayName: item.displayName || item.hostname || item.deviceId,
+        hostname: item.hostname,
+        category,
+        platform: item.platform || "unknown",
+        arch: item.arch || "unknown",
+        version: item.version,
+        online: item.online,
+        lastSeenAt: item.lastSeenAt,
+        firstPairedAt: item.firstPairedAt,
+        capabilities: item.capabilities ?? []
+      });
+      return;
+    }
+    const online = existing.online || item.online;
+    const lastSeenAt = pickLatestIso(existing.lastSeenAt, item.lastSeenAt);
+    const newer = item.online && !existing.online
+      ? true
+      : (!item.online && existing.online
+        ? false
+        : lastSeenAt === item.lastSeenAt);
+    byId.set(item.deviceId, {
+      deviceId: existing.deviceId,
+      displayName: (newer ? item.displayName : existing.displayName) || existing.displayName,
+      hostname: (newer ? item.hostname : existing.hostname) || existing.hostname,
+      category,
+      platform: (newer ? item.platform : existing.platform) || existing.platform,
+      arch: (newer ? item.arch : existing.arch) || existing.arch,
+      version: (newer ? item.version : existing.version) || existing.version,
+      online,
+      lastSeenAt,
+      firstPairedAt: existing.firstPairedAt && item.firstPairedAt
+        ? (Date.parse(item.firstPairedAt) < Date.parse(existing.firstPairedAt) ? item.firstPairedAt : existing.firstPairedAt)
+        : (existing.firstPairedAt || item.firstPairedAt),
+      capabilities: (newer && item.capabilities && item.capabilities.length > 0)
+        ? item.capabilities
+        : (existing.capabilities ?? [])
+    });
+  };
+
+  // 1. Local + peer persisted registry records
+  for (const r of registry.listRecords()) {
+    if (r.deviceId.startsWith("support_")) continue;
+    const desc = r.lastDescriptor;
+    upsertStandard({
+      deviceId: r.deviceId,
+      displayName: desc?.displayName || desc?.hostname || r.deviceId,
+      hostname: desc?.hostname,
+      platform: desc?.platform || "unknown",
+      arch: desc?.arch || "unknown",
+      version: desc?.version,
+      online: false,
+      lastSeenAt: r.lastSeenAt,
+      firstPairedAt: r.firstPairedAt,
+      capabilities: desc?.capabilities ?? [],
+      explicitCluster: r.nodeRole === "cluster"
+    });
+  }
+  for (const peer of peerInventories) {
+    for (const r of peer.knownDevices || []) {
+      if (!r?.deviceId || r.deviceId.startsWith("support_")) continue;
+      const desc = r.lastDescriptor;
+      upsertStandard({
+        deviceId: r.deviceId,
+        displayName: desc?.displayName || desc?.hostname || r.deviceId,
+        hostname: desc?.hostname,
+        platform: desc?.platform || "unknown",
+        arch: desc?.arch || "unknown",
+        version: desc?.version,
+        online: false,
+        lastSeenAt: r.lastSeenAt,
+        firstPairedAt: r.firstPairedAt,
+        capabilities: desc?.capabilities ?? [],
+        explicitCluster: r.nodeRole === "cluster"
+      });
+    }
+  }
+
+  // 2. Local + peer live standard devices
+  for (const d of hub.listDevices()) {
+    if (d.isSupportGuest) continue;
+    upsertStandard({
+      deviceId: d.deviceId,
+      displayName: d.displayName,
+      hostname: d.hostname,
+      platform: d.platform,
+      arch: d.arch,
+      version: d.version,
+      online: d.online,
+      lastSeenAt: d.lastSeenAt,
+      capabilities: d.capabilities ?? []
+    });
+  }
+  for (const peer of peerInventories) {
+    for (const d of peer.liveDevices || []) {
+      if (!d?.deviceId || d.isSupportGuest) continue;
+      upsertStandard({
+        deviceId: d.deviceId,
+        displayName: d.displayName,
+        hostname: d.hostname,
+        platform: d.platform,
+        arch: d.arch,
+        version: d.version,
+        online: d.online,
+        lastSeenAt: d.lastSeenAt,
+        capabilities: d.capabilities ?? []
+      });
+    }
+  }
+
+  // Persist cluster role for recognized hubs so they remain categorized as Cluster when offline
+  for (const item of byId.values()) {
+    if (item.category === "cluster") {
+      void registry.markClusterRole(item.deviceId).catch(() => {});
+    }
+  }
+
+  // Deduplicate stale offline reinstall records that share the same normalized name/hostname as a newer or online record
+  const rawStandard = Array.from(byId.values());
+  const newestByName = new Map<string, DashboardDeviceInventoryItem>();
+  for (const item of rawStandard) {
+    const key = `${item.category}:${(item.hostname || item.displayName || item.deviceId).trim().toLowerCase()}`;
+    const prev = newestByName.get(key);
+    if (!prev) {
+      newestByName.set(key, item);
+      continue;
+    }
+    const prevMs = prev.lastSeenAt ? Date.parse(prev.lastSeenAt) : 0;
+    const curMs = item.lastSeenAt ? Date.parse(item.lastSeenAt) : 0;
+    if ((item.online && !prev.online) || (item.online === prev.online && curMs > prevMs)) {
+      newestByName.set(key, item);
+    }
+  }
+  const dedupedStandard = rawStandard.filter(item => {
+    if (item.online) return true;
+    const key = `${item.category}:${(item.hostname || item.displayName || item.deviceId).trim().toLowerCase()}`;
+    return newestByName.get(key)?.deviceId === item.deviceId;
+  });
+
+  // 3. Remote Support sessions (non-revoked)
+  const supportLiveMap = new Map<string, SupportLiveDevice>();
+  for (const d of hub.listDevices().filter(dev => dev.isSupportGuest)) {
+    supportLiveMap.set(d.deviceId, { ...d, hostNode: nodeName });
+  }
+  for (const d of peerSupportLive) {
+    if (!supportLiveMap.has(d.deviceId) || d.online) {
+      supportLiveMap.set(d.deviceId, d);
+    }
+  }
+
+  const supportItems: DashboardDeviceInventoryItem[] = supportSessions
+    .listSessions()
+    .filter(s => s.status !== "revoked")
+    .map(s => {
+      const live = supportLiveMap.get(s.deviceId);
+      return {
+        deviceId: s.deviceId,
+        displayName: s.label || live?.displayName || "Support Guest",
+        hostname: live?.hostname,
+        category: "support",
+        platform: live?.platform || "win32",
+        arch: live?.arch || "x64",
+        version: live?.version,
+        online: Boolean(live?.online),
+        lastSeenAt: live?.lastSeenAt || (s.updatedAtMs ? new Date(s.updatedAtMs).toISOString() : undefined),
+        firstPairedAt: s.createdAtMs ? new Date(s.createdAtMs).toISOString() : undefined,
+        capabilities: live?.capabilities ?? [],
+        hostNode: live?.hostNode || s.originNode,
+        supportSessionId: s.sessionId,
+        supportMode: s.persistent ? "persistent" : "ephemeral",
+        supportStatus: s.status,
+        expiresAt: s.expiresAtMs !== null ? new Date(s.expiresAtMs).toISOString() : null
+      };
+    });
+
+  const all = [...dedupedStandard, ...supportItems];
+  const catOrder = { cluster: 0, agent: 1, support: 2 } as const;
+  all.sort((a, b) => {
+    if (catOrder[a.category] !== catOrder[b.category]) return catOrder[a.category] - catOrder[b.category];
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    const am = a.lastSeenAt ? Date.parse(a.lastSeenAt) : 0;
+    const bm = b.lastSeenAt ? Date.parse(b.lastSeenAt) : 0;
+    if (bm !== am) return bm - am;
+    return a.displayName.localeCompare(b.displayName);
+  });
+  return all;
+}
 
 async function fetchPeerSupportDevices(): Promise<SupportLiveDevice[]> {
   if (!clusterKey) return [];
@@ -973,6 +1259,7 @@ const dashboard = new ClusterDashboard({
   renameSupportSession: async (sessionIdOrDeviceId, label) =>
     renameSupportSessionAcrossCluster(sessionIdOrDeviceId, label),
   listDevices: () => hub.listDevices(),
+  listDeviceInventory: buildDeviceInventoryAcrossCluster,
   listJobs: async () => {
     const devices = hub.listDevices().filter(d => d.online);
     return Promise.all(
@@ -2323,6 +2610,24 @@ function createPeerServer(): http.Server {
             ok: true,
             nodeName,
             devices: hub.listDevices().filter(d => d.isSupportGuest)
+          });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/internal/devices/inventory") {
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            localDeviceId: getLocalDeviceId(),
+            version,
+            liveDevices: hub.listDevices().filter(d => !d.isSupportGuest),
+            knownDevices: registry.listRecords().map(r => ({
+              deviceId: r.deviceId,
+              firstPairedAt: r.firstPairedAt,
+              lastSeenAt: r.lastSeenAt,
+              nodeRole: r.nodeRole,
+              lastDescriptor: r.lastDescriptor
+            }))
           });
           return;
         }

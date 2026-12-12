@@ -68,6 +68,25 @@ export interface DashboardSupportSessionSummary {
   online: boolean;
 }
 
+export interface DashboardDeviceInventoryItem {
+  deviceId: string;
+  displayName: string;
+  hostname?: string;
+  category: "cluster" | "agent" | "support";
+  platform: string;
+  arch: string;
+  version?: string;
+  online: boolean;
+  lastSeenAt?: string;
+  firstPairedAt?: string;
+  capabilities?: string[];
+  hostNode?: string;
+  supportSessionId?: string;
+  supportMode?: "ephemeral" | "persistent";
+  supportStatus?: string;
+  expiresAt?: string | null;
+}
+
 export interface DashboardDeps {
   oauth: OAuthService;
   nodeName: string;
@@ -102,6 +121,7 @@ export interface DashboardDeps {
     capabilities?: string[];
     lastSeenAt?: string;
   }>;
+  listDeviceInventory?: () => Promise<DashboardDeviceInventoryItem[]>;
   isTunnelReady: () => boolean;
   isRuntimeAlive: () => boolean;
   profileStore: ClusterProfileStore;
@@ -617,6 +637,7 @@ function renderDashboardPage(version: string, email: string): string {
     <div class="toolbar">
       <div class="tabs">
         <button class="tab active" data-tab="sessions" type="button">Sessions</button>
+        <button class="tab" data-tab="devices" type="button">Devices</button>
         <button class="tab" data-tab="memories" type="button">Memories</button>
         <button class="tab" data-tab="skills" type="button">Profile</button>
         <button class="tab" data-tab="activity" type="button">Activity</button>
@@ -649,6 +670,7 @@ let lastData = null;
 let activityData = null;
 let backupsData = null;
 let activityMode = "all"; // "all" | "errors" | "backups"
+let deviceFilter = "all"; // "all" | "online" | "offline"
 const busySessions = new Set();
 let activeModalSessionId = null;
 let toastTimer = null;
@@ -676,6 +698,21 @@ function fmtShortTime(ms) {
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " +
       d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   } catch { return "-"; }
+}
+
+function fmtRelativeTime(isoOrMs) {
+  if (!isoOrMs) return "never";
+  const ms = typeof isoOrMs === "number" ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ms)) return "-";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return diffMin + "m ago";
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return diffHr + "h ago";
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return diffDay + "d ago";
+  return Math.floor(diffDay / 30) + "mo ago";
 }
 
 function showToast(message, undoFn) {
@@ -1115,15 +1152,25 @@ async function openSkillModal(skillName, fileName) {
 
 function openDeviceModal(d) {
   activeModalSessionId = null;
+  const roleLabel = d.category === "cluster"
+    ? "Cluster Node (Hub)"
+    : (d.category === "support" ? "Remote Support" : "Agent Computer");
+  const lines = [
+    "Role: " + roleLabel,
+    d.deviceId ? ("Device ID: " + d.deviceId) : null,
+    d.hostname && d.hostname !== d.displayName ? ("Hostname: " + d.hostname) : null,
+    "Platform: " + (d.platform || "unknown") + " / " + (d.arch || "unknown"),
+    "Version: v" + (d.version || "?"),
+    "Status: " + (d.online ? "ONLINE" : "OFFLINE"),
+    d.hostNode ? ("Host hub: " + d.hostNode) : null,
+    d.supportMode ? ("Support mode: " + (d.supportMode === "persistent" ? "Permanent" : "Temporary")) : null,
+    "Last seen: " + (d.lastSeenAt ? (fmtRelativeTime(d.lastSeenAt) + " (" + fmtTime(Date.parse(d.lastSeenAt)) + ")") : "-"),
+    d.firstPairedAt ? ("First connected: " + fmtTime(Date.parse(d.firstPairedAt))) : null
+  ].filter(Boolean);
   const nodes = [];
   const meta = el("div");
-  meta.appendChild(el("div", "sec-label", "Node Info"));
-  meta.appendChild(el("div", "sec-text",
-    "Platform: " + d.platform + " / " + d.arch + "\\n" +
-    "Version: v" + (d.version || "?") + "\\n" +
-    "Status: " + (d.online ? "ONLINE" : "OFFLINE") + "\\n" +
-    "Last seen: " + (d.lastSeenAt ? fmtTime(Date.parse(d.lastSeenAt)) : "-")
-  ));
+  meta.appendChild(el("div", "sec-label", "Device Info"));
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
   nodes.push(meta);
   if (d.capabilities && d.capabilities.length) {
     const capSec = el("div");
@@ -1133,7 +1180,17 @@ function openDeviceModal(d) {
     capSec.appendChild(tg);
     nodes.push(capSec);
   }
-  openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · v" + (d.version || "?"), [], nodes);
+  const actions = [];
+  if (d.category === "support") {
+    const renameBtn = el("button", "status-btn", "Rename");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => {
+      closeModal();
+      void renameSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+    });
+    actions.push(renameBtn);
+  }
+  openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · " + roleLabel, actions, nodes);
 }
 
 function openAuditModal(entry) {
@@ -1737,6 +1794,136 @@ function renderInstallView(box) {
   box.appendChild(wrap);
 }
 
+function renderDevicesView(box) {
+  const allItems = Array.isArray(lastData && lastData.deviceInventory) ? lastData.deviceInventory : [];
+  const q = document.getElementById("searchBox").value.trim().toLowerCase();
+
+  const onlineTotal = allItems.filter(d => d.online).length;
+  const offlineTotal = allItems.length - onlineTotal;
+
+  const filterBar = el("div", "activity-bar");
+  const filterDefs = [
+    ["all", "All (" + allItems.length + ")"],
+    ["online", "Online (" + onlineTotal + ")"],
+    ["offline", "Offline (" + offlineTotal + ")"]
+  ];
+  for (const [mode, label] of filterDefs) {
+    const b = el("button", "filter-pill" + (deviceFilter === mode ? " active" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      deviceFilter = mode;
+      renderList();
+    });
+    filterBar.appendChild(b);
+  }
+  box.appendChild(filterBar);
+
+  const filtered = allItems.filter(d => {
+    if (deviceFilter === "online" && !d.online) return false;
+    if (deviceFilter === "offline" && d.online) return false;
+    if (!q) return true;
+    const hay = [
+      d.displayName,
+      d.hostname,
+      d.deviceId,
+      d.platform,
+      d.arch,
+      d.version,
+      d.category,
+      d.hostNode
+    ].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (!filtered.length) {
+    box.appendChild(el("div", "empty", "No devices matched."));
+    return;
+  }
+
+  const wrap = el("div", "install-wrap");
+  const groups = [
+    { key: "cluster", title: "CLUSTER NODES (HUB)", badge: "Cluster" },
+    { key: "agent", title: "AGENT COMPUTERS", badge: "Agent" },
+    { key: "support", title: "REMOTE SUPPORT", badge: "Remote Support" }
+  ];
+
+  for (const grp of groups) {
+    const items = filtered.filter(d => d.category === grp.key);
+    const totalInGrp = allItems.filter(d => d.category === grp.key);
+    const onlineInGrp = totalInGrp.filter(d => d.online).length;
+    if (!items.length && (q || deviceFilter !== "all")) continue;
+
+    const sec = el("div", "install-group");
+    sec.appendChild(el("div", "install-group-title", grp.title + " · " + onlineInGrp + "/" + totalInGrp.length + " online"));
+
+    if (!items.length) {
+      const emptyCard = el("div", "install-card");
+      emptyCard.appendChild(el("div", "install-desc", "No devices in this category yet."));
+      sec.appendChild(emptyCard);
+    } else {
+      for (const d of items) {
+        const card = el("div", "item");
+        card.style.border = "1px solid var(--border)";
+        card.style.borderRadius = "8px";
+        card.addEventListener("click", () => openDeviceModal(d));
+
+        const top = el("div", "item-top");
+        const tw = el("div", "item-title-wrap");
+        tw.appendChild(el("span", "dot " + (d.online ? "ok" : "")));
+        tw.appendChild(el("div", "item-title", d.displayName));
+        const roleTag = d.category === "support"
+          ? (grp.badge + (d.supportMode === "persistent" ? " · Permanent" : " · Temp"))
+          : grp.badge;
+        tw.appendChild(el("span", "tag", roleTag));
+        top.appendChild(tw);
+
+        const right = el("div", "item-right");
+        right.appendChild(el("span", "mono-meta", d.online ? "ONLINE" : "OFFLINE"));
+        if (d.category === "support") {
+          const rbtn = el("button", "status-btn", "Rename");
+          rbtn.type = "button";
+          rbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void renameSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+          });
+          right.appendChild(rbtn);
+
+          const ebtn = el("button", "status-btn status-btn-reopen", "End Support");
+          ebtn.type = "button";
+          ebtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void revokeSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+          });
+          right.appendChild(ebtn);
+        }
+        top.appendChild(right);
+        card.appendChild(top);
+
+        const foot = el("div", "item-foot");
+        const parts = [];
+        if (d.platform || d.arch) parts.push((d.platform || "?") + "/" + (d.arch || "?"));
+        if (d.version) parts.push("v" + d.version);
+        if (d.hostname && d.hostname.toLowerCase() !== (d.displayName || "").toLowerCase()) {
+          parts.push("host: " + d.hostname);
+        }
+        if (d.category === "support" && d.hostNode && d.online) {
+          parts.push("via " + d.hostNode);
+        }
+        const seenStr = d.online
+          ? "Active now"
+          : (d.lastSeenAt ? ("Last seen " + fmtRelativeTime(d.lastSeenAt) + " (" + fmtShortTime(Date.parse(d.lastSeenAt)) + ")") : "Never connected");
+        parts.push(seenStr);
+        foot.appendChild(el("span", "mono-meta", parts.join(" · ")));
+        foot.appendChild(el("span", "mono-meta", d.deviceId));
+        card.appendChild(foot);
+        sec.appendChild(card);
+      }
+    }
+    wrap.appendChild(sec);
+  }
+  box.appendChild(wrap);
+}
+
 function renderList() {
   const box = document.getElementById("listContainer");
   box.innerHTML = "";
@@ -1744,6 +1931,10 @@ function renderList() {
 
   if (currentTab === "install") {
     renderInstallView(box);
+    return;
+  }
+  if (currentTab === "devices") {
+    renderDevicesView(box);
     return;
   }
   if (currentTab === "activity") {
@@ -1966,7 +2157,10 @@ async function loadOverview() {
 
   const sr = document.getElementById("statsRow");
   sr.innerHTML = "";
+  const inv = Array.isArray(data.deviceInventory) ? data.deviceInventory : [];
+  const invOnline = inv.filter(d => d.online).length;
   const stats = [
+    ["Devices", invOnline + "/" + inv.length, "devices"],
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
     ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
@@ -2011,7 +2205,7 @@ let searchTimer = null;
 document.getElementById("searchBox").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
-    if (currentTab === "skills" || currentTab === "activity") renderList();
+    if (currentTab === "skills" || currentTab === "activity" || currentTab === "devices") renderList();
     else void loadOverview();
   }, 220);
 });
@@ -2091,14 +2285,43 @@ export class ClusterDashboard {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
 
-      const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions] = await Promise.all([
+      const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions, deviceInventory] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
         this.deps.sessionStore.listSessions({ status: "all", query, limit: 30 }),
         this.deps.memoryStore.searchMemories({ query, limit: 30 }),
         this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([]),
         this.deps.relayStore ? this.deps.relayStore.list() : Promise.resolve([]),
-        this.deps.listSupportSessions ? this.deps.listSupportSessions() : Promise.resolve([])
+        this.deps.listSupportSessions ? this.deps.listSupportSessions() : Promise.resolve([]),
+        this.deps.listDeviceInventory ? this.deps.listDeviceInventory() : Promise.resolve(null)
       ]);
+
+      const fallbackInventory: DashboardDeviceInventoryItem[] = deviceInventory ?? [
+        ...devices.map(d => ({
+          deviceId: d.deviceId,
+          displayName: d.displayName,
+          category: (d.displayName.toLowerCase() === this.deps.nodeName.toLowerCase() ? "cluster" : "agent") as "cluster" | "agent",
+          platform: d.platform,
+          arch: d.arch,
+          version: d.version,
+          online: d.online,
+          lastSeenAt: d.lastSeenAt,
+          capabilities: d.capabilities ?? []
+        })),
+        ...supportSessions
+          .filter(s => s.status !== "revoked")
+          .map(s => ({
+            deviceId: s.deviceId,
+            displayName: s.label || "Support Guest",
+            category: "support" as const,
+            platform: "win32",
+            arch: "x64",
+            online: s.online,
+            supportSessionId: s.sessionId,
+            supportMode: s.supportMode,
+            supportStatus: s.status,
+            expiresAt: s.expiresAt
+          }))
+      ];
 
       sendJson(res, 200, {
         ok: alerts.length === 0,
@@ -2110,6 +2333,7 @@ export class ClusterDashboard {
         installEnabled: typeof this.deps.createInstallCommand === "function",
         supportEnabled: typeof this.deps.createSupportSession === "function",
         supportSessions,
+        deviceInventory: fallbackInventory,
         tunnelReady,
         alerts,
         devices: devices.map(d => ({

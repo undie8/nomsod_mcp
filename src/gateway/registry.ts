@@ -10,6 +10,7 @@ export interface DeviceRecord {
   firstPairedAt: string;
   lastSeenAt: string;
   lastDescriptor: DeviceDescriptor;
+  nodeRole?: "cluster" | "agent";
 }
 
 interface RegistryFile {
@@ -150,6 +151,24 @@ export class DeviceRegistry {
         lastDescriptor: device
       };
     }
+    await this.persist();
+  }
+
+  listRecords(): DeviceRecord[] {
+    return Object.values(this.data.devices).map(r => ({
+      ...r,
+      lastDescriptor: { ...r.lastDescriptor }
+    }));
+  }
+
+  async markClusterRole(deviceId: string): Promise<void> {
+    if (!deviceId) return;
+    await this.load();
+    const record = Object.hasOwn(this.data.devices, deviceId)
+      ? this.data.devices[deviceId]
+      : undefined;
+    if (!record || record.nodeRole === "cluster") return;
+    record.nodeRole = "cluster";
     await this.persist();
   }
 }
