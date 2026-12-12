@@ -63,6 +63,8 @@ export interface SessionListItem {
   chatTitle?: string;
   summaryPreview: string;
   checkpointCount: number;
+  estimatedCompactTokens: number;
+  estimatedFullTokens: number;
   updatedAtMs: number;
   originNode: string;
   matchScore?: number;
@@ -79,6 +81,8 @@ export interface SessionListParams {
   repo?: string;
   device?: string;
   query?: string;
+  sinceMs?: number;
+  untilMs?: number;
   limit?: number;
 }
 
@@ -143,6 +147,7 @@ export interface SessionSaveResult {
   sha256?: string;
   checkpointCount: number;
   truncatedFields: string[];
+  privateBlocksStripped?: number;
   syncedPeers: number;
 }
 
@@ -158,6 +163,7 @@ export interface SessionCloseResult {
   status: "done";
   closedAtMs: number;
   truncatedFields: string[];
+  privateBlocksStripped?: number;
   syncedPeers: number;
 }
 

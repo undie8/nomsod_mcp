@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -16,6 +16,27 @@ const EN_MONTHS = {
   jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
   jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
 };
+
+export function killPidTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 4000,
+      });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    // ignore
+  }
+}
 
 function parseResetTimestamp(text, now = new Date()) {
   if (!text || typeof text !== "string") return null;
@@ -36,14 +57,31 @@ function parseResetTimestamp(text, now = new Date()) {
     return d.toISOString();
   }
 
-  // 2. English date + time: "Resets Dec 13, 7:27 PM" or "Resets 13 Dec at 19:27"
-  const enDate = s.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})[^0-9]{1,12}(\d{1,2}):(\d{2})\s*(am|pm)?/i);
-  if (enDate) {
-    const month = EN_MONTHS[enDate[1].toLowerCase().slice(0, 3)];
-    const day = Number(enDate[2]);
-    let hour = Number(enDate[3]);
-    const min = Number(enDate[4]);
-    const ampm = (enDate[5] || "").toLowerCase();
+  // 2a. English Month Day + time: "Resets Dec 13, 7:27 PM"
+  const enMonthFirst = s.match(/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})[^0-9]{1,12}(\d{1,2}):(\d{2})\s*(am|pm)?/i);
+  if (enMonthFirst) {
+    const month = EN_MONTHS[enMonthFirst[1].toLowerCase().slice(0, 3)];
+    const day = Number(enMonthFirst[2]);
+    let hour = Number(enMonthFirst[3]);
+    const min = Number(enMonthFirst[4]);
+    const ampm = (enMonthFirst[5] || "").toLowerCase();
+    if (ampm === "pm" && hour < 12) hour += 12;
+    if (ampm === "am" && hour === 12) hour = 0;
+    let d = new Date(now.getFullYear(), month, day, hour, min, 0, 0);
+    if (d.getTime() < now.getTime() - 12 * 3600_000) {
+      d = new Date(now.getFullYear() + 1, month, day, hour, min, 0, 0);
+    }
+    return d.toISOString();
+  }
+
+  // 2b. English Day Month + time: "Resets 13 Dec at 19:27"
+  const enDayFirst = s.match(/(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[^0-9]{1,12}(\d{1,2}):(\d{2})\s*(am|pm)?/i);
+  if (enDayFirst) {
+    const day = Number(enDayFirst[1]);
+    const month = EN_MONTHS[enDayFirst[2].toLowerCase().slice(0, 3)];
+    let hour = Number(enDayFirst[3]);
+    const min = Number(enDayFirst[4]);
+    const ampm = (enDayFirst[5] || "").toLowerCase();
     if (ampm === "pm" && hour < 12) hour += 12;
     if (ampm === "am" && hour === 12) hour = 0;
     let d = new Date(now.getFullYear(), month, day, hour, min, 0, 0);
@@ -169,17 +207,21 @@ export async function checkGeminiUsage({ profileDir, headless = true, timeoutMs 
   }
 }
 
-// Battle-tested Gemini Web selectors ported from nomsod-studio/packages/core/vertex_core/chrome_cdp_fixes.py
 const SELECTORS = {
-  bubble: 'message-content, .model-response-text, .response-container-content, [data-test-id="model-response"]',
+  bubblePrimary: 'message-content',
+  bubbleFallback: '.model-response-text, .response-container-content, [data-test-id="model-response"]',
   userTurn: 'user-query, .user-query-container, [data-test-id="user-query"]',
   stop: 'button[aria-label*="หยุด"], button[aria-label*="Stop"], button.stop-button, .streaming-indicator',
   composer: 'rich-textarea div[contenteditable="true"], div[contenteditable="true"][role="textbox"], rich-textarea p',
   send: 'button[aria-label="ส่งข้อความ"], button[aria-label="Send message"], button[aria-label="Send"], button.send-button, button.send-button-container, button[data-test-id="send-button"]',
 };
 
-const LIMIT_RE =
-  /(reached|exceeded)\s+(your\s+)?(usage\s+)?limit|something went wrong|try again (later|in a)|ถึงขีดจำกัด|เกินขีดจำกัด|เกิดข้อผิดพลาด|ลองอีกครั้งในภายหลัง|ไม่สามารถตอบ.{0,20}ได้ในขณะนี้/i;
+// Strict quota-limit regex (do not falsely cooldown on generic transient errors)
+const QUOTA_LIMIT_RE =
+  /(reached|exceeded)\s+(your\s+)?(usage\s+|message\s+|daily\s+|weekly\s+)?limit|you['’]ve reached your limit|usage limit|ถึงขีดจำกัด|เกินขีดจำกัด|ครบขีดจำกัดการใช้งาน/i;
+
+const TRANSIENT_ERROR_RE =
+  /^(something went wrong|try again later|เกิดข้อผิดพลาด|ลองอีกครั้งในภายหลัง|ไม่สามารถตอบ.{0,20}ได้ในขณะนี้)/i;
 
 export function findChromeBinary() {
   if (process.env.NOMSOD_CHROME_BIN && fs.existsSync(process.env.NOMSOD_CHROME_BIN)) {
@@ -243,6 +285,13 @@ class SimpleCdpClient {
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.eventListeners = new Map();
+  }
+
+  on(method, fn) {
+    if (!this.eventListeners.has(method)) this.eventListeners.set(method, new Set());
+    this.eventListeners.get(method).add(fn);
+    return () => this.eventListeners.get(method)?.delete(fn);
   }
 
   async connect(timeoutMs = 10000) {
@@ -275,6 +324,14 @@ class SimpleCdpClient {
           this.pending.delete(msg.id);
           if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
           else res(msg.result);
+        } else if (msg.method && this.eventListeners.has(msg.method)) {
+          for (const fn of this.eventListeners.get(msg.method)) {
+            try {
+              fn(msg.params || {});
+            } catch {
+              // ignore
+            }
+          }
         }
       });
       ws.on("close", () => {
@@ -332,95 +389,106 @@ export async function launchProfileBrowser({
   headless = true,
   url = GEMINI_APP_URL,
   detach = false,
+  retryOnLock = true,
 }) {
   const chromeBin = findChromeBinary();
   fs.mkdirSync(profileDir, { recursive: true });
-  const port = await getFreePort();
 
-  const args = [
-    `--user-data-dir=${profileDir}`,
-    `--remote-debugging-port=${port}`,
-    "--remote-debugging-address=127.0.0.1",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-features=TranslateUI",
-    "--window-size=1280,900",
-  ];
-  if (headless) {
-    args.push("--headless=new");
-  }
-  args.push(url);
+  const attemptLaunch = async () => {
+    const port = await getFreePort();
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      `--remote-debugging-port=${port}`,
+      "--remote-debugging-address=127.0.0.1",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-features=TranslateUI",
+      "--window-size=1280,900",
+    ];
+    if (headless) args.push("--headless=new");
+    args.push(url);
 
-  const child = spawn(chromeBin, args, {
-    stdio: "ignore",
-    detached: detach,
-    windowsHide: headless,
-  });
-  if (detach) {
-    child.unref();
-    return { pid: child.pid, port, child, close: async () => {} };
-  }
-
-  const deadline = Date.now() + 20_000;
-  let pageTarget = null;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(`Chrome exited immediately with code ${child.exitCode}. Profile may already be open in another window.`);
+    const child = spawn(chromeBin, args, {
+      stdio: "ignore",
+      detached: detach,
+      windowsHide: headless,
+    });
+    if (detach) {
+      child.unref();
+      return { pid: child.pid, port, child, close: async () => {} };
     }
-    try {
-      const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2000);
-      if (Array.isArray(targets)) {
-        pageTarget =
-          targets.find((t) => t.type === "page" && String(t.url || "").includes("gemini.google.com")) ||
-          targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-        if (pageTarget?.webSocketDebuggerUrl) break;
+
+    const deadline = Date.now() + 20_000;
+    let pageTarget = null;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        const err = new Error(
+          `Chrome exited immediately with code ${child.exitCode}. Profile may already be open in another window.`
+        );
+        err.exitCode = child.exitCode;
+        throw err;
       }
-    } catch {
-      // Chrome still starting up
-    }
-    await sleep(400);
-  }
-
-  if (!pageTarget?.webSocketDebuggerUrl) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    throw new Error("Timed out waiting for Chrome CDP endpoint to start.");
-  }
-
-  const cdp = new SimpleCdpClient(pageTarget.webSocketDebuggerUrl);
-  await cdp.connect();
-  await cdp.send("Page.enable").catch(() => {});
-  await cdp.send("Runtime.enable").catch(() => {});
-
-  const close = async () => {
-    try {
-      await cdp.send("Browser.close", {}, 3000).catch(() => {});
-    } catch {
-      // ignore
-    }
-    cdp.close();
-    await sleep(300);
-    if (child.exitCode === null) {
       try {
-        child.kill("SIGTERM");
+        const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2000);
+        if (Array.isArray(targets)) {
+          pageTarget =
+            targets.find((t) => t.type === "page" && String(t.url || "").includes("gemini.google.com")) ||
+            targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+          if (pageTarget?.webSocketDebuggerUrl) break;
+        }
+      } catch {
+        // Chrome still starting up
+      }
+      await sleep(400);
+    }
+
+    if (!pageTarget?.webSocketDebuggerUrl) {
+      killPidTree(child.pid);
+      throw new Error("Timed out waiting for Chrome CDP endpoint to start.");
+    }
+
+    const cdp = new SimpleCdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Page.enable").catch(() => {});
+    await cdp.send("DOM.enable").catch(() => {});
+    await cdp.send("Runtime.enable").catch(() => {});
+
+    const close = async () => {
+      try {
+        await cdp.send("Browser.close", {}, 3000).catch(() => {});
       } catch {
         // ignore
       }
-    }
+      cdp.close();
+      for (let i = 0; i < 10 && child.exitCode === null; i++) {
+        await sleep(150);
+      }
+      if (child.exitCode === null) {
+        killPidTree(child.pid);
+        await sleep(250);
+      }
+    };
+
+    return { pid: child.pid, port, child, cdp, close };
   };
 
-  return { pid: child.pid, port, child, cdp, close };
+  try {
+    return await attemptLaunch();
+  } catch (err) {
+    // One-shot retry if profile was still finishing shutdown (exit code 21)
+    if (retryOnLock && err?.exitCode === 21) {
+      await sleep(1800);
+      return await attemptLaunch();
+    }
+    throw err;
+  }
 }
 
 function buildReadStateJs() {
   return `(() => {
     const url = location.href;
     const title = document.title || "";
-    const bodyText = (document.body?.innerText || "").slice(0, 3000);
     const isAuthWall =
       /accounts\\.google\\.com/i.test(url) ||
       /\\b(sign in|verify it's you|ลงชื่อเข้าใช้)\\b/i.test(title) ||
@@ -428,7 +496,12 @@ function buildReadStateJs() {
 
     const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)});
     const stopBtn = document.querySelector(${JSON.stringify(SELECTORS.stop)});
-    const bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubble)}));
+
+    // Prefer non-overlapping primary message-content nodes to avoid double-counting nested selectors
+    let bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubblePrimary)}));
+    if (!bubbles.length) {
+      bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubbleFallback)}));
+    }
     const userTurns = document.querySelectorAll(${JSON.stringify(SELECTORS.userTurn)}).length;
     const lastBubble = bubbles.length ? bubbles[bubbles.length - 1] : null;
     const lastText = lastBubble ? (lastBubble.innerText || lastBubble.textContent || "").trim() : "";
@@ -437,12 +510,6 @@ function buildReadStateJs() {
     for (let i = 0; i < lastText.length; i++) {
       h = ((h << 5) + h + lastText.charCodeAt(i)) | 0;
     }
-
-    // Detect confirmation / permission buttons if Gemini asks to allow an extension/tool
-    const confirmBtns = Array.from(document.querySelectorAll("button")).filter((b) => {
-      const txt = (b.innerText || b.getAttribute("aria-label") || "").trim();
-      return /^(allow|confirm|approve|continue|อนุญาต|ยืนยัน)$/i.test(txt) && !b.disabled;
-    });
 
     return {
       url,
@@ -455,8 +522,6 @@ function buildReadStateJs() {
       lastLen: lastText.length,
       lastHash: h,
       lastPreview: lastText.slice(0, 300),
-      hasConfirmButton: confirmBtns.length > 0,
-      bodySnippet: bodyText.slice(0, 400),
     };
   })()`;
 }
@@ -520,25 +585,6 @@ function buildClickMentionOptionJs(mentionQuery) {
   })()`;
 }
 
-function buildTypePromptJs(promptText) {
-  return `(() => {
-    const el = document.querySelector(${JSON.stringify(SELECTORS.composer)});
-    if (!el) return { ok: false, error: "Composer not found" };
-    el.focus();
-    const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    sel.removeAllRanges();
-    sel.addRange(range);
-    const inserted = document.execCommand("insertText", false, ${JSON.stringify(promptText)});
-    if (!inserted) {
-      el.textContent = ${JSON.stringify(promptText)};
-    }
-    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
-    return { ok: true, len: (el.innerText || el.textContent || "").trim().length };
-  })()`;
-}
-
 function buildSendJs() {
   return `(() => {
     const btn = document.querySelector(${JSON.stringify(SELECTORS.send)});
@@ -558,28 +604,162 @@ function buildSendJs() {
 
 function buildExtractLastBubbleJs() {
   return `(() => {
-    const bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubble)}));
+    let bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubblePrimary)}));
+    if (!bubbles.length) {
+      bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubbleFallback)}));
+    }
     if (!bubbles.length) return "";
     return (bubbles[bubbles.length - 1].innerText || bubbles[bubbles.length - 1].textContent || "").trim();
   })()`;
 }
 
+/**
+ * Attach local files/images into Gemini Web composer via CDP:
+ * Strategy 1: Direct DOM.setFileInputFiles on existing <input type="file">
+ * Strategy 2: Intercept file chooser dialog + click '+' / Upload Files button
+ */
+async function attachFilesToGemini(cdp, attachments, emit) {
+  const validFiles = (attachments || []).filter((p) => typeof p === "string" && fs.existsSync(p));
+  if (!validFiles.length) return { ok: true, count: 0 };
+
+  // Strategy 1: Try existing <input type="file">
+  try {
+    const doc = await cdp.send("DOM.getDocument", { depth: -1, pierce: true });
+    const q = await cdp.send("DOM.querySelectorAll", {
+      nodeId: doc.root.nodeId,
+      selector: 'input[type="file"]',
+    });
+    if (q?.nodeIds?.length) {
+      await cdp.send("DOM.setFileInputFiles", {
+        nodeId: q.nodeIds[q.nodeIds.length - 1],
+        files: validFiles,
+      });
+      emit("attach", `Attached ${validFiles.length} file(s) via file input`);
+      await sleep(1600);
+      return { ok: true, count: validFiles.length, method: "direct_input" };
+    }
+  } catch {
+    // fall through to Strategy 2
+  }
+
+  // Strategy 2: Intercept file chooser + open upload menu in Gemini Web
+  let chooserParams = null;
+  const offChooser = cdp.on("Page.fileChooserOpened", (params) => {
+    chooserParams = params;
+  });
+
+  try {
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true });
+
+    // Step 2a: Click '+' / Add files button near composer
+    const opened = await cdp.evalJs(`(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+      for (const b of btns) {
+        const label = ((b.getAttribute("aria-label") || "") + " " + (b.getAttribute("mattooltip") || "") + " " + (b.innerText || "")).toLowerCase();
+        if (/upload|เพิ่มไฟล์|อัปโหลด|add files|open upload/i.test(label)) {
+          b.click();
+          return { clicked: true, label: label.trim().slice(0, 60) };
+        }
+      }
+      return { clicked: false };
+    })()`);
+
+    await sleep(500);
+
+    // Step 2b: If a menu opened (not file chooser yet), click "Upload files" / "อัปโหลดไฟล์" menu item
+    if (!chooserParams) {
+      await cdp.evalJs(`(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const items = Array.from(document.querySelectorAll('[role="menuitem"], .cdk-overlay-container button, .mat-mdc-menu-item')).filter(isVisible);
+        for (const el of items) {
+          const txt = (el.innerText || el.textContent || "").toLowerCase();
+          if (/upload files|upload from|อัปโหลดไฟล์|อัปโหลดจาก/i.test(txt)) {
+            el.click();
+            return { clicked: true, text: txt.trim().slice(0, 60) };
+          }
+        }
+        return { clicked: false };
+      })()`);
+    }
+
+    const waitDeadline = Date.now() + 4500;
+    while (!chooserParams && Date.now() < waitDeadline) {
+      await sleep(200);
+    }
+
+    if (chooserParams?.backendNodeId) {
+      await cdp.send("DOM.setFileInputFiles", {
+        backendNodeId: chooserParams.backendNodeId,
+        files: validFiles,
+      });
+      emit("attach", `Attached ${validFiles.length} file(s) via file chooser`);
+      await sleep(2000);
+      return { ok: true, count: validFiles.length, method: "file_chooser" };
+    }
+
+    // Fallback: re-check if <input type="file"> was dynamically injected after clicking menu
+    const doc2 = await cdp.send("DOM.getDocument", { depth: -1, pierce: true });
+    const q2 = await cdp.send("DOM.querySelectorAll", {
+      nodeId: doc2.root.nodeId,
+      selector: 'input[type="file"]',
+    });
+    if (q2?.nodeIds?.length) {
+      await cdp.send("DOM.setFileInputFiles", {
+        nodeId: q2.nodeIds[q2.nodeIds.length - 1],
+        files: validFiles,
+      });
+      emit("attach", `Attached ${validFiles.length} file(s) via dynamic input`);
+      await sleep(2000);
+      return { ok: true, count: validFiles.length, method: "dynamic_input" };
+    }
+
+    emit("attach_warn", `Could not locate Gemini Web upload control (opened=${Boolean(opened?.clicked)})`);
+    return { ok: false, count: 0 };
+  } finally {
+    offChooser();
+    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+  }
+}
+
 export async function runGeminiWebWorker({
   profileDir,
   prompt,
+  resumeTabUrl = null,
+  attachments = [],
   headless = true,
   timeoutSec = 300,
   mentionChip = "Nomsod Mcp",
   tasksMode = true,
   signal,
   isExternallyCompleted,
+  onBrowserLaunched,
   onEvent,
 }) {
+  const isResuming =
+    typeof resumeTabUrl === "string" &&
+    /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(resumeTabUrl.trim());
+  const startUrl = isResuming ? resumeTabUrl.trim() : GEMINI_APP_URL;
+
   const browser = await launchProfileBrowser({
     profileDir,
     headless,
-    url: GEMINI_APP_URL,
+    url: startUrl,
   });
+
+  try {
+    onBrowserLaunched?.(browser.pid);
+  } catch {
+    // ignore
+  }
 
   const emit = (type, msg) => {
     try {
@@ -590,8 +770,9 @@ export async function runGeminiWebWorker({
   };
 
   try {
-    // 1. Wait for Gemini Web composer or auth wall (up to 35s)
-    const readyDeadline = Date.now() + 35_000;
+    // 1. Wait for Gemini Web composer or auth wall (up to 45s on resumed long chats, 35s on fresh)
+    const readyWaitMs = isResuming ? 45_000 : 35_000;
+    const readyDeadline = Date.now() + readyWaitMs;
     let state = null;
     while (Date.now() < readyDeadline) {
       if (signal?.aborted) throw new Error("Task cancelled");
@@ -609,16 +790,16 @@ export async function runGeminiWebWorker({
 
     if (!state?.hasComposer) {
       return {
-        outcome: "needs_auth",
+        outcome: isResuming ? "failed" : "needs_auth",
         tabUrl: state?.url || GEMINI_APP_URL,
-        error: `Gemini Web composer did not load within 35s (url=${state?.url || "unknown"}). Account may need sign-in.`,
+        error: `Gemini Web composer did not load within ${readyWaitMs / 1000}s (url=${state?.url || "unknown"}).`,
       };
     }
 
-    emit("ready", `Gemini Web loaded (${state.url})`);
+    emit("ready", `Gemini Web loaded (${state.url})${isResuming ? " [resumed thread]" : ""}`);
 
-    // 1.5 Switch to Tasks ("งาน") mode if requested (retry briefly while segmented control mounts)
-    if (tasksMode) {
+    // 1.5 Switch to Tasks ("งาน") mode on fresh chats (existing threads retain their mode)
+    if (tasksMode && !isResuming) {
       let sw = null;
       const modeDeadline = Date.now() + 4000;
       while (Date.now() < modeDeadline) {
@@ -632,6 +813,11 @@ export async function runGeminiWebWorker({
       } else {
         emit("mode_warn", 'Tasks ("งาน") toggle button not found on page; continuing in current mode');
       }
+    }
+
+    // 1.8 Upload file/image attachments if provided
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await attachFilesToGemini(browser.cdp, attachments, emit);
     }
 
     const before = await browser.cdp.evalJs(buildReadStateJs());
@@ -673,9 +859,10 @@ export async function runGeminiWebWorker({
     }
     emit("sent", `Prompt submitted via ${sent.method}`);
 
-    // 3. Watch loop: wait for either external worker_task_report OR Gemini DOM completion
+    // 3. Watch loop: wait for external worker_task_report OR genuine NEW assistant bubble completion
     const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 300) * 1000;
-    let seenNew = false;
+    let seenGenerating = false;
+    let seenAssistantProgress = false;
     let stableCount = 0;
     let prevSig = "";
     let lastTabUrl = state.url;
@@ -707,11 +894,21 @@ export async function runGeminiWebWorker({
         };
       }
 
-      if (st.isGenerating || st.bubbles > before.bubbles || st.lastHash !== before.lastHash || st.userTurns > before.userTurns) {
-        seenNew = true;
+      if (st.isGenerating) {
+        seenGenerating = true;
       }
 
-      if (seenNew && !st.isGenerating && st.lastLen > 0) {
+      // Only count assistant progress when a NEW assistant bubble appears OR the last bubble's content genuinely changes!
+      // (Never treat userTurns increase alone on a resumed thread as assistant completion.)
+      const hasNewAssistantContent =
+        st.bubbles > before.bubbles ||
+        (st.lastLen > 0 && st.lastHash !== before.lastHash);
+
+      if (hasNewAssistantContent) {
+        seenAssistantProgress = true;
+      }
+
+      if (seenAssistantProgress && !st.isGenerating && st.lastLen > 0) {
         const sig = `${st.bubbles}:${st.lastLen}:${st.lastHash}`;
         if (sig === prevSig) {
           stableCount += 1;
@@ -720,6 +917,9 @@ export async function runGeminiWebWorker({
           prevSig = sig;
           stableCount = 0;
         }
+      } else if (seenGenerating && !st.isGenerating && hasNewAssistantContent) {
+        stableCount = 1;
+        prevSig = `${st.bubbles}:${st.lastLen}:${st.lastHash}`;
       } else {
         stableCount = 0;
         prevSig = "";
@@ -732,11 +932,11 @@ export async function runGeminiWebWorker({
     }
 
     // 4. Fallback DOM extraction + quota detection
-    const answer = await browser.cdp.evalJs(buildExtractLastBubbleJs());
+    const answer = seenAssistantProgress ? await browser.cdp.evalJs(buildExtractLastBubbleJs()) : "";
     const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
     const usage = usageRes?.ok ? usageRes.usage : null;
 
-    if (answer && answer.length < 400 && LIMIT_RE.test(answer)) {
+    if (answer && answer.length < 500 && QUOTA_LIMIT_RE.test(answer)) {
       return {
         outcome: "quota_limited",
         tabUrl: lastTabUrl,
@@ -745,12 +945,35 @@ export async function runGeminiWebWorker({
       };
     }
 
-    if (Date.now() >= deadline && !answer) {
+    if (
+      !seenAssistantProgress &&
+      usage &&
+      ((typeof usage.currentUsedPct === "number" && usage.currentUsedPct >= 100) ||
+        (typeof usage.weeklyUsedPct === "number" && usage.weeklyUsedPct >= 100))
+    ) {
+      return {
+        outcome: "quota_limited",
+        tabUrl: lastTabUrl,
+        usage,
+        error: `Gemini Web usage reached 100% (current=${usage.currentUsedPct}%, weekly=${usage.weeklyUsedPct}%).`,
+      };
+    }
+
+    if (answer && answer.length < 300 && TRANSIENT_ERROR_RE.test(answer)) {
+      return {
+        outcome: "failed",
+        tabUrl: lastTabUrl,
+        usage,
+        error: `Gemini Web transient error: ${answer.slice(0, 220)}`,
+      };
+    }
+
+    if (Date.now() >= deadline && !seenAssistantProgress) {
       return {
         outcome: "timeout",
         tabUrl: lastTabUrl,
         usage,
-        error: `Timed out after ${timeoutSec}s waiting for Gemini Web worker response.`,
+        error: `Timed out after ${timeoutSec}s waiting for a new Gemini Web response.`,
       };
     }
 

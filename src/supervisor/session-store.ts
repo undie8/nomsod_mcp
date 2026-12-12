@@ -616,7 +616,7 @@ export class ClusterSessionStore {
       }
       const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
-      const { record, truncatedFields } = buildSavedSessionRecord({
+      const { record, truncatedFields, privateBlocksStripped } = buildSavedSessionRecord({
         sessionId,
         existing,
         params,
@@ -663,6 +663,7 @@ export class ClusterSessionStore {
         updatedAtMs,
         checkpointCount: record.checkpoints.length,
         truncatedFields,
+        privateBlocksStripped,
         sha256: writtenSha
       };
     });
@@ -677,6 +678,7 @@ export class ClusterSessionStore {
       updatedAtMs: result.updatedAtMs,
       checkpointCount: result.checkpointCount,
       truncatedFields: result.truncatedFields,
+      ...(result.privateBlocksStripped > 0 ? { privateBlocksStripped: result.privateBlocksStripped } : {}),
       syncedPeers,
       sha256: result.sha256
     };
@@ -700,7 +702,7 @@ export class ClusterSessionStore {
         : undefined;
       const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
-      const { record, truncatedFields } = buildClosedSessionRecord({
+      const { record, truncatedFields, privateBlocksStripped } = buildClosedSessionRecord({
         existing,
         params,
         updatedAtMs,
@@ -737,7 +739,7 @@ export class ClusterSessionStore {
       };
       this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
       await this.saveManifestLocked();
-      return { sessionId, updatedAtMs, truncatedFields };
+      return { sessionId, updatedAtMs, truncatedFields, privateBlocksStripped };
     });
 
     const syncedPeers = await this.notifyPeers();
@@ -747,6 +749,7 @@ export class ClusterSessionStore {
       status: "done",
       closedAtMs: result.updatedAtMs,
       truncatedFields: result.truncatedFields,
+      ...(result.privateBlocksStripped > 0 ? { privateBlocksStripped: result.privateBlocksStripped } : {}),
       syncedPeers
     };
   }

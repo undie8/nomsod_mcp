@@ -10,6 +10,7 @@ import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { mapControlErrorStatus, safeEqualString } from "./cluster-sync-utils.js";
 import type { EnrollmentPlatform, EnrollmentService } from "./enrollment.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
+import type { CoordinationStore } from "./coordination-store.js";
 import type { PeerListener } from "./peer-listener.js";
 import type { ClusterProfileStore } from "./profile-store.js";
 import type { ClusterRelayStore } from "./relay-store.js";
@@ -44,6 +45,7 @@ export interface ControlHttpServerDeps {
   profileStore: ClusterProfileStore;
   sessionStore: ClusterSessionStore;
   memoryStore: ClusterMemoryStore;
+  coordinationStore?: CoordinationStore;
   sshMeshStore: ClusterSshMeshStore;
   sshTargetStore: ClusterSshTargetStore;
   upstreamMcpStore: ClusterUpstreamMcpStore;
@@ -90,6 +92,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
     profileStore,
     sessionStore,
     memoryStore,
+    coordinationStore,
     sshMeshStore,
     sshTargetStore,
     upstreamMcpStore,
@@ -359,7 +362,8 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
           memoryStore,
           sshMeshStore,
           relayStore,
-          clusterSecretsStore
+          clusterSecretsStore,
+          coordinationStore
         })
       ) {
         return;

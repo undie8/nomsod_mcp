@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
-const MAX_SUMMARY_CHARS = 4000;
 const MAX_EVENTS_PER_TASK = 100;
-const MAX_TASKS_KEPT = 200;
+const MAX_TASKS_KEPT = 300;
 
 export function getDataDir() {
   const override = process.env.NOMSOD_GEMINI_WORKERS_DIR?.trim();
@@ -35,49 +35,52 @@ export function getProfilesBaseDir() {
   return path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "nomsod-mcp", "browser-profiles");
 }
 
+export function getUploadsDir() {
+  const dir = path.join(getDataDir(), "uploads");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function getLogsDir() {
+  const dir = path.join(getDataDir(), "logs");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function getDbPath() {
+  return path.join(getDataDir(), "workers.db");
+}
+
 export function getStatePath() {
+  return getDbPath();
+}
+
+export function getLegacyJsonStatePath() {
   return path.join(getDataDir(), "state.json");
 }
 
-function emptyState() {
-  return {
-    version: 1,
-    nextEventId: 1,
-    accounts: {},
-    tasks: {},
-  };
-}
-
-export function loadState() {
-  const filePath = getStatePath();
-  if (!fs.existsSync(filePath)) return emptyState();
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return {
-      version: 1,
-      nextEventId: Number.isInteger(parsed?.nextEventId) ? parsed.nextEventId : 1,
-      accounts: parsed?.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {},
-      tasks: parsed?.tasks && typeof parsed.tasks === "object" ? parsed.tasks : {},
-    };
-  } catch {
-    return emptyState();
-  }
-}
-
-export function saveState(state) {
+export function getOrCreateDashboardToken() {
+  const envTok = process.env.NOMSOD_WORKERS_TOKEN?.trim();
+  if (envTok) return envTok;
   const dir = getDataDir();
   fs.mkdirSync(dir, { recursive: true });
-  const filePath = getStatePath();
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
-  fs.renameSync(tmpPath, filePath);
+  const tokPath = path.join(dir, ".dashboard-token");
+  if (fs.existsSync(tokPath)) {
+    const existing = fs.readFileSync(tokPath, "utf8").trim();
+    if (existing.length >= 16) return existing;
+  }
+  const generated = crypto.randomBytes(24).toString("hex");
+  fs.writeFileSync(tokPath, generated + "\n", { encoding: "utf8", mode: 0o600 });
+  return generated;
 }
 
-export function mutateState(fn) {
-  const state = loadState();
-  const result = fn(state);
-  saveState(state);
-  return result;
+function safeJsonParse(raw, fallback) {
+  if (!raw || typeof raw !== "string") return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
 }
 
 export function sanitizeId(raw, fallback = "worker") {
@@ -90,54 +93,450 @@ export function sanitizeId(raw, fallback = "worker") {
   return clean || fallback;
 }
 
-export function upsertAccount({
-  id,
-  email,
-  profileName,
-  role,
-  headless,
-  status,
-  cooldownMinutes,
-  note,
-}) {
-  return mutateState((state) => {
-    const accountId = sanitizeId(id || (email ? email.split("@")[0] : ""), "worker");
-    const existing = state.accounts[accountId] || {};
-    const now = new Date().toISOString();
-    const resolvedProfile = sanitizeId(profileName || existing.profileName || `gw-${accountId}`, `gw-${accountId}`);
-    const resolvedRole = ["worker", "controller", "both"].includes(role)
-      ? role
-      : existing.role || "worker";
-    let cooldownUntil = existing.cooldownUntil ?? null;
-    if (typeof cooldownMinutes === "number") {
-      cooldownUntil =
-        cooldownMinutes > 0
-          ? new Date(Date.now() + cooldownMinutes * 60_000).toISOString()
-          : null;
-    } else if (status === "idle") {
-      cooldownUntil = null;
+export function isGeminiThreadUrl(url) {
+  return typeof url === "string" && /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(url.trim());
+}
+
+const SESSION_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,95}$/i;
+
+export function sanitizeSessionId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (!SESSION_ID_RE.test(s)) {
+    const err = new Error("Invalid sessionId format: use 1-96 letters, numbers, '.', '_', ':', or '-'.");
+    err.statusCode = 400;
+    throw err;
+  }
+  return s;
+}
+
+let _db = null;
+
+function initSchema(db) {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 10000;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS accounts (
+      id TEXT PRIMARY KEY,
+      email TEXT DEFAULT '',
+      profile_name TEXT NOT NULL,
+      profile_dir TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'worker',
+      host_node TEXT DEFAULT '',
+      headless INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'needs_auth',
+      cooldown_until TEXT,
+      manual_cooldown INTEGER NOT NULL DEFAULT 0,
+      last_used_at TEXT,
+      last_error TEXT,
+      note TEXT DEFAULT '',
+      usage_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS threads (
+      thread_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT 'แชทใหม่',
+      active_account_id TEXT,
+      active_tab_url TEXT,
+      rolling_summary TEXT DEFAULT '',
+      summary_upto_seq INTEGER NOT NULL DEFAULT 0,
+      linked_session_id TEXT DEFAULT '',
+      origin TEXT NOT NULL DEFAULT 'dashboard',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tasks (
+      task_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      resume_tab_url TEXT,
+      title TEXT DEFAULT '',
+      prompt TEXT NOT NULL DEFAULT '',
+      dispatched_prompt TEXT,
+      attachments_json TEXT DEFAULT '[]',
+      mention_nomsod INTEGER NOT NULL DEFAULT 1,
+      is_handoff_compact INTEGER NOT NULL DEFAULT 0,
+      assigned_account_id TEXT,
+      controller_account_id TEXT,
+      controller_email TEXT,
+      controller_chat_url TEXT,
+      wake_on_complete INTEGER NOT NULL DEFAULT 0,
+      can_auto_wake_controller INTEGER NOT NULL DEFAULT 0,
+      tried_account_ids_json TEXT DEFAULT '[]',
+      attempt INTEGER NOT NULL DEFAULT 1,
+      max_retries INTEGER NOT NULL DEFAULT 2,
+      notify_telegram INTEGER NOT NULL DEFAULT 1,
+      nomsod_session_id TEXT,
+      headless INTEGER NOT NULL DEFAULT 1,
+      timeout_sec INTEGER NOT NULL DEFAULT 300,
+      runner_pid INTEGER,
+      chrome_pid INTEGER,
+      status TEXT NOT NULL DEFAULT 'running',
+      result_summary TEXT DEFAULT '',
+      result_source TEXT,
+      artifact_paths_json TEXT DEFAULT '[]',
+      error TEXT,
+      tab_url TEXT,
+      last_event_id INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT UNIQUE NOT NULL,
+      thread_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      task_id TEXT,
+      account_id TEXT,
+      account_email TEXT DEFAULT '',
+      status TEXT,
+      text TEXT DEFAULT '',
+      result_source TEXT,
+      artifact_paths_json TEXT DEFAULT '[]',
+      attachments_json TEXT DEFAULT '[]',
+      tab_url TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS task_events (
+      event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      message TEXT DEFAULT '',
+      extra_json TEXT DEFAULT '{}',
+      time TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
+    CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id);
+    CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, event_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+    CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC);
+  `);
+
+  // Non-destructive column migrations for existing workers.db instances
+  const threadCols = db.prepare("PRAGMA table_info(threads)").all().map((c) => c.name);
+  if (!threadCols.includes("linked_session_id")) {
+    db.exec("ALTER TABLE threads ADD COLUMN linked_session_id TEXT DEFAULT ''");
+  }
+  if (!threadCols.includes("origin")) {
+    db.exec("ALTER TABLE threads ADD COLUMN origin TEXT NOT NULL DEFAULT 'dashboard'");
+  }
+  const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
+  if (!taskCols.includes("started_at")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT");
+  }
+}
+
+function migrateLegacyJsonIfNeeded(db) {
+  const migrated = db.prepare("SELECT value FROM meta WHERE key = 'migrated_json_v1'").get();
+  if (migrated) return;
+
+  const accCount = db.prepare("SELECT COUNT(*) AS c FROM accounts").get().c;
+  const legacyPath = getLegacyJsonStatePath();
+  if (accCount === 0 && fs.existsSync(legacyPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
+      const now = new Date().toISOString();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const insAcc = db.prepare(`
+          INSERT OR REPLACE INTO accounts (
+            id, email, profile_name, profile_dir, role, host_node, headless, status,
+            cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const a of Object.values(parsed?.accounts || {})) {
+          insAcc.run(
+            a.id,
+            a.email || "",
+            a.profileName || `gw-${a.id}`,
+            a.profileDir || path.join(getProfilesBaseDir(), a.profileName || `gw-${a.id}`),
+            a.role || "worker",
+            a.hostNode || os.hostname(),
+            a.headless === false ? 0 : 1,
+            a.status || "needs_auth",
+            a.cooldownUntil || null,
+            a.lastUsedAt || null,
+            a.lastError || null,
+            a.note || "",
+            a.usage ? JSON.stringify(a.usage) : null,
+            a.createdAt || now,
+            a.updatedAt || now
+          );
+        }
+
+        const insThread = db.prepare(`
+          INSERT OR REPLACE INTO threads (
+            thread_id, title, active_account_id, active_tab_url, rolling_summary, summary_upto_seq, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, '', 0, ?, ?)
+        `);
+        const insMsg = db.prepare(`
+          INSERT OR IGNORE INTO messages (
+            id, thread_id, role, task_id, account_id, account_email, status, text,
+            result_source, artifact_paths_json, attachments_json, tab_url, error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)
+        `);
+        for (const th of Object.values(parsed?.threads || {})) {
+          insThread.run(
+            th.threadId,
+            th.title || "แชทใหม่",
+            th.activeAccountId || null,
+            th.activeTabUrl || null,
+            th.createdAt || now,
+            th.updatedAt || now
+          );
+          for (const m of th.messages || []) {
+            insMsg.run(
+              m.id || `m_${crypto.randomBytes(4).toString("hex")}`,
+              th.threadId,
+              m.role || "user",
+              m.taskId || null,
+              m.accountId || null,
+              m.accountEmail || "",
+              m.status || null,
+              m.text || "",
+              m.resultSource || null,
+              JSON.stringify(Array.isArray(m.artifactPaths) ? m.artifactPaths : []),
+              m.tabUrl || null,
+              m.error || null,
+              m.createdAt || now,
+              m.updatedAt || now
+            );
+          }
+        }
+
+        const insTask = db.prepare(`
+          INSERT OR REPLACE INTO tasks (
+            task_id, thread_id, resume_tab_url, title, prompt, dispatched_prompt, attachments_json,
+            mention_nomsod, is_handoff_compact, assigned_account_id, controller_account_id,
+            controller_email, controller_chat_url, wake_on_complete, can_auto_wake_controller,
+            tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id,
+            headless, timeout_sec, runner_pid, chrome_pid, status, result_summary, result_source,
+            artifact_paths_json, error, tab_url, last_event_id, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, '[]', 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const insEv = db.prepare(`
+          INSERT INTO task_events (task_id, type, message, extra_json, time) VALUES (?, ?, ?, ?, ?)
+        `);
+        for (const t of Object.values(parsed?.tasks || {})) {
+          insTask.run(
+            t.taskId,
+            t.threadId || null,
+            t.resumeTabUrl || null,
+            t.title || "",
+            t.prompt || "",
+            t.dispatchedPrompt || null,
+            t.assignedAccountId || null,
+            t.controllerAccountId || null,
+            t.controllerEmail || null,
+            t.controllerChatUrl || null,
+            t.wakeOnComplete ? 1 : 0,
+            t.canAutoWakeController ? 1 : 0,
+            JSON.stringify(Array.isArray(t.triedAccountIds) ? t.triedAccountIds : []),
+            Number(t.attempt) || 1,
+            Number(t.maxRetries ?? 2),
+            t.notifyTelegram === false ? 0 : 1,
+            t.nomsodSessionId || null,
+            t.headless === false ? 0 : 1,
+            Number(t.timeoutSec) || 300,
+            Number.isInteger(t.runnerPid) ? t.runnerPid : null,
+            t.status || "failed",
+            t.resultSummary || "",
+            t.resultSource || null,
+            JSON.stringify(Array.isArray(t.artifactPaths) ? t.artifactPaths : []),
+            t.error || null,
+            t.tabUrl || null,
+            Number(t.lastEventId) || 0,
+            t.createdAt || now,
+            t.updatedAt || now,
+            t.completedAt || null
+          );
+          for (const ev of t.events || []) {
+            insEv.run(
+              t.taskId,
+              ev.type || "event",
+              String(ev.message || "").slice(0, 600),
+              "{}",
+              ev.time || now
+            );
+          }
+        }
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_json_v1', ?)").run(now);
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+      try {
+        fs.copyFileSync(legacyPath, `${legacyPath}.migrated.bak`);
+      } catch {
+        // non-fatal
+      }
+    } catch {
+      // Leave legacy JSON untouched if corrupt; mark schema ready
     }
+  } else {
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_json_v1', ?)").run(new Date().toISOString());
+  }
+}
 
-    const record = {
-      id: accountId,
-      email: typeof email === "string" && email.trim() ? email.trim() : existing.email || "",
-      profileName: resolvedProfile,
-      profileDir: path.join(getProfilesBaseDir(), resolvedProfile),
-      role: resolvedRole,
-      hostNode: os.hostname(),
-      headless: typeof headless === "boolean" ? headless : (existing.headless ?? true),
-      status: status || existing.status || "needs_auth",
-      cooldownUntil,
-      lastUsedAt: existing.lastUsedAt || null,
-      lastError: status === "idle" ? null : (existing.lastError || null),
-      note: typeof note === "string" ? note.trim() : (existing.note || ""),
-      createdAt: existing.createdAt || now,
-      updatedAt: now,
-    };
+export function getDb() {
+  if (_db) return _db;
+  const dir = getDataDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(getDbPath());
+  initSchema(db);
+  migrateLegacyJsonIfNeeded(db);
+  _db = db;
+  return _db;
+}
 
-    state.accounts[accountId] = record;
-    return record;
-  });
+function withTransaction(fn) {
+  const db = getDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const res = fn(db);
+    db.exec("COMMIT");
+    return res;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function rowToAccount(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    email: r.email || "",
+    profileName: r.profile_name,
+    profileDir: r.profile_dir,
+    role: r.role || "worker",
+    hostNode: r.host_node || os.hostname(),
+    headless: Boolean(r.headless),
+    status: r.status || "needs_auth",
+    cooldownUntil: r.cooldown_until || null,
+    manualCooldown: Boolean(r.manual_cooldown),
+    lastUsedAt: r.last_used_at || null,
+    lastError: r.last_error || null,
+    note: r.note || "",
+    usage: safeJsonParse(r.usage_json, null),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function rowToTask(r) {
+  if (!r) return null;
+  return {
+    taskId: r.task_id,
+    threadId: r.thread_id || null,
+    resumeTabUrl: r.resume_tab_url || null,
+    title: r.title || "",
+    prompt: r.prompt || "",
+    dispatchedPrompt: r.dispatched_prompt || null,
+    attachments: safeJsonParse(r.attachments_json, []),
+    mentionNomsod: r.mention_nomsod !== 0,
+    isHandoffCompact: Boolean(r.is_handoff_compact),
+    assignedAccountId: r.assigned_account_id || null,
+    controllerAccountId: r.controller_account_id || null,
+    controllerEmail: r.controller_email || null,
+    controllerChatUrl: r.controller_chat_url || null,
+    wakeOnComplete: Boolean(r.wake_on_complete),
+    canAutoWakeController: Boolean(r.can_auto_wake_controller),
+    triedAccountIds: safeJsonParse(r.tried_account_ids_json, []),
+    attempt: Number(r.attempt) || 1,
+    maxRetries: Number(r.max_retries ?? 2),
+    notifyTelegram: r.notify_telegram !== 0,
+    nomsodSessionId: r.nomsod_session_id || null,
+    headless: Boolean(r.headless),
+    timeoutSec: Number(r.timeout_sec) || 300,
+    runnerPid: Number.isInteger(r.runner_pid) ? r.runner_pid : null,
+    chromePid: Number.isInteger(r.chrome_pid) ? r.chrome_pid : null,
+    status: r.status || "running",
+    resultSummary: r.result_summary || "",
+    resultSource: r.result_source || null,
+    artifactPaths: safeJsonParse(r.artifact_paths_json, []),
+    error: r.error || null,
+    tabUrl: r.tab_url || null,
+    lastEventId: Number(r.last_event_id) || 0,
+    createdAt: r.created_at,
+    startedAt: r.started_at || r.created_at,
+    updatedAt: r.updated_at,
+    completedAt: r.completed_at || null,
+  };
+}
+
+function rowToMessage(r) {
+  if (!r) return null;
+  return {
+    seq: Number(r.seq),
+    id: r.id,
+    threadId: r.thread_id,
+    role: r.role,
+    taskId: r.task_id || null,
+    accountId: r.account_id || null,
+    accountEmail: r.account_email || "",
+    status: r.status || null,
+    text: r.text || "",
+    resultSource: r.result_source || null,
+    artifactPaths: safeJsonParse(r.artifact_paths_json, []),
+    attachments: safeJsonParse(r.attachments_json, []),
+    tabUrl: r.tab_url || null,
+    error: r.error || null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getAccount(accountId) {
+  const db = getDb();
+  return rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(sanitizeId(accountId)));
+}
+
+export function listAccounts() {
+  const db = getDb();
+  return db.prepare("SELECT * FROM accounts ORDER BY created_at ASC").all().map(rowToAccount);
+}
+
+export function getTaskRaw(taskId) {
+  const db = getDb();
+  return rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
+}
+
+// Backwards-compatible snapshot helper for callers expecting loadState()
+export function loadState() {
+  const db = getDb();
+  const accounts = {};
+  for (const a of listAccounts()) accounts[a.id] = a;
+  const tasks = {};
+  for (const r of db.prepare("SELECT * FROM tasks").all()) {
+    const t = rowToTask(r);
+    tasks[t.taskId] = t;
+  }
+  return { version: 2, accounts, tasks };
 }
 
 export function isProcessAlive(pid) {
@@ -150,172 +549,885 @@ export function isProcessAlive(pid) {
   }
 }
 
-export function pickAvailableAccount(preferredAccountId, excludeIds = []) {
-  const excluded = new Set((excludeIds || []).map((x) => sanitizeId(x)));
-  return mutateState((state) => {
-    const nowMs = Date.now();
-    const accounts = Object.values(state.accounts);
-
-    // Auto-expire finished cooldowns & stale reset windows.
-    for (const acc of accounts) {
-      if (acc.status === "cooldown" && acc.cooldownUntil) {
-        const untilMs = Date.parse(acc.cooldownUntil);
-        if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
-          acc.status = "idle";
-          acc.cooldownUntil = null;
-          if (acc.usage?.currentResetAt && Date.parse(acc.usage.currentResetAt) <= nowMs) {
-            acc.usage.currentUsedPct = 0;
-          }
-          acc.updatedAt = new Date().toISOString();
-        }
-      }
-    }
-
-    let chosen = null;
-    if (preferredAccountId) {
-      const targetId = sanitizeId(preferredAccountId);
-      const exact = state.accounts[targetId];
-      if (!exact) {
-        throw new Error(`Worker account "${preferredAccountId}" not found. Register it first via worker_account_upsert.`);
-      }
-      if (exact.status === "busy") {
-        throw new Error(`Worker account "${exact.id}" is currently busy.`);
-      }
-      if (exact.status === "needs_auth") {
-        throw new Error(`Worker account "${exact.id}" needs sign-in. Run worker_account_takeover(accountId="${exact.id}") first.`);
-      }
-      if (exact.status === "cooldown" && exact.cooldownUntil && Date.parse(exact.cooldownUntil) > nowMs) {
-        throw new Error(`Worker account "${exact.id}" is in quota cooldown until ${exact.cooldownUntil}.`);
-      }
-      chosen = exact;
-    } else {
-      const idle = accounts.filter((a) => {
-        if (a.status !== "idle") return false;
-        if (a.role === "controller") return false;
-        if (excluded.has(a.id)) return false;
-        const curPct = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : null;
-        const wkPct = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : null;
-        if (curPct !== null && curPct >= 95) return false;
-        if (wkPct !== null && wkPct >= 98) return false;
-        return true;
-      });
-      if (!idle.length) {
-        const summary = accounts.map((a) => `${a.id}:${a.status}`).join(", ") || "(no accounts registered)";
-        throw new Error(`No idle Gemini Web worker accounts with remaining quota (${summary}).`);
-      }
-      // Smart quota-aware selection: lowest currentUsedPct -> lowest weeklyUsedPct -> LRU
-      idle.sort((a, b) => {
-        const ca = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 50;
-        const cb = typeof b.usage?.currentUsedPct === "number" ? b.usage.currentUsedPct : 50;
-        if (ca !== cb) return ca - cb;
-        const wa = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : 50;
-        const wb = typeof b.usage?.weeklyUsedPct === "number" ? b.usage.weeklyUsedPct : 50;
-        if (wa !== wb) return wa - wb;
-        const ta = a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0;
-        const tb = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
-        return ta - tb;
-      });
-      chosen = idle[0];
-    }
-
+export function upsertAccount({
+  id,
+  email,
+  profileName,
+  role,
+  headless,
+  status,
+  cooldownMinutes,
+  note,
+}) {
+  return withTransaction((db) => {
+    const accountId = sanitizeId(id || (email ? email.split("@")[0] : ""), "worker");
+    const existing = rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(accountId)) || {};
     const now = new Date().toISOString();
-    chosen.status = "busy";
-    chosen.lastUsedAt = now;
-    chosen.lastError = null;
-    chosen.updatedAt = now;
-    return { ...chosen };
+    const resolvedProfile = sanitizeId(profileName || existing.profileName || `gw-${accountId}`, `gw-${accountId}`);
+    const resolvedRole = ["pool", "worker", "controller", "both"].includes(role)
+      ? role
+      : existing.role || "pool";
+
+    let cooldownUntil = existing.cooldownUntil ?? null;
+    let manualCooldown = existing.manualCooldown ? 1 : 0;
+    if (typeof cooldownMinutes === "number") {
+      cooldownUntil =
+        cooldownMinutes > 0
+          ? new Date(Date.now() + cooldownMinutes * 60_000).toISOString()
+          : null;
+      manualCooldown = cooldownMinutes > 0 ? 1 : 0;
+    } else if (status === "idle") {
+      cooldownUntil = null;
+      manualCooldown = 0;
+    } else if (status === "cooldown" && !cooldownUntil) {
+      cooldownUntil = new Date(Date.now() + 180 * 60_000).toISOString();
+      manualCooldown = 1;
+    }
+
+    const record = {
+      id: accountId,
+      email: typeof email === "string" && email.trim() ? email.trim() : existing.email || "",
+      profileName: resolvedProfile,
+      profileDir: path.join(getProfilesBaseDir(), resolvedProfile),
+      role: resolvedRole,
+      hostNode: os.hostname(),
+      headless: typeof headless === "boolean" ? headless : (existing.headless ?? true),
+      status: status || existing.status || "needs_auth",
+      cooldownUntil,
+      manualCooldown: Boolean(manualCooldown),
+      lastUsedAt: existing.lastUsedAt || null,
+      lastError: status === "idle" ? null : (existing.lastError || null),
+      note: typeof note === "string" ? note.trim() : (existing.note || ""),
+      usage: existing.usage || null,
+      createdAt: existing.createdAt || now,
+      updatedAt: now,
+    };
+
+    db.prepare(`
+      INSERT OR REPLACE INTO accounts (
+        id, email, profile_name, profile_dir, role, host_node, headless, status,
+        cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.id,
+      record.email,
+      record.profileName,
+      record.profileDir,
+      record.role,
+      record.hostNode,
+      record.headless ? 1 : 0,
+      record.status,
+      record.cooldownUntil,
+      manualCooldown,
+      record.lastUsedAt,
+      record.lastError,
+      record.note,
+      record.usage ? JSON.stringify(record.usage) : null,
+      record.createdAt,
+      record.updatedAt
+    );
+
+    return record;
+  });
+}
+
+function expireCooldownsInTx(db, nowMs) {
+  const rows = db.prepare("SELECT * FROM accounts WHERE status = 'cooldown' AND cooldown_until IS NOT NULL").all();
+  const nowIso = new Date(nowMs).toISOString();
+  for (const r of rows) {
+    const untilMs = Date.parse(r.cooldown_until);
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
+      let usage = safeJsonParse(r.usage_json, null);
+      if (usage?.currentResetAt && Date.parse(usage.currentResetAt) <= nowMs) {
+        usage.currentUsedPct = 0;
+      }
+      db.prepare(`
+        UPDATE accounts
+        SET status = 'idle', cooldown_until = NULL, manual_cooldown = 0, usage_json = ?, updated_at = ?
+        WHERE id = ?
+      `).run(usage ? JSON.stringify(usage) : r.usage_json, nowIso, r.id);
+    }
+  }
+}
+
+function isAccEligibleForWork(acc, nowMs) {
+  if (!acc) return false;
+  let effectiveStatus = acc.status;
+  if (acc.status === "cooldown" && acc.cooldownUntil) {
+    const untilMs = Date.parse(acc.cooldownUntil);
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) effectiveStatus = "idle";
+  }
+  if (effectiveStatus !== "idle") return false;
+  const curPct = typeof acc.usage?.currentUsedPct === "number" ? acc.usage.currentUsedPct : null;
+  const wkPct = typeof acc.usage?.weeklyUsedPct === "number" ? acc.usage.weeklyUsedPct : null;
+  if (curPct !== null && curPct >= 95) return false;
+  if (wkPct !== null && wkPct >= 98) return false;
+  return true;
+}
+
+function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs = Date.now(), excludeEmails = []) {
+  expireCooldownsInTx(db, nowMs);
+  const excluded = new Set((excludeIds || []).filter(Boolean).map((x) => sanitizeId(x)));
+  const excludedEmailSet = new Set(
+    (excludeEmails || [])
+      .filter((e) => typeof e === "string" && e.trim())
+      .map((e) => e.trim().toLowerCase())
+  );
+  const accounts = db.prepare("SELECT * FROM accounts").all().map(rowToAccount);
+
+  let chosen = null;
+  if (preferredAccountId) {
+    const targetId = sanitizeId(preferredAccountId);
+    const exact = accounts.find((a) => a.id === targetId);
+    if (!exact) {
+      throw new Error(`Worker account "${preferredAccountId}" not found. Register it first via worker_account_upsert.`);
+    }
+    if (exact.status === "busy") {
+      throw new Error(`Worker account "${exact.id}" is currently busy.`);
+    }
+    if (exact.status === "needs_auth") {
+      throw new Error(`Worker account "${exact.id}" needs sign-in. Run worker_account_takeover(accountId="${exact.id}") first.`);
+    }
+    if (exact.status === "cooldown" && exact.cooldownUntil && Date.parse(exact.cooldownUntil) > nowMs) {
+      throw new Error(`Worker account "${exact.id}" is in quota cooldown until ${exact.cooldownUntil}.`);
+    }
+    chosen = exact;
+  } else {
+    const idle = accounts.filter(
+      (a) =>
+        !excluded.has(a.id) &&
+        !(a.email && excludedEmailSet.has(a.email.trim().toLowerCase())) &&
+        isAccEligibleForWork(a, nowMs)
+    );
+    if (!idle.length) {
+      const summary = accounts.map((a) => `${a.id}:${a.status}`).join(", ") || "(no accounts registered)";
+      throw new Error(`No idle Gemini Web worker accounts with remaining quota (${summary}).`);
+    }
+    idle.sort((a, b) => {
+      const ca = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 50;
+      const cb = typeof b.usage?.currentUsedPct === "number" ? b.usage.currentUsedPct : 50;
+      if (ca !== cb) return ca - cb;
+      const wa = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : 50;
+      const wb = typeof b.usage?.weeklyUsedPct === "number" ? b.usage.weeklyUsedPct : 50;
+      if (wa !== wb) return wa - wb;
+      const ta = a.lastUsedAt ? Date.parse(a.lastUsedAt) : 0;
+      const tb = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
+      return ta - tb;
+    });
+    chosen = idle[0];
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  db.prepare("UPDATE accounts SET status = 'busy', last_used_at = ?, last_error = NULL, updated_at = ? WHERE id = ?")
+    .run(nowIso, nowIso, chosen.id);
+  return { ...chosen, status: "busy", lastUsedAt: nowIso, lastError: null, updatedAt: nowIso };
+}
+
+export function pickAvailableAccount(preferredAccountId, excludeIds = [], options = {}) {
+  const excludeEmails = Array.isArray(options?.excludeEmails) ? options.excludeEmails : [];
+  return withTransaction((db) => pickBestIdleAccountInTx(db, preferredAccountId, excludeIds, Date.now(), excludeEmails));
+}
+
+export function isAccountUsableForSticky(accountId) {
+  if (!accountId) return false;
+  const acc = getAccount(accountId);
+  return isAccEligibleForWork(acc, Date.now());
+}
+
+/**
+ * Atomic transaction for sending a message in a chat room:
+ * - Prevents concurrent sends while a task is already running in this thread (409).
+ * - Atomically checks sticky account usability & reserves either sticky or fallback account (zero TOCTOU).
+ */
+export function acquireAccountForThread(threadId, { preferredAccountId = null, forceSwitch = false } = {}) {
+  return withTransaction((db) => {
+    const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+    if (!th) {
+      const err = new Error("Thread not found");
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const running = db.prepare("SELECT task_id FROM tasks WHERE thread_id = ? AND status = 'running' LIMIT 1").get(threadId);
+    if (running) {
+      const err = new Error(`ห้องนี้กำลังรันงาน ${running.task_id} อยู่ กรุณารอให้เสร็จหรือกด Cancel ก่อนส่งข้อความถัดไป`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const msgCount = db.prepare("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?").get(threadId).c;
+    const hasPrior = msgCount > 0;
+    const prevAccId = th.active_account_id || null;
+    const nowMs = Date.now();
+    expireCooldownsInTx(db, nowMs);
+
+    let account = null;
+    let resumeTabUrl = null;
+    let resumedSameChat = false;
+    let switchedAccount = false;
+
+    const prevAcc = prevAccId ? rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(prevAccId)) : null;
+
+    if (!forceSwitch && hasPrior && prevAcc && isAccEligibleForWork(prevAcc, nowMs)) {
+      account = pickBestIdleAccountInTx(db, prevAcc.id, [], nowMs);
+      if (isGeminiThreadUrl(th.active_tab_url)) {
+        resumeTabUrl = th.active_tab_url.trim();
+        resumedSameChat = true;
+      }
+    } else {
+      const exclude = forceSwitch && prevAccId ? [prevAccId] : [];
+      const reqAcc = !hasPrior && preferredAccountId ? preferredAccountId : null;
+      account = pickBestIdleAccountInTx(db, reqAcc, exclude, nowMs);
+      if (hasPrior && prevAccId && prevAccId !== account.id) {
+        switchedAccount = true;
+      }
+    }
+
+    return {
+      thread: {
+        threadId: th.thread_id,
+        title: th.title,
+        activeAccountId: prevAccId,
+        activeTabUrl: th.active_tab_url || null,
+        rollingSummary: th.rolling_summary || "",
+        summaryUptoSeq: Number(th.summary_upto_seq) || 0,
+      },
+      account,
+      prevAccountId: prevAccId,
+      resumeTabUrl,
+      resumedSameChat,
+      switchedAccount,
+      hasPrior,
+    };
   });
 }
 
 export function reconcileStaleTasks() {
-  return mutateState((state) => {
-    const nowMs = Date.now();
+  const db = getDb();
+  // Read-only fast path: zero disk writes when nothing is stale!
+  const runningRows = db.prepare("SELECT * FROM tasks WHERE status = 'running'").all();
+  if (!runningRows.length) return [];
+
+  const nowMs = Date.now();
+  const stale = [];
+  for (const r of runningRows) {
+    const startedMs = Date.parse(r.started_at || r.created_at) || nowMs;
+    const ageSinceStartMs = nowMs - startedMs;
+    const ageSinceUpdateMs = nowMs - (Date.parse(r.updated_at) || startedMs);
+    const pidDead = Number.isInteger(r.runner_pid) && ageSinceUpdateMs > 5000 && !isProcessAlive(r.runner_pid);
+    const hardTimeoutMs = ((Number(r.timeout_sec) || 300) + 60) * 1000;
+    const timedOut = ageSinceStartMs > hardTimeoutMs;
+    if (pidDead || timedOut) {
+      stale.push({
+        task: rowToTask(r),
+        reason: pidDead
+          ? `Runner process (PID ${r.runner_pid}) exited unexpectedly`
+          : `Task exceeded timeout window (${r.timeout_sec}s)`,
+      });
+    }
+  }
+  if (!stale.length) return [];
+
+  return withTransaction((txDb) => {
+    const nowIso = new Date().toISOString();
     const recovered = [];
-    for (const task of Object.values(state.tasks)) {
-      if (task.status !== "running") continue;
-      const ageMs = nowMs - Date.parse(task.updatedAt || task.createdAt);
-      const pidDead = task.runnerPid && ageMs > 5000 && !isProcessAlive(task.runnerPid);
-      const timedOut = ageMs > ((Number(task.timeoutSec) || 300) + 45) * 1000;
-      if (pidDead || timedOut) {
-        const reason = pidDead
-          ? `Runner process (PID ${task.runnerPid}) exited unexpectedly`
-          : `Task exceeded timeout window (${task.timeoutSec}s)`;
-        task.status = "failed";
-        task.error = reason;
-        task.completedAt = new Date().toISOString();
-        task.updatedAt = task.completedAt;
-        appendEvent(state, task, "reconciled", reason);
-        const acc = state.accounts[task.assignedAccountId];
-        if (acc && acc.status === "busy") {
-          acc.status = "idle";
-          acc.lastError = reason;
-          acc.updatedAt = task.completedAt;
-        }
-        recovered.push({ taskId: task.taskId, reason });
+    for (const { task, reason } of stale) {
+      const current = txDb.prepare("SELECT status FROM tasks WHERE task_id = ?").get(task.taskId);
+      if (!current || current.status !== "running") continue;
+
+      txDb.prepare(`
+        UPDATE tasks SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
+        WHERE task_id = ?
+      `).run(reason, nowIso, nowIso, task.taskId);
+
+      appendEventInTx(txDb, task.taskId, "reconciled", reason);
+
+      if (task.assignedAccountId) {
+        txDb.prepare(`
+          UPDATE accounts SET status = 'idle', last_error = ?, updated_at = ?
+          WHERE id = ? AND status = 'busy'
+        `).run(reason, nowIso, task.assignedAccountId);
       }
+      const updated = rowToTask(txDb.prepare("SELECT * FROM tasks WHERE task_id = ?").get(task.taskId));
+      syncTaskToThreadInTx(txDb, updated);
+      recovered.push({ taskId: task.taskId, reason });
     }
     return recovered;
   });
 }
 
 export function setAccountState(accountId, patch) {
-  return mutateState((state) => {
-    const acc = state.accounts[accountId];
-    if (!acc) return null;
-    Object.assign(acc, patch, { updatedAt: new Date().toISOString() });
-    return { ...acc };
+  return withTransaction((db) => {
+    const id = sanitizeId(accountId);
+    const existing = rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(id));
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const next = { ...existing, ...patch, updatedAt: now };
+    const manualCooldown =
+      patch.status === "idle"
+        ? 0
+        : typeof patch.manualCooldown === "boolean"
+          ? (patch.manualCooldown ? 1 : 0)
+          : (existing.manualCooldown ? 1 : 0);
+
+    db.prepare(`
+      UPDATE accounts
+      SET status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, note = ?, headless = ?, role = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      next.status,
+      next.cooldownUntil || null,
+      manualCooldown,
+      next.lastError || null,
+      next.note || "",
+      next.headless ? 1 : 0,
+      next.role || "worker",
+      now,
+      id
+    );
+    return next;
   });
 }
 
 export function recordAccountUsage(accountId, usage) {
   if (!usage) return null;
-  return mutateState((state) => {
-    const acc = state.accounts[accountId];
+  return withTransaction((db) => {
+    const id = sanitizeId(accountId);
+    const acc = rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(id));
     if (!acc) return null;
-    acc.usage = usage;
-
-    // Auto-set exact cooldown timer if usage reached limit threshold
     const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let nextStatus = acc.status;
+    let nextCooldown = acc.cooldownUntil;
+    let manualCooldown = acc.manualCooldown ? 1 : 0;
+
     if (typeof usage.weeklyUsedPct === "number" && usage.weeklyUsedPct >= 98) {
-      acc.status = "cooldown";
-      acc.cooldownUntil = usage.weeklyResetAt
-        ? new Date(Date.parse(usage.weeklyResetAt) + 60_000).toISOString()
+      nextStatus = "cooldown";
+      const parsedReset = usage.weeklyResetAt ? Date.parse(usage.weeklyResetAt) : NaN;
+      nextCooldown = Number.isFinite(parsedReset)
+        ? new Date(parsedReset + 60_000).toISOString()
         : new Date(nowMs + 6 * 3600_000).toISOString();
+      manualCooldown = 0;
     } else if (typeof usage.currentUsedPct === "number" && usage.currentUsedPct >= 95) {
-      acc.status = "cooldown";
-      acc.cooldownUntil = usage.currentResetAt
-        ? new Date(Date.parse(usage.currentResetAt) + 60_000).toISOString()
+      nextStatus = "cooldown";
+      const parsedReset = usage.currentResetAt ? Date.parse(usage.currentResetAt) : NaN;
+      nextCooldown = Number.isFinite(parsedReset)
+        ? new Date(parsedReset + 60_000).toISOString()
         : new Date(nowMs + 3 * 3600_000).toISOString();
-    } else if (acc.status === "cooldown") {
-      acc.status = "idle";
-      acc.cooldownUntil = null;
+      manualCooldown = 0;
+    } else if (acc.status === "cooldown" && !acc.manualCooldown) {
+      // Only auto-clear non-manual cooldowns when usage is back under threshold
+      nextStatus = "idle";
+      nextCooldown = null;
     }
 
-    acc.updatedAt = new Date().toISOString();
-    return { ...acc };
+    db.prepare(`
+      UPDATE accounts
+      SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, updated_at = ?
+      WHERE id = ?
+    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, nowIso, id);
+
+    return { ...acc, usage, status: nextStatus, cooldownUntil: nextCooldown, updatedAt: nowIso };
   });
 }
 
-function appendEvent(state, task, type, message, extra = {}) {
-  const event = {
-    eventId: state.nextEventId++,
-    time: new Date().toISOString(),
-    type,
-    message: String(message || "").slice(0, 600),
-    ...extra,
-  };
-  task.events.push(event);
-  if (task.events.length > MAX_EVENTS_PER_TASK) {
-    task.events.splice(0, task.events.length - MAX_EVENTS_PER_TASK);
+function appendEventInTx(db, taskId, type, message, extra = {}) {
+  const now = new Date().toISOString();
+  const info = db.prepare(`
+    INSERT INTO task_events (task_id, type, message, extra_json, time)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(taskId, type, String(message || "").slice(0, 600), JSON.stringify(extra || {}), now);
+
+  const eventId = Number(info.lastInsertRowid);
+  db.prepare("UPDATE tasks SET last_event_id = ?, updated_at = ? WHERE task_id = ?").run(eventId, now, taskId);
+
+  // Trim old events beyond MAX_EVENTS_PER_TASK
+  const count = db.prepare("SELECT COUNT(*) AS c FROM task_events WHERE task_id = ?").get(taskId).c;
+  if (count > MAX_EVENTS_PER_TASK) {
+    db.prepare(`
+      DELETE FROM task_events
+      WHERE task_id = ? AND event_id NOT IN (
+        SELECT event_id FROM task_events WHERE task_id = ? ORDER BY event_id DESC LIMIT ?
+      )
+    `).run(taskId, taskId, MAX_EVENTS_PER_TASK);
   }
-  task.lastEventId = event.eventId;
-  return event;
+
+  return { eventId, time: now, type, message: String(message || "").slice(0, 600), ...extra };
+}
+
+function syncTaskToThreadInTx(db, task) {
+  if (!task?.threadId) return;
+  const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(task.threadId);
+  if (!th) return;
+  const now = new Date().toISOString();
+
+  // Do not overwrite thread's active_tab_url if this was a compact-handoff task switching away
+  if (!task.isHandoffCompact) {
+    const nextAccId = task.assignedAccountId || th.active_account_id;
+    const nextTabUrl = isGeminiThreadUrl(task.tabUrl) ? task.tabUrl.trim() : th.active_tab_url;
+    db.prepare("UPDATE threads SET active_account_id = ?, active_tab_url = ?, updated_at = ? WHERE thread_id = ?")
+      .run(nextAccId, nextTabUrl, now, task.threadId);
+  } else {
+    db.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?").run(now, task.threadId);
+  }
+
+  const acc = task.assignedAccountId
+    ? db.prepare("SELECT email FROM accounts WHERE id = ?").get(task.assignedAccountId)
+    : null;
+
+  const existingMsg = db.prepare("SELECT * FROM messages WHERE role = 'assistant' AND task_id = ?").get(task.taskId);
+  if (existingMsg) {
+    const nextText = task.resultSummary ? task.resultSummary : existingMsg.text || "";
+    db.prepare(`
+      UPDATE messages
+      SET status = ?, account_id = ?, account_email = ?, result_source = ?,
+          artifact_paths_json = ?, tab_url = ?, error = ?, text = ?, updated_at = ?
+      WHERE seq = ?
+    `).run(
+      task.status,
+      task.assignedAccountId || existingMsg.account_id,
+      acc?.email || existingMsg.account_email || "",
+      task.resultSource || existingMsg.result_source || null,
+      JSON.stringify(Array.isArray(task.artifactPaths) ? task.artifactPaths : []),
+      task.tabUrl || existingMsg.tab_url || null,
+      task.error || null,
+      nextText,
+      now,
+      existingMsg.seq
+    );
+  }
+}
+
+export function createThread({ title = "แชทใหม่", activeAccountId = null, linkedSessionId = "", origin = "dashboard" } = {}) {
+  return withTransaction((db) => {
+    const threadId = `th_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
+    const now = new Date().toISOString();
+    const cleanTitle = String(title || "แชทใหม่").trim().slice(0, 100) || "แชทใหม่";
+    const accId = activeAccountId ? sanitizeId(activeAccountId) : null;
+    const cleanSessionId = sanitizeSessionId(linkedSessionId);
+    const cleanOrigin = origin === "gemini_chat" ? "gemini_chat" : "dashboard";
+    db.prepare(`
+      INSERT INTO threads (thread_id, title, active_account_id, active_tab_url, rolling_summary, summary_upto_seq, linked_session_id, origin, created_at, updated_at)
+      VALUES (?, ?, ?, NULL, '', 0, ?, ?, ?, ?)
+    `).run(threadId, cleanTitle, accId, cleanSessionId, cleanOrigin, now, now);
+    return {
+      threadId,
+      title: cleanTitle,
+      activeAccountId: accId,
+      activeTabUrl: null,
+      rollingSummary: "",
+      summaryUptoSeq: 0,
+      linkedSessionId: cleanSessionId,
+      origin: cleanOrigin,
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+}
+
+export function findOrCreateDelegatedThread({ nomsodSessionId = "", title = "", activeAccountId = null } = {}) {
+  return withTransaction((db) => {
+    const cleanSessionId = sanitizeSessionId(nomsodSessionId);
+    const now = new Date().toISOString();
+    const accId = activeAccountId ? sanitizeId(activeAccountId) : null;
+
+    let existing = null;
+    if (cleanSessionId) {
+      existing = db
+        .prepare("SELECT * FROM threads WHERE linked_session_id = ? ORDER BY updated_at DESC LIMIT 1")
+        .get(cleanSessionId);
+    } else {
+      existing = db
+        .prepare("SELECT * FROM threads WHERE origin = 'gemini_chat' AND (linked_session_id IS NULL OR linked_session_id = '') ORDER BY updated_at DESC LIMIT 1")
+        .get();
+    }
+
+    if (existing) {
+      if (accId) {
+        db.prepare("UPDATE threads SET active_account_id = ?, updated_at = ? WHERE thread_id = ?")
+          .run(accId, now, existing.thread_id);
+      } else {
+        db.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?").run(now, existing.thread_id);
+      }
+      return {
+        threadId: existing.thread_id,
+        title: existing.title,
+        activeAccountId: accId || existing.active_account_id || null,
+        activeTabUrl: existing.active_tab_url || null,
+        linkedSessionId: existing.linked_session_id || "",
+        origin: existing.origin || "gemini_chat",
+        reused: true,
+      };
+    }
+
+    const threadId = `th_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
+    const defaultTitle = cleanSessionId
+      ? String(title || cleanSessionId).trim().slice(0, 100) || cleanSessionId
+      : "งานจาก Gemini Chat";
+    db.prepare(`
+      INSERT INTO threads (thread_id, title, active_account_id, active_tab_url, rolling_summary, summary_upto_seq, linked_session_id, origin, created_at, updated_at)
+      VALUES (?, ?, ?, NULL, '', 0, ?, 'gemini_chat', ?, ?)
+    `).run(threadId, defaultTitle, accId, cleanSessionId, now, now);
+    return {
+      threadId,
+      title: defaultTitle,
+      activeAccountId: accId,
+      activeTabUrl: null,
+      linkedSessionId: cleanSessionId,
+      origin: "gemini_chat",
+      reused: false,
+    };
+  });
+}
+
+export function getThreadMeta(threadId) {
+  if (!threadId) return null;
+  const db = getDb();
+  const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+  if (!th) return null;
+  return {
+    threadId: th.thread_id,
+    title: th.title,
+    activeAccountId: th.active_account_id || null,
+    activeTabUrl: th.active_tab_url || null,
+    rollingSummary: th.rolling_summary || "",
+    summaryUptoSeq: Number(th.summary_upto_seq) || 0,
+    linkedSessionId: th.linked_session_id || "",
+    origin: th.origin || "dashboard",
+    createdAt: th.created_at,
+    updatedAt: th.updated_at,
+  };
+}
+
+export function deleteThread(threadId) {
+  return withTransaction((db) => {
+    const info = db.prepare("DELETE FROM threads WHERE thread_id = ?").run(threadId);
+    return info.changes > 0;
+  });
+}
+
+export function appendThreadMessage(threadId, message) {
+  return withTransaction((db) => {
+    const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+    if (!th) return null;
+    const now = new Date().toISOString();
+    const id = message.id || `m_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
+    const info = db.prepare(`
+      INSERT INTO messages (
+        id, thread_id, role, task_id, account_id, account_email, status, text,
+        result_source, artifact_paths_json, attachments_json, tab_url, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      threadId,
+      message.role || "user",
+      message.taskId || null,
+      message.accountId || null,
+      message.accountEmail || "",
+      message.status || null,
+      message.text || "",
+      message.resultSource || null,
+      JSON.stringify(Array.isArray(message.artifactPaths) ? message.artifactPaths : []),
+      JSON.stringify(Array.isArray(message.attachments) ? message.attachments : []),
+      message.tabUrl || null,
+      message.error || null,
+      now,
+      now
+    );
+
+    if (message.role === "user") {
+      const userCount = db.prepare("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ? AND role = 'user'").get(threadId).c;
+      if (userCount === 1) {
+        const clean = String(message.text || "").replace(/\s+/g, " ").trim();
+        if (clean) {
+          db.prepare("UPDATE threads SET title = ?, updated_at = ? WHERE thread_id = ?")
+            .run(clean.slice(0, 60), now, threadId);
+        } else {
+          db.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?").run(now, threadId);
+        }
+      } else {
+        db.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?").run(now, threadId);
+      }
+    } else {
+      db.prepare("UPDATE threads SET updated_at = ? WHERE thread_id = ?").run(now, threadId);
+    }
+
+    return rowToMessage(db.prepare("SELECT * FROM messages WHERE seq = ?").get(info.lastInsertRowid));
+  });
+}
+
+export function updateThreadMeta(threadId, patch) {
+  return withTransaction((db) => {
+    const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+    if (!th) return null;
+    const now = new Date().toISOString();
+    const nextTitle = patch.title !== undefined ? String(patch.title).slice(0, 100) : th.title;
+    const nextAcc = patch.activeAccountId !== undefined ? patch.activeAccountId : th.active_account_id;
+    const nextUrl = patch.activeTabUrl !== undefined ? patch.activeTabUrl : th.active_tab_url;
+    const nextSummary = patch.rollingSummary !== undefined ? String(patch.rollingSummary || "") : th.rolling_summary;
+    const nextUpto = patch.summaryUptoSeq !== undefined ? Number(patch.summaryUptoSeq) : th.summary_upto_seq;
+    const nextLinkedSession =
+      patch.linkedSessionId !== undefined
+        ? sanitizeSessionId(patch.linkedSessionId)
+        : th.linked_session_id || "";
+
+    db.prepare(`
+      UPDATE threads
+      SET title = ?, active_account_id = ?, active_tab_url = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
+      WHERE thread_id = ?
+    `).run(nextTitle, nextAcc, nextUrl, nextSummary, nextUpto, nextLinkedSession, now, threadId);
+
+    return {
+      threadId,
+      title: nextTitle,
+      activeAccountId: nextAcc,
+      activeTabUrl: nextUrl,
+      rollingSummary: nextSummary,
+      summaryUptoSeq: nextUpto,
+      linkedSessionId: nextLinkedSession,
+      updatedAt: now,
+    };
+  });
+}
+
+export function getLatestThreadMessageSeq(threadId) {
+  const db = getDb();
+  const row = db.prepare("SELECT MAX(seq) AS maxSeq FROM messages WHERE thread_id = ?").get(threadId);
+  return Number(row?.maxSeq) || 0;
+}
+
+/**
+ * Rich, structured context handoff builder for account switches:
+ * - Includes the thread's rollingSummary (generated via Compact Handoff if available)
+ * - Plus recent completed turns after summary_upto_seq (up to maxChars = 14,000, preserving newlines/code)
+ * - Properly excludes the current turn's own user prompt / running task so mid-task failover never duplicates it.
+ */
+export function buildThreadHandoffContext(
+  threadId,
+  { maxMessages = 10, maxChars = 14000, excludeTaskId = null, excludeLastUser = false } = {}
+) {
+  const db = getDb();
+  const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+  if (!th) return "";
+
+  const linkedSessionId = String(th.linked_session_id || "").trim();
+  const rolling = String(th.rolling_summary || "").trim();
+  const uptoSeq = Number(th.summary_upto_seq) || 0;
+
+  // Find the seq of the running/excluded task's assistant message (and the user message right before it)
+  let cutoffSeq = Number.MAX_SAFE_INTEGER;
+  if (excludeTaskId) {
+    const taskMsg = db.prepare("SELECT seq FROM messages WHERE thread_id = ? AND task_id = ? LIMIT 1").get(threadId, excludeTaskId);
+    if (taskMsg) {
+      // Also exclude the immediately preceding user message (the prompt for this same task)
+      const prevUser = db.prepare(
+        "SELECT seq FROM messages WHERE thread_id = ? AND role = 'user' AND seq < ? ORDER BY seq DESC LIMIT 1"
+      ).get(threadId, taskMsg.seq);
+      cutoffSeq = prevUser ? Number(prevUser.seq) : Number(taskMsg.seq);
+    }
+  } else if (excludeLastUser) {
+    const lastUser = db.prepare(
+      "SELECT seq FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1"
+    ).get(threadId);
+    if (lastUser) cutoffSeq = Number(lastUser.seq);
+  }
+
+  // Lean Core Session Pointer Handoff: when bound to a Nomsod MCP Core session,
+  // avoid duplicating 14k chars of history — point the new worker directly to Core `get_session`
+  // plus only the last 2 turns (capped at 2,000 chars) for immediate conversational continuity.
+  if (linkedSessionId) {
+    const recentRows = db.prepare(`
+      SELECT * FROM messages
+      WHERE thread_id = ?
+        AND seq < ?
+        AND (role = 'user' OR (role = 'assistant' AND status = 'done'))
+        AND LENGTH(TRIM(text)) > 0
+      ORDER BY seq DESC
+      LIMIT 2
+    `).all(threadId, cutoffSeq).reverse();
+
+    const parts = [
+      "[NOMSOD SESSION POINTER HANDOFF]",
+      `@Nomsod Mcp ทำต่อจาก session "${linkedSessionId}" — กรุณาเรียก get_session(sessionId="${linkedSessionId}") เพื่อดึงบริบทล่าสุดและไฟล์ที่เกี่ยวข้องของงานนี้ก่อนดำเนินการต่อ`,
+    ];
+    if (recentRows.length) {
+      let rem = 2000;
+      parts.push("", "## Last 2 Turns (Quick Cue)");
+      for (const r of recentRows) {
+        if (rem <= 100) break;
+        const who = r.role === "user" ? "User" : `Assistant (${r.account_id || "worker"})`;
+        let body = String(r.text || "").trim();
+        const perCap = Math.min(rem, 950);
+        if (body.length > perCap) body = `${body.slice(0, perCap)}...(truncated)`;
+        rem -= body.length;
+        parts.push(`### ${who}\n${body}`);
+      }
+    }
+    parts.push("", "[END HANDOFF]");
+    return parts.join("\n");
+  }
+
+  const rows = db.prepare(`
+    SELECT * FROM messages
+    WHERE thread_id = ?
+      AND seq > ?
+      AND seq < ?
+      AND (role = 'user' OR (role = 'assistant' AND status = 'done'))
+      AND LENGTH(TRIM(text)) > 0
+    ORDER BY seq DESC
+    LIMIT ?
+  `).all(threadId, uptoSeq, cutoffSeq, maxMessages).reverse();
+
+  if (!rolling && !rows.length) return "";
+
+  const parts = [
+    "[CONTEXT HANDOFF FROM PREVIOUS ACCOUNT IN THIS CHAT ROOM]",
+    "The previous worker account switched or reached its quota. Continue seamlessly in the same conversation context:",
+  ];
+
+  let budget = maxChars;
+  if (rolling) {
+    const clippedRolling = rolling.slice(0, Math.floor(maxChars * 0.55));
+    parts.push("", "## Prior Compacted Summary", clippedRolling);
+    budget -= clippedRolling.length;
+  }
+
+  if (rows.length && budget > 400) {
+    const perMsgBudget = Math.max(600, Math.floor(budget / rows.length));
+    parts.push("", "## Recent Turns");
+    for (const r of rows) {
+      const who = r.role === "user" ? "User" : `Assistant (${r.account_id || "worker"})`;
+      let body = String(r.text || "").trim();
+      if (body.length > perMsgBudget) {
+        body = `${body.slice(0, perMsgBudget)}\n...(truncated for handoff)`;
+      }
+      parts.push(`### ${who}\n${body}`);
+    }
+  }
+
+  parts.push("", "[END HANDOFF]");
+  return parts.join("\n");
+}
+
+export function getThreadWithLiveEvents(threadId, { limit = 30, beforeSeq = null } = {}) {
+  const db = getDb();
+  const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
+  if (!th) return null;
+
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 200));
+  const totalMessages = db.prepare("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?").get(threadId).c;
+
+  let rows;
+  if (Number.isInteger(beforeSeq) && beforeSeq > 0) {
+    rows = db.prepare(`
+      SELECT * FROM messages
+      WHERE thread_id = ? AND seq < ?
+      ORDER BY seq DESC
+      LIMIT ?
+    `).all(threadId, beforeSeq, safeLimit).reverse();
+  } else {
+    rows = db.prepare(`
+      SELECT * FROM messages
+      WHERE thread_id = ?
+      ORDER BY seq DESC
+      LIMIT ?
+    `).all(threadId, safeLimit).reverse();
+  }
+
+  const oldestSeq = rows.length ? Number(rows[0].seq) : null;
+  const newestSeq = rows.length ? Number(rows[rows.length - 1].seq) : null;
+  const olderCount = oldestSeq
+    ? db.prepare("SELECT COUNT(*) AS c FROM messages WHERE thread_id = ? AND seq < ?").get(threadId, oldestSeq).c
+    : 0;
+
+  const isRunning = Boolean(
+    db.prepare("SELECT 1 FROM tasks WHERE thread_id = ? AND status = 'running' LIMIT 1").get(threadId)
+  );
+
+  const taskStmt = db.prepare("SELECT * FROM tasks WHERE task_id = ?");
+  const lastEvStmt = db.prepare("SELECT type, message FROM task_events WHERE task_id = ? ORDER BY event_id DESC LIMIT 1");
+
+  const messages = rows.map((r) => {
+    const m = rowToMessage(r);
+    if (m.role === "assistant" && m.taskId) {
+      const tRow = taskStmt.get(m.taskId);
+      if (tRow) {
+        const t = rowToTask(tRow);
+        const latestEv = lastEvStmt.get(m.taskId);
+        return {
+          ...m,
+          status: t.status,
+          text: t.resultSummary || m.text || "",
+          error: t.error || m.error || null,
+          resultSource: t.resultSource || m.resultSource || null,
+          artifactPaths: t.artifactPaths?.length ? t.artifactPaths : m.artifactPaths,
+          tabUrl: t.tabUrl || m.tabUrl || null,
+          latestEvent: latestEv ? `${latestEv.type}: ${latestEv.message}` : null,
+        };
+      }
+    }
+    return m;
+  });
+
+  return {
+    threadId: th.thread_id,
+    title: th.title,
+    activeAccountId: th.active_account_id || null,
+    activeTabUrl: th.active_tab_url || null,
+    rollingSummary: th.rolling_summary || "",
+    summaryUptoSeq: Number(th.summary_upto_seq) || 0,
+    linkedSessionId: th.linked_session_id || "",
+    origin: th.origin || "dashboard",
+    isRunning,
+    totalMessages,
+    hasMore: olderCount > 0,
+    remainingOlder: olderCount,
+    oldestSeq,
+    newestSeq,
+    createdAt: th.created_at,
+    updatedAt: th.updated_at,
+    messages,
+  };
+}
+
+export function listThreadsCompact(limit = 50) {
+  const db = getDb();
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+  const rows = db.prepare(`
+    SELECT t.*,
+      (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.thread_id) AS msg_count,
+      (SELECT text FROM messages m WHERE m.thread_id = t.thread_id ORDER BY m.seq DESC LIMIT 1) AS last_text,
+      (SELECT 1 FROM tasks tk WHERE tk.thread_id = t.thread_id AND tk.status = 'running' LIMIT 1) AS is_running
+    FROM threads t
+    ORDER BY t.updated_at DESC
+    LIMIT ?
+  `).all(safeLimit);
+
+  return rows.map((r) => ({
+    threadId: r.thread_id,
+    title: r.title,
+    activeAccountId: r.active_account_id || null,
+    activeTabUrl: r.active_tab_url || null,
+    linkedSessionId: r.linked_session_id || "",
+    origin: r.origin || "dashboard",
+    messageCount: Number(r.msg_count) || 0,
+    isRunning: Boolean(r.is_running),
+    lastPreview: r.last_text ? String(r.last_text).slice(0, 80) : "",
+    updatedAt: r.updated_at,
+  }));
 }
 
 export function createTask({
   title,
   prompt,
   accountId,
+  threadId = null,
+  resumeTabUrl = null,
+  attachments = [],
+  mentionNomsod = true,
+  isHandoffCompact = false,
   controllerAccountId,
   controllerEmail,
   controllerChatUrl,
@@ -326,91 +1438,167 @@ export function createTask({
   maxRetries = 2,
   notifyTelegram = true,
 }) {
-  return mutateState((state) => {
+  return withTransaction((db) => {
+    const maxConcurrent = getMaxConcurrentWorkers();
+    const runningNow = Number(db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running'").get()?.c) || 0;
+    if (runningNow >= maxConcurrent) {
+      const err = new Error(
+        `ถึงขีดจำกัด Worker พร้อมกันแล้ว (${runningNow}/${maxConcurrent}) — กรุณารอให้งานที่รันอยู่เสร็จก่อน หรือปรับ GEMINI_MAX_CONCURRENT_WORKERS`
+      );
+      err.statusCode = 429;
+      throw err;
+    }
     const taskId = `gw_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`;
     const now = new Date().toISOString();
-    const ctrlId = controllerAccountId ? sanitizeId(controllerAccountId) : null;
-    const ctrlRegistered = Boolean(ctrlId && state.accounts[ctrlId]);
-    const task = {
-      taskId,
-      title: String(title || prompt || "").trim().slice(0, 120),
-      prompt: String(prompt || "").trim(),
-      assignedAccountId: accountId,
-      controllerAccountId: ctrlId,
-      controllerEmail: typeof controllerEmail === "string" && controllerEmail.trim() ? controllerEmail.trim() : null,
-      controllerChatUrl: typeof controllerChatUrl === "string" && controllerChatUrl.trim() ? controllerChatUrl.trim() : null,
-      wakeOnComplete: Boolean(wakeOnComplete),
-      canAutoWakeController: Boolean(wakeOnComplete && ctrlRegistered && controllerChatUrl),
-      triedAccountIds: [accountId],
-      attempt: 1,
-      maxRetries: Math.max(0, Math.min(Number(maxRetries) || 0, 5)),
-      notifyTelegram: notifyTelegram !== false,
-      nomsodSessionId: nomsodSessionId || null,
-      headless: Boolean(headless),
-      timeoutSec: Number(timeoutSec) || 300,
-      status: "running",
-      resultSummary: "",
-      resultSource: null,
-      artifactPaths: [],
-      error: null,
-      tabUrl: null,
-      lastEventId: 0,
-      events: [],
-      createdAt: now,
-      updatedAt: now,
-      completedAt: null,
-    };
-    appendEvent(state, task, "dispatched", `Dispatched to worker account "${accountId}"`);
-    state.tasks[taskId] = task;
 
-    // Prune oldest tasks if exceeding cap.
-    const ids = Object.keys(state.tasks);
-    if (ids.length > MAX_TASKS_KEPT) {
-      ids.sort((a, b) => Date.parse(state.tasks[a].createdAt) - Date.parse(state.tasks[b].createdAt));
-      for (const oldId of ids.slice(0, ids.length - MAX_TASKS_KEPT)) {
-        delete state.tasks[oldId];
+    let resolvedCtrlId = controllerAccountId ? sanitizeId(controllerAccountId) : null;
+    let resolvedCtrlEmail = typeof controllerEmail === "string" && controllerEmail.trim() ? controllerEmail.trim() : null;
+
+    if (!resolvedCtrlId && resolvedCtrlEmail) {
+      const byEmail = db.prepare("SELECT id FROM accounts WHERE LOWER(email) = LOWER(?) LIMIT 1").get(resolvedCtrlEmail);
+      if (byEmail) resolvedCtrlId = byEmail.id;
+    } else if (resolvedCtrlId && !resolvedCtrlEmail) {
+      const acc = db.prepare("SELECT email FROM accounts WHERE id = ?").get(resolvedCtrlId);
+      if (acc) resolvedCtrlEmail = acc.email || null;
+    }
+
+    const ctrlRegistered = Boolean(resolvedCtrlId && db.prepare("SELECT 1 FROM accounts WHERE id = ?").get(resolvedCtrlId));
+    const cleanResumeUrl = isGeminiThreadUrl(resumeTabUrl) ? resumeTabUrl.trim() : null;
+    const cleanAttachments = Array.isArray(attachments) ? attachments.filter((x) => typeof x === "string" && x.trim()) : [];
+
+    db.prepare(`
+      INSERT INTO tasks (
+        task_id, thread_id, resume_tab_url, title, prompt, dispatched_prompt, attachments_json,
+        mention_nomsod, is_handoff_compact, assigned_account_id, controller_account_id,
+        controller_email, controller_chat_url, wake_on_complete, can_auto_wake_controller,
+        tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id,
+        headless, timeout_sec, runner_pid, chrome_pid, status, result_summary, result_source,
+        artifact_paths_json, error, tab_url, last_event_id, created_at, started_at, updated_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, 'running', '', NULL, '[]', NULL, NULL, 0, ?, ?, ?, NULL)
+    `).run(
+      taskId,
+      threadId || null,
+      cleanResumeUrl,
+      String(title || prompt || "").trim().slice(0, 120),
+      String(prompt || "").trim(),
+      JSON.stringify(cleanAttachments),
+      mentionNomsod === false ? 0 : 1,
+      isHandoffCompact ? 1 : 0,
+      accountId,
+      resolvedCtrlId,
+      resolvedCtrlEmail,
+      typeof controllerChatUrl === "string" && controllerChatUrl.trim() ? controllerChatUrl.trim() : null,
+      wakeOnComplete ? 1 : 0,
+      wakeOnComplete && ctrlRegistered && controllerChatUrl ? 1 : 0,
+      JSON.stringify([accountId]),
+      Math.max(0, Math.min(Number(maxRetries) || 0, 5)),
+      notifyTelegram !== false ? 1 : 0,
+      nomsodSessionId || null,
+      headless === false ? 0 : 1,
+      Number(timeoutSec) || 300,
+      now,
+      now,
+      now
+    );
+
+    appendEventInTx(db, taskId, "dispatched", `Dispatched to worker account "${accountId}"`);
+
+    // Prune oldest non-running tasks beyond MAX_TASKS_KEPT (and clean up their log files)
+    const oldRows = db.prepare(`
+      SELECT task_id FROM tasks
+      WHERE status != 'running'
+      ORDER BY created_at DESC
+      LIMIT -1 OFFSET ?
+    `).all(MAX_TASKS_KEPT);
+    for (const old of oldRows) {
+      db.prepare("DELETE FROM tasks WHERE task_id = ?").run(old.task_id);
+      try {
+        const logFile = path.join(getLogsDir(), `${old.task_id}.log`);
+        if (fs.existsSync(logFile)) fs.unlinkSync(logFile);
+      } catch {
+        // ignore
       }
     }
 
-    return { ...task };
+    return rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
   });
 }
 
 export function addTaskEvent(taskId, type, message, extra = {}) {
-  return mutateState((state) => {
-    const task = state.tasks[taskId];
-    if (!task) return null;
-    const ev = appendEvent(state, task, type, message, extra);
-    task.updatedAt = new Date().toISOString();
-    return ev;
+  return withTransaction((db) => {
+    const exists = db.prepare("SELECT 1 FROM tasks WHERE task_id = ?").get(taskId);
+    if (!exists) return null;
+    return appendEventInTx(db, taskId, type, message, extra);
   });
 }
 
 export function updateTask(taskId, patch, eventNote) {
-  return mutateState((state) => {
-    const task = state.tasks[taskId];
-    if (!task) return null;
-    if (typeof patch.resultSummary === "string" && patch.resultSummary.length > MAX_SUMMARY_CHARS) {
-      patch = {
-        ...patch,
-        resultSummary: `${patch.resultSummary.slice(0, MAX_SUMMARY_CHARS)}\n...(truncated to prevent context bloat; save full output to a file and list it in artifactPaths)`,
-      };
-    }
-    Object.assign(task, patch, { updatedAt: new Date().toISOString() });
+  return withTransaction((db) => {
+    const existing = rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
+    if (!existing) return null;
+
+    // Unlimited resultSummary storage — never truncate full responses!
+    const next = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+    db.prepare(`
+      UPDATE tasks SET
+        resume_tab_url = ?,
+        dispatched_prompt = ?,
+        attachments_json = ?,
+        assigned_account_id = ?,
+        tried_account_ids_json = ?,
+        attempt = ?,
+        nomsod_session_id = ?,
+        runner_pid = ?,
+        chrome_pid = ?,
+        status = ?,
+        result_summary = ?,
+        result_source = ?,
+        artifact_paths_json = ?,
+        error = ?,
+        tab_url = ?,
+        started_at = ?,
+        updated_at = ?,
+        completed_at = ?
+      WHERE task_id = ?
+    `).run(
+      next.resumeTabUrl || null,
+      next.dispatchedPrompt || null,
+      JSON.stringify(Array.isArray(next.attachments) ? next.attachments : []),
+      next.assignedAccountId || null,
+      JSON.stringify(Array.isArray(next.triedAccountIds) ? next.triedAccountIds : []),
+      Number(next.attempt) || 1,
+      next.nomsodSessionId || null,
+      Number.isInteger(next.runnerPid) ? next.runnerPid : null,
+      Number.isInteger(next.chromePid) ? next.chromePid : null,
+      next.status,
+      next.resultSummary || "",
+      next.resultSource || null,
+      JSON.stringify(Array.isArray(next.artifactPaths) ? next.artifactPaths : []),
+      next.error || null,
+      next.tabUrl || null,
+      next.startedAt || existing.startedAt || existing.createdAt,
+      next.updatedAt,
+      next.completedAt || null,
+      taskId
+    );
+
     if (eventNote) {
-      appendEvent(state, task, patch.status || "update", eventNote);
+      appendEventInTx(db, taskId, patch.status || "update", eventNote);
     }
-    return { ...task };
+    const updated = rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
+    syncTaskToThreadInTx(db, updated);
+    return updated;
   });
 }
 
 export function getTaskCompact(taskId, { afterEventId, includeEvents = false } = {}) {
-  const state = loadState();
-  const task = state.tasks[taskId];
+  const db = getDb();
+  const task = rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
   if (!task) return null;
 
   const out = {
     taskId: task.taskId,
+    threadId: task.threadId,
     title: task.title,
     status: task.status,
     assignedAccountId: task.assignedAccountId,
@@ -422,6 +1610,7 @@ export function getTaskCompact(taskId, { afterEventId, includeEvents = false } =
     resultSummary: task.resultSummary,
     resultSource: task.resultSource,
     artifactPaths: task.artifactPaths,
+    attachments: task.attachments,
     error: task.error,
     tabUrl: task.tabUrl,
     lastEventId: task.lastEventId,
@@ -432,7 +1621,18 @@ export function getTaskCompact(taskId, { afterEventId, includeEvents = false } =
 
   if (includeEvents || typeof afterEventId === "number") {
     const cursor = typeof afterEventId === "number" ? afterEventId : 0;
-    out.events = task.events.filter((e) => e.eventId > cursor);
+    out.events = db.prepare(`
+      SELECT event_id, time, type, message, extra_json
+      FROM task_events
+      WHERE task_id = ? AND event_id > ?
+      ORDER BY event_id ASC
+    `).all(taskId, cursor).map((e) => ({
+      eventId: Number(e.event_id),
+      time: e.time,
+      type: e.type,
+      message: e.message,
+      ...safeJsonParse(e.extra_json, {}),
+    }));
   }
   return out;
 }
@@ -445,20 +1645,149 @@ function minsUntil(iso, nowMs) {
   return diff > 0 ? diff : 0;
 }
 
-export function getPoolBoard(limitTasks = 10) {
-  const state = loadState();
+export function getMaxConcurrentWorkers() {
+  const raw = Number(process.env.GEMINI_MAX_CONCURRENT_WORKERS);
+  if (Number.isFinite(raw) && raw >= 1) return Math.min(Math.floor(raw), 10);
+  return 3;
+}
+
+export function countRunningTasks() {
+  const db = getDb();
+  const row = db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running'").get();
+  return Number(row?.c) || 0;
+}
+
+export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 6 * 3600_000 } = {}) {
+  const db = getDb();
   const nowMs = Date.now();
-  const accounts = Object.values(state.accounts).map((a) => {
+  const safeStalledMs = Math.max(30_000, Number(stalledMs) || 180_000);
+  const runningRows = db.prepare("SELECT * FROM tasks WHERE status = 'running' ORDER BY updated_at ASC").all();
+  const lastEvStmt = db.prepare("SELECT MAX(time) AS last_time FROM task_events WHERE task_id = ?");
+
+  const working = [];
+  const stalled = [];
+  const zombie = [];
+
+  for (const r of runningRows) {
+    const t = rowToTask(r);
+    const evRow = lastEvStmt.get(t.taskId);
+    const evMs = evRow?.last_time ? Date.parse(evRow.last_time) : NaN;
+    const updMs = Date.parse(t.updatedAt || t.createdAt);
+    const lastMs = Math.max(Number.isFinite(evMs) ? evMs : 0, Number.isFinite(updMs) ? updMs : 0) || nowMs;
+    const lastIso = new Date(lastMs).toISOString();
+    const ageSec = Math.max(0, Math.round((nowMs - lastMs) / 1000));
+    const pidAlive = t.runnerPid ? isProcessAlive(t.runnerPid) : false;
+
+    const item = {
+      taskId: t.taskId,
+      threadId: t.threadId,
+      title: t.title,
+      assignedAccountId: t.assignedAccountId,
+      runnerPid: t.runnerPid,
+      status: t.status,
+      idleSec: ageSec,
+      updatedAt: lastIso,
+    };
+
+    if (t.runnerPid && !pidAlive) {
+      zombie.push({ ...item, health: "zombie", reason: `Runner PID ${t.runnerPid} is not alive` });
+    } else if (!t.runnerPid && ageSec >= 15) {
+      zombie.push({ ...item, health: "zombie", reason: `No runner PID attached after ${ageSec}s` });
+    } else if (nowMs - lastMs >= safeStalledMs) {
+      stalled.push({ ...item, health: "stalled", reason: `No progress for ${ageSec}s` });
+    } else {
+      working.push({ ...item, health: "working" });
+    }
+  }
+
+  const cutoffIso = new Date(nowMs - needsYouWindowMs).toISOString();
+  const recentProblemRows = db
+    .prepare(
+      `SELECT * FROM tasks
+       WHERE status IN ('blocked', 'failed') AND updated_at >= ?
+       ORDER BY updated_at DESC LIMIT 20`
+    )
+    .all(cutoffIso);
+
+  const newerActiveOrDoneStmt = db.prepare(
+    `SELECT 1 FROM tasks WHERE thread_id = ? AND status IN ('done', 'running') AND updated_at > ? LIMIT 1`
+  );
+  const seenThreads = new Set();
+  const needsYou = [];
+  for (const r of recentProblemRows) {
+    const t = rowToTask(r);
+    if (t.threadId) {
+      if (seenThreads.has(t.threadId)) continue;
+      if (newerActiveOrDoneStmt.get(t.threadId, t.updatedAt)) continue;
+      seenThreads.add(t.threadId);
+    }
+    needsYou.push({
+      taskId: t.taskId,
+      threadId: t.threadId,
+      title: t.title,
+      assignedAccountId: t.assignedAccountId,
+      status: t.status,
+      health: "needs_you",
+      error: t.error || null,
+      updatedAt: t.updatedAt,
+    });
+  }
+
+  return {
+    maxConcurrent: getMaxConcurrentWorkers(),
+    runningCount: runningRows.length,
+    counts: {
+      working: working.length,
+      stalled: stalled.length,
+      zombie: zombie.length,
+      needsYou: needsYou.length,
+    },
+    working,
+    stalled,
+    zombie,
+    needsYou,
+  };
+}
+
+export function getPoolBoard(limitTasks = 15) {
+  const db = getDb();
+  const nowMs = Date.now();
+  const activeCtrlCutoffIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
+  const runningTaskRows = db
+    .prepare("SELECT assigned_account_id, controller_account_id, controller_email FROM tasks WHERE status = 'running'")
+    .all();
+  const recentCtrlRows = db
+    .prepare(
+      `SELECT controller_account_id, controller_email FROM tasks
+       WHERE (controller_account_id IS NOT NULL OR controller_email IS NOT NULL)
+         AND (status = 'running' OR created_at >= ?)`
+    )
+    .all(activeCtrlCutoffIso);
+
+  const activeWorkerIds = new Set(runningTaskRows.map((r) => r.assigned_account_id).filter(Boolean));
+  const activeCtrlIds = new Set(recentCtrlRows.map((r) => r.controller_account_id).filter(Boolean));
+  const activeCtrlEmails = new Set(
+    recentCtrlRows
+      .map((r) => (r.controller_email ? String(r.controller_email).trim().toLowerCase() : ""))
+      .filter(Boolean)
+  );
+
+  const accounts = listAccounts().map((a) => {
     let effectiveStatus = a.status;
     if (a.status === "cooldown" && a.cooldownUntil && Date.parse(a.cooldownUntil) <= nowMs) {
       effectiveStatus = "idle";
     }
     const u = a.usage || null;
+    const isWorking = effectiveStatus === "busy" || activeWorkerIds.has(a.id);
+    const isCoordinating =
+      activeCtrlIds.has(a.id) || (a.email && activeCtrlEmails.has(String(a.email).trim().toLowerCase()));
+    const liveRole = isWorking ? "working" : isCoordinating ? "controller" : "pool";
     return {
       id: a.id,
       email: a.email,
       profileName: a.profileName,
-      role: a.role || "worker",
+      role: a.role || "pool",
+      liveRole,
       hostNode: a.hostNode,
       headless: a.headless,
       status: effectiveStatus,
@@ -484,28 +1813,33 @@ export function getPoolBoard(limitTasks = 10) {
     };
   });
 
-  const tasks = Object.values(state.tasks)
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-    .slice(0, Math.max(1, Math.min(Number(limitTasks) || 10, 50)))
-    .map((t) => ({
+  const safeLimit = Math.max(1, Math.min(Number(limitTasks) || 15, 50));
+  const tasks = db.prepare("SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?").all(safeLimit).map((r) => {
+    const t = rowToTask(r);
+    return {
       taskId: t.taskId,
+      threadId: t.threadId,
       title: t.title,
       status: t.status,
       assignedAccountId: t.assignedAccountId,
       controllerAccountId: t.controllerAccountId || null,
       controllerEmail: t.controllerEmail || null,
+      nomsodSessionId: t.nomsodSessionId || "",
       resultSource: t.resultSource,
-      resultSummary: t.resultSummary || "",
+      resultSummary: (t.resultSummary || "").slice(0, 800),
       error: t.error || null,
       tabUrl: t.tabUrl || null,
       hasSummary: Boolean(t.resultSummary),
       updatedAt: t.updatedAt,
-    }));
+    };
+  });
 
   return {
     hostNode: os.hostname(),
-    stateFile: getStatePath(),
+    stateFile: getDbPath(),
     accounts,
     recentTasks: tasks,
+    threads: listThreadsCompact(50),
+    health: getWorkerHealthReport(),
   };
 }

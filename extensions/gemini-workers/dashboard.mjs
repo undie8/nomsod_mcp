@@ -1,65 +1,185 @@
 #!/usr/bin/env node
 /**
- * Nomsod Gemini Web Workers — Standalone Mini Web Dashboard (Zero external deps).
- * Runs on 127.0.0.1:8771 (configurable via NOMSOD_WORKERS_UI_PORT).
+ * Nomsod Gemini Web Workers — Chat-First Mission Control Dashboard (Zero external deps).
+ * Runs on 0.0.0.0:8771 (loopback allowed directly; Tailscale requires X-Workers-Token).
  */
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkGeminiUsage, launchProfileBrowser } from "./cdp-driver.mjs";
+import { checkGeminiUsage, killPidTree, launchProfileBrowser } from "./cdp-driver.mjs";
 import {
+  acquireAccountForThread,
+  appendThreadMessage,
+  buildThreadHandoffContext,
+  countRunningTasks,
   createTask,
+  createThread,
+  deleteThread,
+  getAccount,
+  getMaxConcurrentWorkers,
+  getOrCreateDashboardToken,
   getPoolBoard,
-  loadState,
+  getTaskRaw,
+  getThreadMeta,
+  getThreadWithLiveEvents,
+  getUploadsDir,
+  getWorkerHealthReport,
+  listAccounts,
   pickAvailableAccount,
   reconcileStaleTasks,
   recordAccountUsage,
   sanitizeId,
+  sanitizeSessionId,
   setAccountState,
   updateTask,
+  updateThreadMeta,
   upsertAccount,
 } from "./store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.join(__dirname, "runner.mjs");
-const PORT = Number(process.env.NOMSOD_WORKERS_UI_PORT || 8771);
-const HOST = "127.0.0.1";
+const PORT = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOMSOD_WORKERS_UI_PORT || 8771);
+const HOST = process.env.NOMSOD_WORKERS_DASHBOARD_HOST || "0.0.0.0";
+const SHARED_TOKEN = getOrCreateDashboardToken();
+const inFlightNudges = new Set();
+
+function isSafeOriginForMutation(req) {
+  const sfs = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (sfs === "cross-site") return false;
+  const origin = String(req.headers.origin || "").trim();
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === String(req.headers.host || "").split(":")[0].toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+const MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+};
+
+function normalizeRemoteIp(addr) {
+  return String(addr || "").replace(/^::ffff:/, "");
+}
+
+function isLoopback(ip) {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "localhost";
+}
+
+function isTailscaleCgnat(ip) {
+  const m = ip.match(/^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 64 && second <= 127;
+}
+
+function isAuthorizedRequest(req) {
+  const ip = normalizeRemoteIp(req.socket?.remoteAddress);
+  if (isLoopback(ip)) return true;
+  if (!isTailscaleCgnat(ip)) return false;
+  const provided = String(req.headers["x-workers-token"] || "").trim();
+  if (!provided || provided.length !== SHARED_TOKEN.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(SHARED_TOKEN, "utf8"));
+  } catch {
+    return false;
+  }
+}
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = 2 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > 1024 * 1024) throw new Error("Payload too large");
+    if (total > maxBytes) {
+      const err = new Error(`Payload too large (max ${Math.round(maxBytes / (1024 * 1024))} MB)`);
+      err.statusCode = 413;
+      throw err;
+    }
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   return raw ? JSON.parse(raw) : {};
 }
 
-function buildWorkerPrompt({ taskId, prompt }) {
-  return [
+function assertConcurrencyCapacity() {
+  const max = getMaxConcurrentWorkers();
+  const running = countRunningTasks();
+  if (running >= max) {
+    const err = new Error(
+      `ถึงขีดจำกัด Worker พร้อมกันแล้ว (${running}/${max}) — กรุณารอให้งานที่รันอยู่เสร็จก่อน หรือปรับ GEMINI_MAX_CONCURRENT_WORKERS`
+    );
+    err.statusCode = 429;
+    throw err;
+  }
+}
+
+function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionId = null }) {
+  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
+  const parts = [
     `[NOMSOD_WORKER_TASK:${taskId}]`,
     "You are running as a background Gemini Web Worker dispatched by Nomsod.",
     "Rules:",
     "- Do NOT call worker_task_dispatch (no nested worker spawning).",
     "- Execute the task directly using Nomsod MCP tools as needed.",
-    "- Keep large outputs/code in files and report only a concise summary + artifactPaths.",
-    `- When finished (or blocked), report your result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.`,
-    "",
-    "Task:",
-    prompt,
+    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
+  ];
+  if (handoffContext) {
+    parts.push("", handoffContext);
+  }
+  parts.push("", "Task:", prompt);
+  return parts.join("\n");
+}
+
+function buildCompactHandoffPrompt({ taskId }) {
+  return [
+    `[NOMSOD_WORKER_TASK:${taskId}]`,
+    "The user is switching this conversation to a new worker account in the same chat room.",
+    "Produce a crisp, lossless COMPACT HANDOFF SUMMARY of our entire conversation so far so the next account can continue seamlessly without losing any important detail.",
+    "Include:",
+    "1. Main Goal & Current Status",
+    "2. Verified Facts, Decisions, Numbers, Paths, URLs, and Code/Config details",
+    "3. Open Questions or Exact Next Steps",
+    "Keep it structured in clear Markdown.",
+    `Report the summary by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done", resultSummary: "<your handoff summary>" }.`,
   ].join("\n");
+}
+
+function spawnRunnerForTask(taskId) {
+  const child = spawn(process.execPath, [RUNNER_PATH, taskId], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.unref();
+  updateTask(taskId, { runnerPid: child.pid || null });
+  return child.pid || null;
 }
 
 const HTML = `<!doctype html>
@@ -70,156 +190,423 @@ const HTML = `<!doctype html>
   <title>Nomsod Gemini Workers</title>
   <style>
     :root {
-      --bg: #0b0f17;
-      --panel: #121826;
-      --panel-2: #171f31;
-      --border: #222d44;
-      --text: #e6edf7;
-      --muted: #8b9bb8;
-      --brand: #0177d3;
-      --brand-hover: #138ae6;
-      --ok: #10b981;
-      --warn: #f59e0b;
-      --err: #ef4444;
+      color-scheme: light dark;
+      --bg: #fafafa;
+      --sidebar: #ffffff;
+      --surface: #ffffff;
+      --subtle: #f4f4f5;
+      --hover: #f4f4f5;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --text: #09090b;
+      --text-2: #52525b;
+      --text-3: #71717a;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --done-bg: #f0fdf4;
+      --done-border: #bbf7d0;
+      --done-fg: #15803d;
+      --inv-bg: #18181b;
+      --inv-fg: #fafafa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #09090b;
+        --sidebar: #0e0e11;
+        --surface: #111113;
+        --subtle: #18181b;
+        --hover: #18181b;
+        --border: #27272a;
+        --border-strong: #3f3f46;
+        --text: #fafafa;
+        --text-2: #a1a1aa;
+        --text-3: #71717a;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #f87171;
+        --done-bg: #0b2417;
+        --done-border: #194d33;
+        --done-fg: #86efac;
+        --inv-bg: #fafafa;
+        --inv-fg: #09090b;
+      }
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      font-size: 14px;
-      line-height: 1.5;
+    html, body {
+      height: 100%; margin: 0; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-    .header {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 22px;
+    .app { display: flex; height: 100vh; overflow: hidden; }
+
+    /* Sidebar */
+    .sidebar {
+      width: 264px; flex-shrink: 0; background: var(--sidebar); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; height: 100%;
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
+    .side-header {
+      padding: 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; }
     .logo {
-      width: 38px; height: 38px; border-radius: 10px; background: var(--brand);
-      display: flex; align-items: center; justify-content: center; color: #fff;
+      width: 28px; height: 28px; border-radius: 6px; background: var(--inv-bg);
+      display: flex; align-items: center; justify-content: center; color: var(--inv-fg); flex-shrink: 0;
     }
-    h1 { margin: 0; font-size: 18px; font-weight: 700; }
-    .sub { font-size: 12px; color: var(--muted); }
-    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-    button {
-      display: inline-flex; align-items: center; gap: 6px;
-      padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border);
-      background: var(--panel-2); color: var(--text); font-size: 12px; font-weight: 600;
-      cursor: pointer; transition: background .15s, border-color .15s;
+    .brand-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 12px; font-weight: 500;
+      cursor: pointer; line-height: 1.2; transition: background .12s ease, border-color .12s ease;
     }
-    button:hover { border-color: #36486b; background: #1d2840; }
-    button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
-    button.primary:hover { background: var(--brand-hover); }
-    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn:hover { background: var(--hover); border-color: var(--border-strong); }
+    .btn.primary { background: var(--inv-bg); border-color: var(--inv-bg); color: var(--inv-fg); }
+    .btn.primary:hover { opacity: .88; background: var(--inv-bg); border-color: var(--inv-bg); }
+    .btn.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+    .btn.ghost:hover { background: var(--subtle); color: var(--text); border-color: transparent; }
+    .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+
+    .thread-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 3px; }
+    .thread-item {
+      display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 6px;
+      cursor: pointer; border: 1px solid transparent; transition: background .12s;
+    }
+    .thread-item:hover { background: var(--hover); }
+    .thread-item.active { background: var(--subtle); border-color: var(--border-strong); }
+    .thread-body { flex: 1; min-width: 0; }
+    .thread-title { font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .thread-meta { font-size: 11px; color: var(--text-3); font-family: var(--mono); display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+    .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text-3); flex-shrink: 0; }
+    .dot.running { background: var(--text); box-shadow: 0 0 0 3px rgba(161,161,170,.25); animation: pulse 1.3s infinite; }
+    .dot.idle { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+    .del-btn {
+      background: transparent; border: none; color: var(--text-3); padding: 4px; border-radius: 5px;
+      cursor: pointer; opacity: 0; transition: opacity .12s, color .12s;
+    }
+    .thread-item:hover .del-btn { opacity: 1; }
+    .del-btn:hover { color: var(--err); background: var(--subtle); }
+
+    .side-footer {
+      border-top: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
+      background: var(--bg);
+    }
+    .mini-acc {
+      display: flex; align-items: center; justify-content: space-between; font-size: 11.5px;
+      padding: 4px 6px; border-radius: 5px; cursor: pointer;
+    }
+    .mini-acc:hover { background: var(--subtle); }
+    .mini-acc-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .mini-acc-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+    .mini-pct { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+
+    /* Main Workspace */
+    .main { flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100%; }
+    .topbar {
+      height: 44px; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--bg);
+      padding: 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .tabs { display: flex; align-items: center; gap: 2px; background: var(--subtle); padding: 2px; border-radius: 7px; }
+    .tab {
+      background: transparent; border: 0; border-radius: 5px; padding: 4px 10px;
+      font-size: 12px; color: var(--text-2); font-weight: 500; cursor: pointer;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+    .top-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    /* Chat View */
+    .chat-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+    .chat-subbar {
+      padding: 8px 18px; border-bottom: 1px solid var(--border); background: var(--surface);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .chat-room-title { font-weight: 600; font-size: 13px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 4px;
+      font-size: 10.5px; font-weight: 500; font-family: var(--mono);
+      border: 1px solid var(--border); background: var(--subtle); color: var(--text-2);
+    }
+    .pill.idle, .pill.done { background: var(--done-bg); border-color: var(--done-border); color: var(--done-fg); }
+    .pill.busy, .pill.running { border-color: var(--border-strong); color: var(--text); }
+    .pill.cooldown, .pill.blocked { border-color: var(--warn); color: var(--warn); background: transparent; }
+    .pill.needs_auth, .pill.failed { border-color: var(--err); color: var(--err); background: transparent; }
+    .pill.cancelled { color: var(--text-3); }
+    .pill.role { color: var(--text-3); }
+    .pill.role-working { border-color: var(--border-strong); color: var(--text); }
+    .pill.role-controller { border-color: var(--warn); color: var(--warn); background: transparent; }
+    .pill.sticky { color: var(--text-2); }
+    .thread-section-hdr {
+      font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--text-3); padding: 10px 8px 4px; display: flex; align-items: center; justify-content: space-between;
+    }
+
+    .messages {
+      flex: 1; overflow-y: auto; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
+      max-width: 900px; width: 100%; margin: 0 auto;
+    }
+    .load-more-bar {
+      align-self: center; margin-bottom: 4px;
+    }
+    .empty-state {
+      margin: auto; text-align: center; max-width: 460px; color: var(--text-2);
+      display: flex; flex-direction: column; align-items: center; gap: 8px;
+    }
+    .empty-state h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; }
+    .msg-row { display: flex; flex-direction: column; max-width: 84%; }
+    .msg-row.user { align-self: flex-end; align-items: flex-end; }
+    .msg-row.assistant { align-self: flex-start; align-items: flex-start; width: 100%; max-width: 88%; }
+    .msg-row.system { align-self: center; max-width: 92%; }
+    .bubble {
+      padding: 10px 13px; border-radius: 8px; font-size: 13px; line-height: 1.55;
+      word-break: break-word;
+    }
+    .msg-row.user .bubble {
+      background: var(--inv-bg); color: var(--inv-fg); white-space: pre-wrap;
+    }
+    .msg-row.assistant .bubble {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text); width: 100%;
+    }
+    .msg-row.system .bubble {
+      background: var(--surface); border: 1px solid var(--warn); color: var(--warn);
+      font-size: 11.5px; padding: 4px 10px; border-radius: 999px;
+    }
+    .msg-attachments {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px;
+    }
+    .att-thumb {
+      max-width: 220px; max-height: 160px; border-radius: 6px; border: 1px solid var(--border);
+      display: block; object-fit: cover; cursor: pointer;
+    }
+    .att-file-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 5px;
+      background: var(--subtle); border: 1px solid var(--border); color: var(--text);
+      font-size: 11.5px; font-family: var(--mono); text-decoration: none;
+    }
+    .msg-meta {
+      margin-top: 4px; font-size: 11px; color: var(--text-3); font-family: var(--mono);
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .artifact-chip {
+      display: inline-block; background: var(--subtle); border: 1px solid var(--border); color: var(--text-2);
+      padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px;
+    }
+    .bubble pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+      overflow-x: auto; font-size: 12px; font-family: var(--mono); margin: 8px 0;
+    }
+    .bubble code {
+      background: var(--subtle); border: 1px solid var(--border); padding: 0px 4px; border-radius: 4px;
+      font-family: var(--mono); font-size: 12px;
+    }
+    .bubble pre code { background: transparent; border: none; padding: 0; }
+    .bubble p { margin: 0 0 8px; }
+    .bubble p:last-child { margin-bottom: 0; }
+    .bubble ul { margin: 6px 0; padding-left: 18px; }
+    .running-box { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 12.5px; }
+    .spinner {
+      width: 14px; height: 14px; border: 2px solid var(--border-strong); border-top-color: var(--text);
+      border-radius: 50%; animation: spin .8s linear infinite; flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .composer-wrap {
+      border-top: 1px solid var(--border); background: var(--bg); padding: 12px 18px;
+    }
+    .composer {
+      max-width: 900px; margin: 0 auto; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .composer.dragover { border-color: var(--text); background: var(--subtle); }
+    .composer:focus-within { border-color: var(--border-strong); }
+    .pending-files { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pending-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; border-radius: 6px;
+      background: var(--subtle); border: 1px solid var(--border); font-size: 11.5px;
+    }
+    .pending-chip img { width: 22px; height: 22px; object-fit: cover; border-radius: 3px; }
+    .pending-chip button {
+      background: transparent; border: none; color: var(--text-3); cursor: pointer; padding: 0 2px; font-size: 13px;
+    }
+    .pending-chip button:hover { color: var(--err); }
+    .composer textarea {
+      width: 100%; background: transparent; border: none; color: var(--text); resize: none;
+      font-family: inherit; font-size: 13px; outline: none; min-height: 40px; max-height: 180px;
+    }
+    .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 8px; font-size: 11.5px; outline: none;
+    }
+
+    /* Pool View */
+    .pool-view { flex: 1; overflow-y: auto; padding: 16px 20px; display: none; }
+    .pool-inner { max-width: 980px; margin: 0 auto; }
     .section-title {
-      font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
-      color: var(--muted); margin: 22px 0 12px; display: flex; align-items: center; justify-content: space-between;
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+      color: var(--text-3); margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between;
     }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 10px; margin-bottom: 20px; }
     .card {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
-      display: flex; flex-direction: column; gap: 12px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 10px;
     }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .email { font-weight: 700; font-size: 14px; word-break: break-all; }
-    .meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
-    .pill {
-      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
-      font-size: 11px; font-weight: 700; text-transform: uppercase;
-    }
-    .pill.idle, .pill.done { background: rgba(16,185,129,.16); color: #6ee7b7; }
-    .pill.busy, .pill.running { background: rgba(1,119,211,.22); color: #7cc4fa; }
-    .pill.cooldown, .pill.blocked { background: rgba(245,158,11,.18); color: #fcd34d; }
-    .pill.needs_auth, .pill.failed { background: rgba(239,68,68,.18); color: #fca5a5; }
-    .pill.cancelled { background: rgba(139,155,184,.16); color: #94a3b8; }
-    .pill.role { background: rgba(148,163,184,.14); color: #cbd5e1; margin-left: 6px; }
+    .email { font-weight: 600; font-size: 13px; word-break: break-all; }
+    .meta { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
     .meter-block { display: flex; flex-direction: column; gap: 4px; }
-    .bar { height: 7px; border-radius: 999px; background: #1e293b; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 999px; background: var(--brand); transition: width .3s; }
+    .bar { height: 5px; border-radius: 999px; background: var(--subtle); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: var(--text); transition: width .3s; }
     .bar-fill.warn { background: var(--warn); }
     .bar-fill.err { background: var(--err); }
-    .countdown { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
-    .card-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border); }
-    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    textarea, select, input {
-      width: 100%; background: #0c1220; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 11px; font-family: inherit; font-size: 13px; outline: none;
-    }
-    textarea:focus, select:focus, input:focus { border-color: var(--brand); }
-    .form-grid { display: grid; grid-template-columns: 1fr 220px auto; gap: 10px; margin-top: 10px; align-items: end; }
-    @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
-    .task-list { display: flex; flex-direction: column; gap: 10px; }
+    .countdown { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
+    .card-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--border); }
+    .task-list { display: flex; flex-direction: column; gap: 8px; }
     .task-item {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
-      display: flex; flex-direction: column; gap: 8px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 6px;
     }
     .summary {
-      background: #0c1220; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-      font-size: 12.5px; white-space: pre-wrap; max-height: 220px; overflow: auto;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+      font-size: 12px; white-space: pre-wrap; max-height: 180px; overflow: auto;
     }
     .toast {
-      position: fixed; bottom: 20px; right: 20px; background: #172133; border: 1px solid var(--brand);
-      color: #fff; padding: 10px 14px; border-radius: 10px; font-size: 12px; display: none; z-index: 50;
+      position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+      background: var(--inv-bg); color: var(--inv-fg); padding: 7px 12px; border-radius: 8px;
+      font-size: 12px; display: none; z-index: 60;
     }
-    a { color: #60a5fa; text-decoration: none; }
-    a:hover { text-decoration: underline; }
+    a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+    a:hover { opacity: .8; }
+    @media (max-width: 820px) {
+      .sidebar { width: 210px; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="header">
-      <div class="brand">
-        <div class="logo">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
-          </svg>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="side-header">
+        <div class="brand">
+          <div class="logo">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">Nomsod Workers</div>
+            <div class="brand-sub" id="hostInfo">Connecting...</div>
+          </div>
         </div>
-        <div>
-          <h1>Nomsod Gemini Workers</h1>
-          <div class="sub" id="hostInfo">Loading pool...</div>
-        </div>
+        <button class="btn primary" id="btnNewChat">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          แชทใหม่
+        </button>
       </div>
-      <div class="actions">
-        <button id="btnRefresh">Refresh</button>
-        <button id="btnCheckAll" class="primary">Check All Quotas</button>
-      </div>
-    </div>
+      <div class="thread-list" id="threadList"></div>
+      <div class="side-footer" id="sidePoolSummary"></div>
+    </aside>
 
-    <div class="section-title">
-      <span>Worker Accounts & Live Quota Timers</span>
-      <span id="accCount"></span>
-    </div>
-    <div class="grid" id="accountsGrid"></div>
-
-    <div class="section-title"><span>Quick Dispatch</span></div>
-    <div class="panel">
-      <textarea id="promptInput" rows="3" placeholder="สั่งงานให้ Gemini Worker ทำเบื้องหลัง (ระบบจะเลือกไอดีที่โควตาเหลือเยอะสุดให้อัตโนมัติ)..."></textarea>
-      <div class="form-grid">
-        <div>
-          <div class="sub" style="margin-bottom:4px;">Target Account</div>
-          <select id="accountSelect"><option value="">Auto (Lowest Quota)</option></select>
+    <main class="main">
+      <header class="topbar">
+        <div class="tabs">
+          <button class="tab active" id="tabChat">แชท (Rooms)</button>
+          <button class="tab" id="tabPool">Pool &amp; โควตา</button>
         </div>
-        <div>
-          <div class="sub" style="margin-bottom:4px;">Controller Account (optional)</div>
-          <input id="controllerInput" placeholder="e.g. main-email@gmail.com" />
+        <div class="top-right">
+          <a id="backToMcp" href="/" style="display:none;text-decoration:none;"><button class="btn ghost sm" type="button">← Nomsod MCP</button></a>
+          <button class="btn sm ghost" id="btnRefresh">Refresh</button>
+          <button class="btn sm primary" id="btnCheckAll">Check All Quotas</button>
         </div>
-        <button id="btnDispatch" class="primary" style="height:38px;">Dispatch Task</button>
-      </div>
-    </div>
+      </header>
 
-    <div class="section-title">
-      <span>Recent Tasks</span>
-      <span id="taskCount"></span>
-    </div>
-    <div class="task-list" id="tasksList"></div>
+      <section class="chat-view" id="chatView">
+        <div class="chat-subbar" id="chatSubbar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="chat-room-title" id="roomTitle">แชทใหม่</span>
+            <span id="roomBadges"></span>
+          </div>
+          <div id="roomLinks" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"></div>
+        </div>
+        <div class="messages" id="messagesList"></div>
+        <div class="composer-wrap">
+          <div class="composer" id="composerBox">
+            <div class="pending-files" id="pendingFiles"></div>
+            <textarea id="chatInput" rows="2" placeholder="พิมพ์คำสั่งให้ Gemini Worker หรือวาง/ลากรูปภาพและไฟล์เข้ามาได้เลย (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)..."></textarea>
+            <input type="file" id="fileInput" multiple style="display:none;" />
+            <div class="composer-bar">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button class="btn sm ghost" id="btnAttach" type="button" title="แนบไฟล์หรือรูปภาพ">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  แนบไฟล์/รูป
+                </button>
+                <span class="brand-sub">ไอดี:</span>
+                <select id="chatAccountSelect"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
+                <span class="brand-sub" id="stickyHint"></span>
+              </div>
+              <button class="btn primary" id="btnSendChat">
+                ส่งข้อความ
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="pool-view" id="poolView">
+        <div class="pool-inner">
+          <div class="section-title">
+            <span>Watchdog Health &amp; Concurrency</span>
+            <span id="healthSummaryCount"></span>
+          </div>
+          <div id="healthStrip" style="display:flex;flex-direction:column;gap:8px;margin-bottom:18px;"></div>
+          <div class="section-title">
+            <span>Accounts &amp; Live Quota Timers</span>
+            <span id="accCount"></span>
+          </div>
+          <div class="grid" id="accountsGrid"></div>
+          <div class="section-title">
+            <span>Recent Tasks</span>
+            <span id="taskCount"></span>
+          </div>
+          <div class="task-list" id="tasksList"></div>
+        </div>
+      </section>
+    </main>
   </div>
   <div class="toast" id="toast"></div>
 
   <script>
-    let latestBoard = null;
+    const API_BASE = location.pathname.startsWith("/workers") ? "/workers" : "";
+    if (API_BASE) {
+      const back = document.getElementById("backToMcp");
+      if (back) back.style.display = "inline-block";
+    }
+    const PAGE_SIZE = 30;
+    let boardData = null;
+    let activeThreadId = null;
+    let activeThreadMeta = null;
+    let loadedMessages = [];
+    let hasMoreOlder = false;
+    let remainingOlder = 0;
+    let oldestLoadedSeq = null;
+    let isLoadingOlder = false;
+    let userDraftingNewChat = false;
+    let currentTab = "chat";
+    let isSending = false;
+    let pendingAttachments = [];
+
+    // Signatures to avoid wiping DOM when nothing changed
+    let lastSidebarSig = "";
+    let lastPoolSig = "";
+    let lastSelectSig = "";
+    let renderedThreadId = null;
+    let renderedMsgSigs = new Map();
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -227,6 +614,56 @@ const HTML = `<!doctype html>
       el.style.display = "block";
       clearTimeout(el._t);
       el._t = setTimeout(() => { el.style.display = "none"; }, 3500);
+    }
+
+    function esc(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function renderMd(raw) {
+      if (!raw) return "";
+      const codeBlocks = [];
+      const inlineCodes = [];
+      let text = String(raw).replace(/\\r\\n/g, "\\n");
+      text = text.replace(/\\\`\\\`\\\`([a-z0-9_-]*)\\n([\\s\\S]*?)\\\`\\\`\\\`/gi, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        codeBlocks.push("<pre><code>" + esc(code.trimEnd()) + "</code></pre>");
+        return "\\u0000CB_" + idx + "\\u0000";
+      });
+      text = text.replace(/\\\`([^\\\`\\n]+)\\\`/g, (_, code) => {
+        const idx = inlineCodes.length;
+        inlineCodes.push("<code>" + esc(code) + "</code>");
+        return "\\u0000IC_" + idx + "\\u0000";
+      });
+      text = esc(text);
+      text = text.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
+      text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+      const lines = text.split("\\n");
+      let html = "";
+      let inList = false;
+      for (const line of lines) {
+        if (/^\\u0000CB_\\d+\\u0000$/.test(line.trim())) {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += line.trim();
+        } else if (/^\\s*[-*]\\s+/.test(line)) {
+          if (!inList) { html += "<ul>"; inList = true; }
+          html += "<li>" + line.replace(/^\\s*[-*]\\s+/, "") + "</li>";
+        } else if (!line.trim()) {
+          if (inList) { html += "</ul>"; inList = false; }
+        } else {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += "<p>" + line + "</p>";
+        }
+      }
+      if (inList) html += "</ul>";
+      inlineCodes.forEach((ic, i) => { html = html.replaceAll("\\u0000IC_" + i + "\\u0000", ic); });
+      codeBlocks.forEach((blk, i) => { html = html.replaceAll("\\u0000CB_" + i + "\\u0000", blk); });
+      return html;
     }
 
     function fmtCountdown(iso) {
@@ -246,152 +683,775 @@ const HTML = `<!doctype html>
       return "bar-fill";
     }
 
-    async function api(path, body) {
-      const res = await fetch(path, body ? {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      } : undefined);
+    async function api(urlPath, opts) {
+      const res = await fetch(API_BASE + urlPath, opts);
       return await res.json();
     }
 
-    function renderBoard(board) {
-      latestBoard = board;
-      document.getElementById("hostInfo").textContent =
-        "Host: " + board.hostNode + "  |  Updated: " + new Date().toLocaleTimeString();
+    function switchTab(tab) {
+      currentTab = tab;
+      document.getElementById("tabChat").classList.toggle("active", tab === "chat");
+      document.getElementById("tabPool").classList.toggle("active", tab === "pool");
+      document.getElementById("chatView").style.display = tab === "chat" ? "flex" : "none";
+      document.getElementById("poolView").style.display = tab === "pool" ? "block" : "none";
+    }
+
+    function renderSidebar(board) {
+      document.getElementById("hostInfo").textContent = board.hostNode + " · " + new Date().toLocaleTimeString();
+      const threads = board.threads || [];
+      const sig = JSON.stringify({
+        activeThreadId,
+        t: threads.map(th => [th.threadId, th.title, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
+        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.usage?.currentUsedPct]),
+      });
+      if (sig === lastSidebarSig) return;
+      lastSidebarSig = sig;
+
+      const tlist = document.getElementById("threadList");
+      const renderThreadItem = (th) => \`
+          <div class="thread-item \${th.threadId === activeThreadId ? "active" : ""}" onclick="selectThread('\${esc(th.threadId)}')">
+            <span class="dot \${th.isRunning ? "running" : "idle"}"></span>
+            <div class="thread-body">
+              <div class="thread-title">\${esc(th.title)}</div>
+              <div class="thread-meta">
+                <span>\${esc(th.activeAccountId || "auto")}</span>
+                <span>·</span>
+                <span>\${th.messageCount} msg</span>
+                \${th.linkedSessionId ? '<span>·</span><span title="Linked Nomsod Session">' + esc(th.linkedSessionId) + '</span>' : ''}
+              </div>
+            </div>
+            <button class="del-btn" title="ลบห้องนี้" onclick="event.stopPropagation(); removeThread('\${esc(th.threadId)}')">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+            </button>
+          </div>
+        \`;
+
+      if (!threads.length) {
+        tlist.innerHTML = '<div style="padding:14px 8px;color:var(--text-3);font-size:12px;">ยังไม่มีห้องแชท กด "+ แชทใหม่" หรือพิมพ์ข้อความได้เลย</div>';
+      } else {
+        const myThreads = threads.filter(th => th.origin !== "gemini_chat");
+        const delegatedThreads = threads.filter(th => th.origin === "gemini_chat");
+        let html = "";
+        if (myThreads.length) {
+          html += '<div class="thread-section-hdr"><span>แชทของฉัน</span><span>' + myThreads.length + '</span></div>';
+          html += myThreads.map(renderThreadItem).join("");
+        }
+        if (delegatedThreads.length) {
+          html += '<div class="thread-section-hdr"><span>จาก Gemini Chat</span><span>' + delegatedThreads.length + '</span></div>';
+          html += delegatedThreads.map(renderThreadItem).join("");
+        }
+        tlist.innerHTML = html;
+      }
+
+      const foot = document.getElementById("sidePoolSummary");
+      foot.innerHTML = board.accounts.map(a => {
+        const dotCls = a.status === "busy" ? "running" : a.status === "idle" ? "idle" : a.status === "cooldown" ? "warn" : "err";
+        const cur = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct + "%" : "-";
+        const liveTag = a.liveRole === "controller" ? " (ctrl)" : "";
+        return \`
+          <div class="mini-acc" onclick="switchTab('pool')">
+            <div class="mini-acc-left">
+              <span class="dot \${dotCls}"></span>
+              <span class="mini-acc-name">\${esc(a.id)}\${liveTag}</span>
+            </div>
+            <span class="mini-pct">\${cur}</span>
+          </div>
+        \`;
+      }).join("");
+    }
+
+    function renderMessageInnerHtml(m) {
+      if (m.role === "system") {
+        return '<div class="bubble">' + esc(m.text) + '</div>';
+      }
+      if (m.role === "user") {
+        let attHtml = "";
+        if (Array.isArray(m.attachments) && m.attachments.length) {
+          attHtml = '<div class="msg-attachments">' + m.attachments.map(a => {
+            const url = API_BASE + (a.url || "");
+            if (a.mimeType && a.mimeType.startsWith("image/")) {
+              return '<a href="' + esc(url) + '" target="_blank" rel="noreferrer"><img class="att-thumb" src="' + esc(url) + '" alt="' + esc(a.name) + '" /></a>';
+            }
+            return '<a class="att-file-chip" href="' + esc(url) + '" target="_blank" rel="noreferrer">📎 ' + esc(a.name || "file") + '</a>';
+          }).join("") + '</div>';
+        }
+        return attHtml + (m.text ? '<div class="bubble">' + esc(m.text) + '</div>' : '');
+      }
+
+      const isRunning = m.status === "running";
+      let inner = "";
+      if (isRunning) {
+        inner = '<div class="running-box"><div class="spinner"></div><div>กำลังทำงานบน <strong>' + esc(m.accountId || "worker") + '</strong>' + (m.latestEvent ? '<div class="meta" style="margin-top:2px;">' + esc(m.latestEvent) + '</div>' : '') + '</div></div>';
+      } else if (m.text) {
+        inner = renderMd(m.text);
+      } else if (m.error) {
+        inner = '<div style="color:var(--err);">Error: ' + esc(m.error) + '</div>';
+      } else {
+        inner = '<div class="meta">(ไม่มีข้อความตอบกลับ)</div>';
+      }
+
+      const artifacts = (m.artifactPaths || []).map(p => '<span class="artifact-chip">' + esc(p) + '</span>').join(" ");
+      const metaParts = [
+        m.accountEmail || m.accountId || "",
+        m.resultSource ? m.resultSource : "",
+        m.status && m.status !== "done" ? m.status : "",
+      ].filter(Boolean).join(" · ");
+
+      return \`
+        <div class="bubble">\${inner}</div>
+        <div class="msg-meta">
+          <span>\${esc(metaParts)}</span>
+          \${artifacts}
+          \${m.tabUrl ? '<a href="' + esc(m.tabUrl) + '" target="_blank" rel="noreferrer">Open Chat</a>' : ''}
+          \${isRunning && m.taskId ? '<button class="btn sm" onclick="cancelTask(\\'' + esc(m.taskId) + '\\')">Cancel</button>' : ''}
+        </div>
+      \`;
+    }
+
+    function messageSig(m) {
+      return [m.seq, m.status, m.text?.length || 0, m.text?.slice(-40) || "", m.latestEvent || "", m.error || "", m.tabUrl || "", (m.artifactPaths || []).length].join("|");
+    }
+
+    function renderChatHeaderAndControls() {
+      const sel = document.getElementById("chatAccountSelect");
+      const workers = boardData?.accounts || [];
+      const selSig = JSON.stringify(workers.map(a => [a.id, a.status, a.usage?.currentUsedPct]));
+      if (selSig !== lastSelectSig) {
+        const prevSel = sel.value;
+        lastSelectSig = selSig;
+        sel.innerHTML = '<option value="">Auto (โควตาเหลือน้อยสุด)</option>' +
+          workers.map(a => {
+            const pct = typeof a.usage?.currentUsedPct === "number" ? " · " + a.usage.currentUsedPct + "%" : "";
+            return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(a.status) + pct + ')</option>';
+          }).join("");
+        sel.value = prevSel;
+      }
+
+      const titleEl = document.getElementById("roomTitle");
+      const badgesEl = document.getElementById("roomBadges");
+      const linksEl = document.getElementById("roomLinks");
+      const hintEl = document.getElementById("stickyHint");
+      const btnSend = document.getElementById("btnSendChat");
+
+      if (!activeThreadMeta) {
+        titleEl.textContent = "แชทใหม่";
+        badgesEl.innerHTML = "";
+        linksEl.innerHTML = "";
+        sel.disabled = false;
+        hintEl.textContent = "ส่งครั้งแรกจะเลือกไอดีที่โควตาเหลือน้อยสุด";
+        btnSend.disabled = isSending;
+        return;
+      }
+
+      titleEl.textContent = activeThreadMeta.title || "แชทใหม่";
+      const activeAcc = (boardData?.accounts || []).find(a => a.id === activeThreadMeta.activeAccountId);
+      const curPct = typeof activeAcc?.usage?.currentUsedPct === "number" ? activeAcc.usage.currentUsedPct + "%" : null;
+
+      let badges = "";
+      if (activeThreadMeta.activeAccountId) {
+        badges += '<span class="pill ' + esc(activeAcc?.status || "idle") + '">' + esc(activeThreadMeta.activeAccountId) + (curPct ? " · " + curPct : "") + '</span> ';
+      }
+      if (activeThreadMeta.activeTabUrl) {
+        badges += '<span class="pill sticky">ต่อแชทเดิมอัตโนมัติ</span> ';
+      }
+      if (activeThreadMeta.rollingSummary) {
+        badges += '<span class="pill">Compacted</span> ';
+      }
+      if (activeThreadMeta.linkedSessionId) {
+        badges += '<span class="pill sticky" style="cursor:pointer;" title="คลิกเพื่อเปลี่ยนหรือยกเลิกการผูก Nomsod Session" onclick="bindThreadSession()">Session: ' + esc(activeThreadMeta.linkedSessionId) + '</span>';
+      }
+      badgesEl.innerHTML = badges;
+
+      let rightLinks = "";
+      rightLinks += '<button class="btn sm ghost" onclick="bindThreadSession()">' + (activeThreadMeta.linkedSessionId ? "แก้ Session" : "+ ผูก Session") + '</button>';
+      if (activeThreadMeta.activeAccountId && !activeThreadMeta.isRunning && loadedMessages.length > 0) {
+        rightLinks += '<button class="btn sm" onclick="compactSwitchThread()">สลับไอดี (Compact)</button>';
+      }
+      if (activeThreadMeta.activeTabUrl) {
+        rightLinks += '<a href="' + esc(activeThreadMeta.activeTabUrl) + '" target="_blank" rel="noreferrer" class="meta">เปิดห้องจริงใน Gemini ↗</a>';
+      }
+      linksEl.innerHTML = rightLinks;
+
+      if (loadedMessages.length > 0 && activeThreadMeta.activeAccountId) {
+        sel.value = activeThreadMeta.activeAccountId;
+        sel.disabled = true;
+        hintEl.textContent = activeThreadMeta.isRunning
+          ? "กำลังรอคำตอบจาก " + activeThreadMeta.activeAccountId + "..."
+          : "ใช้ไอดีเดิมต่อแชทอัตโนมัติ (สลับเองเมื่อโควตาเต็ม)";
+      } else {
+        sel.disabled = false;
+        hintEl.textContent = "";
+      }
+
+      btnSend.disabled = isSending || Boolean(activeThreadMeta.isRunning);
+    }
+
+    function renderMessagesDiff(forceRebuild = false) {
+      const listEl = document.getElementById("messagesList");
+      const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 100;
+
+      if (!activeThreadMeta) {
+        if (renderedThreadId !== "__empty__" || forceRebuild) {
+          renderedThreadId = "__empty__";
+          renderedMsgSigs.clear();
+          listEl.innerHTML = \`
+            <div class="empty-state">
+              <h2>เริ่มคุยกับ Gemini Worker Pool</h2>
+              <div>แต่ละห้องแชทจะจำแชทเดิมบน Gemini Web ให้อัตโนมัติ แสดงผลลัพธ์เต็มไม่ตัดความยาว รองรับแนบไฟล์/รูป และถ้าไอดีเดิมโควตาเต็มหรือกดสลับไอดี ระบบจะ Compact บริบทส่งต่อไปไอดีใหม่ให้ในห้องเดิม</div>
+            </div>
+          \`;
+        }
+        return;
+      }
+
+      if (renderedThreadId !== activeThreadId || forceRebuild) {
+        renderedThreadId = activeThreadId;
+        renderedMsgSigs.clear();
+        listEl.innerHTML = "";
+      }
+
+      if (!loadedMessages.length) {
+        if (!listEl.querySelector(".empty-state")) {
+          listEl.innerHTML = '<div class="empty-state"><h2>ห้องนี้พร้อมใช้งานแล้ว</h2><div>พิมพ์คำสั่งหรือแนบไฟล์ด้านล่างเพื่อเริ่มทำงานในห้องนี้</div></div>';
+        }
+        return;
+      } else {
+        const emptyEl = listEl.querySelector(".empty-state");
+        if (emptyEl) emptyEl.remove();
+      }
+
+      // Top "Load older" bar
+      let topBar = listEl.querySelector(".load-more-bar");
+      if (hasMoreOlder) {
+        if (!topBar) {
+          topBar = document.createElement("div");
+          topBar.className = "load-more-bar";
+          listEl.prepend(topBar);
+        }
+        topBar.innerHTML = '<button class="btn sm ghost" onclick="loadOlderMessages()" ' + (isLoadingOlder ? "disabled" : "") + '>' +
+          (isLoadingOlder ? "กำลังโหลดข้อความเก่า..." : "↑ โหลดข้อความเก่าเพิ่ม (เหลืออีก " + remainingOlder + " ข้อความ)") +
+          '</button>';
+      } else if (topBar) {
+        topBar.remove();
+      }
+
+      // Incremental DOM sync: update changed bubbles in place, append new ones without wiping text selection!
+      for (const m of loadedMessages) {
+        const key = String(m.seq);
+        const sig = messageSig(m);
+        const existing = listEl.querySelector('[data-seq="' + key + '"]');
+        if (existing) {
+          if (renderedMsgSigs.get(key) !== sig) {
+            existing.innerHTML = renderMessageInnerHtml(m);
+            renderedMsgSigs.set(key, sig);
+          }
+        } else {
+          const row = document.createElement("div");
+          row.className = "msg-row " + (m.role || "assistant");
+          row.setAttribute("data-seq", key);
+          row.innerHTML = renderMessageInnerHtml(m);
+          listEl.appendChild(row);
+          renderedMsgSigs.set(key, sig);
+        }
+      }
+
+      if (wasNearBottom) {
+        listEl.scrollTop = listEl.scrollHeight;
+      }
+    }
+
+    function renderPool(board) {
+      const sig = JSON.stringify({
+        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.lastError, a.usage?.currentUsedPct, a.usage?.weeklyUsedPct, a.usage?.checkedAt]),
+        t: board.recentTasks.map(t => [t.taskId, t.threadId, t.status, t.assignedAccountId, t.controllerEmail, t.nomsodSessionId, t.resultSummary?.length, t.error, t.tabUrl]),
+        h: board.health ? [board.health.runningCount, board.health.maxConcurrent, board.health.counts, (board.health.stalled || []).map(x => x.taskId), (board.health.zombie || []).map(x => x.taskId), (board.health.needsYou || []).map(x => x.taskId)] : null,
+      });
+      if (sig === lastPoolSig) return;
+      lastPoolSig = sig;
+
+      const h = board.health || { maxConcurrent: 3, runningCount: 0, counts: { working: 0, stalled: 0, zombie: 0, needsYou: 0 }, stalled: [], zombie: [], needsYou: [] };
+      const healthCountEl = document.getElementById("healthSummaryCount");
+      if (healthCountEl) {
+        healthCountEl.textContent = "Concurrency " + h.runningCount + "/" + h.maxConcurrent;
+      }
+      const healthStripEl = document.getElementById("healthStrip");
+      if (healthStripEl) {
+        const problemItems = [
+          ...(h.zombie || []),
+          ...(h.stalled || []),
+          ...(h.needsYou || []),
+        ];
+        const chips =
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+            '<span class="pill idle">Working: ' + (h.counts?.working || 0) + '</span>' +
+            '<span class="pill ' + ((h.counts?.stalled || 0) > 0 ? 'cooldown' : '') + '">Stalled: ' + (h.counts?.stalled || 0) + '</span>' +
+            '<span class="pill ' + ((h.counts?.zombie || 0) > 0 ? 'needs_auth' : '') + '">Zombie: ' + (h.counts?.zombie || 0) + '</span>' +
+            '<span class="pill ' + ((h.counts?.needsYou || 0) > 0 ? 'needs_auth' : '') + '">Needs You: ' + (h.counts?.needsYou || 0) + '</span>' +
+          '</div>';
+        const probsHtml = problemItems.length
+          ? problemItems.map(p =>
+              '<div class="task-item" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;">' +
+                '<div><strong>[' + esc(p.health) + '] ' + esc(p.title || p.taskId) + '</strong>' +
+                '<div class="meta">' + esc(p.taskId) + ' · worker: ' + esc(p.assignedAccountId || '-') + (p.reason ? ' · ' + esc(p.reason) : '') + (p.error ? ' · ' + esc(p.error) : '') + '</div></div>' +
+                '<button class="btn sm primary" data-nudge-id="' + esc(p.taskId) + '">Nudge / Retry</button>' +
+              '</div>'
+            ).join("")
+          : '<div class="meta" style="padding:4px 2px;">ไม่พบ Worker ค้างหรือหลุด (All clear)</div>';
+        healthStripEl.innerHTML = chips + probsHtml;
+        healthStripEl.querySelectorAll("[data-nudge-id]").forEach(btn => {
+          btn.addEventListener("click", () => nudgeTask(btn.getAttribute("data-nudge-id")));
+        });
+      }
+
       document.getElementById("accCount").textContent = board.accounts.length + " account(s)";
       document.getElementById("taskCount").textContent = board.recentTasks.length + " task(s)";
 
-      const sel = document.getElementById("accountSelect");
-      const prevSel = sel.value;
-      sel.innerHTML = '<option value="">Auto (Lowest Quota)</option>' +
-        board.accounts.filter(a => a.role !== "controller").map(a =>
-          '<option value="' + a.id + '">' + a.id + ' (' + (a.email || "") + ')</option>'
-        ).join("");
-      sel.value = prevSel;
-
-      const grid = document.getElementById("accountsGrid");
-      grid.innerHTML = board.accounts.map(a => {
+      document.getElementById("accountsGrid").innerHTML = board.accounts.map(a => {
         const u = a.usage || {};
         const curPct = typeof u.currentUsedPct === "number" ? u.currentUsedPct : null;
         const wkPct = typeof u.weeklyUsedPct === "number" ? u.weeklyUsedPct : null;
+        const isBusy = a.status === "busy";
         return \`
           <div class="card">
             <div class="row">
               <div>
-                <div class="email">\${a.email || a.id}</div>
-                <div class="meta">\${a.id} · \${a.profileName} · \${u.plan || "-"}</div>
+                <div class="email">\${esc(a.email || a.id)}</div>
+                <div class="meta">\${esc(a.id)} · \${esc(a.profileName)} · \${esc(u.plan || "-")}</div>
               </div>
               <div>
-                <span class="pill \${a.status}">\${a.status}</span>
-                <span class="pill role">\${a.role || "worker"}</span>
+                <span class="pill \${esc(a.status)}">\${esc(a.status)}</span>
+                <span class="pill role \${a.liveRole === "working" ? "role-working" : a.liveRole === "controller" ? "role-controller" : ""}">\${esc(a.liveRole || "pool")}</span>
               </div>
             </div>
-
             <div class="meter-block">
-              <div class="row">
-                <span class="sub">Current Window</span>
-                <span class="meta">\${curPct !== null ? curPct + "%" : "N/A"}</span>
-              </div>
+              <div class="row"><span class="brand-sub">Current Window</span><span class="meta">\${curPct !== null ? curPct + "%" : "N/A"}</span></div>
               <div class="bar"><div class="\${barClass(curPct || 0)}" style="width:\${curPct || 0}%"></div></div>
-              <div class="countdown" data-reset="\${u.currentResetAt || ""}">
-                \${u.currentResetText ? u.currentResetText + " · " : ""}<span>\${fmtCountdown(u.currentResetAt)}</span>
-              </div>
+              <div class="countdown" data-reset="\${esc(u.currentResetAt || "")}">\${u.currentResetText ? esc(u.currentResetText) + " · " : ""}<span>\${fmtCountdown(u.currentResetAt)}</span></div>
             </div>
-
             <div class="meter-block">
-              <div class="row">
-                <span class="sub">Weekly Limit</span>
-                <span class="meta">\${wkPct !== null ? wkPct + "%" : "N/A"}</span>
-              </div>
+              <div class="row"><span class="brand-sub">Weekly Limit</span><span class="meta">\${wkPct !== null ? wkPct + "%" : "N/A"}</span></div>
               <div class="bar"><div class="\${barClass(wkPct || 0)}" style="width:\${wkPct || 0}%"></div></div>
-              <div class="countdown" data-reset="\${u.weeklyResetAt || ""}">
-                \${u.weeklyResetText ? u.weeklyResetText + " · " : ""}<span>\${fmtCountdown(u.weeklyResetAt)}</span>
-              </div>
+              <div class="countdown" data-reset="\${esc(u.weeklyResetAt || "")}">\${u.weeklyResetText ? esc(u.weeklyResetText) + " · " : ""}<span>\${fmtCountdown(u.weeklyResetAt)}</span></div>
             </div>
-
-            \${a.lastError ? '<div class="meta" style="color:#fca5a5;">' + a.lastError + '</div>' : ''}
-
+            \${a.lastError ? '<div class="meta" style="color:var(--err);">' + esc(a.lastError) + '</div>' : ''}
             <div class="card-actions">
-              <button onclick="checkQuota('\${a.id}')">Check Quota</button>
-              <button onclick="takeover('\${a.id}')">Takeover Login</button>
-              \${a.status !== "idle" ? '<button onclick="markIdle(\\'' + a.id + '\\')">Set Idle</button>' : ''}
+              <button class="btn sm" \${isBusy ? "disabled" : ""} onclick="checkQuota('\${esc(a.id)}')">Check Quota</button>
+              <button class="btn sm" \${isBusy ? "disabled" : ""} onclick="takeover('\${esc(a.id)}')">Takeover Login</button>
+              \${a.status !== "idle" ? '<button class="btn sm" onclick="markIdle(\\'' + esc(a.id) + '\\')">Set Idle</button>' : ''}
             </div>
           </div>
         \`;
       }).join("");
 
-      const tlist = document.getElementById("tasksList");
-      tlist.innerHTML = board.recentTasks.map(t => \`
+      document.getElementById("tasksList").innerHTML = board.recentTasks.map(t => \`
         <div class="task-item">
           <div class="row">
             <div>
-              <strong>\${t.title || t.taskId}</strong>
-              <div class="meta">\${t.taskId} · worker: \${t.assignedAccountId}\${t.controllerEmail ? " · from: " + t.controllerEmail : ""}\${t.resultSource ? " · " + t.resultSource : ""}</div>
+              <strong>\${esc(t.title || t.taskId)}</strong>
+              <div class="meta">\${esc(t.taskId)} · worker: \${esc(t.assignedAccountId)}\${t.controllerEmail ? " · ctrl: " + esc(t.controllerEmail) : ""}\${t.nomsodSessionId ? " · session: " + esc(t.nomsodSessionId) : ""}\${t.resultSource ? " · " + esc(t.resultSource) : ""}</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
-              \${t.tabUrl ? '<a href="' + t.tabUrl + '" target="_blank" rel="noreferrer" class="meta">Open Chat</a>' : ''}
-              <span class="pill \${t.status}">\${t.status}</span>
-              \${t.status === "running" ? '<button onclick="cancelTask(\\'' + t.taskId + '\\')">Cancel</button>' : ''}
+              \${t.threadId ? '<button class="btn sm" data-open-room="' + esc(t.threadId) + '">Open Room</button>' : ''}
+              \${t.tabUrl ? '<a href="' + esc(t.tabUrl) + '" target="_blank" rel="noreferrer" class="meta">Open Chat</a>' : ''}
+              <span class="pill \${esc(t.status)}">\${esc(t.status)}</span>
+              \${t.status === "running" ? '<button class="btn sm" onclick="cancelTask(\\'' + esc(t.taskId) + '\\')">Cancel</button>' : ''}
             </div>
           </div>
-          \${t.resultSummary ? '<div class="summary">' + t.resultSummary.replace(/</g, "&lt;") + '</div>' : ''}
-          \${t.error ? '<div class="meta" style="color:#fca5a5;">Error: ' + t.error + '</div>' : ''}
+          \${t.resultSummary ? '<div class="summary">' + esc(t.resultSummary) + '</div>' : ''}
+          \${t.error ? '<div class="meta" style="color:var(--err);">Error: ' + esc(t.error) + '</div>' : ''}
         </div>
       \`).join("");
+      document.querySelectorAll("#tasksList [data-open-room]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const tid = btn.getAttribute("data-open-room");
+          if (!tid) return;
+          switchTab("chat");
+          selectThread(tid);
+        });
+      });
     }
+
+    function renderPendingFiles() {
+      const box = document.getElementById("pendingFiles");
+      if (!pendingAttachments.length) {
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML = pendingAttachments.map((f, idx) => {
+        const thumb = f.mimeType && f.mimeType.startsWith("image/")
+          ? '<img src="' + esc(API_BASE + f.url) + '" alt="" />'
+          : '<span>📎</span>';
+        return '<span class="pending-chip">' + thumb + '<span>' + esc(f.name) + '</span><button type="button" onclick="removePendingFile(' + idx + ')">×</button></span>';
+      }).join("");
+    }
+
+    window.removePendingFile = (idx) => {
+      pendingAttachments.splice(idx, 1);
+      renderPendingFiles();
+    };
+
+    async function uploadFileObj(file) {
+      if (file.size > 18 * 1024 * 1024) {
+        showToast("ไฟล์ใหญ่เกิน 18 MB: " + file.name);
+        return;
+      }
+      showToast("กำลังอัปโหลด " + file.name + "...");
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Read file failed"));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      const res = await api("/api/uploads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name || "paste.png",
+          mimeType: file.type || "application/octet-stream",
+          dataBase64: base64,
+        }),
+      });
+      if (!res.ok) {
+        showToast("อัปโหลดไม่สำเร็จ: " + (res.error || "error"));
+        return;
+      }
+      pendingAttachments.push(res.file);
+      renderPendingFiles();
+      showToast("แนบไฟล์ " + res.file.name + " แล้ว");
+    }
+
+    async function loadThread(threadId, { reset = false } = {}) {
+      if (!threadId) {
+        activeThreadMeta = null;
+        loadedMessages = [];
+        hasMoreOlder = false;
+        remainingOlder = 0;
+        oldestLoadedSeq = null;
+        renderChatHeaderAndControls();
+        renderMessagesDiff(true);
+        return;
+      }
+      const res = await api("/api/threads/" + encodeURIComponent(threadId) + "?limit=" + PAGE_SIZE);
+      if (!res.ok || !res.thread) {
+        activeThreadId = null;
+        activeThreadMeta = null;
+        loadedMessages = [];
+        renderChatHeaderAndControls();
+        renderMessagesDiff(true);
+        return;
+      }
+      const th = res.thread;
+      activeThreadMeta = th;
+      if (reset || renderedThreadId !== threadId) {
+        loadedMessages = th.messages || [];
+        hasMoreOlder = Boolean(th.hasMore);
+        remainingOlder = Number(th.remainingOlder) || 0;
+        oldestLoadedSeq = th.oldestSeq || null;
+        renderChatHeaderAndControls();
+        renderMessagesDiff(true);
+        const listEl = document.getElementById("messagesList");
+        listEl.scrollTop = listEl.scrollHeight;
+      } else {
+        // Merge updated tail messages into loadedMessages while preserving older scrolled-up messages
+        const bySeq = new Map(loadedMessages.map(m => [m.seq, m]));
+        for (const m of th.messages || []) {
+          bySeq.set(m.seq, m);
+        }
+        loadedMessages = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+        if (!oldestLoadedSeq || (th.oldestSeq && th.oldestSeq < oldestLoadedSeq)) {
+          oldestLoadedSeq = th.oldestSeq;
+          hasMoreOlder = Boolean(th.hasMore);
+          remainingOlder = Number(th.remainingOlder) || 0;
+        }
+        renderChatHeaderAndControls();
+        renderMessagesDiff(false);
+      }
+    }
+
+    window.loadOlderMessages = async () => {
+      if (!activeThreadId || !hasMoreOlder || isLoadingOlder || !oldestLoadedSeq) return;
+      isLoadingOlder = true;
+      renderMessagesDiff(false);
+      const listEl = document.getElementById("messagesList");
+      const prevScrollHeight = listEl.scrollHeight;
+      const prevScrollTop = listEl.scrollTop;
+      try {
+        const res = await api("/api/threads/" + encodeURIComponent(activeThreadId) + "?limit=" + PAGE_SIZE + "&beforeSeq=" + oldestLoadedSeq);
+        if (res.ok && res.thread) {
+          const older = res.thread.messages || [];
+          const bySeq = new Map(loadedMessages.map(m => [m.seq, m]));
+          for (const m of older) bySeq.set(m.seq, m);
+          loadedMessages = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+          hasMoreOlder = Boolean(res.thread.hasMore);
+          remainingOlder = Number(res.thread.remainingOlder) || 0;
+          oldestLoadedSeq = loadedMessages.length ? loadedMessages[0].seq : oldestLoadedSeq;
+          // Rebuild order cleanly then restore exact scroll position
+          renderMessagesDiff(true);
+          const delta = listEl.scrollHeight - prevScrollHeight;
+          listEl.scrollTop = prevScrollTop + delta;
+        }
+      } finally {
+        isLoadingOlder = false;
+        renderMessagesDiff(false);
+      }
+    };
 
     async function refresh() {
-      const board = await api("/api/board");
-      renderBoard(board);
+      try {
+        const board = await api("/api/board");
+        boardData = board;
+        if (!activeThreadId && !userDraftingNewChat && board.threads?.length) {
+          activeThreadId = board.threads[0].threadId;
+        }
+        renderSidebar(board);
+        renderPool(board);
+        if (activeThreadId) {
+          await loadThread(activeThreadId, { reset: false });
+        } else {
+          renderChatHeaderAndControls();
+          renderMessagesDiff(false);
+        }
+      } catch {
+        // ignore transient network poll error
+      }
     }
 
+    window.switchTab = switchTab;
+    window.selectThread = async (id) => {
+      userDraftingNewChat = false;
+      activeThreadId = id;
+      switchTab("chat");
+      lastSidebarSig = "";
+      renderSidebar(boardData);
+      await loadThread(id, { reset: true });
+    };
+
+    window.removeThread = async (id) => {
+      await api("/api/threads/" + encodeURIComponent(id), { method: "DELETE" });
+      if (activeThreadId === id) {
+        activeThreadId = null;
+        activeThreadMeta = null;
+        loadedMessages = [];
+      }
+      showToast("ลบห้องแชทแล้ว");
+      await refresh();
+    };
+
+    window.bindThreadSession = async () => {
+      if (!activeThreadId) return;
+      const current = activeThreadMeta?.linkedSessionId || "";
+      const next = prompt(
+        "ระบุ Nomsod MCP sessionId เพื่อผูกกับห้องแชทนี้ (ปล่อยว่างแล้วกด OK เพื่อยกเลิกการผูก):",
+        current
+      );
+      if (next === null) return;
+      const res = await api("/api/threads/" + encodeURIComponent(activeThreadId) + "/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ linkedSessionId: next.trim() }),
+      });
+      if (!res.ok) {
+        showToast("ผูก Session ไม่สำเร็จ: " + (res.error || "error"));
+        return;
+      }
+      showToast(next.trim() ? "ผูกกับ Session: " + next.trim() + " แล้ว" : "ยกเลิกการผูก Session แล้ว");
+      await refresh();
+    };
+
+    window.nudgeTask = async (taskId) => {
+      showToast("กำลัง Nudge / รันงาน " + taskId + " ใหม่...");
+      const res = await api("/api/tasks/" + encodeURIComponent(taskId) + "/nudge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!res.ok) {
+        showToast("Nudge ไม่สำเร็จ: " + (res.error || "error"));
+        return;
+      }
+      showToast("Nudge สำเร็จ -> ส่งไปไอดี " + (res.assignedAccountId || "worker"));
+      await refresh();
+    };
+
+    window.compactSwitchThread = async () => {
+      if (!activeThreadId) return;
+      showToast("กำลังให้แชทเดิมสรุปบริบท (Compact) เพื่อเตรียมสลับไอดี...");
+      const res = await api("/api/threads/" + encodeURIComponent(activeThreadId) + "/compact-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) {
+        showToast("Error: " + (res.error || "สลับไอดีไม่สำเร็จ"));
+      } else if (res.mode === "compact_dispatched") {
+        showToast("ส่งคำสั่ง Compact ไปที่ " + res.accountId + " แล้ว รอสักครู่...");
+      } else {
+        showToast("สลับไปไอดี " + (res.nextAccountId || "Auto") + " แล้ว (พร้อมส่งต่อบริบทในรอบถัดไป)");
+      }
+      await refresh();
+    };
+
     window.checkQuota = async (accountId) => {
-      showToast("Checking quota for " + (accountId || "all accounts") + "...");
-      const res = await api("/api/quota-check", { accountId });
-      showToast(res.ok ? "Quota updated" : ("Error: " + res.error));
+      showToast("กำลังเช็คโควตา " + (accountId || "ทุกไอดี") + "...");
+      const res = await api("/api/quota-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId }),
+      });
+      showToast(res.ok ? "อัปเดตโควตาแล้ว" : ("Error: " + res.error));
       await refresh();
     };
 
     window.takeover = async (accountId) => {
-      const res = await api("/api/takeover", { accountId });
-      showToast(res.ok ? ("Opened Chrome for " + accountId) : ("Error: " + res.error));
+      const res = await api("/api/takeover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId }),
+      });
+      showToast(res.ok ? ("เปิด Chrome สำหรับ " + accountId + " แล้ว") : ("Error: " + res.error));
     };
 
     window.markIdle = async (accountId) => {
-      await api("/api/account-status", { accountId, status: "idle" });
-      showToast(accountId + " marked idle");
+      await api("/api/account-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId, status: "idle" }),
+      });
+      showToast(accountId + " -> idle");
       await refresh();
     };
 
     window.cancelTask = async (taskId) => {
-      await api("/api/cancel", { taskId });
-      showToast("Cancelled " + taskId);
+      await api("/api/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ taskId }),
+      });
+      showToast("ยกเลิกงาน " + taskId);
       await refresh();
     };
 
+    async function sendChatMessage() {
+      if (isSending || activeThreadMeta?.isRunning) return;
+      const input = document.getElementById("chatInput");
+      const text = input.value.trim();
+      if (!text && !pendingAttachments.length) return;
+      isSending = true;
+      renderChatHeaderAndControls();
+      try {
+        let tid = activeThreadId;
+        if (!tid) {
+          const created = await api("/api/threads", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: (text || pendingAttachments[0]?.name || "แชทใหม่").slice(0, 60) }),
+          });
+          if (!created.ok) throw new Error(created.error || "สร้างห้องไม่สำเร็จ");
+          tid = created.thread.threadId;
+          activeThreadId = tid;
+          userDraftingNewChat = false;
+        }
+        const preferredAccountId = document.getElementById("chatAccountSelect").disabled
+          ? undefined
+          : (document.getElementById("chatAccountSelect").value || undefined);
+
+        const res = await api("/api/threads/" + encodeURIComponent(tid) + "/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: text || "กรุณาวิเคราะห์ไฟล์/รูปภาพที่แนบมา",
+            accountId: preferredAccountId,
+            attachments: pendingAttachments,
+          }),
+        });
+        if (!res.ok) throw new Error(res.error || "ส่งข้อความไม่สำเร็จ");
+        input.value = "";
+        pendingAttachments = [];
+        renderPendingFiles();
+        if (res.switchedAccount) {
+          showToast("สลับไอดีอัตโนมัติ -> " + res.assignedAccountId);
+        } else if (res.resumedSameChat) {
+          showToast("ส่งต่อแชทเดิมบน " + res.assignedAccountId);
+        } else {
+          showToast("เริ่มงานบน " + res.assignedAccountId);
+        }
+        await loadThread(tid, { reset: false });
+        const listEl = document.getElementById("messagesList");
+        listEl.scrollTop = listEl.scrollHeight;
+      } catch (err) {
+        showToast("Error: " + (err.message || err));
+      } finally {
+        isSending = false;
+        renderChatHeaderAndControls();
+      }
+    }
+
+    document.getElementById("btnNewChat").onclick = () => {
+      userDraftingNewChat = true;
+      activeThreadId = null;
+      activeThreadMeta = null;
+      loadedMessages = [];
+      hasMoreOlder = false;
+      remainingOlder = 0;
+      oldestLoadedSeq = null;
+      switchTab("chat");
+      lastSidebarSig = "";
+      renderSidebar(boardData || { accounts: [], threads: [], hostNode: "" });
+      renderChatHeaderAndControls();
+      renderMessagesDiff(true);
+      document.getElementById("chatInput").focus();
+    };
+    document.getElementById("tabChat").onclick = () => switchTab("chat");
+    document.getElementById("tabPool").onclick = () => switchTab("pool");
     document.getElementById("btnRefresh").onclick = refresh;
     document.getElementById("btnCheckAll").onclick = () => checkQuota(null);
-    document.getElementById("btnDispatch").onclick = async () => {
-      const prompt = document.getElementById("promptInput").value.trim();
-      if (!prompt) return;
-      const accountId = document.getElementById("accountSelect").value || undefined;
-      const controllerEmail = document.getElementById("controllerInput").value.trim() || undefined;
-      const btn = document.getElementById("btnDispatch");
-      btn.disabled = true;
-      try {
-        const res = await api("/api/dispatch", { prompt, accountId, controllerEmail });
-        if (res.ok) {
-          document.getElementById("promptInput").value = "";
-          showToast("Dispatched " + res.taskId + " -> " + res.assignedAccountId);
-          await refresh();
-        } else {
-          showToast("Error: " + res.error);
-        }
-      } finally {
-        btn.disabled = false;
+    document.getElementById("btnSendChat").onclick = sendChatMessage;
+
+    // Infinite scroll upward to load older messages
+    document.getElementById("messagesList").addEventListener("scroll", (e) => {
+      if (e.target.scrollTop < 80 && hasMoreOlder && !isLoadingOlder) {
+        loadOlderMessages();
       }
+    });
+
+    // File picker, drag-drop, and clipboard paste
+    const fileInput = document.getElementById("fileInput");
+    document.getElementById("btnAttach").onclick = () => fileInput.click();
+    fileInput.onchange = async () => {
+      for (const f of Array.from(fileInput.files || [])) {
+        await uploadFileObj(f);
+      }
+      fileInput.value = "";
     };
+    const composerBox = document.getElementById("composerBox");
+    composerBox.addEventListener("dragover", (e) => { e.preventDefault(); composerBox.classList.add("dragover"); });
+    composerBox.addEventListener("dragleave", () => composerBox.classList.remove("dragover"));
+    composerBox.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      composerBox.classList.remove("dragover");
+      for (const f of Array.from(e.dataTransfer?.files || [])) {
+        await uploadFileObj(f);
+      }
+    });
+    document.getElementById("chatInput").addEventListener("paste", async (e) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      for (const item of items) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) {
+            e.preventDefault();
+            await uploadFileObj(f);
+          }
+        }
+      }
+    });
+    document.getElementById("chatInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendChatMessage();
+      }
+    });
 
     setInterval(() => {
       document.querySelectorAll(".countdown[data-reset]").forEach(el => {
@@ -401,7 +1461,7 @@ const HTML = `<!doctype html>
       });
     }, 1000);
 
-    setInterval(refresh, 5000);
+    setInterval(refresh, 3000);
     refresh();
   </script>
 </body>
@@ -409,85 +1469,479 @@ const HTML = `<!doctype html>
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
-    if (req.method === "GET" && url.pathname === "/") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    if (!isAuthorizedRequest(req)) {
+      sendJson(res, 403, { ok: false, error: "forbidden_remote_or_token" });
+      return;
+    }
+    if ((req.method === "POST" || req.method === "DELETE") && !isSafeOriginForMutation(req)) {
+      sendJson(res, 403, { ok: false, error: "cross_origin_forbidden" });
+      return;
+    }
+    const url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${PORT}`}`);
+    const pathname = url.pathname;
+
+    if (req.method === "GET" && pathname === "/") {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
       res.end(HTML);
       return;
     }
-    if (req.method === "GET" && url.pathname === "/api/board") {
+
+    if (req.method === "GET" && pathname === "/api/board") {
       reconcileStaleTasks();
-      sendJson(res, 200, getPoolBoard(20));
+      sendJson(res, 200, getPoolBoard(25));
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/quota-check") {
+
+    if (req.method === "GET" && pathname === "/api/health") {
+      reconcileStaleTasks();
+      const stalledMs = Number(url.searchParams.get("stalledMs")) || 180_000;
+      sendJson(res, 200, { ok: true, ...getWorkerHealthReport({ stalledMs }) });
+      return;
+    }
+
+    // Serve uploaded files/images safely
+    const uploadGetMatch = pathname.match(/^\/api\/uploads\/([a-zA-Z0-9._-]+)$/);
+    if (req.method === "GET" && uploadGetMatch) {
+      const safeName = path.basename(uploadGetMatch[1]);
+      const fullPath = path.join(getUploadsDir(), safeName);
+      if (!fs.existsSync(fullPath)) {
+        sendJson(res, 404, { ok: false, error: "File not found" });
+        return;
+      }
+      const ext = path.extname(safeName).toLowerCase();
+      const mime = MIME_BY_EXT[ext] || "application/octet-stream";
+      const headers = {
+        "Content-Type": mime,
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (ext === ".svg") {
+        headers["Content-Disposition"] = `attachment; filename="${safeName}"`;
+        headers["Content-Security-Policy"] = "sandbox";
+      }
+      res.writeHead(200, headers);
+      fs.createReadStream(fullPath).pipe(res);
+      return;
+    }
+
+    // Upload a file/image (up to 25 MB base64 JSON payload)
+    if (req.method === "POST" && pathname === "/api/uploads") {
+      const body = await readBody(req, 25 * 1024 * 1024);
+      const rawName = String(body.filename || "upload.bin").trim();
+      const safeBase = rawName.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(-80) || "upload.bin";
+      const dataBase64 = String(body.dataBase64 || "");
+      if (!dataBase64) return sendJson(res, 400, { ok: false, error: "Missing dataBase64" });
+      const buf = Buffer.from(dataBase64, "base64");
+      if (buf.length > 20 * 1024 * 1024) {
+        return sendJson(res, 413, { ok: false, error: "File exceeds 20 MB limit" });
+      }
+      const id = `u_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+      const storedName = `${id}_${safeBase}`;
+      const absPath = path.join(getUploadsDir(), storedName);
+      fs.writeFileSync(absPath, buf);
+      sendJson(res, 200, {
+        ok: true,
+        file: {
+          id,
+          name: rawName,
+          storedName,
+          mimeType: String(body.mimeType || "application/octet-stream"),
+          size: buf.length,
+          absPath,
+          url: `/api/uploads/${storedName}`,
+        },
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/threads") {
       const body = await readBody(req);
-      const state = loadState();
+      const thread = createThread({
+        title: body.title,
+        activeAccountId: body.accountId,
+        linkedSessionId: body.linkedSessionId || "",
+      });
+      sendJson(res, 200, { ok: true, thread });
+      return;
+    }
+
+    const sessionMatch = pathname.match(/^\/api\/threads\/([^/]+)\/session$/);
+    if (req.method === "POST" && sessionMatch) {
+      const threadId = decodeURIComponent(sessionMatch[1]);
+      const body = await readBody(req);
+      const linkedSessionId = sanitizeSessionId(body.linkedSessionId);
+      const updated = updateThreadMeta(threadId, { linkedSessionId });
+      if (!updated) return sendJson(res, 404, { ok: false, error: "Thread not found" });
+      appendThreadMessage(threadId, {
+        role: "system",
+        text: linkedSessionId
+          ? `ผูกห้องแชทนี้กับ Nomsod Core Session: ${linkedSessionId} (เมื่อสลับไอดีจะส่งต่อด้วย Pointer แทนการส่งประวัติยาว)`
+          : "ยกเลิกการผูก Nomsod Core Session แล้ว (กลับไปใช้โหมด Compact Handoff)",
+      });
+      sendJson(res, 200, { ok: true, thread: updated });
+      return;
+    }
+
+    const nudgeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/nudge$/);
+    if (req.method === "POST" && nudgeMatch) {
+      const taskId = decodeURIComponent(nudgeMatch[1]);
+      if (inFlightNudges.has(taskId)) {
+        return sendJson(res, 409, { ok: false, error: "Task is already being nudged" });
+      }
+      inFlightNudges.add(taskId);
+      try {
+        reconcileStaleTasks();
+        const raw = getTaskRaw(taskId);
+        if (!raw) return sendJson(res, 404, { ok: false, error: "Task not found" });
+        if (raw.status === "done" || raw.status === "cancelled") {
+          return sendJson(res, 409, { ok: false, error: `Cannot nudge a ${raw.status} task` });
+        }
+        const wasRunning = raw.status === "running";
+        if (!wasRunning) {
+          assertConcurrencyCapacity();
+        }
+        if (raw.chromePid) killPidTree(raw.chromePid);
+        if (raw.runnerPid) killPidTree(raw.runnerPid);
+        if (raw.assignedAccountId) {
+          const oldAcc = getAccount(raw.assignedAccountId);
+          if (oldAcc && oldAcc.status === "busy") {
+            setAccountState(raw.assignedAccountId, { status: "idle", lastError: "Nudged from watchdog" });
+          }
+        }
+        const exclude = raw.assignedAccountId ? [raw.assignedAccountId] : [];
+        let nextAcc;
+        try {
+          nextAcc = pickAvailableAccount(null, exclude);
+        } catch {
+          try {
+            nextAcc = pickAvailableAccount(null, []);
+          } catch (pickErr) {
+            const msg = pickErr instanceof Error ? pickErr.message : String(pickErr);
+            updateTask(
+              raw.taskId,
+              { status: "failed", error: `Nudge failed (no available account): ${msg}`, chromePid: null, runnerPid: null, completedAt: new Date().toISOString() },
+              `Watchdog Nudge failed: ${msg}`
+            );
+            return sendJson(res, 503, { ok: false, error: msg });
+          }
+        }
+        let handoffContext = "";
+        let linkedSessionId = raw.nomsodSessionId || null;
+        if (raw.threadId) {
+          const thMeta = getThreadMeta(raw.threadId);
+          linkedSessionId = linkedSessionId || thMeta?.linkedSessionId || null;
+          handoffContext = buildThreadHandoffContext(raw.threadId, { excludeTaskId: raw.taskId });
+          updateThreadMeta(raw.threadId, { activeAccountId: nextAcc.id, activeTabUrl: null });
+          appendThreadMessage(raw.threadId, {
+            role: "system",
+            text: `Watchdog Nudge: สลับงาน ${raw.taskId} ไปรันใหม่บนไอดี ${nextAcc.id}`,
+          });
+        }
+        const nextPrompt = buildWorkerPrompt({
+          taskId: raw.taskId,
+          prompt: raw.prompt,
+          handoffContext,
+          nomsodSessionId: linkedSessionId,
+        });
+        updateTask(
+          raw.taskId,
+          {
+            status: "running",
+            assignedAccountId: nextAcc.id,
+            resumeTabUrl: null,
+            dispatchedPrompt: nextPrompt,
+            nomsodSessionId: linkedSessionId,
+            attempt: (Number(raw.attempt) || 1) + 1,
+            chromePid: null,
+            runnerPid: null,
+            error: null,
+            completedAt: null,
+            startedAt: new Date().toISOString(),
+          },
+          `Watchdog Nudge -> re-dispatched to "${nextAcc.id}"`
+        );
+        spawnRunnerForTask(raw.taskId);
+        sendJson(res, 200, { ok: true, taskId: raw.taskId, assignedAccountId: nextAcc.id });
+        return;
+      } finally {
+        inFlightNudges.delete(taskId);
+      }
+    }
+
+    const threadMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
+    if (threadMatch) {
+      const threadId = decodeURIComponent(threadMatch[1]);
+      if (req.method === "GET") {
+        reconcileStaleTasks();
+        const limit = Number(url.searchParams.get("limit")) || 30;
+        const beforeSeqRaw = url.searchParams.get("beforeSeq");
+        const beforeSeq = beforeSeqRaw ? Number(beforeSeqRaw) : null;
+        const thread = getThreadWithLiveEvents(threadId, { limit, beforeSeq });
+        if (!thread) return sendJson(res, 404, { ok: false, error: "Thread not found" });
+        sendJson(res, 200, { ok: true, thread });
+        return;
+      }
+      if (req.method === "DELETE") {
+        const deleted = deleteThread(threadId);
+        sendJson(res, 200, { ok: deleted });
+        return;
+      }
+    }
+
+    // Manual Compact & Switch Account in the same room
+    const compactMatch = pathname.match(/^\/api\/threads\/([^/]+)\/compact-switch$/);
+    if (req.method === "POST" && compactMatch) {
+      const threadId = decodeURIComponent(compactMatch[1]);
+      reconcileStaleTasks();
+      const thread = getThreadWithLiveEvents(threadId, { limit: 1 });
+      if (!thread) return sendJson(res, 404, { ok: false, error: "Thread not found" });
+      if (thread.isRunning) {
+        return sendJson(res, 409, { ok: false, error: "ห้องนี้กำลังรันงานอยู่ กรุณารอให้เสร็จก่อนสลับไอดี" });
+      }
+
+      // If current sticky account is still usable & has an active Gemini chat URL, ask it to produce a lossless compact handoff!
+      if (thread.activeAccountId && thread.activeTabUrl) {
+        try {
+          assertConcurrencyCapacity();
+          const acc = pickAvailableAccount(thread.activeAccountId);
+          const task = createTask({
+            title: `[Compact Handoff] ${thread.title}`,
+            prompt: "Generate compact handoff summary for account switch.",
+            accountId: acc.id,
+            threadId,
+            resumeTabUrl: thread.activeTabUrl,
+            isHandoffCompact: true,
+            notifyTelegram: false,
+            headless: acc.headless,
+            maxRetries: 0,
+          });
+          const fullPrompt = buildCompactHandoffPrompt({ taskId: task.taskId });
+          updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
+          appendThreadMessage(threadId, {
+            role: "system",
+            text: `กำลังให้ ${acc.id} สรุปบริบท (Compact Handoff) จากแชทเดิมก่อนสลับไปไอดีใหม่...`,
+          });
+          spawnRunnerForTask(task.taskId);
+          sendJson(res, 200, { ok: true, mode: "compact_dispatched", taskId: task.taskId, accountId: acc.id });
+          return;
+        } catch {
+          // Old account not usable (cooldown/busy/needs_auth) -> fall through to immediate switch
+        }
+      }
+
+      // Immediate switch fallback (will use local rolling_summary + recent turns on next send)
+      const candidates = listAccounts()
+        .filter((a) => a.id !== thread.activeAccountId && a.status === "idle")
+        .sort((a, b) => (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50));
+      const nextAcc = candidates[0] || null;
+      updateThreadMeta(threadId, {
+        activeAccountId: nextAcc ? nextAcc.id : null,
+        activeTabUrl: null,
+      });
+      appendThreadMessage(threadId, {
+        role: "system",
+        text: nextAcc
+          ? `สลับไอดีเป็น ${nextAcc.id} แล้ว (ข้อความถัดไปจะส่งต่อบริบทล่าสุดให้อัตโนมัติ)`
+          : `ปลดล็อกไอดีเดิมแล้ว (ข้อความถัดไปจะเลือกไอดีที่ว่างพร้อมส่งต่อบริบทให้อัตโนมัติ)`,
+      });
+      sendJson(res, 200, { ok: true, mode: "immediate_switch", nextAccountId: nextAcc?.id || null });
+      return;
+    }
+
+    const sendMatch = pathname.match(/^\/api\/threads\/([^/]+)\/send$/);
+    if (req.method === "POST" && sendMatch) {
+      const threadId = decodeURIComponent(sendMatch[1]);
+      const body = await readBody(req);
+      const prompt = String(body.prompt || "").trim();
+      if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
+
+      reconcileStaleTasks();
+      assertConcurrencyCapacity();
+      const acquired = acquireAccountForThread(threadId, {
+        preferredAccountId: body.accountId || null,
+      });
+
+      const { account, prevAccountId, resumeTabUrl, resumedSameChat, switchedAccount, hasPrior } = acquired;
+
+      // Resolve validated local attachment paths (must live inside uploads dir)
+      const uploadsDir = path.resolve(getUploadsDir());
+      const rawAtts = Array.isArray(body.attachments) ? body.attachments : [];
+      const cleanAttachments = [];
+      const attachmentPaths = [];
+      for (const a of rawAtts) {
+        if (!a?.storedName) continue;
+        const safe = path.basename(String(a.storedName));
+        const abs = path.resolve(uploadsDir, safe);
+        if (abs.startsWith(uploadsDir) && fs.existsSync(abs)) {
+          cleanAttachments.push({
+            id: a.id || safe,
+            name: String(a.name || safe),
+            storedName: safe,
+            mimeType: String(a.mimeType || "application/octet-stream"),
+            size: Number(a.size) || 0,
+            url: `/api/uploads/${safe}`,
+          });
+          attachmentPaths.push(abs);
+        }
+      }
+
+      // Only inject handoff context when switching account OR starting a fresh Gemini tab on an existing room!
+      // On same-account sticky continuation (resumedSameChat === true), Gemini Web already has the full history.
+      let handoffContext = "";
+      if (switchedAccount) {
+        handoffContext = buildThreadHandoffContext(threadId);
+        updateThreadMeta(threadId, { activeAccountId: account.id, activeTabUrl: null });
+        appendThreadMessage(threadId, {
+          role: "system",
+          text: `สลับไอดีอัตโนมัติ: ${prevAccountId} → ${account.id} (ไอดีเดิมไม่ว่าง/โควตาเต็ม) พร้อมส่งต่อบริบทล่าสุด`,
+        });
+      } else if (hasPrior && !resumedSameChat) {
+        handoffContext = buildThreadHandoffContext(threadId);
+        updateThreadMeta(threadId, { activeAccountId: account.id });
+      } else if (!prevAccountId) {
+        updateThreadMeta(threadId, { activeAccountId: account.id });
+      }
+
+      const thMetaForSend = getThreadMeta(threadId);
+      const effectiveSessionId =
+        (typeof body.nomsodSessionId === "string" && body.nomsodSessionId.trim()) ||
+        thMetaForSend?.linkedSessionId ||
+        null;
+
+      const task = createTask({
+        title: prompt.slice(0, 80),
+        prompt,
+        accountId: account.id,
+        threadId,
+        resumeTabUrl,
+        attachments: attachmentPaths,
+        nomsodSessionId: effectiveSessionId,
+        headless: account.headless,
+      });
+
+      const fullPrompt = buildWorkerPrompt({
+        taskId: task.taskId,
+        prompt,
+        handoffContext,
+        nomsodSessionId: effectiveSessionId,
+      });
+      updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
+
+      appendThreadMessage(threadId, { role: "user", text: prompt, attachments: cleanAttachments });
+      appendThreadMessage(threadId, {
+        role: "assistant",
+        taskId: task.taskId,
+        accountId: account.id,
+        accountEmail: account.email || "",
+        status: "running",
+        text: "",
+        artifactPaths: [],
+        tabUrl: resumeTabUrl || null,
+      });
+
+      spawnRunnerForTask(task.taskId);
+      sendJson(res, 200, {
+        ok: true,
+        taskId: task.taskId,
+        assignedAccountId: account.id,
+        resumedSameChat,
+        switchedAccount,
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/quota-check") {
+      const body = await readBody(req);
       const targets = body.accountId
-        ? [state.accounts[sanitizeId(body.accountId)]].filter(Boolean)
-        : Object.values(state.accounts).filter((a) => a.status !== "busy");
+        ? [getAccount(body.accountId)].filter(Boolean)
+        : listAccounts().filter((a) => a.status !== "busy");
+      if (body.accountId && targets[0]?.status === "busy") {
+        return sendJson(res, 409, { ok: false, error: `Account "${targets[0].id}" is currently busy` });
+      }
       const results = [];
       for (const acc of targets) {
-        const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
-        if (r.needsAuth) setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
-        else if (r.ok && r.usage) recordAccountUsage(acc.id, r.usage);
-        results.push({ accountId: acc.id, ok: r.ok });
+        try {
+          const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
+          if (r.needsAuth) setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
+          else if (r.ok && r.usage) recordAccountUsage(acc.id, r.usage);
+          results.push({ accountId: acc.id, ok: r.ok, error: r.error || null });
+        } catch (err) {
+          results.push({ accountId: acc.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
       }
       sendJson(res, 200, { ok: true, results });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/takeover") {
+
+    if (req.method === "POST" && pathname === "/api/takeover") {
       const body = await readBody(req);
-      const acc = loadState().accounts[sanitizeId(body.accountId)];
+      const acc = getAccount(body.accountId);
       if (!acc) return sendJson(res, 404, { ok: false, error: "Account not found" });
+      if (acc.status === "busy") {
+        return sendJson(res, 409, { ok: false, error: `Account "${acc.id}" is currently busy` });
+      }
       const launched = await launchProfileBrowser({ profileDir: acc.profileDir, headless: false, detach: true });
       sendJson(res, 200, { ok: true, pid: launched.pid });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/account-status") {
+
+    if (req.method === "POST" && pathname === "/api/account-status") {
       const body = await readBody(req);
       const updated = upsertAccount({ id: body.accountId, status: body.status, role: body.role });
       sendJson(res, 200, { ok: true, account: updated });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/dispatch") {
+
+    if (req.method === "POST" && pathname === "/api/dispatch") {
       const body = await readBody(req);
       const prompt = String(body.prompt || "").trim();
       if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
+      reconcileStaleTasks();
+      assertConcurrencyCapacity();
       const account = pickAvailableAccount(body.accountId);
       const task = createTask({
         prompt,
         accountId: account.id,
         controllerEmail: body.controllerEmail,
+        nomsodSessionId: body.nomsodSessionId || null,
         headless: account.headless,
       });
-      const fullPrompt = buildWorkerPrompt({ taskId: task.taskId, prompt });
-      updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
-      const child = spawn(process.execPath, [RUNNER_PATH, task.taskId], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
+      const fullPrompt = buildWorkerPrompt({
+        taskId: task.taskId,
+        prompt,
+        nomsodSessionId: body.nomsodSessionId || null,
       });
-      child.unref();
-      updateTask(task.taskId, { runnerPid: child.pid || null });
+      updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
+      spawnRunnerForTask(task.taskId);
       sendJson(res, 200, { ok: true, taskId: task.taskId, assignedAccountId: account.id });
       return;
     }
-    if (req.method === "POST" && url.pathname === "/api/cancel") {
+
+    if (req.method === "POST" && pathname === "/api/cancel") {
       const body = await readBody(req);
-      const raw = loadState().tasks[body.taskId];
+      const raw = getTaskRaw(body.taskId);
       if (!raw) return sendJson(res, 404, { ok: false, error: "Task not found" });
-      if (raw.runnerPid) {
-        try { process.kill(raw.runnerPid, "SIGTERM"); } catch {}
-      }
-      updateTask(body.taskId, { status: "cancelled", error: "Cancelled from dashboard", completedAt: new Date().toISOString() });
+      if (raw.chromePid) killPidTree(raw.chromePid);
+      if (raw.runnerPid) killPidTree(raw.runnerPid);
+      updateTask(body.taskId, {
+        status: "cancelled",
+        error: "Cancelled from dashboard",
+        chromePid: null,
+        completedAt: new Date().toISOString(),
+      });
       if (raw.assignedAccountId) setAccountState(raw.assignedAccountId, { status: "idle" });
       sendJson(res, 200, { ok: true });
       return;
     }
+
     sendJson(res, 404, { ok: false, error: "Not found" });
   } catch (err) {
-    sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    const code = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+    sendJson(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
 

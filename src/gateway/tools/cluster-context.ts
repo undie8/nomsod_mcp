@@ -147,17 +147,19 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
             .describe(
               "Optional keyword/phrase search across title, summary, currentState, decisions, nextSteps, tags, accountEmails, chatTitle, and checkpoints (defaults status to 'all' when provided)."
             ),
+          sinceMs: z.number().int().positive().optional().describe("Optional lower-bound Unix epoch ms (updatedAtMs >= sinceMs) for timeline filtering."),
+          untilMs: z.number().int().positive().optional().describe("Optional upper-bound Unix epoch ms (updatedAtMs <= untilMs) for timeline filtering."),
           limit: z.number().int().min(1).max(50).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ status, tag, accountEmail, chatPlatform, repo, device, query, limit }) => {
+    async ({ status, tag, accountEmail, chatPlatform, repo, device, query, sinceMs, untilMs, limit }) => {
       if (!hub.listSessions) {
         throw new Error("Session tracker service is not available on this gateway.");
       }
       return textResult(
-        await hub.listSessions({ status, tag, accountEmail, chatPlatform, repo, device, query, limit })
+        await hub.listSessions({ status, tag, accountEmail, chatPlatform, repo, device, query, sinceMs, untilMs, limit })
       );
     }
   );
@@ -269,6 +271,10 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           category: z.string().min(1).max(48).optional(),
           tag: z.string().min(1).max(48).optional(),
           accountEmail: z.string().min(1).max(254).optional().describe("Filter memories recorded under a specific account email."),
+          observationType: z.enum(["fact", "decision", "bugfix", "gotcha", "rule_candidate"]).optional().describe("Filter by structured observation type."),
+          needsReview: z.boolean().optional().describe("Filter Review Stack items awaiting human approval (true) or already approved (false)."),
+          sinceMs: z.number().int().positive().optional().describe("Optional lower-bound Unix epoch ms (updatedAtMs >= sinceMs) for timeline filtering."),
+          untilMs: z.number().int().positive().optional().describe("Optional upper-bound Unix epoch ms (updatedAtMs <= untilMs) for timeline filtering."),
           limit: z.number().int().min(1).max(50).optional(),
           includeContent: z
             .boolean()
@@ -280,12 +286,12 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       },
       readOnlyAnnotations
     ),
-    async ({ query, category, tag, accountEmail, limit, includeContent }) => {
+    async ({ query, category, tag, accountEmail, observationType, needsReview, sinceMs, untilMs, limit, includeContent }) => {
       if (!hub.searchMemories) {
         throw new Error("Long-term memory service is not available on this gateway.");
       }
       return textResult(
-        await hub.searchMemories({ query, category, tag, accountEmail, limit, includeContent })
+        await hub.searchMemories({ query, category, tag, accountEmail, observationType, needsReview, sinceMs, untilMs, limit, includeContent })
       );
     }
   );
@@ -339,6 +345,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           sourceSessionId: z.string().min(1).max(96).optional().describe("Optional originating sessionId."),
           lastVerifiedAtMs: z.number().int().positive().optional().describe("Optional timestamp (epoch ms) when this fact was last verified."),
           expiresAtMs: z.number().int().positive().optional().describe("Optional expiry timestamp (epoch ms) for time-bound facts."),
+          observationType: z.enum(["fact", "decision", "bugfix", "gotcha", "rule_candidate"]).optional().describe("Structured observation category (e.g. 'decision', 'bugfix', 'gotcha', 'rule_candidate')."),
+          needsReview: z.boolean().optional().describe("Flag true to place this memory/rule candidate into the Review Stack awaiting user confirmation."),
           bump: z.enum(["minor", "major"]).optional().describe("Optional version bump on update ('minor': 1.0 -> 1.1, 'major': 1.x -> 2.0). Auto-detected from change ratio when omitted."),
           changeNote: z.string().min(1).max(240).optional().describe("Optional brief note describing what changed in this revision.")
         })
@@ -377,6 +385,111 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         throw new Error("Long-term memory service is not available on this gateway.");
       }
       return textResult(await hub.deleteMemory({ memoryId }));
+    }
+  );
+
+  server.registerTool(
+    "coordinate_file_locks",
+    securedToolConfig(
+      {
+        title: "Acquire, release, or list multi-agent file soft-locks",
+        description:
+          "Prevent parallel agents (Claude, Codex, Gemini, or Workers) from editing the same file simultaneously. Acquire a TTL soft-lock before modifying shared files, release when done, or list active locks.",
+        inputSchema: z.object({
+          action: z.enum(["list", "acquire", "release"]),
+          path: z.string().min(1).max(512).optional().describe("File path to lock/release (required for acquire/release)."),
+          owner: z.string().min(1).max(96).optional().describe("Agent/worker identifier (required for acquire, optional filter for list/release)."),
+          ttlSeconds: z.number().int().min(30).max(3600).optional().describe("Lock TTL in seconds (default 900, max 3600)."),
+          sessionId: z.string().min(1).max(96).optional(),
+          taskId: z.string().min(1).max(96).optional(),
+          reason: z.string().min(1).max(240).optional(),
+          pathPrefix: z.string().min(1).max(512).optional().describe("Optional path prefix filter when action='list'."),
+          force: z.boolean().optional().describe("Override another owner's lock (use only for stale/abandoned locks).")
+        })
+      },
+      writeAnnotations
+    ),
+    async params => {
+      if (params.action === "list") {
+        if (!hub.listFileLocks) throw new Error("Coordination service is not available on this gateway.");
+        return textResult(await hub.listFileLocks({ owner: params.owner, sessionId: params.sessionId, pathPrefix: params.pathPrefix }));
+      }
+      if (params.action === "acquire") {
+        if (!hub.acquireFileLock) throw new Error("Coordination service is not available on this gateway.");
+        if (!params.path || !params.owner) throw new Error("path and owner are required for action='acquire'.");
+        return textResult(
+          await hub.acquireFileLock({
+            path: params.path,
+            owner: params.owner,
+            ttlSeconds: params.ttlSeconds,
+            sessionId: params.sessionId,
+            taskId: params.taskId,
+            reason: params.reason,
+            force: params.force
+          })
+        );
+      }
+      if (!hub.releaseFileLock) throw new Error("Coordination service is not available on this gateway.");
+      if (!params.path) throw new Error("path is required for action='release'.");
+      return textResult(await hub.releaseFileLock({ path: params.path, owner: params.owner, force: params.force }));
+    }
+  );
+
+  server.registerTool(
+    "coordinate_tasks",
+    securedToolConfig(
+      {
+        title: "Manage multi-agent task dependency graph and convoys",
+        description:
+          "Track parallel or multi-step work as tasks grouped by convoyId with dependsOn dependency checks (cycle-protected). Computes ready vs blockedBy tasks automatically and flags needs_review items.",
+        inputSchema: z.object({
+          action: z.enum(["list", "upsert", "delete"]),
+          taskId: z.string().min(1).max(96).optional(),
+          convoyId: z.string().min(1).max(96).optional().describe("Optional group/convoy identifier bundling related tasks."),
+          title: z.string().min(1).max(200).optional(),
+          status: z.enum(["all", "pending", "in_progress", "blocked", "needs_review", "done", "failed"]).optional(),
+          dependsOn: z.array(z.string().min(1).max(96)).max(32).optional().describe("Task IDs that must be 'done' before this task becomes ready."),
+          assignee: z.string().min(1).max(96).optional(),
+          sessionId: z.string().min(1).max(96).optional(),
+          notes: z.string().max(2000).optional(),
+          readyOnly: z.boolean().optional().describe("When action='list', return only pending tasks with all dependencies satisfied."),
+          limit: z.number().int().min(1).max(200).optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async params => {
+      if (params.action === "list") {
+        if (!hub.listCoordinationTasks) throw new Error("Coordination service is not available on this gateway.");
+        return textResult(
+          await hub.listCoordinationTasks({
+            convoyId: params.convoyId,
+            status: params.status,
+            assignee: params.assignee,
+            sessionId: params.sessionId,
+            readyOnly: params.readyOnly,
+            limit: params.limit
+          })
+        );
+      }
+      if (params.action === "delete") {
+        if (!hub.deleteCoordinationTask) throw new Error("Coordination service is not available on this gateway.");
+        if (!params.taskId) throw new Error("taskId is required for action='delete'.");
+        return textResult(await hub.deleteCoordinationTask({ taskId: params.taskId }));
+      }
+      if (!hub.upsertCoordinationTask) throw new Error("Coordination service is not available on this gateway.");
+      return textResult(
+        await hub.upsertCoordinationTask({
+          taskId: params.taskId,
+          convoyId: params.convoyId,
+          title: params.title,
+          status: params.status && params.status !== "all" ? params.status : undefined,
+          dependsOn: params.dependsOn,
+          assignee: params.assignee,
+          sessionId: params.sessionId,
+          notes: params.notes
+        })
+      );
     }
   );
 }

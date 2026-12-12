@@ -14,7 +14,8 @@ import {
   clampInt,
   clipTextSafe,
   normalizeOptionalEmail,
-  normalizeOptionalHttpsUrl
+  normalizeOptionalHttpsUrl,
+  stripPrivateTags
 } from "./cluster-sync-utils.js";
 import { searchWeightedDocuments } from "./search-index.js";
 import { normalizeStringList, type SessionQueryMatch } from "./session-store-helpers.js";
@@ -41,6 +42,14 @@ export function filterAndScoreSessions(
   const chatPlatformFilter = params?.chatPlatform?.trim().toLowerCase() || "";
   const repoFilter = params?.repo?.trim().toLowerCase() || "";
   const deviceFilter = params?.device?.trim().toLowerCase() || "";
+  const sinceMs =
+    typeof params?.sinceMs === "number" && Number.isFinite(params.sinceMs) && params.sinceMs > 0
+      ? Math.trunc(params.sinceMs)
+      : undefined;
+  const untilMs =
+    typeof params?.untilMs === "number" && Number.isFinite(params.untilMs) && params.untilMs > 0
+      ? Math.trunc(params.untilMs)
+      : undefined;
   const limit = clampInt(params?.limit, 10, 1, 50);
 
   const sortedRecords = [...allRecords].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -73,6 +82,8 @@ export function filterAndScoreSessions(
     ) {
       return false;
     }
+    if (sinceMs !== undefined && rec.updatedAtMs < sinceMs) return false;
+    if (untilMs !== undefined && rec.updatedAtMs > untilMs) return false;
     return true;
   });
 
@@ -121,6 +132,18 @@ export function filterAndScoreSessions(
   }
 
   const sessions: SessionListItem[] = scored.slice(0, limit).map(({ rec, match }) => {
+    const compactChars =
+      Math.min(rec.summary.length, COMPACT_SUMMARY_CHARS) +
+      Math.min(rec.currentState.length, COMPACT_STATE_CHARS) +
+      rec.decisions.slice(0, COMPACT_LIST_ITEMS).reduce((acc, s) => acc + Math.min(s.length, COMPACT_LIST_ITEM_CHARS), 0) +
+      rec.nextSteps.slice(0, COMPACT_LIST_ITEMS).reduce((acc, s) => acc + Math.min(s.length, COMPACT_LIST_ITEM_CHARS), 0) +
+      rec.checkpoints.slice(-COMPACT_DEFAULT_CHECKPOINTS).reduce((acc, c) => acc + c.note.length + 40, 0);
+    const fullChars =
+      rec.summary.length +
+      rec.currentState.length +
+      rec.decisions.reduce((acc, s) => acc + s.length, 0) +
+      rec.nextSteps.reduce((acc, s) => acc + s.length, 0) +
+      rec.checkpoints.reduce((acc, c) => acc + c.note.length + 40, 0);
     const item: SessionListItem = {
       sessionId: rec.sessionId,
       title: rec.title,
@@ -128,6 +151,8 @@ export function filterAndScoreSessions(
       tags: rec.tags,
       summaryPreview: clipTextSafe(rec.summary, 160),
       checkpointCount: rec.checkpoints.length,
+      estimatedCompactTokens: Math.max(1, Math.ceil(compactChars / 4)),
+      estimatedFullTokens: Math.max(1, Math.ceil(fullChars / 4)),
       updatedAtMs: rec.updatedAtMs,
       originNode: rec.originNode,
       ...(rec.accountEmail ? { accountEmail: rec.accountEmail } : {}),
@@ -241,7 +266,7 @@ export function buildSavedSessionRecord(opts: {
   maxListItems: number;
   maxItemChars: number;
   maxCheckpoints: number;
-}): { record: SessionRecord; truncatedFields: string[] } {
+}): { record: SessionRecord; truncatedFields: string[]; privateBlocksStripped: number } {
   const {
     sessionId,
     existing,
@@ -254,20 +279,28 @@ export function buildSavedSessionRecord(opts: {
     maxCheckpoints
   } = opts;
   const truncatedFields: string[] = [];
+  let privateBlocksStripped = 0;
+
+  const cleanText = (val: string): string => {
+    const stripped = stripPrivateTags(val);
+    privateBlocksStripped += stripped.strippedCount;
+    return stripped.text;
+  };
+  const cleanList = (arr: string[]): string[] => arr.map(cleanText).filter(Boolean);
 
   const title = clipTextSafe(
-    (params.title ?? existing?.title ?? sessionId).trim() || sessionId,
+    cleanText((params.title ?? existing?.title ?? sessionId).trim()) || sessionId,
     200,
     "title",
     truncatedFields
   );
   const summary =
     params.summary !== undefined
-      ? clipTextSafe(params.summary.trim(), maxFieldChars, "summary", truncatedFields)
+      ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields)
       : existing?.summary ?? "";
   const currentState =
     params.currentState !== undefined
-      ? clipTextSafe(params.currentState.trim(), maxFieldChars, "currentState", truncatedFields)
+      ? clipTextSafe(cleanText(params.currentState.trim()), maxFieldChars, "currentState", truncatedFields)
       : existing?.currentState ?? "";
   const baseTags =
     params.tags !== undefined
@@ -287,12 +320,12 @@ export function buildSavedSessionRecord(opts: {
       : existing?.devices ?? [];
   const baseDecisions =
     params.decisions !== undefined
-      ? normalizeStringList(params.decisions, maxListItems, maxItemChars, "decisions", truncatedFields)
+      ? normalizeStringList(cleanList(params.decisions), maxListItems, maxItemChars, "decisions", truncatedFields)
       : existing?.decisions ?? [];
   const decisions =
     params.appendDecisions && params.appendDecisions.length > 0
       ? normalizeStringList(
-          [...baseDecisions, ...params.appendDecisions],
+          [...baseDecisions, ...cleanList(params.appendDecisions)],
           maxListItems,
           maxItemChars,
           "decisions",
@@ -301,12 +334,12 @@ export function buildSavedSessionRecord(opts: {
       : baseDecisions;
   const baseNextSteps =
     params.nextSteps !== undefined
-      ? normalizeStringList(params.nextSteps, maxListItems, maxItemChars, "nextSteps", truncatedFields)
+      ? normalizeStringList(cleanList(params.nextSteps), maxListItems, maxItemChars, "nextSteps", truncatedFields)
       : existing?.nextSteps ?? [];
   const nextSteps =
     params.appendNextSteps && params.appendNextSteps.length > 0
       ? normalizeStringList(
-          [...baseNextSteps, ...params.appendNextSteps],
+          [...baseNextSteps, ...cleanList(params.appendNextSteps)],
           maxListItems,
           maxItemChars,
           "nextSteps",
@@ -347,19 +380,22 @@ export function buildSavedSessionRecord(opts: {
   let totalCheckpointsRecorded = existing?.totalCheckpointsRecorded ?? checkpoints.length;
 
   if (params.checkpointNote && params.checkpointNote.trim()) {
-    const note = clipTextSafe(params.checkpointNote.trim(), maxItemChars, "checkpointNote", truncatedFields);
-    checkpoints.push({
-      id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
-      atMs: updatedAtMs,
-      note,
-      nodeName,
-      ...(accountEmail ? { accountEmail } : {}),
-      ...(chatPlatform ? { chatPlatform } : {}),
-      ...(chatTitle ? { chatTitle } : {})
-    });
-    totalCheckpointsRecorded += 1;
-    if (checkpoints.length > maxCheckpoints) {
-      checkpoints.splice(0, checkpoints.length - maxCheckpoints);
+    const cleanedNote = cleanText(params.checkpointNote.trim());
+    if (cleanedNote) {
+      const note = clipTextSafe(cleanedNote, maxItemChars, "checkpointNote", truncatedFields);
+      checkpoints.push({
+        id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
+        atMs: updatedAtMs,
+        note,
+        nodeName,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(chatPlatform ? { chatPlatform } : {}),
+        ...(chatTitle ? { chatTitle } : {})
+      });
+      totalCheckpointsRecorded += 1;
+      if (checkpoints.length > maxCheckpoints) {
+        checkpoints.splice(0, checkpoints.length - maxCheckpoints);
+      }
     }
   }
 
@@ -389,7 +425,7 @@ export function buildSavedSessionRecord(opts: {
     ...(relatedMemoryIds && relatedMemoryIds.length > 0 ? { relatedMemoryIds } : {})
   };
 
-  return { record, truncatedFields };
+  return { record, truncatedFields, privateBlocksStripped };
 }
 
 export function buildClosedSessionRecord(opts: {
@@ -400,22 +436,32 @@ export function buildClosedSessionRecord(opts: {
   maxFieldChars: number;
   maxItemChars: number;
   maxCheckpoints: number;
-}): { record: SessionRecord; truncatedFields: string[] } {
+}): { record: SessionRecord; truncatedFields: string[]; privateBlocksStripped: number } {
   const { existing, params, updatedAtMs, nodeName, maxFieldChars, maxItemChars, maxCheckpoints } = opts;
   const truncatedFields: string[] = [];
+  let privateBlocksStripped = 0;
+
+  const cleanText = (val: string): string => {
+    const stripped = stripPrivateTags(val);
+    privateBlocksStripped += stripped.strippedCount;
+    return stripped.text;
+  };
 
   const checkpoints = [...existing.checkpoints];
   let totalCheckpointsRecorded = existing.totalCheckpointsRecorded ?? checkpoints.length;
   if (params.finalNote && params.finalNote.trim()) {
-    checkpoints.push({
-      id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
-      atMs: updatedAtMs,
-      note: clipTextSafe(params.finalNote.trim(), maxItemChars, "finalNote", truncatedFields),
-      nodeName
-    });
-    totalCheckpointsRecorded += 1;
-    if (checkpoints.length > maxCheckpoints) {
-      checkpoints.splice(0, checkpoints.length - maxCheckpoints);
+    const cleanedFinalNote = cleanText(params.finalNote.trim());
+    if (cleanedFinalNote) {
+      checkpoints.push({
+        id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
+        atMs: updatedAtMs,
+        note: clipTextSafe(cleanedFinalNote, maxItemChars, "finalNote", truncatedFields),
+        nodeName
+      });
+      totalCheckpointsRecorded += 1;
+      if (checkpoints.length > maxCheckpoints) {
+        checkpoints.splice(0, checkpoints.length - maxCheckpoints);
+      }
     }
   }
 
@@ -424,7 +470,7 @@ export function buildClosedSessionRecord(opts: {
     status: "done",
     summary:
       params.summary !== undefined
-        ? clipTextSafe(params.summary.trim(), maxFieldChars, "summary", truncatedFields)
+        ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields)
         : existing.summary,
     checkpoints,
     totalCheckpointsRecorded,
@@ -433,5 +479,5 @@ export function buildClosedSessionRecord(opts: {
     originNode: nodeName
   };
 
-  return { record, truncatedFields };
+  return { record, truncatedFields, privateBlocksStripped };
 }

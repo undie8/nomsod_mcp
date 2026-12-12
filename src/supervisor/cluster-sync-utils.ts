@@ -55,6 +55,81 @@ export function clipTextSafe(
   return raw.slice(0, cut) + "...";
 }
 
+/**
+ * Strip <private>...</private> blocks in linear O(n) time before persisting or syncing.
+ * Handles case-insensitive tags, nested <private> blocks, whitespace in </private >,
+ * and unclosed <private> tags (redacted to EOF so secrets never leak).
+ */
+export function stripPrivateTags(raw: string): { text: string; strippedCount: number } {
+  if (!raw || !raw.includes("<")) return { text: raw, strippedCount: 0 };
+  const lower = raw.toLowerCase();
+  const len = raw.length;
+  let i = 0;
+  let depth = 0;
+  let strippedCount = 0;
+  const out: string[] = [];
+
+  while (i < len) {
+    const nextLt = lower.indexOf("<", i);
+    if (nextLt === -1) {
+      if (depth === 0) out.push(raw.slice(i));
+      break;
+    }
+    if (depth === 0 && nextLt > i) {
+      out.push(raw.slice(i, nextLt));
+    }
+
+    // Check opening <private...>
+    if (lower.startsWith("<private", nextLt)) {
+      const afterName = nextLt + 8;
+      const boundary = afterName < len ? lower[afterName] : "";
+      if (boundary === ">" || boundary === " " || boundary === "\t" || boundary === "\r" || boundary === "\n" || boundary === "/") {
+        const gt = lower.indexOf(">", afterName);
+        if (gt !== -1) {
+          if (depth === 0) strippedCount += 1;
+          // Self-closing <private/> does not increase depth
+          if (lower[gt - 1] !== "/") {
+            depth += 1;
+          }
+          i = gt + 1;
+          continue;
+        }
+        // Unclosed opening tag `<private ...` without `>`: redact to EOF
+        if (depth === 0) strippedCount += 1;
+        depth += 1;
+        break;
+      }
+    }
+
+    // Check closing </private ...>
+    if (lower.startsWith("</private", nextLt)) {
+      let j = nextLt + 9;
+      while (j < len && (lower[j] === " " || lower[j] === "\t" || lower[j] === "\r" || lower[j] === "\n")) {
+        j += 1;
+      }
+      if (j < len && lower[j] === ">") {
+        if (depth > 0) depth -= 1;
+        i = j + 1;
+        continue;
+      }
+    }
+
+    if (depth === 0) out.push("<");
+    i = nextLt + 1;
+  }
+
+  if (strippedCount === 0) return { text: raw, strippedCount: 0 };
+  const cleaned = out.join("").replace(/\n{3,}/g, "\n\n").trim();
+  return { text: cleaned, strippedCount };
+}
+
+/** Rough cross-script token estimate (~4 chars/token) for progressive-disclosure index hints. */
+export function estimateTokens(text: string): number {
+  const len = text.length;
+  if (len <= 0) return 0;
+  return Math.max(1, Math.ceil(len / 4));
+}
+
 export function nullProtoRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }

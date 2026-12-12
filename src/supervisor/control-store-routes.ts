@@ -2,6 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { URL } from "node:url";
 import { ALLOWED_RELAY_EVENTS, type RelayEventType, type RelayMessageLevel } from "../shared/relay-types.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
+import { stripPrivateTags } from "./cluster-sync-utils.js";
+import type { CoordinationStore } from "./coordination-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterProfileStore } from "./profile-store.js";
 import type { ClusterRelayStore } from "./relay-store.js";
@@ -16,6 +18,7 @@ export interface ControlStoreRoutesDeps {
   sshMeshStore: ClusterSshMeshStore;
   relayStore: ClusterRelayStore;
   clusterSecretsStore: ClusterSecretsStore;
+  coordinationStore?: CoordinationStore;
 }
 
 export async function handleControlStoreRoutes(
@@ -30,7 +33,8 @@ export async function handleControlStoreRoutes(
     memoryStore,
     sshMeshStore,
     relayStore,
-    clusterSecretsStore
+    clusterSecretsStore,
+    coordinationStore
   } = deps;
 
   if (req.method === "GET" && url.pathname === "/profile/context") {
@@ -120,6 +124,8 @@ export async function handleControlStoreRoutes(
     const repo = url.searchParams.get("repo") || undefined;
     const device = url.searchParams.get("device") || undefined;
     const queryText = url.searchParams.get("query") || undefined;
+    const sinceRaw = Number(url.searchParams.get("sinceMs") || "");
+    const untilRaw = Number(url.searchParams.get("untilMs") || "");
     const limitRaw = Number(url.searchParams.get("limit") || "");
     sendJson(
       res,
@@ -132,6 +138,8 @@ export async function handleControlStoreRoutes(
         repo,
         device,
         query: queryText,
+        sinceMs: Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : undefined,
+        untilMs: Number.isFinite(untilRaw) && untilRaw > 0 ? untilRaw : undefined,
         limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
       })
     );
@@ -174,7 +182,8 @@ export async function handleControlStoreRoutes(
         const detail = await sessionStore.getSession({ sessionId: saved.sessionId, mode: "compact" });
         if (detail.session) {
           const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
-          await relayStore.notifySessionEvent("session.checkpoint", detail.session, checkpointNote, fallbackEnv);
+          const safeCheckpointNote = checkpointNote ? stripPrivateTags(checkpointNote).text : undefined;
+          await relayStore.notifySessionEvent("session.checkpoint", detail.session, safeCheckpointNote, fallbackEnv);
         }
       } catch {}
     })();
@@ -195,7 +204,8 @@ export async function handleControlStoreRoutes(
         const detail = await sessionStore.getSession({ sessionId: closed.sessionId, mode: "compact" });
         if (detail.session) {
           const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
-          await relayStore.notifySessionEvent("session.close", detail.session, finalNote, fallbackEnv);
+          const safeFinalNote = finalNote ? stripPrivateTags(finalNote).text : undefined;
+          await relayStore.notifySessionEvent("session.close", detail.session, safeFinalNote, fallbackEnv);
         }
       } catch {}
     })();
@@ -212,6 +222,20 @@ export async function handleControlStoreRoutes(
     const category = url.searchParams.get("category") || undefined;
     const tag = url.searchParams.get("tag") || undefined;
     const accountEmail = url.searchParams.get("accountEmail") || undefined;
+    const obsRaw = url.searchParams.get("observationType") || "";
+    const observationType =
+      obsRaw === "fact" || obsRaw === "decision" || obsRaw === "bugfix" || obsRaw === "gotcha" || obsRaw === "rule_candidate"
+        ? obsRaw
+        : undefined;
+    const needsReviewParam = (url.searchParams.get("needsReview") || "").toLowerCase();
+    const needsReview =
+      needsReviewParam === "1" || needsReviewParam === "true"
+        ? true
+        : needsReviewParam === "0" || needsReviewParam === "false"
+          ? false
+          : undefined;
+    const sinceRaw = Number(url.searchParams.get("sinceMs") || "");
+    const untilRaw = Number(url.searchParams.get("untilMs") || "");
     const limitRaw = Number(url.searchParams.get("limit") || "");
     const includeContentParam = (url.searchParams.get("includeContent") || "").toLowerCase();
     const includeContent = includeContentParam === "1" || includeContentParam === "true";
@@ -223,6 +247,10 @@ export async function handleControlStoreRoutes(
         category,
         tag,
         accountEmail,
+        observationType,
+        needsReview,
+        sinceMs: Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : undefined,
+        untilMs: Number.isFinite(untilRaw) && untilRaw > 0 ? untilRaw : undefined,
         limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined,
         includeContent
       })
@@ -256,6 +284,15 @@ export async function handleControlStoreRoutes(
         sourceSessionId: typeof body.sourceSessionId === "string" ? body.sourceSessionId : undefined,
         lastVerifiedAtMs: typeof body.lastVerifiedAtMs === "number" ? body.lastVerifiedAtMs : undefined,
         expiresAtMs: typeof body.expiresAtMs === "number" ? body.expiresAtMs : undefined,
+        observationType:
+          body.observationType === "fact" ||
+          body.observationType === "decision" ||
+          body.observationType === "bugfix" ||
+          body.observationType === "gotcha" ||
+          body.observationType === "rule_candidate"
+            ? body.observationType
+            : undefined,
+        needsReview: typeof body.needsReview === "boolean" ? body.needsReview : undefined,
         bump: body.bump === "minor" || body.bump === "major" ? body.bump : undefined,
         changeNote: typeof body.changeNote === "string" ? body.changeNote : undefined
       })
@@ -459,6 +496,105 @@ export async function handleControlStoreRoutes(
       )
     );
     return true;
+  }
+
+  if (coordinationStore) {
+    if (req.method === "GET" && url.pathname === "/coordination/locks") {
+      sendJson(
+        res,
+        200,
+        await coordinationStore.listFileLocks({
+          owner: url.searchParams.get("owner") || undefined,
+          sessionId: url.searchParams.get("sessionId") || undefined,
+          pathPrefix: url.searchParams.get("pathPrefix") || undefined
+        })
+      );
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === "/coordination/locks/acquire") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(
+        res,
+        200,
+        await coordinationStore.acquireFileLock({
+          path: typeof body.path === "string" ? body.path : "",
+          owner: typeof body.owner === "string" ? body.owner : "",
+          ttlSeconds: typeof body.ttlSeconds === "number" ? body.ttlSeconds : undefined,
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          taskId: typeof body.taskId === "string" ? body.taskId : undefined,
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+          force: body.force === true
+        })
+      );
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === "/coordination/locks/release") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(
+        res,
+        200,
+        await coordinationStore.releaseFileLock({
+          path: typeof body.path === "string" ? body.path : "",
+          owner: typeof body.owner === "string" ? body.owner : undefined,
+          force: body.force === true
+        })
+      );
+      return true;
+    }
+
+    if (req.method === "GET" && url.pathname === "/coordination/tasks") {
+      const statusRaw = url.searchParams.get("status") || "all";
+      const validStatuses = new Set(["all", "pending", "in_progress", "blocked", "needs_review", "done", "failed"]);
+      const limitRaw = Number(url.searchParams.get("limit") || "");
+      const readyOnlyParam = (url.searchParams.get("readyOnly") || "").toLowerCase();
+      sendJson(
+        res,
+        200,
+        await coordinationStore.listTasks({
+          convoyId: url.searchParams.get("convoyId") || undefined,
+          status: validStatuses.has(statusRaw) ? (statusRaw as "all" | "pending" | "in_progress" | "blocked" | "needs_review" | "done" | "failed") : "all",
+          assignee: url.searchParams.get("assignee") || undefined,
+          sessionId: url.searchParams.get("sessionId") || undefined,
+          readyOnly: readyOnlyParam === "1" || readyOnlyParam === "true",
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined
+        })
+      );
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === "/coordination/tasks/upsert") {
+      const body = await readJsonBody(req, 128 * 1024);
+      const validStatuses = new Set(["pending", "in_progress", "blocked", "needs_review", "done", "failed"]);
+      sendJson(
+        res,
+        200,
+        await coordinationStore.upsertTask({
+          taskId: typeof body.taskId === "string" ? body.taskId : undefined,
+          convoyId: typeof body.convoyId === "string" ? body.convoyId : undefined,
+          title: typeof body.title === "string" ? body.title : undefined,
+          status: typeof body.status === "string" && validStatuses.has(body.status) ? (body.status as "pending" | "in_progress" | "blocked" | "needs_review" | "done" | "failed") : undefined,
+          dependsOn: Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : undefined,
+          assignee: typeof body.assignee === "string" ? body.assignee : undefined,
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+          notes: typeof body.notes === "string" ? body.notes : undefined
+        })
+      );
+      return true;
+    }
+
+    if (req.method === "POST" && url.pathname === "/coordination/tasks/delete") {
+      const body = await readJsonBody(req, 32 * 1024);
+      sendJson(
+        res,
+        200,
+        await coordinationStore.deleteTask({
+          taskId: typeof body.taskId === "string" ? body.taskId : ""
+        })
+      );
+      return true;
+    }
   }
 
   return false;

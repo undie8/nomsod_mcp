@@ -4,19 +4,27 @@
  *
  * Isolated stdio MCP server under `extensions/gemini-workers/` that lets any
  * Gemini chat dispatch async tasks to other pinned Gemini Web Google accounts
- * via detached Chrome CDP runners, collecting compact results via direct MCP
+ * via detached Chrome CDP runners, collecting full results via direct MCP
  * callback (`worker_task_report`) with DOM extraction as fallback.
  */
 import { spawn } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { checkGeminiUsage, launchProfileBrowser } from "./cdp-driver.mjs";
+import { checkGeminiUsage, killPidTree, launchProfileBrowser } from "./cdp-driver.mjs";
 import {
+  appendThreadMessage,
+  countRunningTasks,
   createTask,
+  findOrCreateDelegatedThread,
+  getAccount,
+  getMaxConcurrentWorkers,
   getPoolBoard,
   getTaskCompact,
-  loadState,
+  getTaskRaw,
+  getThreadMeta,
+  isProcessAlive,
+  listAccounts,
   pickAvailableAccount,
   reconcileStaleTasks,
   recordAccountUsage,
@@ -33,7 +41,7 @@ const DEFAULT_DASHBOARD_PORT = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT)
 
 const SERVER_INFO = {
   name: "nomsod-gemini-workers",
-  version: "0.2.0",
+  version: "0.3.0",
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -72,8 +80,8 @@ const TOOLS = [
         profileName: { type: "string", description: 'Persistent Chrome profile folder name (defaults to "gw-<id>").' },
         role: {
           type: "string",
-          enum: ["worker", "controller", "both"],
-          description: 'Account role: "worker" (background worker), "controller" (main chat only; never auto-picked for worker jobs), or "both".',
+          enum: ["pool", "worker", "controller", "both"],
+          description: 'Optional label (default "pool"). Roles are dynamic per task: any idle pool account can run worker tasks unless it is the active controller dispatching that task.',
         },
         headless: { type: "boolean", description: "Run Chrome headless for background tasks (default true)." },
         status: { type: "string", enum: ["idle", "needs_auth", "cooldown"], description: "Account status." },
@@ -100,21 +108,24 @@ const TOOLS = [
   {
     name: "worker_task_dispatch",
     description:
-      "Dispatch an asynchronous task to an idle Gemini Web worker account (or a specific accountId). Spawns a detached background runner and returns taskId immediately.",
+      "Dispatch an asynchronous task to an idle Gemini Web worker account (or a specific accountId). Supports sticky resumeTabUrl, threadId, and local file attachments.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", description: "Clear, self-contained task instruction for the worker Gemini account." },
         title: { type: "string", description: "Short task title for the rolling board." },
-        accountId: { type: "string", description: "Optional specific worker account id (omit for LRU idle pick)." },
+        accountId: { type: "string", description: "Optional specific worker account id (omit for smart quota-aware pick)." },
+        threadId: { type: "string", description: "Optional dashboard chat threadId to link this task to." },
+        resumeTabUrl: { type: "string", description: "Optional existing Gemini Web chat URL to continue in the same thread." },
+        attachments: { type: "array", items: { type: "string" }, description: "Optional list of absolute local file paths to attach." },
         controllerAccountId: { type: "string", description: "Optional accountId of the main controller chat that dispatched this task." },
-        controllerEmail: { type: "string", description: "Optional Google email of the main controller chat (for tracking origin even if unregistered)." },
-        controllerChatUrl: { type: "string", description: "Optional Gemini Web chat URL of the main controller chat (required for future CDP auto-wake)." },
-        wakeOnComplete: { type: "boolean", description: "Whether to attempt waking the controller chat upon completion (only possible when controllerAccountId is registered and controllerChatUrl is provided)." },
+        controllerEmail: { type: "string", description: "Optional Google email of the main controller chat." },
+        controllerChatUrl: { type: "string", description: "Optional Gemini Web chat URL of the main controller chat." },
+        wakeOnComplete: { type: "boolean", description: "Whether to attempt waking the controller chat upon completion." },
         nomsodSessionId: { type: "string", description: "Optional Nomsod MCP session ID to link with this task." },
         headless: { type: "boolean", description: "Override headless mode for this run." },
-        mentionNomsod: { type: "boolean", description: "Prefix the dispatched prompt with @Nomsod Mcp (default true)." },
+        mentionNomsod: { type: "boolean", description: "Attach @Nomsod Mcp chip (default true)." },
         timeoutSec: { type: "integer", description: "Max wait seconds for the worker run (30-900, default 300)." },
       },
       required: ["prompt"],
@@ -123,7 +134,7 @@ const TOOLS = [
   {
     name: "worker_task_get",
     description:
-      "Read compact status, resultSummary, and artifactPaths for a dispatched task from any chat/account. Pass afterEventId to fetch only incremental log events.",
+      "Read status, full resultSummary, and artifactPaths for a dispatched task from any chat/account. Pass afterEventId to fetch only incremental log events.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -138,14 +149,14 @@ const TOOLS = [
   {
     name: "worker_task_report",
     description:
-      "Called by a Gemini Web Worker account upon completing (or getting blocked on) a dispatched task to submit a concise resultSummary and artifactPaths directly back to the pool.",
+      "Called by a Gemini Web Worker account upon completing (or getting blocked on) a dispatched task to submit its complete resultSummary and artifactPaths directly back to the pool.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
       properties: {
         taskId: { type: "string", description: "Task ID from the [NOMSOD_WORKER_TASK:<taskId>] header." },
         status: { type: "string", enum: ["done", "blocked", "failed"], description: "Final status of the worker run." },
-        resultSummary: { type: "string", description: "Concise result summary (keep under 4,000 chars)." },
+        resultSummary: { type: "string", description: "Complete result output to show the user (no arbitrary length cap)." },
         artifactPaths: { type: "array", items: { type: "string" }, description: "Optional list of file paths created/updated." },
         nomsodSessionId: { type: "string", description: "Optional Nomsod MCP session ID updated by the worker." },
       },
@@ -155,7 +166,7 @@ const TOOLS = [
   {
     name: "worker_task_cancel",
     description:
-      "Cancel a running worker task, terminate its detached runner/Chrome instance, and release the worker account back to idle.",
+      "Cancel a running worker task, terminate its detached runner & Chrome process tree, and release the worker account back to idle.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -175,7 +186,7 @@ const TOOLS = [
       properties: {
         taskId: { type: "string", description: "Single taskId to wait for." },
         taskIds: { type: "array", items: { type: "string" }, description: "List of taskIds to wait for." },
-        mode: { type: "string", enum: ["any", "all"], description: "Return when any or all tasks reach a terminal state (default \"all\")." },
+        mode: { type: "string", enum: ["any", "all"], description: 'Return when any or all tasks reach a terminal state (default "all").' },
         waitSec: { type: "integer", description: "Max seconds to wait in this call (5-90, default 45)." },
       },
     },
@@ -202,7 +213,7 @@ const TOOLS = [
   {
     name: "worker_dashboard_start",
     description:
-      "Start (or verify) the local Gemini Worker Pool Mini Web Dashboard (default http://127.0.0.1:8771) showing live quota bars, ticking reset countdowns, quick dispatch, and recent tasks.",
+      "Start (or verify) the local Gemini Worker Pool Mini Web Dashboard (default http://127.0.0.1:8771) showing live quota bars, ticking reset countdowns, chat rooms, and recent tasks.",
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: "object",
@@ -224,8 +235,7 @@ function buildWorkerPrompt({ taskId, prompt, nomsodSessionId }) {
     "Rules:",
     "- Do NOT call worker_task_dispatch (no nested worker spawning).",
     "- Execute the task directly using Nomsod MCP tools as needed.",
-    "- Keep large outputs/code in files and report only a concise summary + artifactPaths.",
-    `- When finished (or blocked), report your result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
+    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
     "",
     "Task:",
     prompt,
@@ -264,9 +274,11 @@ async function handleToolCall(name, args = {}) {
 
     case "worker_account_takeover": {
       const accountId = sanitizeId(args.accountId);
-      const state = loadState();
-      const acc = state.accounts[accountId];
+      const acc = getAccount(accountId);
       if (!acc) return errText(`Worker account "${args.accountId}" not found.`);
+      if (acc.status === "busy") {
+        return errText(`Worker account "${acc.id}" is currently busy running a task. Cancel or wait before takeover.`);
+      }
       const launched = await launchProfileBrowser({
         profileDir: acc.profileDir,
         headless: false,
@@ -288,26 +300,73 @@ async function handleToolCall(name, args = {}) {
       const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
       if (!prompt) return errText("Missing required parameter: prompt");
 
-      const account = pickAvailableAccount(args.accountId);
+      reconcileStaleTasks();
+      const maxConcurrent = getMaxConcurrentWorkers();
+      const runningCount = countRunningTasks();
+      if (runningCount >= maxConcurrent) {
+        return errText(
+          `Concurrency limit reached (${runningCount}/${maxConcurrent} running). Wait for a worker to finish or raise GEMINI_MAX_CONCURRENT_WORKERS.`
+        );
+      }
+
+      const explicitThreadId = typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : null;
+      const inheritedSessionId =
+        (typeof args.nomsodSessionId === "string" && args.nomsodSessionId.trim()) ||
+        (explicitThreadId ? getThreadMeta(explicitThreadId)?.linkedSessionId || null : null);
+
+      const excludeIds = [];
+      const excludeEmails = [];
+      if (typeof args.controllerAccountId === "string" && args.controllerAccountId.trim()) {
+        excludeIds.push(args.controllerAccountId.trim());
+      }
+      if (typeof args.controllerEmail === "string" && args.controllerEmail.trim()) {
+        excludeEmails.push(args.controllerEmail.trim());
+      }
+
+      const account = pickAvailableAccount(args.accountId, excludeIds, { excludeEmails });
+      const effectiveThreadId =
+        explicitThreadId ||
+        findOrCreateDelegatedThread({
+          nomsodSessionId: inheritedSessionId || "",
+          title: args.title || prompt.slice(0, 60),
+          activeAccountId: account.id,
+        }).threadId;
+
       const useHeadless = typeof args.headless === "boolean" ? args.headless : account.headless;
       const task = createTask({
         title: args.title,
         prompt,
         accountId: account.id,
+        threadId: effectiveThreadId,
+        resumeTabUrl: typeof args.resumeTabUrl === "string" ? args.resumeTabUrl.trim() : null,
+        attachments: Array.isArray(args.attachments) ? args.attachments : [],
+        mentionNomsod: args.mentionNomsod !== false,
         controllerAccountId: args.controllerAccountId,
         controllerEmail: args.controllerEmail,
         controllerChatUrl: args.controllerChatUrl,
         wakeOnComplete: Boolean(args.wakeOnComplete),
-        nomsodSessionId: args.nomsodSessionId,
+        nomsodSessionId: inheritedSessionId,
         headless: useHeadless,
         timeoutSec: args.timeoutSec,
+      });
+
+      appendThreadMessage(effectiveThreadId, {
+        role: "user",
+        text: prompt,
+      });
+      appendThreadMessage(effectiveThreadId, {
+        role: "assistant",
+        taskId: task.taskId,
+        accountId: account.id,
+        accountEmail: account.email || "",
+        status: "running",
+        text: "",
       });
 
       const fullPrompt = buildWorkerPrompt({
         taskId: task.taskId,
         prompt,
         nomsodSessionId: task.nomsodSessionId,
-        mentionNomsod: args.mentionNomsod,
       });
 
       updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
@@ -321,21 +380,16 @@ async function handleToolCall(name, args = {}) {
 
       updateTask(task.taskId, { runnerPid: child.pid || null });
 
-      const controllerNote = task.wakeOnComplete && !task.canAutoWakeController
-        ? "Auto-wake unavailable: controllerAccountId is not registered in the pool (with role='controller' or 'both') or controllerChatUrl is missing. Use worker_task_wait or Telegram notifications instead."
-        : null;
-
       return jsonText({
         ok: true,
         dispatched: true,
         taskId: task.taskId,
+        threadId: effectiveThreadId,
         runnerPid: child.pid || null,
         assignedAccountId: account.id,
         email: account.email,
         controllerAccountId: task.controllerAccountId,
         controllerEmail: task.controllerEmail,
-        canAutoWakeController: task.canAutoWakeController,
-        controllerNote,
         headless: task.headless,
         nextStep: `Poll worker_task_wait(taskId="${task.taskId}") or worker_task_get(taskId="${task.taskId}") from any chat/account.`,
       });
@@ -406,7 +460,9 @@ async function handleToolCall(name, args = {}) {
         `Worker submitted report (${status})`
       );
       if (!updated) return errText(`Task not found: ${taskId}`);
-      if (updated.assignedAccountId) {
+      // Do NOT prematurely mark account idle while runner.mjs still has Chrome open (prevents exit code 21 race).
+      // Only release immediately if runnerPid is no longer alive.
+      if (updated.assignedAccountId && (!updated.runnerPid || !isProcessAlive(updated.runnerPid))) {
         setAccountState(updated.assignedAccountId, { status: "idle", lastError: null });
       }
       return jsonText({ ok: true, taskId, status: updated.status, recorded: true });
@@ -415,18 +471,13 @@ async function handleToolCall(name, args = {}) {
     case "worker_task_cancel": {
       const taskId = typeof args.taskId === "string" ? args.taskId.trim() : "";
       if (!taskId) return errText("Missing required parameter: taskId");
-      const raw = loadState().tasks[taskId];
+      const raw = getTaskRaw(taskId);
       if (!raw) return errText(`Task not found: ${taskId}`);
-      if (raw.runnerPid) {
-        try {
-          process.kill(raw.runnerPid, "SIGTERM");
-        } catch {
-          // ignore
-        }
-      }
+      if (raw.chromePid) killPidTree(raw.chromePid);
+      if (raw.runnerPid) killPidTree(raw.runnerPid);
       const updated = updateTask(
         taskId,
-        { status: "cancelled", error: "Cancelled by user", completedAt: new Date().toISOString() },
+        { status: "cancelled", error: "Cancelled by user", chromePid: null, completedAt: new Date().toISOString() },
         "Cancellation requested"
       );
       if (updated?.assignedAccountId) {
@@ -436,10 +487,10 @@ async function handleToolCall(name, args = {}) {
     }
 
     case "worker_quota_check": {
-      const state = loadState();
+      const all = listAccounts();
       const targets = args.accountId
-        ? [state.accounts[sanitizeId(args.accountId)]].filter(Boolean)
-        : Object.values(state.accounts).filter((a) => a.status !== "busy");
+        ? [getAccount(args.accountId)].filter(Boolean)
+        : all.filter((a) => a.status !== "busy");
 
       if (!targets.length) {
         return errText(args.accountId ? `Worker account "${args.accountId}" not found.` : "No non-busy worker accounts to check.");
@@ -447,6 +498,10 @@ async function handleToolCall(name, args = {}) {
 
       const results = [];
       for (const acc of targets) {
+        if (acc.status === "busy") {
+          results.push({ accountId: acc.id, email: acc.email, ok: false, error: "Account is currently busy" });
+          continue;
+        }
         try {
           const useHeadless = typeof args.headless === "boolean" ? args.headless : acc.headless;
           const res = await checkGeminiUsage({ profileDir: acc.profileDir, headless: useHeadless });

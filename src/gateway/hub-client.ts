@@ -29,6 +29,20 @@ import type {
   MemorySearchResult
 } from "../shared/memory-types.js";
 import type {
+  CoordinationTaskDeleteParams,
+  CoordinationTaskDeleteResult,
+  CoordinationTaskListParams,
+  CoordinationTaskListResult,
+  CoordinationTaskUpsertParams,
+  CoordinationTaskUpsertResult,
+  FileLockAcquireParams,
+  FileLockAcquireResult,
+  FileLockListParams,
+  FileLockListResult,
+  FileLockReleaseParams,
+  FileLockReleaseResult
+} from "../shared/coordination-types.js";
+import type {
   UpstreamFileBase64Field,
   UpstreamMcpRecord,
   UpstreamMcpSaveParams
@@ -124,6 +138,12 @@ export interface ComputerHub {
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
+  listFileLocks?(params?: FileLockListParams): Promise<FileLockListResult>;
+  acquireFileLock?(params: FileLockAcquireParams): Promise<FileLockAcquireResult>;
+  releaseFileLock?(params: FileLockReleaseParams): Promise<FileLockReleaseResult>;
+  listCoordinationTasks?(params?: CoordinationTaskListParams): Promise<CoordinationTaskListResult>;
+  upsertCoordinationTask?(params: CoordinationTaskUpsertParams): Promise<CoordinationTaskUpsertResult>;
+  deleteCoordinationTask?(params: CoordinationTaskDeleteParams): Promise<CoordinationTaskDeleteResult>;
 }
 
 export class RemoteComputerHub implements ComputerHub {
@@ -232,6 +252,8 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.repo) query.set("repo", params.repo);
     if (params?.device) query.set("device", params.device);
     if (params?.query) query.set("query", params.query);
+    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
+    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     const qs = query.toString();
     return this.call(`/sessions${qs ? `?${qs}` : ""}`);
@@ -271,6 +293,10 @@ export class RemoteComputerHub implements ComputerHub {
     if (params?.category) query.set("category", params.category);
     if (params?.tag) query.set("tag", params.tag);
     if (params?.accountEmail) query.set("accountEmail", params.accountEmail);
+    if (params?.observationType) query.set("observationType", params.observationType);
+    if (params?.needsReview !== undefined) query.set("needsReview", params.needsReview ? "1" : "0");
+    if (params?.sinceMs !== undefined) query.set("sinceMs", String(params.sinceMs));
+    if (params?.untilMs !== undefined) query.set("untilMs", String(params.untilMs));
     if (params?.limit !== undefined) query.set("limit", String(params.limit));
     if (params?.includeContent) query.set("includeContent", "1");
     const qs = query.toString();
@@ -467,5 +493,54 @@ export class RemoteComputerHub implements ComputerHub {
 
   async runtimeStatus(): Promise<unknown> {
     return this.call("/runtime");
+  }
+
+  async listFileLocks(params?: FileLockListParams): Promise<FileLockListResult> {
+    const query = new URLSearchParams();
+    if (params?.owner) query.set("owner", params.owner);
+    if (params?.sessionId) query.set("sessionId", params.sessionId);
+    if (params?.pathPrefix) query.set("pathPrefix", params.pathPrefix);
+    const qs = query.toString();
+    return this.call(`/coordination/locks${qs ? `?${qs}` : ""}`);
+  }
+
+  async acquireFileLock(params: FileLockAcquireParams): Promise<FileLockAcquireResult> {
+    return this.call("/coordination/locks/acquire", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async releaseFileLock(params: FileLockReleaseParams): Promise<FileLockReleaseResult> {
+    return this.call("/coordination/locks/release", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async listCoordinationTasks(params?: CoordinationTaskListParams): Promise<CoordinationTaskListResult> {
+    const query = new URLSearchParams();
+    if (params?.convoyId) query.set("convoyId", params.convoyId);
+    if (params?.status) query.set("status", params.status);
+    if (params?.assignee) query.set("assignee", params.assignee);
+    if (params?.sessionId) query.set("sessionId", params.sessionId);
+    if (params?.readyOnly) query.set("readyOnly", "1");
+    if (params?.limit !== undefined) query.set("limit", String(params.limit));
+    const qs = query.toString();
+    return this.call(`/coordination/tasks${qs ? `?${qs}` : ""}`);
+  }
+
+  async upsertCoordinationTask(params: CoordinationTaskUpsertParams): Promise<CoordinationTaskUpsertResult> {
+    return this.call("/coordination/tasks/upsert", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async deleteCoordinationTask(params: CoordinationTaskDeleteParams): Promise<CoordinationTaskDeleteResult> {
+    return this.call("/coordination/tasks/delete", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
   }
 }

@@ -84,7 +84,7 @@ export class ClusterDashboard {
 
       const targets = [
         process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771",
-        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "http://100.109.221.123:8771"
+        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || ""
       ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
       // Resolve shared token for Tailscale auth (env or local data dir)

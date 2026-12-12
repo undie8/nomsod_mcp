@@ -1,4 +1,5 @@
 export type MemoryVersionBump = "minor" | "major";
+export type MemoryObservationType = "fact" | "decision" | "bugfix" | "gotcha" | "rule_candidate";
 
 export interface MemoryRevisionEntry {
   revision: string;
@@ -22,6 +23,8 @@ export interface MemoryRecord {
   sourceSessionId?: string;
   lastVerifiedAtMs?: number;
   expiresAtMs?: number;
+  observationType?: MemoryObservationType;
+  needsReview?: boolean;
   content: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -57,8 +60,14 @@ export interface MemoryListItem {
   accountEmail?: string;
   chatPlatform?: string;
   sourceSessionId?: string;
+  observationType?: MemoryObservationType;
+  needsReview?: boolean;
+  lastVerifiedAtMs?: number;
+  expiresAtMs?: number;
   expired?: boolean;
   preview: string;
+  contentChars: number;
+  estimatedTokens: number;
   content?: string;
   contentTruncated?: boolean;
   sha256?: string;
@@ -74,6 +83,10 @@ export interface MemorySearchParams {
   category?: string;
   tag?: string;
   accountEmail?: string;
+  observationType?: MemoryObservationType;
+  needsReview?: boolean;
+  sinceMs?: number;
+  untilMs?: number;
   limit?: number;
   includeContent?: boolean;
 }
@@ -109,6 +122,8 @@ export interface MemorySaveParams {
   sourceSessionId?: string;
   lastVerifiedAtMs?: number;
   expiresAtMs?: number;
+  observationType?: MemoryObservationType;
+  needsReview?: boolean;
   content: string;
   expectedSha256?: string;
   bump?: MemoryVersionBump;
@@ -127,6 +142,7 @@ export interface MemorySaveResult {
   updatedAtMs: number;
   sha256: string;
   truncatedFields: string[];
+  privateBlocksStripped?: number;
   syncedPeers: number;
   similarMemories?: Array<{ memoryId: string; title: string; score: number }>;
 }

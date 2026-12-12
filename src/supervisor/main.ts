@@ -17,6 +17,7 @@ import { TempMediaStore } from "./temp-media.js";
 import { ClusterProfileStore } from "./profile-store.js";
 import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
+import { CoordinationStore } from "./coordination-store.js";
 import { ClusterDashboard } from "./dashboard.js";
 import {
   createCoalescedShutdownRunner,
@@ -295,6 +296,8 @@ const memoryStore = new ClusterMemoryStore({
   syncIntervalMs: envOptionalInt("NOMSOD_MEMORY_SYNC_MS") ?? 30_000
 });
 await memoryStore.initialize();
+const coordinationStore = new CoordinationStore({ stateDir: path.join(root, "state") });
+await coordinationStore.initialize();
 const sshMeshEnabled = !["0", "false", "no", "off"].includes(
   (process.env.NOMSOD_SSH_MESH_ENABLED || "").trim().toLowerCase()
 );
@@ -638,6 +641,7 @@ const controlServer = createControlHttpServer({
   profileStore,
   sessionStore,
   memoryStore,
+  coordinationStore,
   sshMeshStore,
   sshTargetStore,
   upstreamMcpStore,

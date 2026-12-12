@@ -9,6 +9,7 @@ import type {
 import {
   clampInt,
   clipTextSafe,
+  estimateTokens,
   normalizeOptionalEmail
 } from "./cluster-sync-utils.js";
 import {
@@ -40,6 +41,16 @@ export function searchLoadedMemories(
   const tagFilter = params?.tag?.trim().toLowerCase() || "";
   const accountEmailFilter =
     normalizeOptionalEmail(params?.accountEmail) || params?.accountEmail?.trim().toLowerCase() || "";
+  const observationTypeFilter = params?.observationType;
+  const needsReviewFilter = typeof params?.needsReview === "boolean" ? params.needsReview : undefined;
+  const sinceMs =
+    typeof params?.sinceMs === "number" && Number.isFinite(params.sinceMs) && params.sinceMs > 0
+      ? Math.trunc(params.sinceMs)
+      : undefined;
+  const untilMs =
+    typeof params?.untilMs === "number" && Number.isFinite(params.untilMs) && params.untilMs > 0
+      ? Math.trunc(params.untilMs)
+      : undefined;
   const limit = clampInt(params?.limit, 20, 1, 50);
   const includeContent = Boolean(params?.includeContent);
 
@@ -55,6 +66,10 @@ export function searchLoadedMemories(
     ) {
       continue;
     }
+    if (sinceMs !== undefined && loaded.record.updatedAtMs < sinceMs) continue;
+    if (untilMs !== undefined && loaded.record.updatedAtMs > untilMs) continue;
+    if (observationTypeFilter && loaded.record.observationType !== observationTypeFilter) continue;
+    if (needsReviewFilter !== undefined && Boolean(loaded.record.needsReview) !== needsReviewFilter) continue;
     preFiltered.push(loaded);
   }
 
@@ -93,11 +108,15 @@ export function searchLoadedMemories(
       revision: normalizeRevision(rec.revision),
       historyCount: rec.history?.length ?? 0,
       preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
+      contentChars: rec.content.length,
+      estimatedTokens: estimateTokens(rec.content),
       updatedAtMs: rec.updatedAtMs,
       originNode: rec.originNode,
       ...(rec.accountEmail ? { accountEmail: rec.accountEmail } : {}),
       ...(rec.chatPlatform ? { chatPlatform: rec.chatPlatform } : {}),
       ...(rec.sourceSessionId ? { sourceSessionId: rec.sourceSessionId } : {}),
+      ...(rec.observationType ? { observationType: rec.observationType } : {}),
+      ...(rec.needsReview ? { needsReview: true } : {}),
       ...(rec.lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs: rec.lastVerifiedAtMs } : {}),
       ...(rec.expiresAtMs !== undefined ? { expiresAtMs: rec.expiresAtMs } : {}),
       ...(rec.expiresAtMs !== undefined && rec.expiresAtMs <= opts.nowMs ? { expired: true } : {})

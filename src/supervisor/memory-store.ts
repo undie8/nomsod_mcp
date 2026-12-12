@@ -18,6 +18,7 @@ import type {
   MemorySyncStatus,
   MemoryVersionBump
 } from "../shared/memory-types.js";
+import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
 import {
   AsyncMutex,
   SHA256_HEX_RE,
@@ -29,7 +30,8 @@ import {
   nullProtoRecord,
   readBoundedUtf8File,
   safeUnlink,
-  sha256Utf8
+  sha256Utf8,
+  stripPrivateTags
 } from "./cluster-sync-utils.js";
 import type { PreparedSearchDocument } from "./search-index.js";
 import {
@@ -128,10 +130,9 @@ export class ClusterMemoryStore {
   private initialized = false;
   private lastReconcileMs = 0;
   private initPromise: Promise<void> | null = null;
-  private timer: NodeJS.Timeout | null = null;
-  private initialSyncTimer: NodeJS.Timeout | null = null;
-  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
+  private started = false;
   private stopped = false;
+  private readonly syncController: CoalescedSyncController<{ peersReached: number; applied: number }>;
 
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
@@ -171,6 +172,16 @@ export class ClusterMemoryStore {
       updatedAtMs: 0,
       entries: nullProtoRecord<MemoryManifestEntry>()
     };
+    this.syncController = createCoalescedSyncController({
+      runOnce: () => this.syncWithPeersInternal(),
+      emptyResult: () => ({ peersReached: 0, applied: 0 }),
+      intervalMs: this.syncIntervalMs,
+      initialDelayMs: 5_000,
+      canRun: () => !this.stopped,
+      onBackgroundError: err => {
+        this.log("warn", `background sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   }
 
   private get manifestPath(): string {
@@ -230,40 +241,16 @@ export class ClusterMemoryStore {
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.started) return;
     this.stopped = false;
-    this.initialSyncTimer = setTimeout(() => {
-      if (!this.stopped) {
-        void this.syncWithPeers().catch(err =>
-          this.log("warn", `initial sync failed: ${err instanceof Error ? err.message : String(err)}`)
-        );
-      }
-    }, 5_000);
-    this.initialSyncTimer.unref();
-
-    this.timer = setInterval(() => {
-      if (!this.stopped) {
-        void this.syncWithPeers().catch(err =>
-          this.log("warn", `periodic sync failed: ${err instanceof Error ? err.message : String(err)}`)
-        );
-      }
-    }, this.syncIntervalMs);
-    this.timer.unref();
+    this.started = true;
+    this.syncController.start();
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.initialSyncTimer) {
-      clearTimeout(this.initialSyncTimer);
-      this.initialSyncTimer = null;
-    }
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => undefined);
-    }
+    this.started = false;
+    await this.syncController.stop();
     await this.mutex.runExclusive(async () => {});
   }
 
@@ -422,13 +409,26 @@ export class ClusterMemoryStore {
 
   async saveMemory(params: MemorySaveParams): Promise<MemorySaveResult> {
     const truncatedFields: string[] = [];
-    const rawTitle = (params.title || "").trim();
+    let privateBlocksStripped = 0;
+    const strippedTitle = stripPrivateTags((params.title || "").trim());
+    privateBlocksStripped += strippedTitle.strippedCount;
+    const rawTitle = strippedTitle.text;
     if (!rawTitle) {
-      throw new Error("title is required to save a memory.");
+      throw new Error(
+        strippedTitle.strippedCount > 0
+          ? "title is empty after stripping <private> blocks."
+          : "title is required to save a memory."
+      );
     }
-    const rawContent = (params.content || "").trim();
+    const strippedContent = stripPrivateTags((params.content || "").trim());
+    privateBlocksStripped += strippedContent.strippedCount;
+    const rawContent = strippedContent.text;
     if (!rawContent) {
-      throw new Error("content is required to save a memory.");
+      throw new Error(
+        strippedContent.strippedCount > 0
+          ? "content is empty after stripping <private> blocks."
+          : "content is required to save a memory."
+      );
     }
 
     const title =
@@ -532,11 +532,27 @@ export class ClusterMemoryStore {
         params.expiresAtMs > 0
           ? Math.trunc(params.expiresAtMs)
           : existing?.record.expiresAtMs;
+      const validObsTypes = new Set(["fact", "decision", "bugfix", "gotcha", "rule_candidate"]);
+      const observationType =
+        typeof params.observationType === "string" && validObsTypes.has(params.observationType)
+          ? params.observationType
+          : existing?.record.observationType;
+      const needsReview =
+        typeof params.needsReview === "boolean"
+          ? params.needsReview
+          : existing?.record.needsReview;
 
       const nextTags = params.tags !== undefined ? cleanTags : existing?.record.tags || [];
-      const rawChangeNote =
+      const strippedChangeNote =
         typeof params.changeNote === "string" && params.changeNote.trim()
-          ? clipTextSafe(params.changeNote.trim(), MAX_CHANGE_NOTE_CHARS, "changeNote", truncatedFields)
+          ? stripPrivateTags(params.changeNote.trim())
+          : null;
+      if (strippedChangeNote) {
+        privateBlocksStripped += strippedChangeNote.strippedCount;
+      }
+      const rawChangeNote =
+        strippedChangeNote && strippedChangeNote.text
+          ? clipTextSafe(strippedChangeNote.text, MAX_CHANGE_NOTE_CHARS, "changeNote", truncatedFields)
           : undefined;
 
       let revision = "1.0";
@@ -602,7 +618,9 @@ export class ClusterMemoryStore {
         ...(chatPlatform ? { chatPlatform } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
         ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
-        ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+        ...(observationType ? { observationType } : {}),
+        ...(needsReview ? { needsReview: true } : {})
       });
 
       let record = buildRecord(history);
@@ -663,6 +681,7 @@ export class ClusterMemoryStore {
       ok: true,
       ...saved,
       truncatedFields,
+      ...(privateBlocksStripped > 0 ? { privateBlocksStripped } : {}),
       syncedPeers
     };
   }
@@ -703,29 +722,8 @@ export class ClusterMemoryStore {
     };
   }
 
-  private syncPending = false;
-
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.syncInFlight) {
-      this.syncPending = true;
-      return this.syncInFlight;
-    }
-    const run = (async () => {
-      let last = { peersReached: 0, applied: 0 };
-      do {
-        this.syncPending = false;
-        last = await this.syncWithPeersInternal();
-      } while (this.syncPending && !this.stopped);
-      return last;
-    })();
-    this.syncInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (this.syncInFlight === run) {
-        this.syncInFlight = null;
-      }
-    }
+    return this.syncController.runNow();
   }
 
   private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Detached per-task Gemini Web worker runner.
- * Spawned by server.mjs so background tasks survive stdio MCP restarts.
+ * Spawned by server.mjs / dashboard.mjs so background tasks survive restarts.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -10,13 +10,20 @@ import { fileURLToPath } from "node:url";
 import { runGeminiWebWorker } from "./cdp-driver.mjs";
 import {
   addTaskEvent,
-  getDataDir,
+  appendThreadMessage,
+  buildThreadHandoffContext,
+  getAccount,
+  getLatestThreadMessageSeq,
+  getLogsDir,
   getTaskCompact,
-  loadState,
+  getTaskRaw,
+  getThreadMeta,
+  listAccounts,
   pickAvailableAccount,
   recordAccountUsage,
   setAccountState,
   updateTask,
+  updateThreadMeta,
 } from "./store.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,7 +50,65 @@ async function notifyTelegramIfConfigured(text) {
   }
 }
 
+async function notifyCoreRelay({ title, summary, sessionId = null, accountEmail = null }) {
+  const key = process.env.NOMSOD_CONTROL_KEY?.trim();
+  if (!key) return false;
+  const gwPort = Number(process.env.NOMSOD_GATEWAY_PORT || 3219);
+  const port = Number(process.env.NOMSOD_CONTROL_PORT || gwPort + 2);
+  const url = `http://127.0.0.1:${port}/relays/send`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-nomsod-control-key": key,
+      },
+      body: JSON.stringify({
+        title: String(title || "Nomsod Worker").slice(0, 160),
+        summary: String(summary || "").slice(0, 3500),
+        ...(sessionId ? { sessionId } : {}),
+        ...(accountEmail ? { accountEmail } : {}),
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    return Boolean(data && data.ok === true);
+  } catch {
+    return false;
+  }
+}
+
+async function notifyUserEvent({ title, text, sessionId = null, accountEmail = null }) {
+  const relayed = await notifyCoreRelay({
+    title,
+    summary: text,
+    sessionId,
+    accountEmail,
+  });
+  if (relayed) return true;
+  return notifyTelegramIfConfigured(text);
+}
+
+function buildFailoverPrompt({ taskId: tid, prompt, handoffContext = "", nomsodSessionId = null }) {
+  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
+  const parts = [
+    `[NOMSOD_WORKER_TASK:${tid}]`,
+    "You are running as a background Gemini Web Worker dispatched by Nomsod.",
+    "Rules:",
+    "- Do NOT call worker_task_dispatch (no nested worker spawning).",
+    "- Execute the task directly using Nomsod MCP tools as needed.",
+    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${tid}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
+  ];
+  if (handoffContext) {
+    parts.push("", handoffContext);
+  }
+  parts.push("", "Task:", prompt);
+  return parts.join("\n");
+}
+
 function tryAutoFailover(currentTask, reason) {
+  if (currentTask.isHandoffCompact) return null;
   const attempt = Number(currentTask.attempt) || 1;
   const maxRetries = Number(currentTask.maxRetries ?? 2);
   if (attempt > maxRetries) return null;
@@ -54,21 +119,54 @@ function tryAutoFailover(currentTask, reason) {
 
   let nextAcc;
   try {
-    nextAcc = pickAvailableAccount(null, tried);
+    const excludeIds = [...tried];
+    if (currentTask.controllerAccountId) excludeIds.push(currentTask.controllerAccountId);
+    const excludeEmails = currentTask.controllerEmail ? [currentTask.controllerEmail] : [];
+    nextAcc = pickAvailableAccount(null, excludeIds, { excludeEmails });
   } catch {
     return null;
   }
 
   tried.push(nextAcc.id);
+  let handoff = "";
+  if (currentTask.threadId) {
+    handoff = buildThreadHandoffContext(currentTask.threadId, {
+      excludeTaskId: currentTask.taskId,
+    });
+    updateThreadMeta(currentTask.threadId, {
+      activeAccountId: nextAcc.id,
+      activeTabUrl: null,
+    });
+    appendThreadMessage(currentTask.threadId, {
+      role: "system",
+      text: `สลับไอดีอัตโนมัติ: ${currentTask.assignedAccountId} → ${nextAcc.id} (${reason}) พร้อมส่งต่อบริบทล่าสุด`,
+    });
+  }
+
+  const effectiveSessionId =
+    currentTask.nomsodSessionId ||
+    (currentTask.threadId ? getThreadMeta(currentTask.threadId)?.linkedSessionId || null : null);
+
+  const nextDispatchedPrompt = buildFailoverPrompt({
+    taskId: currentTask.taskId,
+    prompt: currentTask.prompt,
+    handoffContext: handoff,
+    nomsodSessionId: effectiveSessionId,
+  });
+
   updateTask(
     currentTask.taskId,
     {
       status: "running",
       assignedAccountId: nextAcc.id,
+      resumeTabUrl: null,
+      dispatchedPrompt: nextDispatchedPrompt,
       triedAccountIds: tried,
       attempt: attempt + 1,
+      chromePid: null,
       error: null,
       completedAt: null,
+      startedAt: new Date().toISOString(),
     },
     `Auto-failover (attempt ${attempt + 1}) -> "${nextAcc.id}" (${nextAcc.email}) after: ${reason}`
   );
@@ -83,14 +181,43 @@ function tryAutoFailover(currentTask, reason) {
   return nextAcc;
 }
 
+function finalizeCompactHandoff(currentTask, summaryText) {
+  if (!currentTask.threadId) return;
+  const cleanSummary = String(summaryText || "").trim();
+  const latestSeq = getLatestThreadMessageSeq(currentTask.threadId);
+  const oldAccId = currentTask.assignedAccountId;
+
+  // Pick next best idle worker (without marking it busy) to become the new active account for this room
+  const candidates = listAccounts()
+    .filter((a) => a.id !== oldAccId && a.status === "idle")
+    .sort((a, b) => {
+      const ca = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 50;
+      const cb = typeof b.usage?.currentUsedPct === "number" ? b.usage.currentUsedPct : 50;
+      return ca - cb;
+    });
+  const nextAcc = candidates[0] || null;
+
+  updateThreadMeta(currentTask.threadId, {
+    rollingSummary: cleanSummary,
+    summaryUptoSeq: latestSeq,
+    activeAccountId: nextAcc ? nextAcc.id : null,
+    activeTabUrl: null,
+  });
+
+  appendThreadMessage(currentTask.threadId, {
+    role: "system",
+    text: nextAcc
+      ? `สรุปบริบท (Compact) จาก ${oldAccId} เรียบร้อยแล้ว → พร้อมสลับไปไอดี ${nextAcc.id} ในข้อความถัดไป`
+      : `สรุปบริบท (Compact) จาก ${oldAccId} เรียบร้อยแล้ว (ข้อความถัดไปจะเปิดแชทใหม่บนไอดีที่ว่างพร้อมบริบทที่สรุปไว้)`,
+  });
+}
+
 if (!taskId) {
   process.stderr.write("Usage: node runner.mjs <taskId>\n");
   process.exit(1);
 }
 
-const logsDir = path.join(getDataDir(), "logs");
-fs.mkdirSync(logsDir, { recursive: true });
-const logFile = path.join(logsDir, `${taskId}.log`);
+const logFile = path.join(getLogsDir(), `${taskId}.log`);
 
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -101,13 +228,12 @@ function log(msg) {
   }
 }
 
-const state = loadState();
-const task = state.tasks[taskId];
+const task = getTaskRaw(taskId);
 if (!task) {
   log(`Task not found: ${taskId}`);
   process.exit(1);
 }
-const account = state.accounts[task.assignedAccountId];
+const account = getAccount(task.assignedAccountId);
 if (!account) {
   updateTask(taskId, {
     status: "failed",
@@ -131,75 +257,115 @@ const isExternallyCompleted = () => {
   );
 };
 
-log(`Starting runner PID=${process.pid} for task=${taskId} account=${account.id} headless=${task.headless}`);
+function releaseAccountAfterBrowserClosed(usage, lastError = null) {
+  if (usage) {
+    recordAccountUsage(account.id, usage);
+  }
+  const latestAcc = getAccount(account.id);
+  if (!latestAcc || latestAcc.status === "cooldown" || latestAcc.status === "needs_auth") {
+    return;
+  }
+  const curPct = typeof usage?.currentUsedPct === "number" ? usage.currentUsedPct : 0;
+  const wkPct = typeof usage?.weeklyUsedPct === "number" ? usage.weeklyUsedPct : 0;
+  if (curPct < 95 && wkPct < 98) {
+    setAccountState(account.id, { status: "idle", lastError });
+  }
+}
+
+log(
+  `Starting runner PID=${process.pid} for task=${taskId} account=${account.id} headless=${task.headless} resume=${Boolean(task.resumeTabUrl)} attachments=${task.attachments?.length || 0}`
+);
 
 try {
   const res = await runGeminiWebWorker({
     profileDir: account.profileDir,
     prompt: fullPrompt,
+    resumeTabUrl: task.resumeTabUrl || null,
+    attachments: task.attachments || [],
     headless: task.headless,
     timeoutSec: task.timeoutSec,
+    mentionChip: task.mentionNomsod === false ? null : "Nomsod Mcp",
     signal: ac.signal,
     isExternallyCompleted,
+    onBrowserLaunched: (chromePid) => {
+      updateTask(taskId, { chromePid: Number.isInteger(chromePid) ? chromePid : null });
+    },
     onEvent: (type, msg) => {
       log(`[${type}] ${msg}`);
       addTaskEvent(taskId, type, msg);
     },
   });
 
+  // At this exact point, runGeminiWebWorker's finally { await browser.close() } has completed!
+  updateTask(taskId, { chromePid: null });
   log(`Runner finished outcome=${res.outcome} tabUrl=${res.tabUrl || ""} err=${res.error || ""}`);
   if (res.usage) {
-    recordAccountUsage(account.id, res.usage);
     log(`Updated usage: current=${res.usage.currentUsedPct}% weekly=${res.usage.weeklyUsedPct}%`);
   }
   const now = new Date().toISOString();
 
   if (res.outcome === "reported" || isExternallyCompleted()) {
     updateTask(taskId, { tabUrl: res.tabUrl || null });
-    if (!res.usage || (res.usage.currentUsedPct ?? 0) < 95) {
-      setAccountState(account.id, { status: "idle", lastError: null });
-    }
+    releaseAccountAfterBrowserClosed(res.usage, null);
     const latest = getTaskCompact(taskId);
-    if (task.notifyTelegram !== false && latest) {
+    if (task.isHandoffCompact && latest?.resultSummary) {
+      finalizeCompactHandoff(task, latest.resultSummary);
+    }
+    if (task.notifyTelegram !== false && !task.isHandoffCompact && latest) {
       const usageLine = res.usage ? `\nโควตา ${account.id}: รอบนี้ ${res.usage.currentUsedPct ?? "?"}% | สัปดาห์ ${res.usage.weeklyUsedPct ?? "?"}%` : "";
-      await notifyTelegramIfConfigured(
-        `✅ Nomsod Worker เสร็จแล้ว (${latest.status})\nงาน: ${latest.title}\nTask: ${taskId} (${account.email || account.id})${usageLine}\n\n${(latest.resultSummary || "").slice(0, 1200)}`
-      );
+      const effSessionId = task.nomsodSessionId || (task.threadId ? getThreadMeta(task.threadId)?.linkedSessionId || null : null);
+      await notifyUserEvent({
+        title: `✅ Worker เสร็จแล้ว: ${latest.title}`,
+        text: `✅ Nomsod Worker เสร็จแล้ว (${latest.status})\nงาน: ${latest.title}\nTask: ${taskId} (${account.email || account.id})${usageLine}\n\n${(latest.resultSummary || "").slice(0, 1200)}`,
+        sessionId: effSessionId,
+        accountEmail: account.email || null,
+      });
     }
     process.exit(0);
   }
 
   if (res.outcome === "dom_done") {
-    updateTask(
-      taskId,
-      {
-        status: "done",
-        resultSummary: res.answer || "",
-        resultSource: "dom_fallback",
-        tabUrl: res.tabUrl || null,
-        completedAt: now,
-      },
-      "Completed via DOM fallback extraction"
-    );
-    if (!res.usage || (res.usage.currentUsedPct ?? 0) < 95) {
-      setAccountState(account.id, { status: "idle", lastError: null });
-    }
-    if (task.notifyTelegram !== false) {
-      await notifyTelegramIfConfigured(
-        `✅ Nomsod Worker เสร็จแล้ว (DOM fallback)\nงาน: ${task.title}\nTask: ${taskId} (${account.email || account.id})\n\n${(res.answer || "").slice(0, 1200)}`
+    // Final guard against narrow race with worker_task_report
+    if (!isExternallyCompleted()) {
+      updateTask(
+        taskId,
+        {
+          status: "done",
+          resultSummary: res.answer || "",
+          resultSource: "dom_fallback",
+          tabUrl: res.tabUrl || null,
+          completedAt: now,
+        },
+        "Completed via DOM fallback extraction"
       );
+    }
+    releaseAccountAfterBrowserClosed(res.usage, null);
+    if (task.isHandoffCompact && res.answer) {
+      finalizeCompactHandoff(task, res.answer);
+    }
+    if (task.notifyTelegram !== false && !task.isHandoffCompact) {
+      const effSessionId = task.nomsodSessionId || (task.threadId ? getThreadMeta(task.threadId)?.linkedSessionId || null : null);
+      await notifyUserEvent({
+        title: `✅ Worker เสร็จแล้ว: ${task.title}`,
+        text: `✅ Nomsod Worker เสร็จแล้ว (DOM fallback)\nงาน: ${task.title}\nTask: ${taskId} (${account.email || account.id})\n\n${(res.answer || "").slice(0, 1200)}`,
+        sessionId: effSessionId,
+        accountEmail: account.email || null,
+      });
     }
     process.exit(0);
   }
 
   if (res.outcome === "quota_limited") {
+    if (res.usage) recordAccountUsage(account.id, res.usage);
     const exactReset = res.usage?.currentResetAt || res.usage?.weeklyResetAt;
-    const until = exactReset
-      ? new Date(Date.parse(exactReset) + 60_000).toISOString()
+    const parsedResetMs = exactReset ? Date.parse(exactReset) : NaN;
+    const until = Number.isFinite(parsedResetMs)
+      ? new Date(parsedResetMs + 60_000).toISOString()
       : new Date(Date.now() + DEFAULT_COOLDOWN_MINUTES * 60_000).toISOString();
     setAccountState(account.id, {
       status: "cooldown",
       cooldownUntil: until,
+      manualCooldown: false,
       lastError: res.error || "Quota limit detected",
     });
     const failoverAcc = tryAutoFailover(task, `quota_limited on ${account.id}`);
@@ -218,9 +384,13 @@ try {
       `Account "${account.id}" hit quota limit; cooled down until ${until}`
     );
     if (task.notifyTelegram !== false) {
-      await notifyTelegramIfConfigured(
-        `⚠️ Nomsod Worker ติดโควตา (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nรีเซ็ต: ${until}\nไม่มีไอดีสำรองว่างใน Pool`
-      );
+      const effSessionId = task.nomsodSessionId || (task.threadId ? getThreadMeta(task.threadId)?.linkedSessionId || null : null);
+      await notifyUserEvent({
+        title: `⚠️ Worker ติดโควตา (Needs You): ${task.title}`,
+        text: `⚠️ Nomsod Worker ติดโควตา (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nรีเซ็ต: ${until}\nไม่มีไอดีสำรองว่างใน Pool`,
+        sessionId: effSessionId,
+        accountEmail: account.email || null,
+      });
     }
     process.exit(0);
   }
@@ -246,15 +416,19 @@ try {
       `Account "${account.id}" requires manual sign-in (worker_account_takeover)`
     );
     if (task.notifyTelegram !== false) {
-      await notifyTelegramIfConfigured(
-        `🔐 Nomsod Worker ต้องล็อกอินใหม่ (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nใช้ worker_account_takeover เพื่อเข้าสู่ระบบใหม่`
-      );
+      const effSessionId = task.nomsodSessionId || (task.threadId ? getThreadMeta(task.threadId)?.linkedSessionId || null : null);
+      await notifyUserEvent({
+        title: `🔐 Worker ต้องล็อกอินใหม่ (Needs You): ${task.title}`,
+        text: `🔐 Nomsod Worker ต้องล็อกอินใหม่ (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nใช้ worker_account_takeover เพื่อเข้าสู่ระบบใหม่`,
+        sessionId: effSessionId,
+        accountEmail: account.email || null,
+      });
     }
     process.exit(0);
   }
 
   if (res.outcome === "cancelled") {
-    setAccountState(account.id, { status: "idle" });
+    releaseAccountAfterBrowserClosed(res.usage, null);
     updateTask(
       taskId,
       {
@@ -268,7 +442,14 @@ try {
     process.exit(0);
   }
 
-  setAccountState(account.id, { status: "idle", lastError: res.error || res.outcome });
+  // Timeout or transient failed -> release account & attempt failover!
+  releaseAccountAfterBrowserClosed(res.usage, res.error || res.outcome);
+  const failoverAcc = tryAutoFailover(task, `${res.outcome} on ${account.id}`);
+  if (failoverAcc) {
+    log(`Failover dispatched to ${failoverAcc.id} after ${res.outcome}`);
+    process.exit(0);
+  }
+
   updateTask(
     taskId,
     {
@@ -279,10 +460,27 @@ try {
     },
     res.error || `Worker failed (${res.outcome})`
   );
+  if (task.notifyTelegram !== false) {
+    const effSessionId = task.nomsodSessionId || (task.threadId ? getThreadMeta(task.threadId)?.linkedSessionId || null : null);
+    await notifyUserEvent({
+      title: `❌ Worker ล้มเหลว (Needs You): ${task.title}`,
+      text: `❌ Nomsod Worker ล้มเหลว (${account.email || account.id})\nงาน: ${task.title}\nTask: ${taskId}\nสาเหตุ: ${res.error || res.outcome}`,
+      sessionId: effSessionId,
+      accountEmail: account.email || null,
+    });
+  }
 } catch (err) {
   const msg = err instanceof Error ? err.message : String(err);
   log(`Runner exception: ${msg}`);
+  updateTask(taskId, { chromePid: null });
   setAccountState(account.id, { status: "idle", lastError: msg });
+
+  const failoverAcc = tryAutoFailover(task, `runtime error on ${account.id}`);
+  if (failoverAcc) {
+    log(`Failover dispatched to ${failoverAcc.id} after exception`);
+    process.exit(0);
+  }
+
   updateTask(
     taskId,
     {

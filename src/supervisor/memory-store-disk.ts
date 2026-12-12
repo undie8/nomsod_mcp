@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   MemoryManifest,
   MemoryManifestEntry,
+  MemoryObservationType,
   MemoryRecord,
   MemoryRevisionEntry
 } from "../shared/memory-types.js";
@@ -102,6 +103,12 @@ export function parseMemoryJson(
       parsed.expiresAtMs > 0
         ? Math.trunc(parsed.expiresAtMs)
         : undefined;
+    const validObsTypes = new Set(["fact", "decision", "bugfix", "gotcha", "rule_candidate"]);
+    const observationType: MemoryObservationType | undefined =
+      typeof parsed.observationType === "string" && validObsTypes.has(parsed.observationType)
+        ? (parsed.observationType as MemoryObservationType)
+        : undefined;
+    const needsReview = parsed.needsReview === true ? true : undefined;
     const revision = normalizeRevision(typeof parsed.revision === "string" ? parsed.revision : undefined);
     const changeNote =
       typeof parsed.changeNote === "string" && parsed.changeNote.trim()
@@ -151,7 +158,9 @@ export function parseMemoryJson(
       ...(chatPlatform ? { chatPlatform } : {}),
       ...(sourceSessionId ? { sourceSessionId } : {}),
       ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
-      ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      ...(observationType ? { observationType } : {}),
+      ...(needsReview ? { needsReview } : {})
     };
   } catch {
     return null;
