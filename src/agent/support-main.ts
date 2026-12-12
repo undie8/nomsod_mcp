@@ -129,9 +129,224 @@ const jobManager = new JobManager();
 let activeSocket: WebSocket | null = null;
 let reconnectTimer: NodeJS.Timeout | undefined;
 let expiryTimer: NodeJS.Timeout | undefined;
+let updateInitialTimer: NodeJS.Timeout | undefined;
+let updateIntervalTimer: NodeJS.Timeout | undefined;
+let updateInProgress = false;
 let reconnectAttempts = 0;
 let stopping = false;
 let selfDestructStarted = false;
+
+const UPDATE_INITIAL_DELAY_MS = 30_000;
+const UPDATE_CHECK_INTERVAL_MS = Math.max(
+  30_000,
+  Number(process.env.NOMSOD_SUPPORT_UPDATE_INTERVAL_MS || 120_000) || 120_000
+);
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.split(".").map(n => Number(n));
+  const pb = b.split(".").map(n => Number(n));
+  for (let i = 0; i < 3; i++) {
+    const da = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const db = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
+function deriveUpdateOrigin(wsEndpoint: string): string | null {
+  try {
+    const u = new URL(wsEndpoint);
+    if (u.protocol === "wss:") return `https://${u.host}`;
+    if (u.protocol === "ws:") return `http://${u.host}`;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function psSingleQuote(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+async function checkAndApplySupportUpdate(): Promise<void> {
+  if (
+    process.platform !== "win32" ||
+    !persistent ||
+    !supportToken ||
+    stopping ||
+    selfDestructStarted ||
+    updateInProgress ||
+    process.env.NOMSOD_SUPPORT_AUTO_UPDATE === "0"
+  ) {
+    return;
+  }
+  // Never interrupt a running async command
+  if (jobManager.list().some(j => j.status === "running")) {
+    return;
+  }
+
+  const origin = deriveUpdateOrigin(wsUrl);
+  if (!origin) return;
+
+  updateInProgress = true;
+  try {
+    const manifestUrl = `${origin}/releases/latest/support-windows.json`;
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 15_000);
+    let manifestRes: Response;
+    try {
+      manifestRes = await fetch(manifestUrl, {
+        signal: ac.signal,
+        headers: { "cache-control": "no-store" }
+      });
+    } finally {
+      clearTimeout(t);
+    }
+    if (!manifestRes.ok) return;
+
+    const manifest = (await manifestRes.json()) as {
+      version?: string;
+      url?: string;
+      sha256?: string;
+    };
+    const nextVer = typeof manifest?.version === "string" ? manifest.version.trim() : "";
+    const nextSha = typeof manifest?.sha256 === "string" ? manifest.sha256.trim().toLowerCase() : "";
+    const nextUrl = typeof manifest?.url === "string" ? manifest.url.trim() : "";
+
+    if (!/^\d+\.\d+\.\d+$/.test(nextVer) || !/^[a-f0-9]{64}$/.test(nextSha) || !nextUrl) {
+      return;
+    }
+    if (compareSemver(nextVer, version) <= 0) {
+      return;
+    }
+
+    // Fail-closed: only allow downloads from the same origin as the Support hub
+    let parsedNextUrl: URL;
+    try {
+      parsedNextUrl = new URL(nextUrl);
+    } catch {
+      return;
+    }
+    if (parsedNextUrl.origin !== origin) {
+      console.warn(`[support-agent] skipping update from untrusted origin: ${parsedNextUrl.origin}`);
+      return;
+    }
+
+    console.log(`[support-agent] new version available: v${version} -> v${nextVer}; downloading...`);
+    const tmpDir = path.join(workDir, "tmp");
+    await fs.mkdir(tmpDir, { recursive: true });
+    const zipPath = path.join(tmpDir, `support-update-${nextVer}.zip`);
+    const stageDir = path.join(tmpDir, `app-next-${nextVer}`);
+
+    const dlAc = new AbortController();
+    const dlTimer = setTimeout(() => dlAc.abort(), 60_000);
+    let buf: Buffer;
+    try {
+      const dlRes = await fetch(nextUrl, {
+        signal: dlAc.signal,
+        headers: { "cache-control": "no-store" }
+      });
+      if (!dlRes.ok) return;
+      buf = Buffer.from(await dlRes.arrayBuffer());
+    } finally {
+      clearTimeout(dlTimer);
+    }
+
+    const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+    if (actualSha !== nextSha) {
+      console.warn(`[support-agent] update SHA-256 mismatch for v${nextVer}; aborting`);
+      return;
+    }
+
+    await fs.writeFile(zipPath, buf);
+    await fs.rm(stageDir, { recursive: true, force: true });
+
+    const extractCmd =
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
+      `[System.IO.Compression.ZipFile]::ExtractToDirectory('${psSingleQuote(zipPath)}', '${psSingleQuote(stageDir)}')`;
+    await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", extractCmd],
+      { timeout: 60_000, windowsHide: true }
+    );
+
+    // Verify critical entry files exist before swapping
+    await fs.access(path.join(stageDir, "dist", "agent", "support-main.js"));
+    await fs.access(path.join(stageDir, "VERSION"));
+
+    const appDir = path.join(workDir, "app");
+    const prevDir = path.join(workDir, "app.prev");
+    const launcherPath = path.join(workDir, "NomsodSupportLauncher.exe");
+    const swapScriptPath = path.join(tmpDir, "apply-update.ps1");
+
+    const swapScript = [
+      "$ErrorActionPreference = 'Stop'",
+      `$ParentPid = ${process.pid}`,
+      `$AppDir = '${psSingleQuote(appDir)}'`,
+      `$PrevDir = '${psSingleQuote(prevDir)}'`,
+      `$StageDir = '${psSingleQuote(stageDir)}'`,
+      `$ZipPath = '${psSingleQuote(zipPath)}'`,
+      `$TaskName = '${psSingleQuote(taskName || "")}'`,
+      `$LauncherPath = '${psSingleQuote(launcherPath)}'`,
+      "$deadline = (Get-Date).AddSeconds(25)",
+      "while ((Get-Date) -lt $deadline) {",
+      "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }",
+      "  Start-Sleep -Milliseconds 250",
+      "}",
+      "Start-Sleep -Milliseconds 300",
+      "try {",
+      "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
+      "  if (Test-Path $AppDir) { Move-Item -Force $AppDir $PrevDir }",
+      "  Move-Item -Force $StageDir $AppDir",
+      "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
+      "  if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue }",
+      "} catch {",
+      "  if ((Test-Path $PrevDir) -and (-not (Test-Path $AppDir))) {",
+      "    Move-Item -Force $PrevDir $AppDir -ErrorAction SilentlyContinue",
+      "  }",
+      "}",
+      "$restarted = $false",
+      "if ($TaskName) {",
+      "  try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; $restarted = $true } catch {}",
+      "}",
+      "if (-not $restarted -and (Test-Path $LauncherPath)) {",
+      "  Start-Process -FilePath $LauncherPath -WorkingDirectory $AppDir -WindowStyle Hidden",
+      "}",
+      "Remove-Item -Force $MyInvocation.MyCommand.Path -ErrorAction SilentlyContinue"
+    ].join("\r\n");
+
+    await fs.writeFile(swapScriptPath, swapScript, "utf8");
+    console.log(`[support-agent] applying update v${nextVer} and restarting...`);
+
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", swapScriptPath],
+      { detached: true, stdio: "ignore", windowsHide: true }
+    );
+    child.unref();
+
+    await shutdownGracefully();
+    process.exit(0);
+  } catch (err) {
+    console.warn("[support-agent] auto-update check failed:", err instanceof Error ? err.message : String(err));
+  } finally {
+    updateInProgress = false;
+  }
+}
+
+function startSupportAutoUpdater(): void {
+  if (process.platform !== "win32" || !persistent || process.env.NOMSOD_SUPPORT_AUTO_UPDATE === "0") {
+    return;
+  }
+  updateInitialTimer = setTimeout(() => {
+    void checkAndApplySupportUpdate();
+  }, UPDATE_INITIAL_DELAY_MS);
+  updateInitialTimer.unref?.();
+  updateIntervalTimer = setInterval(() => {
+    void checkAndApplySupportUpdate();
+  }, UPDATE_CHECK_INTERVAL_MS);
+  updateIntervalTimer.unref?.();
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -710,6 +925,8 @@ async function shutdownGracefully(): Promise<void> {
   stopping = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   if (expiryTimer) clearTimeout(expiryTimer);
+  if (updateInitialTimer) clearTimeout(updateInitialTimer);
+  if (updateIntervalTimer) clearInterval(updateIntervalTimer);
   if (activeSocket) {
     try {
       activeSocket.close(1001, "support agent shutdown");
@@ -734,6 +951,7 @@ async function run(): Promise<void> {
   }
 
   scheduleExpiryTimer();
+  startSupportAutoUpdater();
   connect();
 }
 
