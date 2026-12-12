@@ -37,10 +37,13 @@ export interface MergeSupportRecordsResult {
   newlyRevokedDeviceIds: string[];
 }
 
+export function sanitizeSupportLabelInput(raw?: string): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, MAX_LABEL_CHARS);
+}
+
 function sanitizeLabel(raw?: string): string {
-  if (typeof raw !== "string") return "Support Guest";
-  const cleaned = raw.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, MAX_LABEL_CHARS);
-  return cleaned || "Support Guest";
+  return sanitizeSupportLabelInput(raw) || "Support Guest";
 }
 
 function isValidStatus(value: unknown): value is SupportSessionStatus {
@@ -362,7 +365,7 @@ export class SupportSessionStore {
 
   async renameSession(sessionIdOrDeviceId: string, label: string): Promise<SupportSessionRecord | null> {
     const id = (sessionIdOrDeviceId || "").trim();
-    const nextLabel = (label || "").trim().slice(0, 120);
+    const nextLabel = sanitizeSupportLabelInput(label);
     if (!id || !nextLabel) return null;
     return this.mutex.runExclusive(async () => {
       let target: SupportSessionRecord | undefined = this.sessions.get(id);
@@ -374,7 +377,7 @@ export class SupportSessionStore {
           }
         }
       }
-      if (!target) return null;
+      if (!target || target.status === "revoked") return null;
 
       const now = this.now();
       target.label = nextLabel;
@@ -478,14 +481,26 @@ export class SupportSessionStore {
           continue;
         }
 
-        // Neither is revoked: active always wins over pending
+        // Neither is revoked: active always wins over pending, but preserve newer label
         if (local.status === "active" && remote.status === "pending") {
+          if (remote.updatedAtMs > local.updatedAtMs && remote.label !== local.label) {
+            this.sessions.set(remote.sessionId, {
+              ...local,
+              label: remote.label,
+              updatedAtMs: remote.updatedAtMs
+            });
+            changed = true;
+            applied += 1;
+          }
           continue;
         }
         if (remote.status === "active" && local.status === "pending") {
+          const keepLocalLabel = local.updatedAtMs > remote.updatedAtMs;
           this.sessions.set(remote.sessionId, {
             ...remote,
-            redeemTokenHash: null
+            redeemTokenHash: null,
+            label: keepLocalLabel ? local.label : remote.label,
+            updatedAtMs: Math.max(local.updatedAtMs, remote.updatedAtMs)
           });
           changed = true;
           applied += 1;
@@ -557,12 +572,15 @@ export class SupportRateLimiter {
 }
 
 export function extractClientIp(req: IncomingMessage): string {
-  const cf = req.headers["cf-connecting-ip"];
-  if (typeof cf === "string" && cf.trim()) return cf.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) {
-    return xff.split(",")[0].trim() || "unknown";
-  }
   const remote = (req.socket?.remoteAddress || "").replace(/^::ffff:/i, "").trim();
+  const isTrustedProxy = remote === "127.0.0.1" || remote === "::1";
+  if (isTrustedProxy) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && cf.trim()) return cf.trim();
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      return xff.split(",")[0].trim() || remote || "unknown";
+    }
+  }
   return remote || "unknown";
 }

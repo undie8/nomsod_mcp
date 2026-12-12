@@ -1186,7 +1186,7 @@ function openDeviceModal(d) {
     renameBtn.type = "button";
     renameBtn.addEventListener("click", () => {
       closeModal();
-      void renameSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+      void renameSupportSessionUi(d.supportSessionId || d.deviceId, d.displayName, null);
     });
     actions.push(renameBtn);
   }
@@ -1574,9 +1574,11 @@ async function renameSupportSessionUi(sessionId, currentLabel, btnEl) {
     showToast("Name cannot be empty");
     return;
   }
-  const prev = btnEl.textContent;
-  btnEl.disabled = true;
-  btnEl.textContent = "Saving...";
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Saving...";
+  }
   try {
     const res = await fetch("/dashboard/api/support/rename", {
       method: "POST",
@@ -1597,15 +1599,19 @@ async function renameSupportSessionUi(sessionId, currentLabel, btnEl) {
   } catch {
     showToast("Network error");
   } finally {
-    btnEl.disabled = false;
-    btnEl.textContent = prev;
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
   }
 }
 
 async function revokeSupportSession(sessionId, btnEl) {
-  const prev = btnEl.textContent;
-  btnEl.disabled = true;
-  btnEl.textContent = "Ending...";
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Ending...";
+  }
   try {
     const res = await fetch("/dashboard/api/support/revoke", {
       method: "POST",
@@ -1626,8 +1632,10 @@ async function revokeSupportSession(sessionId, btnEl) {
   } catch {
     showToast("Network error");
   } finally {
-    btnEl.disabled = false;
-    btnEl.textContent = prev;
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
   }
 }
 
@@ -1884,7 +1892,7 @@ function renderDevicesView(box) {
           rbtn.type = "button";
           rbtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            void renameSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+            void renameSupportSessionUi(d.supportSessionId || d.deviceId, d.displayName, rbtn);
           });
           right.appendChild(rbtn);
 
@@ -1892,7 +1900,7 @@ function renderDevicesView(box) {
           ebtn.type = "button";
           ebtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            void revokeSupportSession(d.supportSessionId || d.deviceId, d.displayName);
+            void revokeSupportSession(d.supportSessionId || d.deviceId, ebtn);
           });
           right.appendChild(ebtn);
         }

@@ -564,12 +564,9 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
   ]);
 
   const clusterDeviceIds = new Set<string>();
-  const clusterNodeNames = new Set<string>();
   if (localDevId) clusterDeviceIds.add(localDevId);
-  if (nodeName) clusterNodeNames.add(nodeName.trim().toLowerCase());
   for (const peer of peerInventories) {
     if (peer.localDeviceId) clusterDeviceIds.add(peer.localDeviceId);
-    if (peer.nodeName) clusterNodeNames.add(peer.nodeName.trim().toLowerCase());
   }
 
   const byId = new Map<string, DashboardDeviceInventoryItem>();
@@ -589,9 +586,7 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
     const isCluster = Boolean(
       item.explicitCluster ||
       existing?.category === "cluster" ||
-      clusterDeviceIds.has(item.deviceId) ||
-      clusterNodeNames.has((item.displayName || "").trim().toLowerCase()) ||
-      clusterNodeNames.has((item.hostname || "").trim().toLowerCase())
+      clusterDeviceIds.has(item.deviceId)
     );
     const category: "cluster" | "agent" = isCluster ? "cluster" : "agent";
     if (!existing) {
@@ -713,11 +708,13 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
     }
   }
 
-  // Deduplicate stale offline reinstall records that share the same normalized name/hostname as a newer or online record
+  // Deduplicate stale offline reinstall records that share the same normalized name/hostname + OS/arch as a newer or online record
   const rawStandard = Array.from(byId.values());
+  const dedupeKeyFor = (item: DashboardDeviceInventoryItem): string =>
+    `${item.category}:${(item.hostname || item.displayName || item.deviceId).trim().toLowerCase()}:${(item.platform || "").trim().toLowerCase()}:${(item.arch || "").trim().toLowerCase()}`;
   const newestByName = new Map<string, DashboardDeviceInventoryItem>();
   for (const item of rawStandard) {
-    const key = `${item.category}:${(item.hostname || item.displayName || item.deviceId).trim().toLowerCase()}`;
+    const key = dedupeKeyFor(item);
     const prev = newestByName.get(key);
     if (!prev) {
       newestByName.set(key, item);
@@ -731,7 +728,7 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
   }
   const dedupedStandard = rawStandard.filter(item => {
     if (item.online) return true;
-    const key = `${item.category}:${(item.hostname || item.displayName || item.deviceId).trim().toLowerCase()}`;
+    const key = dedupeKeyFor(item);
     return newestByName.get(key)?.deviceId === item.deviceId;
   });
 
@@ -847,7 +844,7 @@ async function renameSupportSessionAcrossCluster(
   label: string
 ): Promise<{ ok: boolean; sessionId?: string; deviceId?: string; label?: string; status?: "pending" | "active" | "revoked"; error?: string }> {
   const target = sessionIdOrDeviceId.trim();
-  const nextLabel = label.trim().slice(0, 120);
+  const nextLabel = label.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, 120);
   if (!target || !nextLabel) {
     return { ok: false, error: "Invalid sessionIdOrDeviceId or label." };
   }
@@ -966,12 +963,12 @@ function renderSupportRunPs1(redeemToken: string, session: SupportSessionRecord)
       /(\[string\]\$Persistent\s*=\s*)"[^"]*"/,
       `$1'${session.persistent ? "true" : "false"}'`
     )
-    .replace(/__WS_URL__/g, wsUrl)
-    .replace(/__PUBLIC_BASE_URL__/g, publicBase)
-    .replace(/__REDEEM_TOKEN__/g, redeemToken)
-    .replace(/__SESSION_ID__/g, session.sessionId)
+    .replace(/__WS_URL__/g, psSingleQuote(wsUrl))
+    .replace(/__PUBLIC_BASE_URL__/g, psSingleQuote(publicBase))
+    .replace(/__REDEEM_TOKEN__/g, psSingleQuote(redeemToken))
+    .replace(/__SESSION_ID__/g, psSingleQuote(session.sessionId))
     .replace(/__PERSISTENT__/g, session.persistent ? "true" : "false")
-    .replace(/__LABEL__/g, session.label);
+    .replace(/__LABEL__/g, psSingleQuote(session.label.replace(/[\r\n\x00]+/g, " ")));
 }
 
 function renderSupportCmd(redeemToken: string): string {
@@ -1460,7 +1457,7 @@ const controlServer = http.createServer(async (req, res) => {
       }
       const peerSupportDevices = await fetchPeerSupportDevices();
       for (const dev of peerSupportDevices) {
-        if (!liveByDeviceId.has(dev.deviceId)) {
+        if (!liveByDeviceId.has(dev.deviceId) || dev.online) {
           liveByDeviceId.set(dev.deviceId, {
             online: dev.online,
             hostNode: dev.hostNode,

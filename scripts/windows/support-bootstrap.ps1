@@ -21,6 +21,31 @@ $preElevationUserSid = ""
 $cleanupElevDir = ""
 $statusLogFile = ""
 
+function Test-SafeTempSupportPath([string]$CandidatePath, [string]$RequiredPrefix) {
+  if (-not $CandidatePath) { return $false }
+  try {
+    $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+    $full = [IO.Path]::GetFullPath($CandidatePath)
+    if (-not $full.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
+    }
+    $rel = $full.Substring($tempRoot.Length)
+    $firstSeg = ($rel -split '[\\/]')[0]
+    if (-not $firstSeg.StartsWith($RequiredPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
+    }
+    if (Test-Path -LiteralPath $full) {
+      $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return $false
+      }
+    }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
 if ($PayloadFile -and (Test-Path -LiteralPath $PayloadFile)) {
   try {
     $payloadObj = [IO.File]::ReadAllText($PayloadFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -30,10 +55,16 @@ if ($PayloadFile -and (Test-Path -LiteralPath $PayloadFile)) {
     if ($payloadObj.SessionId) { $SessionId = [string]$payloadObj.SessionId }
     if ($null -ne $payloadObj.Persistent -and [string]$payloadObj.Persistent) { $Persistent = [string]$payloadObj.Persistent }
     if ($payloadObj.TaskName) { $TaskName = [string]$payloadObj.TaskName }
-    if ($payloadObj.SelfDeletePath) { $SelfDeletePath = [string]$payloadObj.SelfDeletePath }
+    if ($payloadObj.SelfDeletePath -and (Test-SafeTempSupportPath -CandidatePath ([string]$payloadObj.SelfDeletePath) -RequiredPrefix "nomsod-support-")) {
+      $SelfDeletePath = [string]$payloadObj.SelfDeletePath
+    }
     if ($payloadObj.UserSid) { $preElevationUserSid = [string]$payloadObj.UserSid }
-    if ($payloadObj.CleanupDir) { $cleanupElevDir = [string]$payloadObj.CleanupDir }
-    if ($payloadObj.StatusLogFile) { $statusLogFile = [string]$payloadObj.StatusLogFile }
+    if ($payloadObj.CleanupDir -and (Test-SafeTempSupportPath -CandidatePath ([string]$payloadObj.CleanupDir) -RequiredPrefix "nomsod-support-elev-")) {
+      $cleanupElevDir = [string]$payloadObj.CleanupDir
+    }
+    if ($payloadObj.StatusLogFile -and (Test-SafeTempSupportPath -CandidatePath ([string]$payloadObj.StatusLogFile) -RequiredPrefix "nomsod-support-elev-")) {
+      $statusLogFile = [string]$payloadObj.StatusLogFile
+    }
   } finally {
     Remove-Item -LiteralPath $PayloadFile -Force -ErrorAction SilentlyContinue
   }
@@ -144,16 +175,27 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
     } | ConvertTo-Json -Compress
 
     [IO.File]::WriteAllText($tempPayload, $payloadData, $utf8NoBom)
-    & icacls.exe $tempPs1 /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
-    & icacls.exe $tempPayload /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+    $tempPs1Sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempPs1).Hash.ToLowerInvariant()
+    $tempPayloadSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempPayload).Hash.ToLowerInvariant()
+    & icacls.exe $tempPs1 /inheritance:r /grant:r "*${currentUserSid}:(R)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+    & icacls.exe $tempPayload /inheritance:r /grant:r "*${currentUserSid}:(R)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
     & icacls.exe $tempStatusLog /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+
+    $escapedPs1 = $tempPs1.Replace("'", "''")
+    $escapedPayload = $tempPayload.Replace("'", "''")
+    $verifyAndRun =
+      "`$ErrorActionPreference='Stop'; " +
+      "`$p='$escapedPs1'; `$pl='$escapedPayload'; " +
+      "if ((Get-FileHash -Algorithm SHA256 -LiteralPath `$p).Hash.ToLowerInvariant() -ne '$tempPs1Sha') { throw 'Bootstrap script integrity mismatch' }; " +
+      "if ((Get-FileHash -Algorithm SHA256 -LiteralPath `$pl).Hash.ToLowerInvariant() -ne '$tempPayloadSha') { throw 'Bootstrap payload integrity mismatch' }; " +
+      "& `$p -PayloadFile `$pl; exit `$LASTEXITCODE"
+    $encodedVerify = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($verifyAndRun))
 
     $argList = @(
       "-NoLogo",
       "-NoProfile",
       "-ExecutionPolicy", "Bypass",
-      "-File", $tempPs1,
-      "-PayloadFile", $tempPayload
+      "-EncodedCommand", $encodedVerify
     )
 
     Write-Host "Requesting Administrator permission (UAC)..."
@@ -246,11 +288,11 @@ function Resolve-NodeExecutable([string]$WorkDir, [string]$TmpDir) {
   foreach ($cand in $candidates) {
     if ($cand -and (Test-Path -LiteralPath $cand)) {
       try {
-        $verOut = (& $cand --version 2>$null)
-        if ($verOut -and ($verOut.Trim() -match '^v(\d+)\.')) {
+        $verOut = ((& $cand --version 2>$null) | Out-String).Trim()
+        if ($verOut -and ($verOut -match '^v(\d+)\.')) {
           $major = [int]$Matches[1]
           if ($major -ge 20) {
-            Write-SupportStatus ("Using existing Node.js " + $verOut.Trim())
+            Write-SupportStatus ("Using existing Node.js " + $verOut)
             return [IO.Path]::GetFullPath($cand)
           }
         }
@@ -326,7 +368,13 @@ function Find-CscExecutable {
 
 function Escape-CSharpString([string]$Value) {
   if ($null -eq $Value) { return "" }
-  return $Value.Replace('\', '\\').Replace('"', '\"')
+  return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t').Replace([string][char]0, '\0')
+}
+
+function Assert-NoControlChars([string]$Name, [string]$Value) {
+  if ($Value -and ($Value -match '[\r\n\0]')) {
+    throw "Invalid control characters in $Name."
+  }
 }
 
 function Build-SupportLauncherExe(
@@ -358,7 +406,7 @@ function Build-SupportLauncherExe(
     '      var psi = new ProcessStartInfo {',
     ('        FileName = "' + (Escape-CSharpString $NodeExe) + '",'),
     ('        Arguments = "\"' + (Escape-CSharpString $EntryJs) + '\"",'),
-    ('        WorkingDirectory = "' + (Escape-CSharpString $AppDir) + '",'),
+    ('        WorkingDirectory = "' + (Escape-CSharpString $WorkDir) + '",'),
     '        UseShellExecute = false,',
     '        CreateNoWindow = true,',
     '        WindowStyle = ProcessWindowStyle.Hidden',
@@ -430,16 +478,26 @@ try {
   $nodeExe = Resolve-NodeExecutable -WorkDir $workDir -TmpDir $tmpDir
 
   Write-SupportStatus "[3/5] Downloading Nomsod Support package..."
+  Assert-NoControlChars -Name "WsUrl" -Value $WsUrl
+  Assert-NoControlChars -Name "PublicBaseUrl" -Value $PublicBaseUrl
+  Assert-NoControlChars -Name "TaskName" -Value $TaskName
+
   $baseUrl = $PublicBaseUrl.TrimEnd("/")
   $headers = @{
     "User-Agent" = "Nomsod-MCP-Support"
     "Cache-Control" = "no-cache"
     "Pragma" = "no-cache"
   }
-  $manifestUrl = $baseUrl + "/releases/latest/support-windows.json?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $unixTs = [long](([DateTime]::UtcNow - [DateTime]'1970-01-01T00:00:00Z').TotalSeconds)
+  $manifestUrl = $baseUrl + "/releases/latest/support-windows.json?t=" + $unixTs
   $manifest = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri $manifestUrl
   if (-not $manifest -or -not $manifest.url -or -not $manifest.sha256) {
     throw "Invalid support-windows.json manifest."
+  }
+  $baseOrigin = ([Uri]$baseUrl).GetLeftPart([UriPartial]::Authority)
+  $bundleOrigin = ([Uri]([string]$manifest.url)).GetLeftPart([UriPartial]::Authority)
+  if ($bundleOrigin -ine $baseOrigin) {
+    throw "Support bundle URL origin mismatch ($bundleOrigin != $baseOrigin)."
   }
 
   $bundleZip = Join-Path $tmpDir ("support-windows-" + [guid]::NewGuid().ToString("N") + ".zip")
@@ -449,6 +507,20 @@ try {
     $expectedSha = ([string]$manifest.sha256).ToLowerInvariant()
     if ($actualSha -ne $expectedSha) {
       throw "Support bundle checksum mismatch. Expected $expectedSha, got $actualSha."
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $fullAppDir = [IO.Path]::GetFullPath($appDir).TrimEnd('\') + '\'
+    $zipHandle = [System.IO.Compression.ZipFile]::OpenRead($bundleZip)
+    try {
+      foreach ($entry in $zipHandle.Entries) {
+        $destFull = [IO.Path]::GetFullPath((Join-Path $appDir $entry.FullName))
+        if (-not $destFull.StartsWith($fullAppDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+          throw ("Unsafe zip entry path: " + $entry.FullName)
+        }
+      }
+    } finally {
+      $zipHandle.Dispose()
     }
 
     Expand-Archive -LiteralPath $bundleZip -DestinationPath $appDir -Force
@@ -482,7 +554,7 @@ try {
       -TargetTaskName $TaskName `
       -TargetSessionType $sessionType
 
-    $action = New-ScheduledTaskAction -Execute $launcherExe -WorkingDirectory $appDir
+    $action = New-ScheduledTaskAction -Execute $launcherExe -WorkingDirectory $workDir
     $settings = New-ScheduledTaskSettingsSet `
       -AllowStartIfOnBatteries `
       -DontStopIfGoingOnBatteries `
@@ -564,10 +636,10 @@ try {
   Write-SupportStatus "[FAILED] Nomsod Support installation failed."
   Write-SupportStatus ("Reason: " + $_.Exception.Message)
 } finally {
-  if ($SelfDeletePath -and (Test-Path -LiteralPath $SelfDeletePath)) {
+  if ($SelfDeletePath -and (Test-SafeTempSupportPath -CandidatePath $SelfDeletePath -RequiredPrefix "nomsod-support-") -and (Test-Path -LiteralPath $SelfDeletePath)) {
     Remove-Item -LiteralPath $SelfDeletePath -Force -ErrorAction SilentlyContinue
   }
-  if ($cleanupElevDir -and (Test-Path -LiteralPath $cleanupElevDir)) {
+  if ($cleanupElevDir -and (Test-SafeTempSupportPath -CandidatePath $cleanupElevDir -RequiredPrefix "nomsod-support-elev-") -and (Test-Path -LiteralPath $cleanupElevDir)) {
     Remove-Item -LiteralPath $cleanupElevDir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }

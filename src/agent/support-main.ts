@@ -132,9 +132,12 @@ let expiryTimer: NodeJS.Timeout | undefined;
 let updateInitialTimer: NodeJS.Timeout | undefined;
 let updateIntervalTimer: NodeJS.Timeout | undefined;
 let updateInProgress = false;
+let activeRequests = 0;
 let reconnectAttempts = 0;
 let stopping = false;
 let selfDestructStarted = false;
+
+const MAX_UPDATE_ZIP_BYTES = 50 * 1024 * 1024;
 
 const UPDATE_INITIAL_DELAY_MS = 30_000;
 const UPDATE_CHECK_INTERVAL_MS = Math.max(
@@ -180,8 +183,8 @@ async function checkAndApplySupportUpdate(): Promise<void> {
   ) {
     return;
   }
-  // Never interrupt a running async command
-  if (jobManager.listJobs().some(j => j.status === "running")) {
+  // Never interrupt a running async command or active sync RPC
+  if (activeRequests > 0 || jobManager.listJobs().some(j => j.status === "running")) {
     return;
   }
 
@@ -197,6 +200,7 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     try {
       manifestRes = await fetch(manifestUrl, {
         signal: ac.signal,
+        redirect: "error",
         headers: { "cache-control": "no-store" }
       });
     } finally {
@@ -244,10 +248,40 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     try {
       const dlRes = await fetch(nextUrl, {
         signal: dlAc.signal,
+        redirect: "error",
         headers: { "cache-control": "no-store" }
       });
       if (!dlRes.ok) return;
-      buf = Buffer.from(await dlRes.arrayBuffer());
+      const contentLen = Number(dlRes.headers.get("content-length") || 0);
+      if (Number.isFinite(contentLen) && contentLen > MAX_UPDATE_ZIP_BYTES) {
+        console.warn(`[support-agent] update zip exceeds max size (${contentLen} bytes); aborting`);
+        return;
+      }
+      if (dlRes.body && typeof dlRes.body.getReader === "function") {
+        const reader = dlRes.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > MAX_UPDATE_ZIP_BYTES) {
+              try { await reader.cancel(); } catch {}
+              console.warn(`[support-agent] update download exceeded ${MAX_UPDATE_ZIP_BYTES} bytes; aborting`);
+              return;
+            }
+            chunks.push(value);
+          }
+        }
+        buf = Buffer.concat(chunks, total);
+      } else {
+        buf = Buffer.from(await dlRes.arrayBuffer());
+        if (buf.byteLength > MAX_UPDATE_ZIP_BYTES) {
+          console.warn(`[support-agent] update zip exceeded ${MAX_UPDATE_ZIP_BYTES} bytes; aborting`);
+          return;
+        }
+      }
     } finally {
       clearTimeout(dlTimer);
     }
@@ -282,7 +316,7 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     const swapScript = [
       "$ErrorActionPreference = 'Stop'",
       `$WorkDir = '${psSingleQuote(workDir)}'`,
-      "Set-Location $WorkDir",
+      "Set-Location -LiteralPath $WorkDir",
       `$ParentPid = ${process.pid}`,
       `$AppDir = '${psSingleQuote(appDir)}'`,
       `$PrevDir = '${psSingleQuote(prevDir)}'`,
@@ -295,36 +329,63 @@ async function checkAndApplySupportUpdate(): Promise<void> {
       "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }",
       "  Start-Sleep -Milliseconds 250",
       "}",
+      "if ($TaskName) {",
+      "  $taskDeadline = (Get-Date).AddSeconds(12)",
+      "  while ((Get-Date) -lt $taskDeadline) {",
+      "    $st = $null",
+      "    try { $st = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State.ToString() } catch { break }",
+      "    if ($st -ne 'Running') { break }",
+      "    Start-Sleep -Milliseconds 250",
+      "  }",
+      "}",
       "Start-Sleep -Milliseconds 400",
       "try {",
-      "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
+      "  if (Test-Path -LiteralPath $PrevDir) { Remove-Item -LiteralPath $PrevDir -Recurse -Force -ErrorAction SilentlyContinue }",
       "  $moved = $false",
       "  for ($a = 0; $a -lt 8; $a++) {",
       "    try {",
-      "      if (Test-Path $AppDir) { Move-Item -Force $AppDir $PrevDir }",
+      "      if (Test-Path -LiteralPath $AppDir) { Move-Item -LiteralPath $AppDir -Destination $PrevDir -Force }",
       "      $moved = $true; break",
       "    } catch {",
       "      Start-Sleep -Milliseconds 350",
       "    }",
       "  }",
       "  if (-not $moved) { throw 'Failed to move app directory' }",
-      "  Move-Item -Force $StageDir $AppDir",
-      "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
-      "  if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue }",
+      "  Move-Item -LiteralPath $StageDir -Destination $AppDir -Force",
+      "  if (Test-Path -LiteralPath $PrevDir) { Remove-Item -LiteralPath $PrevDir -Recurse -Force -ErrorAction SilentlyContinue }",
+      "  if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue }",
       "} catch {",
-      "  if ((Test-Path $PrevDir) -and (-not (Test-Path $AppDir))) {",
-      "    Move-Item -Force $PrevDir $AppDir -ErrorAction SilentlyContinue",
+      "  if ((Test-Path -LiteralPath $PrevDir) -and (-not (Test-Path -LiteralPath $AppDir))) {",
+      "    Move-Item -LiteralPath $PrevDir -Destination $AppDir -Force -ErrorAction SilentlyContinue",
       "  }",
       "}",
       "$restarted = $false",
       "if ($TaskName) {",
-      "  try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; $restarted = $true } catch {}",
+      "  try {",
+      "    $curSt = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State.ToString()",
+      "    if ($curSt -eq 'Running') {",
+      "      Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue",
+      "      Start-Sleep -Milliseconds 500",
+      "    }",
+      "    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop",
+      "    $restarted = $true",
+      "  } catch {}",
       "}",
-      "if (-not $restarted -and (Test-Path $LauncherPath)) {",
-      "  Start-Process -FilePath $LauncherPath -WorkingDirectory $AppDir -WindowStyle Hidden",
+      "if (-not $restarted -and (Test-Path -LiteralPath $LauncherPath)) {",
+      "  Start-Process -FilePath $LauncherPath -WorkingDirectory $WorkDir -WindowStyle Hidden",
       "}",
-      "Remove-Item -Force $MyInvocation.MyCommand.Path -ErrorAction SilentlyContinue"
+      "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue"
     ].join("\r\n");
+
+    // Re-check before committing swap to avoid racing with selfDestruct or in-flight RPCs
+    if (
+      stopping ||
+      selfDestructStarted ||
+      activeRequests > 0 ||
+      jobManager.listJobs().some(j => j.status === "running")
+    ) {
+      return;
+    }
 
     await fs.writeFile(swapScriptPath, swapScript, "utf8");
     console.log(`[support-agent] applying update v${nextVer} and restarting...`);
@@ -544,6 +605,14 @@ async function selfDestruct(reason = "support_session_ended"): Promise<void> {
     clearTimeout(expiryTimer);
     expiryTimer = undefined;
   }
+  if (updateInitialTimer) {
+    clearTimeout(updateInitialTimer);
+    updateInitialTimer = undefined;
+  }
+  if (updateIntervalTimer) {
+    clearInterval(updateIntervalTimer);
+    updateIntervalTimer = undefined;
+  }
 
   if (activeSocket) {
     const ws = activeSocket;
@@ -577,17 +646,27 @@ async function selfDestruct(reason = "support_session_ended"): Promise<void> {
     }
   }
 
-  // 3. Spawn detached cleanup loop to delete workDir after process exits
+  // 3. Spawn detached cleanup loop to delete workDir after process exits (avoid cmd.exe %VAR% expansion)
   if (process.platform === "win32" && workDir) {
-    const safeWorkDir = path.resolve(workDir).replace(/["\r\n]/g, "");
-    const cleanupCmd = `for /L %i in (1,1,15) do (timeout /t 1 /nobreak >nul & rmdir /s /q "${safeWorkDir}" 2>nul & if not exist "${safeWorkDir}" exit /b 0)`;
+    const resolvedDir = path.resolve(workDir);
+    const psCleanup =
+      `$d = '${psSingleQuote(resolvedDir)}'; ` +
+      `for ($i = 0; $i -lt 15; $i++) { ` +
+      `Start-Sleep -Seconds 1; ` +
+      `if (-not (Test-Path -LiteralPath $d)) { break }; ` +
+      `Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue ` +
+      `}`;
     try {
-      const child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", cleanupCmd], {
-        cwd: process.env.SystemRoot || "C:\\Windows",
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true
-      });
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCleanup],
+        {
+          cwd: process.env.SystemRoot || "C:\\Windows",
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true
+        }
+      );
       child.unref();
     } catch {
       // Ignore spawn failure on exit
@@ -870,6 +949,7 @@ function connect(): void {
 
     if (message.type === "request") {
       const request = message as SupportGatewayRequest;
+      activeRequests += 1;
       try {
         const result = await handleRequest(request);
         send({
@@ -885,6 +965,8 @@ function connect(): void {
             message: error instanceof Error ? error.message : String(error)
           }
         });
+      } finally {
+        activeRequests = Math.max(0, activeRequests - 1);
       }
     }
   });

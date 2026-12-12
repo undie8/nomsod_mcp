@@ -174,7 +174,7 @@ export class AgentHub {
 
   updateSupportDeviceLabel(deviceId: string, label: string): boolean {
     const device = this.devices.get(deviceId);
-    const nextLabel = (label || "").trim().slice(0, 120);
+    const nextLabel = (label || "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim().slice(0, 120);
     if (!device || !device.descriptor.isSupportGuest || !nextLabel) {
       return false;
     }

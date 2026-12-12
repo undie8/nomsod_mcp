@@ -26,7 +26,8 @@ import type { SshMeshNodeRecord } from "../src/shared/ssh-mesh-types.js";
 import { serveDistribution } from "../src/supervisor/distribution.js";
 import {
   SupportRateLimiter,
-  SupportSessionStore
+  SupportSessionStore,
+  extractClientIp
 } from "../src/supervisor/support-sessions.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -809,5 +810,126 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
       /hub\.listDevices\(\)\.find\(d => d\.online && !d\.isSupportGuest\)\?\.deviceId/g
     );
     expect(stdioMatches?.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("6. Security review regressions & hardening", () => {
+  it("sanitizes labels on rename, rejects revoked renames, and preserves newer label across pending/active peer merges", async () => {
+    let clock = 1_700_000_000_000;
+    const rootA = await makeTempDir("nomsod-support-rename-a-");
+    const rootB = await makeTempDir("nomsod-support-rename-b-");
+    const storeA = new SupportSessionStore({ rootDir: rootA, nodeName: "undie", now: () => clock });
+    const storeB = new SupportSessionStore({ rootDir: rootB, nodeName: "mac", now: () => clock });
+    await storeA.initialize();
+    await storeB.initialize();
+
+    const { session, redeemToken } = await storeA.createSession({ label: "Initial" });
+    await storeB.mergePeerRecords(storeA.exportRecords());
+
+    // Node B redeems while Node A concurrently renames pending session with a newer timestamp
+    clock += 1_000;
+    const redeemed = await storeB.redeemSession(redeemToken);
+    expect(redeemed.ok).toBe(true);
+
+    clock += 2_000;
+    const renamed = await storeA.renameSession(session.sessionId, "งานธุรการ\r\n\t\x00ใหม่");
+    expect(renamed?.label).toBe("งานธุรการ ใหม่");
+
+    // Merging active (B) into pending (A) keeps A's newer label
+    await storeA.mergePeerRecords(storeB.exportRecords());
+    expect(storeA.getSession(session.sessionId)?.status).toBe("active");
+    expect(storeA.getSession(session.sessionId)?.label).toBe("งานธุรการ ใหม่");
+
+    // Merging pending (renamed) into active (B) also propagates newer label
+    await storeB.mergePeerRecords(storeA.exportRecords());
+    expect(storeB.getSession(session.sessionId)?.label).toBe("งานธุรการ ใหม่");
+
+    // Control-char-only label is rejected
+    expect(await storeA.renameSession(session.sessionId, "\r\n\t")).toBeNull();
+
+    // Revoked session cannot be renamed
+    await storeA.revokeSession(session.sessionId);
+    expect(await storeA.renameSession(session.sessionId, "Should Fail")).toBeNull();
+  });
+
+  it("extractClientIp trusts forwarded headers only from loopback proxies", () => {
+    const fakeReq = (remoteAddress: string, headers: Record<string, string>) =>
+      ({ socket: { remoteAddress }, headers } as unknown as http.IncomingMessage);
+
+    // Direct non-loopback client cannot spoof cf-connecting-ip or x-forwarded-for
+    expect(
+      extractClientIp(
+        fakeReq("198.51.100.25", {
+          "cf-connecting-ip": "203.0.113.99",
+          "x-forwarded-for": "203.0.113.88"
+        })
+      )
+    ).toBe("198.51.100.25");
+
+    // Loopback cloudflared proxy trusts cf-connecting-ip and x-forwarded-for
+    expect(
+      extractClientIp(
+        fakeReq("::ffff:127.0.0.1", {
+          "cf-connecting-ip": "203.0.113.99"
+        })
+      )
+    ).toBe("203.0.113.99");
+    expect(
+      extractClientIp(
+        fakeReq("::1", {
+          "x-forwarded-for": "203.0.113.77, 10.0.0.1"
+        })
+      )
+    ).toBe("203.0.113.77");
+  });
+
+  it("updates live support guest displayName with control-char sanitization", async () => {
+    const rootDir = await makeTempDir("nomsod-support-hub-rename-");
+    const store = new SupportSessionStore({ rootDir, nodeName: "undie" });
+    await store.initialize();
+    const { session, redeemToken } = await store.createSession({ label: "Guest PC" });
+
+    const { hub, url } = await startSupportHub(store);
+    const guest = connectWs(url);
+    await once(guest.ws, "open");
+    guest.ws.send(
+      JSON.stringify({
+        type: "hello",
+        device: {
+          deviceId: "ignored",
+          displayName: "Ignored",
+          hostname: "guest-pc",
+          platform: "win32",
+          arch: "x64",
+          version: "0.4.95",
+          capabilities: ["support.guest"]
+        },
+        supportRedeemToken: redeemToken
+      })
+    );
+    await until(() => guest.messages.some(m => m.type === "ready"));
+
+    expect(hub.updateSupportDeviceLabel(session.deviceId, "งานธุรการ\r\nห้อง 1")).toBe(true);
+    expect(hub.listDevices()[0].displayName).toBe("งานธุรการ ห้อง 1");
+    expect(hub.updateSupportDeviceLabel(session.deviceId, "\r\n\t")).toBe(false);
+  });
+
+  it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", () => {
+    const dashSource = readFileSync(path.resolve("src/supervisor/dashboard.ts"), "utf8");
+    const scriptMatch = dashSource.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const clientScript = scriptMatch![1];
+    expect(clientScript).not.toMatch(/\brenameSupportSession\s*\(/);
+    expect(clientScript).toMatch(/renameSupportSessionUi\(d\.supportSessionId \|\| d\.deviceId, d\.displayName, rbtn\)/);
+    expect(clientScript).toMatch(/revokeSupportSession\(d\.supportSessionId \|\| d\.deviceId, ebtn\)/);
+  });
+
+  it("support-bootstrap.ps1 hardens UAC elevation, WorkingDirectory, and manifest origin", () => {
+    const ps1 = readFileSync(path.resolve("scripts/windows/support-bootstrap.ps1"), "utf8");
+    expect(ps1).toContain("Test-SafeTempSupportPath");
+    expect(ps1).toContain("Bootstrap script integrity mismatch");
+    expect(ps1).toContain("Support bundle URL origin mismatch");
+    expect(ps1).toContain("Unsafe zip entry path");
+    expect(ps1).toContain('WorkingDirectory = "' + "' + (Escape-CSharpString $WorkDir)");
   });
 });
