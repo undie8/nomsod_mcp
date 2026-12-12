@@ -2,6 +2,7 @@ param(
   [string]$Root = "",
   [string]$PublicBaseUrl = "https://mcp.nomsod.net",
   [string]$DistributionTarget = "",
+  [switch]$NoPromote,
   [switch]$Push,
   [switch]$SyncPeers
 )
@@ -10,6 +11,14 @@ $ErrorActionPreference = "Stop"
 
 if (-not $Root) {
   $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+}
+
+if (-not $DistributionTarget -and -not $NoPromote -and $env:LOCALAPPDATA) {
+  $defaultRuntimeRoot = Join-Path $env:LOCALAPPDATA "Nomsod MCP"
+  if (Test-Path (Join-Path $defaultRuntimeRoot ".env")) {
+    $DistributionTarget = Join-Path $defaultRuntimeRoot "data\distribution"
+    Write-Host "Auto-detected live runtime distribution target: $DistributionTarget (pass -NoPromote to skip promotion)"
+  }
 }
 
 $version = ([IO.File]::ReadAllText((Join-Path $Root "VERSION"))).Trim()
