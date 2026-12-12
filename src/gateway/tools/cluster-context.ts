@@ -305,7 +305,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
             .describe("Set true to include saved previous revisions (up to 10) for reference or rollback."),
           revision: z
             .string()
-            .regex(/^\d+\.\d+$/)
+            .regex(/^\d{1,6}\.\d{1,6}$/)
             .optional()
             .describe("Optional specific revision string (e.g. '1.0', '1.1') to retrieve as requestedRevision without loading full history.")
         })

@@ -82,17 +82,23 @@ const MAX_SEARCH_CONTENT_TOTAL_CHARS = 32_000;
 const RECONCILE_CONCURRENCY = 16;
 const MEMORY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const CATEGORY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const REVISION_RE = /^(\d+)\.(\d+)$/;
+const REVISION_RE = /^(\d{1,6})\.(\d{1,6})$/;
 const MAX_CHANGE_NOTE_CHARS = 240;
+const THAI_OR_CJK_RE = /[\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+const THAI_DIFF_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("th", { granularity: "word" })
+    : null;
+
+export function parseRevision(raw?: string): string | null {
+  if (typeof raw !== "string") return null;
+  const m = REVISION_RE.exec(raw.trim());
+  if (!m) return null;
+  return `${Number(m[1])}.${Number(m[2])}`;
+}
 
 export function normalizeRevision(raw?: string): string {
-  if (typeof raw === "string") {
-    const m = REVISION_RE.exec(raw.trim());
-    if (m) {
-      return `${Number(m[1])}.${Number(m[2])}`;
-    }
-  }
-  return "1.0";
+  return parseRevision(raw) ?? "1.0";
 }
 
 export function bumpRevision(current: string, bump: MemoryVersionBump): string {
@@ -102,14 +108,39 @@ export function bumpRevision(current: string, bump: MemoryVersionBump): string {
   return bump === "major" ? `${major + 1}.0` : `${major}.${minor + 1}`;
 }
 
+function addDiffToken(counts: Map<string, number>, tok: string): void {
+  if (!tok) return;
+  counts.set(tok, (counts.get(tok) ?? 0) + 1);
+}
+
 function tokenizeForDiff(text: string): Map<string, number> {
   const counts = new Map<string, number>();
-  const tokens = text
+  const parts = text
     .toLowerCase()
     .split(/[\s.,;:!?()[\]{}<>"'`/\\|+=*-]+/)
     .filter(Boolean);
-  for (const tok of tokens) {
-    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  for (const part of parts) {
+    if (THAI_OR_CJK_RE.test(part)) {
+      let segmented = 0;
+      if (THAI_DIFF_SEGMENTER) {
+        for (const seg of THAI_DIFF_SEGMENTER.segment(part)) {
+          if (seg.isWordLike && seg.segment.trim()) {
+            addDiffToken(counts, seg.segment.trim());
+            segmented += 1;
+          }
+        }
+      }
+      if (segmented <= 1 && part.length >= 4) {
+        const chars = Array.from(part);
+        for (let i = 0; i <= chars.length - 3; i++) {
+          addDiffToken(counts, chars.slice(i, i + 3).join(""));
+        }
+      } else if (segmented === 0) {
+        addDiffToken(counts, part);
+      }
+    } else {
+      addDiffToken(counts, part);
+    }
   }
   return counts;
 }
@@ -137,10 +168,12 @@ export function detectMemoryBump(
   return diceDistance >= 0.35 ? "major" : "minor";
 }
 
-function sameStringArray(a: string[], b: string[]): boolean {
+function sameTagSet(a: string[], b: string[]): boolean {
   if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  for (const item of b) {
+    if (!setA.has(item)) return false;
   }
   return true;
 }
@@ -832,7 +865,7 @@ export class ClusterMemoryStore {
         memoryId: rec.memoryId,
         title: rec.title,
         category: rec.category,
-        tags: rec.tags,
+        tags: [...rec.tags],
         revision: normalizeRevision(rec.revision),
         historyCount: rec.history?.length ?? 0,
         preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
@@ -886,10 +919,17 @@ export class ClusterMemoryStore {
     const includeHistory = Boolean(params.includeHistory);
     let memoryView: MemoryRecord;
     if (includeHistory) {
-      memoryView = { ...record, revision: rev, ...(historyCount > 0 ? { history } : {}) };
+      memoryView = {
+        ...record,
+        tags: [...record.tags],
+        revision: rev,
+        ...(historyCount > 0
+          ? { history: history.map(h => ({ ...h, tags: [...h.tags] })) }
+          : {})
+      };
     } else {
       const { history: _omitted, ...rest } = record;
-      memoryView = { ...rest, revision: rev };
+      memoryView = { ...rest, tags: [...record.tags], revision: rev };
     }
     const result: MemoryGetResult = {
       found: true,
@@ -897,21 +937,24 @@ export class ClusterMemoryStore {
       sha256,
       historyCount
     };
-    if (params.revision) {
-      const targetRev = normalizeRevision(params.revision);
-      if (targetRev === rev) {
+    if (params.revision !== undefined) {
+      const targetRev = parseRevision(params.revision);
+      if (!targetRev) {
+        result.requestedRevision = null;
+      } else if (targetRev === rev) {
         result.requestedRevision = {
           revision: rev,
           title: record.title,
           category: record.category,
-          tags: record.tags,
+          tags: [...record.tags],
           content: record.content,
           updatedAtMs: record.updatedAtMs,
           originNode: record.originNode,
           ...(record.changeNote ? { changeNote: record.changeNote } : {})
         };
       } else {
-        result.requestedRevision = history.find(h => normalizeRevision(h.revision) === targetRev) ?? null;
+        const matched = history.find(h => normalizeRevision(h.revision) === targetRev);
+        result.requestedRevision = matched ? { ...matched, tags: [...matched.tags] } : null;
       }
     }
     return result;
@@ -1106,15 +1149,16 @@ export class ClusterMemoryStore {
       let revision = "1.0";
       let previousRevision: string | undefined;
       let history: MemoryRevisionEntry[] = [];
+      let contentChanged = !existing;
 
       if (existing) {
         const prev = existing.record;
         const prevRev = normalizeRevision(prev.revision);
-        const contentChanged =
+        contentChanged =
           prev.title !== title ||
           prev.category !== category ||
           prev.content !== content ||
-          !sameStringArray(prev.tags, nextTags);
+          !sameTagSet(prev.tags, nextTags);
         if (contentChanged) {
           previousRevision = prevRev;
           const bumpMode: MemoryVersionBump =
@@ -1144,6 +1188,10 @@ export class ClusterMemoryStore {
         }
       }
 
+      const nextChangeNote = contentChanged
+        ? rawChangeNote
+        : (rawChangeNote ?? existing?.record.changeNote);
+
       const buildRecord = (hist: MemoryRevisionEntry[]): MemoryRecord => ({
         version: 1,
         memoryId,
@@ -1155,7 +1203,7 @@ export class ClusterMemoryStore {
         updatedAtMs: nowMs,
         originNode: this.nodeName,
         revision,
-        ...(rawChangeNote ? { changeNote: rawChangeNote } : {}),
+        ...(nextChangeNote ? { changeNote: nextChangeNote } : {}),
         ...(hist.length > 0 ? { history: hist } : {}),
         ...(accountEmail ? { accountEmail } : {}),
         ...(chatPlatform ? { chatPlatform } : {}),
@@ -1167,11 +1215,16 @@ export class ClusterMemoryStore {
       let record = buildRecord(history);
       let serialized = JSON.stringify(record, null, 2);
       let bytes = Buffer.byteLength(serialized, "utf8");
+      let historyTrimmed = false;
       while (bytes > this.maxFileBytes && history.length > 0) {
         history = history.slice(0, -1);
+        historyTrimmed = true;
         record = buildRecord(history);
         serialized = JSON.stringify(record, null, 2);
         bytes = Buffer.byteLength(serialized, "utf8");
+      }
+      if (historyTrimmed) {
+        truncatedFields.push("history");
       }
       if (bytes > this.maxFileBytes) {
         throw new Error(`Memory record exceeds maxFileBytes (${this.maxFileBytes}).`);
@@ -1519,7 +1572,11 @@ export class ClusterMemoryStore {
             const raw = Object.hasOwn(itemsMap, item.id) ? itemsMap[item.id] : undefined;
             if (typeof raw !== "string") continue;
             const rawBytes = Buffer.byteLength(raw, "utf8");
-            if (rawBytes > this.maxFileBytes || totalFetchedBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) continue;
+            if (rawBytes > this.maxFileBytes) {
+              this.log("warn", `memory batch sync "${item.id}" from ${peerBase} skipped: ${rawBytes} bytes exceeds maxFileBytes (${this.maxFileBytes}).`);
+              continue;
+            }
+            if (totalFetchedBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) continue;
             const sha = sha256Utf8(raw);
             if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
             if (!this.parseMemoryJson(raw, item.id)) continue;

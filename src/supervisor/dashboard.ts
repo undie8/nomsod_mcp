@@ -1018,6 +1018,7 @@ async function openMemoryModal(memoryId) {
         const revSum = document.createElement("summary");
         revSum.className = "mono-meta";
         revSum.style.cursor = "pointer";
+        revSum.style.wordBreak = "break-word";
         revSum.textContent =
           "v" + (h.revision || "1.0") +
           " · " + fmtTime(h.updatedAtMs) +
@@ -1026,15 +1027,26 @@ async function openMemoryModal(memoryId) {
         revBox.appendChild(revSum);
         const revTop = el("div", "item-top");
         revTop.style.marginTop = "8px";
-        revTop.appendChild(el("div", "item-title", h.title || m.title));
+        const revTitleWrap = el("div", "item-title-wrap");
+        revTitleWrap.appendChild(el("div", "item-title", h.title || m.title));
+        revTop.appendChild(revTitleWrap);
         const revCopy = el("button", "", "Copy v" + (h.revision || "1.0"));
         revCopy.type = "button";
+        revCopy.style.flexShrink = "0";
+        revCopy.style.whiteSpace = "nowrap";
         revCopy.addEventListener("click", ev => {
           ev.stopPropagation();
           void copyText(h.content || "", "memory v" + (h.revision || "1.0"));
         });
         revTop.appendChild(revCopy);
         revBox.appendChild(revTop);
+        const revTags = el("div", "tags");
+        revTags.style.marginTop = "6px";
+        if (h.category) revTags.appendChild(el("span", "tag", h.category));
+        if (Array.isArray(h.tags)) {
+          for (const ht of h.tags) revTags.appendChild(el("span", "tag", ht));
+        }
+        if (revTags.childNodes.length) revBox.appendChild(revTags);
         revBox.appendChild(el("pre", "sec-pre", h.content || ""));
         details.appendChild(revBox);
       }
@@ -2589,7 +2601,7 @@ function renderList() {
       const tw = el("div", "item-title-wrap");
       tw.appendChild(el("div", "item-title", m.title));
       top.appendChild(tw);
-      const right = el("div", "tags");
+      const right = el("div", "item-right tags");
       right.appendChild(el("span", "tag", "v" + (m.revision || "1.0")));
       right.appendChild(el("span", "tag", m.category));
       top.appendChild(right);

@@ -376,5 +376,90 @@ describe("Slice 3: ClusterMemoryStore CRUD, search, SHA guard, and peer sync", (
     expect(fullGet.memory?.revision).toBe("2.6");
     expect(fullGet.historyCount).toBe(5);
     expect(fullGet.memory?.history?.map(h => h.revision)).toEqual(["2.5", "2.4", "2.3", "2.2", "2.1"]);
+
+    // 8. Invalid revision returns requestedRevision: null instead of coercing to 1.0
+    const badRevGet = await store.getMemory({ memoryId: "cluster-ports", revision: "v1.1" });
+    expect(badRevGet.requestedRevision).toBeNull();
+  });
+
+  it("segments Thai text accurately for minor/major bump, preserves changeNote on metadata-only save, trims history on maxFileBytes, and syncs history across peers", async () => {
+    const rootA = await makeTempDir("nomsod-mem-th-a-");
+    const rootB = await makeTempDir("nomsod-mem-th-b-");
+    const clusterKey = "test-cluster-key-rev-sync";
+    let peerAUrl = "";
+    let peerBUrl = "";
+
+    const storeA = new ClusterMemoryStore({
+      rootDir: rootA,
+      nodeName: "Undie",
+      clusterId: "test-cluster",
+      clusterKey,
+      maxFileBytes: 4096,
+      resolvePeers: async () => (peerBUrl ? [peerBUrl] : [])
+    });
+    const storeB = new ClusterMemoryStore({
+      rootDir: rootB,
+      nodeName: "mac",
+      clusterId: "test-cluster",
+      clusterKey,
+      maxFileBytes: 4096,
+      resolvePeers: async () => (peerAUrl ? [peerAUrl] : [])
+    });
+    await storeA.initialize();
+    await storeB.initialize();
+    peerAUrl = await startMemoryPeerServer(storeA);
+    peerBUrl = await startMemoryPeerServer(storeB);
+
+    // Thai minor edit should bump 1.0 -> 1.1 (not 2.0)
+    const th1 = await storeA.saveMemory({
+      memoryId: "thai-notes",
+      title: "คู่มือการตั้งค่าคลัสเตอร์นมสด",
+      category: "environment",
+      tags: ["thai", "cluster"],
+      content: "ระบบคลัสเตอร์นมสดทำงานบนพอร์ต 3219 และซิงค์ข้อมูลอัตโนมัติระหว่างเครื่องหลักกับเครื่องแมคทุกสามสิบวินาทีผ่านเครือข่ายส่วนตัว",
+      changeNote: "บันทึกครั้งแรก"
+    });
+    expect(th1.revision).toBe("1.0");
+
+    const th2 = await storeA.saveMemory({
+      memoryId: "thai-notes",
+      title: "คู่มือการตั้งค่าคลัสเตอร์นมสด",
+      category: "environment",
+      tags: ["cluster", "thai"], // reordered tags + small Thai edit
+      content: "ระบบคลัสเตอร์นมสดทำงานบนพอร์ต 34100 และซิงค์ข้อมูลอัตโนมัติระหว่างเครื่องหลักกับเครื่องแมคทุกสามสิบวินาทีผ่านเครือข่ายส่วนตัว",
+      changeNote: "อัปเดตเลขพอร์ต"
+    });
+    expect(th2.revision).toBe("1.1");
+
+    // Metadata-only save (same content/title/category and same tag set in different order) preserves changeNote & revision
+    const thMeta = await storeA.saveMemory({
+      memoryId: "thai-notes",
+      title: "คู่มือการตั้งค่าคลัสเตอร์นมสด",
+      category: "environment",
+      tags: ["thai", "cluster"],
+      content: "ระบบคลัสเตอร์นมสดทำงานบนพอร์ต 34100 และซิงค์ข้อมูลอัตโนมัติระหว่างเครื่องหลักกับเครื่องแมคทุกสามสิบวินาทีผ่านเครือข่ายส่วนตัว",
+      lastVerifiedAtMs: Date.now()
+    });
+    expect(thMeta.revision).toBe("1.1");
+    expect(thMeta.historyCount).toBe(1);
+    const metaRead = await storeA.getMemory({ memoryId: "thai-notes" });
+    expect(metaRead.memory?.changeNote).toBe("อัปเดตเลขพอร์ต");
+
+    // Peer sync replicates revision, changeNote, and history
+    await storeB.syncWithPeers();
+    const onB = await storeB.getMemory({ memoryId: "thai-notes", includeHistory: true });
+    expect(onB.found).toBe(true);
+    expect(onB.memory?.revision).toBe("1.1");
+    expect(onB.memory?.changeNote).toBe("อัปเดตเลขพอร์ต");
+    expect(onB.historyCount).toBe(1);
+    expect(onB.memory?.history?.[0].revision).toBe("1.0");
+
+    // maxFileBytes trimming drops oldest history and records "history" in truncatedFields
+    const bigBody = "A".repeat(1600);
+    await storeA.saveMemory({ memoryId: "big-mem", title: "Big", content: `${bigBody} v1` });
+    await storeA.saveMemory({ memoryId: "big-mem", title: "Big", content: `${bigBody} v2` });
+    const big3 = await storeA.saveMemory({ memoryId: "big-mem", title: "Big", content: `${bigBody} v3` });
+    expect(big3.truncatedFields).toContain("history");
+    expect(big3.historyCount).toBeLessThan(2);
   });
 });
