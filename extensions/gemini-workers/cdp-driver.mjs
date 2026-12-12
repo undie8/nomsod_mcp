@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 
@@ -237,7 +238,38 @@ const QUOTA_LIMIT_RE =
 const TRANSIENT_ERROR_RE =
   /^(something went wrong|try again later|เกิดข้อผิดพลาด|ลองอีกครั้งในภายหลัง|ไม่สามารถตอบ.{0,20}ได้ในขณะนี้)/i;
 
-export function findChromeBinary() {
+export function isHeadlessShellBinary(binPath) {
+  return /chrome-headless-shell/i.test(path.basename(String(binPath || "")));
+}
+
+export function findChromeBinary({ headless = false } = {}) {
+  // For headless worker runs, prefer chrome-headless-shell if installed/configured (lower RAM/CPU, same Blink+V8)
+  if (headless && process.env.NOMSOD_HEADLESS_SHELL_DISABLE !== "1") {
+    if (process.env.NOMSOD_CHROME_HEADLESS_BIN && fs.existsSync(process.env.NOMSOD_CHROME_HEADLESS_BIN)) {
+      return process.env.NOMSOD_CHROME_HEADLESS_BIN;
+    }
+    const headlessShellCandidates =
+      process.platform === "win32"
+        ? [
+            path.join(process.env.LOCALAPPDATA || "", "Nomsod MCP", "chrome-headless-shell", "chrome-headless-shell.exe"),
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome-headless-shell.exe",
+          ]
+        : process.platform === "darwin"
+          ? [
+              path.join(os.homedir(), "Library", "Application Support", "Nomsod MCP", "chrome-headless-shell", "chrome-headless-shell"),
+              "/opt/homebrew/bin/chrome-headless-shell",
+              "/usr/local/bin/chrome-headless-shell",
+            ]
+          : [
+              path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "nomsod-mcp", "chrome-headless-shell", "chrome-headless-shell"),
+              "/usr/bin/chrome-headless-shell",
+              "/usr/local/bin/chrome-headless-shell",
+            ];
+    for (const bin of headlessShellCandidates) {
+      if (bin && fs.existsSync(bin)) return bin;
+    }
+  }
+
   if (process.env.NOMSOD_CHROME_BIN && fs.existsSync(process.env.NOMSOD_CHROME_BIN)) {
     return process.env.NOMSOD_CHROME_BIN;
   }
@@ -263,6 +295,25 @@ export function findChromeBinary() {
   }
   throw new Error("Could not find Chrome/Edge executable. Set NOMSOD_CHROME_BIN.");
 }
+
+const LEAN_HEADLESS_FLAGS = [
+  "--disable-gpu",
+  "--disable-extensions",
+  "--disable-sync",
+  "--disable-component-update",
+  "--disable-default-apps",
+  "--disable-domain-reliability",
+  "--disable-breakpad",
+  "--disable-client-side-phishing-detection",
+  "--disable-hang-monitor",
+  "--disable-ipc-flooding-protection",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+  "--metrics-recording-only",
+  "--mute-audio",
+  "--no-pings",
+];
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -533,7 +584,9 @@ export async function launchProfileBrowser({
   detach = false,
   retryOnLock = true,
 }) {
-  const chromeBin = findChromeBinary();
+  const useHeadlessBin = Boolean(headless && !detach);
+  const chromeBin = findChromeBinary({ headless: useHeadlessBin });
+  const isHeadlessShell = isHeadlessShellBinary(chromeBin);
   fs.mkdirSync(profileDir, { recursive: true });
 
   // Visible Takeover Login needs exclusive profile lock -> stop any headless daemon first
@@ -554,10 +607,15 @@ export async function launchProfileBrowser({
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-networking",
-      "--disable-features=TranslateUI",
+      "--disable-features=TranslateUI,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions",
       "--window-size=1280,900",
     ];
-    if (headless) args.push("--headless=new");
+    if (headless) {
+      if (!isHeadlessShell) args.push("--headless=new");
+      if (process.env.NOMSOD_CHROME_LEAN !== "0") {
+        args.push(...LEAN_HEADLESS_FLAGS);
+      }
+    }
     args.push(url);
 
     const spawnDetached = detach || headless;
