@@ -9,6 +9,8 @@ import {
   desktopType
 } from "../src/agent/desktop-helper.js";
 
+const runLiveDesktopInput = process.env.NOMSOD_LIVE_DESKTOP_TESTS === "1";
+
 describe("Desktop Automation Cross-Platform", () => {
   it("should retrieve cursor position without error", async () => {
     if (process.platform !== "win32" && process.platform !== "darwin") {
@@ -63,7 +65,7 @@ describe("Desktop Automation Cross-Platform", () => {
     expect(res.windows.length).toBe(0);
   });
 
-  it("should simulate keypress without error", async () => {
+  it.skipIf(!runLiveDesktopInput)("should simulate keypress without error", async () => {
     if (process.platform !== "win32" && process.platform !== "darwin") {
       return;
     }
@@ -72,7 +74,7 @@ describe("Desktop Automation Cross-Platform", () => {
     expect(res.key).toBe("shift");
   });
 
-  it("should simulate layout-independent unicode typing", async () => {
+  it.skipIf(!runLiveDesktopInput)("should simulate layout-independent unicode typing", async () => {
     if (process.platform !== "win32" && process.platform !== "darwin") {
       return;
     }
