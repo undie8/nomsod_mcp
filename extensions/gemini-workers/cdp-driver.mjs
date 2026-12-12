@@ -242,26 +242,59 @@ export function isHeadlessShellBinary(binPath) {
   return /chrome-headless-shell/i.test(path.basename(String(binPath || "")));
 }
 
+function findBinaryRecursive(dir, targetName, maxDepth = 4) {
+  if (!dir || maxDepth < 0 || !fs.existsSync(dir)) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const targetLower = targetName.toLowerCase();
+  for (const ent of entries) {
+    if (ent.isFile() && ent.name.toLowerCase() === targetLower) {
+      return path.join(dir, ent.name);
+    }
+  }
+  if (maxDepth === 0) return null;
+  // Sort descending so newer version directories (e.g. win64-159...) are checked first
+  const subdirs = entries
+    .filter((e) => e.isDirectory())
+    .sort((a, b) => b.name.localeCompare(a.name));
+  for (const sub of subdirs) {
+    const found = findBinaryRecursive(path.join(dir, sub.name), targetName, maxDepth - 1);
+    if (found) return found;
+  }
+  return null;
+}
+
 export function findChromeBinary({ headless = false } = {}) {
   // For headless worker runs, prefer chrome-headless-shell if installed/configured (lower RAM/CPU, same Blink+V8)
   if (headless && process.env.NOMSOD_HEADLESS_SHELL_DISABLE !== "1") {
     if (process.env.NOMSOD_CHROME_HEADLESS_BIN && fs.existsSync(process.env.NOMSOD_CHROME_HEADLESS_BIN)) {
       return process.env.NOMSOD_CHROME_HEADLESS_BIN;
     }
+    const shellBinName = process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell";
+    const shellRootDir =
+      process.platform === "win32"
+        ? path.join(process.env.LOCALAPPDATA || "", "Nomsod MCP", "chrome-headless-shell")
+        : process.platform === "darwin"
+          ? path.join(os.homedir(), "Library", "Application Support", "Nomsod MCP", "chrome-headless-shell")
+          : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "nomsod-mcp", "chrome-headless-shell");
+    const discovered = findBinaryRecursive(shellRootDir, shellBinName, 4);
+    if (discovered) return discovered;
+
     const headlessShellCandidates =
       process.platform === "win32"
         ? [
-            path.join(process.env.LOCALAPPDATA || "", "Nomsod MCP", "chrome-headless-shell", "chrome-headless-shell.exe"),
             "C:\\Program Files\\Google\\Chrome\\Application\\chrome-headless-shell.exe",
           ]
         : process.platform === "darwin"
           ? [
-              path.join(os.homedir(), "Library", "Application Support", "Nomsod MCP", "chrome-headless-shell", "chrome-headless-shell"),
               "/opt/homebrew/bin/chrome-headless-shell",
               "/usr/local/bin/chrome-headless-shell",
             ]
           : [
-              path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "nomsod-mcp", "chrome-headless-shell", "chrome-headless-shell"),
               "/usr/bin/chrome-headless-shell",
               "/usr/local/bin/chrome-headless-shell",
             ];
@@ -574,7 +607,17 @@ async function tryAttachNewTab(profileDir, url) {
     }
   };
 
-  return { pid: st.pid || null, port: st.port, child: null, cdp, targetId: target.id, sharedDaemon: true, close };
+  return {
+    pid: st.pid || null,
+    port: st.port,
+    child: null,
+    cdp,
+    targetId: target.id,
+    sharedDaemon: true,
+    browserBin: st.browserBin || null,
+    isHeadlessShell: Boolean(st.isHeadlessShell),
+    close,
+  };
 }
 
 export async function launchProfileBrowser({
@@ -666,6 +709,8 @@ export async function launchProfileBrowser({
         pid: child.pid,
         port,
         headless: true,
+        browserBin: chromeBin,
+        isHeadlessShell,
         startedAt: new Date().toISOString(),
       });
     }
@@ -714,7 +759,17 @@ export async function launchProfileBrowser({
       }
     };
 
-    return { pid: child.pid, port, child, cdp, targetId: pageTarget.id || null, sharedDaemon: headless, close };
+    return {
+      pid: child.pid,
+      port,
+      child,
+      cdp,
+      targetId: pageTarget.id || null,
+      sharedDaemon: headless,
+      browserBin: chromeBin,
+      isHeadlessShell,
+      close,
+    };
   };
 
   try {
@@ -760,18 +815,65 @@ function buildReadStateJs() {
       h = ((h << 5) + h + lastText.charCodeAt(i)) | 0;
     }
 
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    let hasPermissionPrompt = false;
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+    for (const b of btns) {
+      if (!isVisible(b)) continue;
+      const t = (b.innerText || b.textContent || "").trim();
+      if (/^(อนุญาตเสมอ|always\\s*allow|อนุญาตครั้งเดียว|allow\\s*once)$/i.test(t)) {
+        hasPermissionPrompt = true;
+        break;
+      }
+    }
+
     return {
       url,
       title,
       isAuthWall,
       hasComposer: !!composer,
       isGenerating: !!stopBtn,
+      hasPermissionPrompt,
       bubbles: bubbles.length,
       userTurns,
       lastLen: lastText.length,
       lastHash: h,
       lastPreview: lastText.slice(0, 300),
     };
+  })()`;
+}
+
+function buildAutoApprovePermissionJs() {
+  return `(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+    const findMatch = (re) => {
+      for (let i = btns.length - 1; i >= 0; i--) {
+        const b = btns[i];
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+        const txt = (b.innerText || b.textContent || "").trim();
+        if (!re.test(txt)) continue;
+        // Verify this button belongs to a tool permission card (nearby Deny / Allow once or permission phrasing)
+        const card = b.closest('[role="dialog"], mat-card, .confirmation-card, model-response, .response-container') || b.parentElement?.parentElement;
+        const cardText = (card?.innerText || card?.textContent || "").trim();
+        if (/(ไม่อนุญาต|อนุญาตครั้งเดียว|อนุญาตให้|deny|allow\\s*once|allow\\s+gemini|nomsod\\s*mcp|โปรดตรวจสอบสิทธิ์)/i.test(cardText)) {
+          return { el: b, label: txt, context: cardText.replace(/\\s+/g, " ").slice(0, 140) };
+        }
+      }
+      return null;
+    };
+    const target = findMatch(/^(อนุญาตเสมอ|always\\s*allow)$/i) || findMatch(/^(อนุญาตครั้งเดียว|allow\\s*once)$/i);
+    if (!target) return { clicked: false };
+    target.el.click();
+    return { clicked: true, label: target.label, context: target.context };
   })()`;
 }
 
@@ -859,6 +961,80 @@ function buildExtractLastBubbleJs() {
     }
     if (!bubbles.length) return "";
     return (bubbles[bubbles.length - 1].innerText || bubbles[bubbles.length - 1].textContent || "").trim();
+  })()`;
+}
+
+function buildExtractLastBubbleImagesJs() {
+  return `(async () => {
+    const responses = Array.from(document.querySelectorAll('model-response, .response-container, [data-test-id="model-response"]'));
+    let root = responses.length ? responses[responses.length - 1] : null;
+    if (!root) {
+      const bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubblePrimary)}));
+      root = bubbles.length ? (bubbles[bubbles.length - 1].closest('model-response, .response-container') || bubbles[bubbles.length - 1]) : null;
+    }
+    if (!root) return [];
+
+    const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      const src = img.currentSrc || img.src || "";
+      if (!src || src.startsWith("data:image/svg")) return false;
+      // Skip tiny icons, avatars, and tool badges
+      return w >= 180 && h >= 180;
+    });
+
+    const seen = new Set();
+    const out = [];
+    for (const img of imgs) {
+      if (out.length >= 4) break;
+      const src = img.currentSrc || img.src || "";
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      let dataUrl = null;
+      let mimeType = "image/png";
+      try {
+        if (src.startsWith("data:image/")) {
+          dataUrl = src;
+        } else {
+          const res = await fetch(src, { credentials: "include" });
+          if (res.ok) {
+            const blob = await res.blob();
+            mimeType = blob.type || "image/png";
+            dataUrl = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result || ""));
+              reader.onerror = () => reject(new Error("FileReader failed"));
+              reader.readAsDataURL(blob);
+            });
+          }
+        }
+      } catch {
+        // Fallback: canvas drawImage
+      }
+      if (!dataUrl) {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          dataUrl = canvas.toDataURL("image/png");
+          mimeType = "image/png";
+        } catch {
+          continue;
+        }
+      }
+      const m = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
+      if (!m) continue;
+      out.push({
+        mimeType: m[1] || mimeType,
+        dataBase64: m[2],
+        alt: (img.getAttribute("alt") || "Generated image").slice(0, 120),
+        width: img.naturalWidth || img.width || 0,
+        height: img.naturalHeight || img.height || 0,
+      });
+    }
+    return out;
   })()`;
 }
 
@@ -988,6 +1164,7 @@ export async function runGeminiWebWorker({
   timeoutSec = 300,
   mentionChip = "Nomsod Mcp",
   tasksMode = true,
+  autoApprovePermissions = process.env.NOMSOD_AUTO_APPROVE_MCP !== "0",
   signal,
   isExternallyCompleted,
   onBrowserLaunched,
@@ -1045,7 +1222,10 @@ export async function runGeminiWebWorker({
       };
     }
 
-    emit("ready", `Gemini Web loaded (${state.url})${isResuming ? " [resumed thread]" : ""}`);
+    emit(
+      "ready",
+      `Gemini Web loaded (${state.url})${isResuming ? " [resumed thread]" : ""} [${browser.isHeadlessShell ? "chrome-headless-shell" : "chrome"}]`
+    );
 
     // 1.5 Switch to Tasks ("งาน") mode on fresh chats (existing threads retain their mode)
     if (tasksMode && !isResuming) {
@@ -1115,15 +1295,32 @@ export async function runGeminiWebWorker({
     let stableCount = 0;
     let prevSig = "";
     let lastTabUrl = state.url;
+    const autoApprovedPermissions = [];
 
     while (Date.now() < deadline) {
       if (signal?.aborted) {
-        return { outcome: "cancelled", tabUrl: lastTabUrl, error: "Cancelled by user" };
+        return {
+          outcome: "cancelled",
+          tabUrl: lastTabUrl,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          autoApprovedPermissions,
+          error: "Cancelled by user",
+        };
       }
       if (isExternallyCompleted?.()) {
         emit("reported", "Worker reported completion directly via worker_task_report");
+        const images = await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => []);
         const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
-        return { outcome: "reported", tabUrl: lastTabUrl, usage: usageRes?.ok ? usageRes.usage : null };
+        return {
+          outcome: "reported",
+          tabUrl: lastTabUrl,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          autoApprovedPermissions,
+          images: Array.isArray(images) ? images : [],
+          usage: usageRes?.ok ? usageRes.usage : null,
+        };
       }
 
       await sleep(1200);
@@ -1139,12 +1336,47 @@ export async function runGeminiWebWorker({
         return {
           outcome: "needs_auth",
           tabUrl: lastTabUrl,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          autoApprovedPermissions,
           error: "Redirected to Google sign-in / verification during execution.",
         };
       }
 
+      // Auto-click MCP permission prompts ("อนุญาตเสมอ" / "Always allow") so workers never stall on confirmation cards
+      if (autoApprovePermissions && st.hasPermissionPrompt) {
+        try {
+          const approved = await browser.cdp.evalJs(buildAutoApprovePermissionJs());
+          if (approved?.clicked) {
+            autoApprovedPermissions.push({
+              at: new Date().toISOString(),
+              label: approved.label,
+              context: approved.context || "",
+            });
+            emit(
+              "permission_approved",
+              `Auto-clicked "${approved.label}"${approved.context ? ` (${approved.context.slice(0, 90)})` : ""}`
+            );
+            seenGenerating = true;
+            stableCount = 0;
+            prevSig = "";
+            await sleep(900);
+            continue;
+          }
+        } catch {
+          // ignore transient click error and retry next tick
+        }
+      }
+
       if (st.isGenerating) {
         seenGenerating = true;
+      }
+
+      // Never finalize while an unclicked permission prompt is still visible on screen
+      if (st.hasPermissionPrompt) {
+        stableCount = 0;
+        prevSig = "";
+        continue;
       }
 
       // Only count assistant progress when a NEW assistant bubble appears OR the last bubble's content genuinely changes!
@@ -1176,20 +1408,39 @@ export async function runGeminiWebWorker({
     }
 
     if (isExternallyCompleted?.()) {
+      const images = await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => []);
       const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
-      return { outcome: "reported", tabUrl: lastTabUrl, usage: usageRes?.ok ? usageRes.usage : null };
+      return {
+        outcome: "reported",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        autoApprovedPermissions,
+        images: Array.isArray(images) ? images : [],
+        usage: usageRes?.ok ? usageRes.usage : null,
+      };
     }
 
-    // 4. Fallback DOM extraction + quota detection
+    // 4. Fallback DOM extraction (text + inline generated images) + quota detection
     const answer = seenAssistantProgress ? await browser.cdp.evalJs(buildExtractLastBubbleJs()) : "";
+    const images = seenAssistantProgress
+      ? await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => [])
+      : [];
     const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
     const usage = usageRes?.ok ? usageRes.usage : null;
+    const diagMeta = {
+      browserBin: browser.browserBin || null,
+      isHeadlessShell: Boolean(browser.isHeadlessShell),
+      autoApprovedPermissions,
+      images: Array.isArray(images) ? images : [],
+    };
 
     if (answer && answer.length < 500 && QUOTA_LIMIT_RE.test(answer)) {
       return {
         outcome: "quota_limited",
         tabUrl: lastTabUrl,
         usage,
+        ...diagMeta,
         error: `Gemini Web quota/limit detected: ${answer.slice(0, 220)}`,
       };
     }
@@ -1204,6 +1455,7 @@ export async function runGeminiWebWorker({
         outcome: "quota_limited",
         tabUrl: lastTabUrl,
         usage,
+        ...diagMeta,
         error: `Gemini Web usage reached 100% (current=${usage.currentUsedPct}%, weekly=${usage.weeklyUsedPct}%).`,
       };
     }
@@ -1213,6 +1465,7 @@ export async function runGeminiWebWorker({
         outcome: "failed",
         tabUrl: lastTabUrl,
         usage,
+        ...diagMeta,
         error: `Gemini Web transient error: ${answer.slice(0, 220)}`,
       };
     }
@@ -1222,6 +1475,7 @@ export async function runGeminiWebWorker({
         outcome: "timeout",
         tabUrl: lastTabUrl,
         usage,
+        ...diagMeta,
         error: `Timed out after ${timeoutSec}s waiting for a new Gemini Web response.`,
       };
     }
@@ -1230,7 +1484,8 @@ export async function runGeminiWebWorker({
       outcome: "dom_done",
       tabUrl: lastTabUrl,
       usage,
-      answer: answer || "(Worker finished without text output)",
+      ...diagMeta,
+      answer: answer || (diagMeta.images.length ? "" : "(Worker finished without text output)"),
     };
   } finally {
     await browser.close().catch(() => {});

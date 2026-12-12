@@ -24,6 +24,7 @@ import {
   getAccount,
   getLatestTaskEvent,
   getLocalNodeName,
+  getLogsDir,
   getMaxConcurrentWorkers,
   getOrCreateDashboardToken,
   getPoolBoard,
@@ -126,6 +127,8 @@ async function dispatchToRemotePeer({
   accountId,
   prompt,
   dispatchedPrompt,
+  handoffContext = "",
+  mode = "work",
   resumeTabUrl = null,
   nomsodSessionId = null,
   title = "",
@@ -155,6 +158,8 @@ async function dispatchToRemotePeer({
       accountId,
       prompt,
       dispatchedPrompt,
+      handoffContext,
+      mode,
       resumeTabUrl,
       nomsodSessionId,
       title,
@@ -213,11 +218,32 @@ function startRemoteTaskPolling({ localTaskId, peerBaseUrl, peerNode, remoteTask
       }
       if (rt.status !== "running") {
         remoteTaskMap.delete(localTaskId);
+        // Mirror any inline generated images from peer's /api/uploads/ so local dashboard renders them offline
+        const summaryText = String(rt.resultSummary || "");
+        const imgRefs = summaryText.match(/\/api\/uploads\/([a-zA-Z0-9._-]+)/g) || [];
+        for (const ref of imgRefs) {
+          const fname = path.basename(ref);
+          const localDst = path.join(getUploadsDir(), fname);
+          if (!fs.existsSync(localDst)) {
+            try {
+              const imgRes = await fetch(`${peerBaseUrl}/api/uploads/${encodeURIComponent(fname)}`, {
+                headers: { "x-workers-token": SHARED_TOKEN },
+                signal: AbortSignal.timeout(15_000),
+              });
+              if (imgRes.ok) {
+                const ab = await imgRes.arrayBuffer();
+                fs.writeFileSync(localDst, Buffer.from(ab));
+              }
+            } catch {
+              // fallback: GET /api/uploads/:name will also proxy from peer on demand
+            }
+          }
+        }
         updateTask(
           localTaskId,
           {
             status: rt.status,
-            resultSummary: rt.resultSummary || "",
+            resultSummary: summaryText,
             resultSource: `remote:${peerNode}`,
             artifactPaths: Array.isArray(rt.artifactPaths) ? rt.artifactPaths : [],
             tabUrl: rt.tabUrl || null,
@@ -355,7 +381,10 @@ function assertConcurrencyCapacity() {
   }
 }
 
-function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionId = null }) {
+function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionId = null, mode = "work" }) {
+  if (mode === "chat") {
+    return handoffContext ? `${handoffContext}\n\n${prompt}` : prompt;
+  }
   const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
   const parts = [
     `[NOMSOD_WORKER_TASK:${taskId}]`,
@@ -363,6 +392,7 @@ function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionI
     "Rules:",
     "- Do NOT call worker_task_dispatch (no nested worker spawning).",
     "- Execute the task directly using Nomsod MCP tools as needed.",
+    "- If the user asks to generate images, generate and display them directly in this chat (do NOT upload to Google Drive or inspect dashboard source code — the worker captures and renders inline images automatically).",
     `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
   ];
   if (handoffContext) {
@@ -624,6 +654,11 @@ const HTML = `<!doctype html>
     .bubble p { margin: 0 0 8px; }
     .bubble p:last-child { margin-bottom: 0; }
     .bubble ul { margin: 6px 0; padding-left: 18px; }
+    .bubble img.inline-gen-img {
+      display: block; max-width: min(100%, 440px); max-height: 440px;
+      border-radius: 10px; border: 1px solid var(--border); margin: 8px 0;
+      object-fit: contain; cursor: pointer; background: var(--subtle);
+    }
     .running-box { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 12.5px; }
     .spinner {
       width: 14px; height: 14px; border: 2px solid var(--border-strong); border-top-color: var(--text);
@@ -760,6 +795,11 @@ const HTML = `<!doctype html>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                   แนบไฟล์/รูป
                 </button>
+                <span class="brand-sub">โหมด:</span>
+                <select id="chatModeSelect" title="เลือกโหมดการทำงานของ Worker">
+                  <option value="work" selected>โหมดงาน (Work + MCP)</option>
+                  <option value="chat">โหมดแชท (Chat ทั่วไป)</option>
+                </select>
                 <span class="brand-sub">ไอดี:</span>
                 <select id="chatAccountSelect"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
                 <span class="brand-sub" id="stickyHint"></span>
@@ -859,6 +899,10 @@ const HTML = `<!doctype html>
         return "\\u0000IC_" + idx + "\\u0000";
       });
       text = esc(text);
+      text = text.replace(/!\\[([^\\]]*)\\]\\(((?:https?:\\/\\/|\\/api\\/uploads\\/)[^\\s)]+)\\)/g, (_, alt, rawUrl) => {
+        const src = rawUrl.startsWith("/api/uploads/") ? (API_BASE + rawUrl) : rawUrl;
+        return '<a href="' + src + '" target="_blank" rel="noreferrer"><img class="inline-gen-img" src="' + src + '" alt="' + alt + '" loading="lazy" /></a>';
+      });
       text = text.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
       text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
       const lines = text.split("\\n");
@@ -1611,6 +1655,7 @@ const HTML = `<!doctype html>
         const preferredAccountId = document.getElementById("chatAccountSelect").disabled
           ? undefined
           : (document.getElementById("chatAccountSelect").value || undefined);
+        const mode = document.getElementById("chatModeSelect")?.value === "chat" ? "chat" : "work";
 
         const res = await api("/api/threads/" + encodeURIComponent(tid) + "/send", {
           method: "POST",
@@ -1618,6 +1663,7 @@ const HTML = `<!doctype html>
           body: JSON.stringify({
             prompt: text || "กรุณาวิเคราะห์ไฟล์/รูปภาพที่แนบมา",
             accountId: preferredAccountId,
+            mode,
             attachments: pendingAttachments,
           }),
         });
@@ -1801,24 +1847,26 @@ const server = http.createServer(async (req, res) => {
         attachmentPaths.push(abs);
       }
 
+      const mode = body.mode === "chat" ? "chat" : "work";
       const task = createTask({
         title: String(body.title || prompt).slice(0, 80),
         prompt,
         accountId: account.id,
         resumeTabUrl: body.resumeTabUrl || null,
         attachments: attachmentPaths,
+        mentionNomsod: mode !== "chat",
         nomsodSessionId: body.nomsodSessionId || null,
         notifyTelegram: false,
         headless: account.headless,
       });
-      const fullPrompt =
-        typeof body.dispatchedPrompt === "string" && body.dispatchedPrompt.trim()
-          ? body.dispatchedPrompt
-          : buildWorkerPrompt({
-              taskId: task.taskId,
-              prompt,
-              nomsodSessionId: body.nomsodSessionId || null,
-            });
+      // Always build prompt using THIS node's actual task.taskId so worker_task_report matches our DB!
+      const fullPrompt = buildWorkerPrompt({
+        taskId: task.taskId,
+        prompt,
+        handoffContext: typeof body.handoffContext === "string" ? body.handoffContext : "",
+        nomsodSessionId: body.nomsodSessionId || null,
+        mode,
+      });
       updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
       spawnRunnerForTask(task.taskId);
       sendJson(res, 200, {
@@ -1863,11 +1911,69 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Serve uploaded files/images safely
+    // Worker execution telemetry & per-task logs for ongoing development
+    if (req.method === "GET" && pathname === "/api/logs") {
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 50)));
+      const histFile = path.join(getLogsDir(), "worker-history.jsonl");
+      let entries = [];
+      if (fs.existsSync(histFile)) {
+        const rawLines = fs.readFileSync(histFile, "utf8").split(/\r?\n/).filter(Boolean);
+        entries = rawLines
+          .slice(-limit)
+          .reverse()
+          .map((line) => {
+            try {
+              return JSON.parse(line);
+            } catch {
+              return { raw: line };
+            }
+          });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        hostNode: getLocalNodeName(),
+        logsDir: getLogsDir(),
+        count: entries.length,
+        entries,
+      });
+      return;
+    }
+
+    const taskLogMatch = pathname.match(/^\/api\/logs\/([a-zA-Z0-9._-]+)$/);
+    if (req.method === "GET" && taskLogMatch) {
+      const safeId = path.basename(taskLogMatch[1]).replace(/\.log$/i, "");
+      const logPath = path.join(getLogsDir(), `${safeId}.log`);
+      if (!fs.existsSync(logPath)) {
+        sendJson(res, 404, { ok: false, error: `Log not found for ${safeId}` });
+        return;
+      }
+      const content = fs.readFileSync(logPath, "utf8");
+      sendJson(res, 200, { ok: true, taskId: safeId, hostNode: getLocalNodeName(), content });
+      return;
+    }
+
+    // Serve uploaded/generated files/images safely (with peer fallback for synced threads)
     const uploadGetMatch = pathname.match(/^\/api\/uploads\/([a-zA-Z0-9._-]+)$/);
     if (req.method === "GET" && uploadGetMatch) {
       const safeName = path.basename(uploadGetMatch[1]);
       const fullPath = path.join(getUploadsDir(), safeName);
+      if (!fs.existsSync(fullPath)) {
+        for (const peerBase of PEERS) {
+          try {
+            const pr = await fetch(`${peerBase}/api/uploads/${encodeURIComponent(safeName)}`, {
+              headers: { "x-workers-token": SHARED_TOKEN },
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (pr.ok) {
+              const ab = await pr.arrayBuffer();
+              fs.writeFileSync(fullPath, Buffer.from(ab));
+              break;
+            }
+          } catch {
+            // try next peer
+          }
+        }
+      }
       if (!fs.existsSync(fullPath)) {
         sendJson(res, 404, { ok: false, error: "File not found" });
         return;
@@ -2262,6 +2368,7 @@ const server = http.createServer(async (req, res) => {
         thMetaForSend?.linkedSessionId ||
         null;
 
+      const mode = body.mode === "chat" ? "chat" : "work";
       const task = createTask({
         title: prompt.slice(0, 80),
         prompt,
@@ -2269,6 +2376,7 @@ const server = http.createServer(async (req, res) => {
         threadId,
         resumeTabUrl,
         attachments: attachmentPaths,
+        mentionNomsod: mode !== "chat",
         nomsodSessionId: effectiveSessionId,
         headless: account.headless,
       });
@@ -2278,6 +2386,7 @@ const server = http.createServer(async (req, res) => {
         prompt,
         handoffContext,
         nomsodSessionId: effectiveSessionId,
+        mode,
       });
       updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
 
@@ -2299,7 +2408,8 @@ const server = http.createServer(async (req, res) => {
           peerNode: remoteTarget.peerNode,
           accountId: account.id,
           prompt,
-          dispatchedPrompt: fullPrompt,
+          handoffContext,
+          mode,
           resumeTabUrl: null,
           nomsodSessionId: effectiveSessionId,
           title: prompt.slice(0, 80),
