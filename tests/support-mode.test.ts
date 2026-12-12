@@ -687,7 +687,7 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
     }
   });
 
-  it("registers all 3 support tools via securedToolConfig in src/gateway/tools/support.ts", async () => {
+  it("registers all 4 support tools via securedToolConfig in src/gateway/tools/support.ts", async () => {
     const registered: Array<{ name: string; config: any; handler: any }> = [];
     const fakeServer = {
       registerTool: vi.fn((name: string, config: any, handler: any) => {
@@ -701,6 +701,13 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
         ...params
       })),
       listSupportSessions: vi.fn(async () => ({ sessions: [] })),
+      renameSupportSession: vi.fn(async (params: any) => ({
+        ok: true,
+        sessionId: "sup_test_1",
+        deviceId: "support_12345678",
+        label: params.label,
+        online: true
+      })),
       endSupportSession: vi.fn(async (params: any) => ({
         ok: true,
         sessionId: params.sessionIdOrDeviceId
@@ -730,9 +737,10 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
     expect(registered.map(r => r.name)).toEqual([
       "create_support_session",
       "list_support_sessions",
+      "rename_support_session",
       "end_support_session"
     ]);
-    expect(securedCalls).toBe(3);
+    expect(securedCalls).toBe(4);
 
     for (const tool of registered) {
       expect(tool.config.scopeChallenge).toBeDefined();
@@ -754,6 +762,14 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
     const listOut = await listTool.handler({});
     expect(fakeHub.listSupportSessions).toHaveBeenCalledTimes(1);
     expect(JSON.parse(listOut.content[0].text)).toEqual({ sessions: [] });
+
+    const renameTool = registered.find(r => r.name === "rename_support_session")!;
+    const renameOut = await renameTool.handler({ sessionIdOrDeviceId: "sup_test_1", label: "งานธุรการ" });
+    expect(fakeHub.renameSupportSession).toHaveBeenCalledWith({
+      sessionIdOrDeviceId: "sup_test_1",
+      label: "งานธุรการ"
+    });
+    expect(JSON.parse(renameOut.content[0].text)).toMatchObject({ ok: true, label: "งานธุรการ" });
 
     const endTool = registered.find(r => r.name === "end_support_session")!;
     const endOut = await endTool.handler({ sessionIdOrDeviceId: "sup_test_1", reason: "done" });
