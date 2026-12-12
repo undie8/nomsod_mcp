@@ -1,0 +1,694 @@
+export const DASHBOARD_CLIENT_MODALS_SCRIPT = `
+async function setSessionStatus(sessionId, title, nextStatus, isUndo) {
+  if (busySessions.has(sessionId)) return;
+  busySessions.add(sessionId);
+  renderList();
+  try {
+    const res = await fetch("/dashboard/api/session/status", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ sessionId, status: nextStatus })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Error: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    if (activeModalSessionId === sessionId) {
+      void openSessionModal(sessionId);
+    }
+    const shortTitle = title.length > 32 ? title.slice(0, 32) + "..." : title;
+    const prevStatus = nextStatus === "done" ? "active" : "done";
+    showToast(
+      (nextStatus === "done" ? "Done: " : "Active: ") + shortTitle,
+      isUndo ? undefined : () => { void setSessionStatus(sessionId, title, prevStatus, true); }
+    );
+  } catch {
+    showToast("Network error");
+  } finally {
+    busySessions.delete(sessionId);
+    renderList();
+  }
+}
+
+async function openSessionModal(sessionId) {
+  activeModalSessionId = sessionId;
+  openModal("Loading...", sessionId, [], [el("div", "empty", "Loading session...")]);
+  try {
+    const res = await fetch("/dashboard/api/session?id=" + encodeURIComponent(sessionId) + "&mode=full", {
+      credentials: "same-origin"
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.found || !data.session) {
+      openModal("Not found", sessionId, [], [el("div", "empty", "Session not found.")]);
+      return;
+    }
+    const s = data.session;
+    const toggleBtn = el(
+      "button",
+      s.status === "active" ? "status-btn-done" : "status-btn-reopen",
+      s.status === "active" ? "Mark Done" : "Reopen"
+    );
+    toggleBtn.type = "button";
+    toggleBtn.addEventListener("click", () => {
+      void setSessionStatus(s.sessionId, s.title, s.status === "active" ? "done" : "active", false);
+    });
+
+    const nodes = [];
+    if (s.summary) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Summary"));
+      sec.appendChild(el("div", "sec-text", s.summary));
+      nodes.push(sec);
+    }
+    if (s.currentState) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Current State"));
+      sec.appendChild(el("div", "sec-text", s.currentState));
+      nodes.push(sec);
+    }
+    if (s.nextSteps && s.nextSteps.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Next Steps"));
+      const ul = el("ul", "sec-list");
+      for (const x of s.nextSteps) ul.appendChild(el("li", "", x));
+      sec.appendChild(ul);
+      nodes.push(sec);
+    }
+    if (s.decisions && s.decisions.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Decisions"));
+      const ul = el("ul", "sec-list");
+      for (const x of s.decisions) ul.appendChild(el("li", "", x));
+      sec.appendChild(ul);
+      nodes.push(sec);
+    }
+    if ((s.tags && s.tags.length) || (s.relatedRepos && s.relatedRepos.length) || (s.devices && s.devices.length)) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Metadata"));
+      const tg = el("div", "tags");
+      for (const t of s.tags || []) tg.appendChild(el("span", "tag", "#" + t));
+      for (const d of s.devices || []) tg.appendChild(el("span", "tag", "device:" + d));
+      for (const r of s.relatedRepos || []) tg.appendChild(el("span", "tag", r));
+      sec.appendChild(tg);
+      nodes.push(sec);
+    }
+    if (s.checkpoints && s.checkpoints.length) {
+      const sec = el("div");
+      sec.appendChild(el("div", "sec-label", "Checkpoints (" + s.checkpoints.length + ")"));
+      const list = el("div", "cp-list");
+      for (const cp of [...s.checkpoints].reverse()) {
+        const c = el("div", "cp-item");
+        c.appendChild(el("div", "cp-meta", fmtTime(cp.atMs) + " · " + cp.nodeName));
+        c.appendChild(el("div", "sec-text", cp.note));
+        list.appendChild(c);
+      }
+      sec.appendChild(list);
+      nodes.push(sec);
+    }
+    openModal(
+      s.title,
+      s.status.toUpperCase() + " · " + s.originNode + " · Updated " + fmtTime(s.updatedAtMs),
+      [toggleBtn],
+      nodes.length ? nodes : [el("div", "empty", "No additional details.")]
+    );
+  } catch {
+    openModal("Error", sessionId, [], [el("div", "empty", "Failed to load session.")]);
+  }
+}
+
+async function openMemoryModal(memoryId) {
+  activeModalSessionId = null;
+  openModal("Loading...", memoryId, [], [el("div", "empty", "Loading memory...")]);
+  try {
+    const res = await fetch("/dashboard/api/memory?id=" + encodeURIComponent(memoryId), {
+      credentials: "same-origin"
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.found || !data.memory) {
+      openModal("Not found", memoryId, [], [el("div", "empty", "Memory not found.")]);
+      return;
+    }
+    const m = data.memory;
+    const rev = m.revision || "1.0";
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(m.content || "", "memory"); });
+    const nodes = [];
+    if (m.tags && m.tags.length) {
+      const tg = el("div", "tags");
+      for (const t of m.tags) tg.appendChild(el("span", "tag", t));
+      nodes.push(tg);
+    }
+    if (m.changeNote) {
+      nodes.push(el("div", "mono-meta", "Change note: " + m.changeNote));
+    }
+    nodes.push(el("pre", "sec-pre", m.content || ""));
+    const hist = Array.isArray(m.history) ? m.history : [];
+    if (hist.length > 0) {
+      const details = document.createElement("details");
+      details.style.marginTop = "14px";
+      const summary = document.createElement("summary");
+      summary.className = "mono-meta";
+      summary.style.cursor = "pointer";
+      summary.textContent = "Revision history (" + hist.length + " previous)";
+      details.appendChild(summary);
+      for (const h of hist) {
+        const revBox = document.createElement("details");
+        revBox.style.marginTop = "8px";
+        revBox.style.padding = "8px 10px";
+        revBox.style.border = "1px solid var(--border)";
+        revBox.style.borderRadius = "6px";
+        const revSum = document.createElement("summary");
+        revSum.className = "mono-meta";
+        revSum.style.cursor = "pointer";
+        revSum.style.wordBreak = "break-word";
+        revSum.textContent =
+          "v" + (h.revision || "1.0") +
+          " · " + fmtTime(h.updatedAtMs) +
+          " · " + (h.originNode || "node") +
+          (h.changeNote ? " · " + h.changeNote : "");
+        revBox.appendChild(revSum);
+        const revTop = el("div", "item-top");
+        revTop.style.marginTop = "8px";
+        const revTitleWrap = el("div", "item-title-wrap");
+        revTitleWrap.appendChild(el("div", "item-title", h.title || m.title));
+        revTop.appendChild(revTitleWrap);
+        const revCopy = el("button", "", "Copy v" + (h.revision || "1.0"));
+        revCopy.type = "button";
+        revCopy.style.flexShrink = "0";
+        revCopy.style.whiteSpace = "nowrap";
+        revCopy.addEventListener("click", ev => {
+          ev.stopPropagation();
+          void copyText(h.content || "", "memory v" + (h.revision || "1.0"));
+        });
+        revTop.appendChild(revCopy);
+        revBox.appendChild(revTop);
+        const revTags = el("div", "tags");
+        revTags.style.marginTop = "6px";
+        if (h.category) revTags.appendChild(el("span", "tag", h.category));
+        if (Array.isArray(h.tags)) {
+          for (const ht of h.tags) revTags.appendChild(el("span", "tag", ht));
+        }
+        if (revTags.childNodes.length) revBox.appendChild(revTags);
+        revBox.appendChild(el("pre", "sec-pre", h.content || ""));
+        details.appendChild(revBox);
+      }
+      nodes.push(details);
+    }
+    openModal(
+      m.title,
+      "v" + rev + " · " + m.category + " · " + m.memoryId + " · " + m.originNode + " · " + fmtTime(m.updatedAtMs),
+      [copyBtn],
+      nodes
+    );
+  } catch {
+    openModal("Error", memoryId, [], [el("div", "empty", "Failed to load memory.")]);
+  }
+}
+
+async function openPolicyModal() {
+  activeModalSessionId = null;
+  openModal("AGENTS.md", "Global Policy", [], [el("div", "empty", "Loading AGENTS.md...")]);
+  try {
+    const res = await fetch("/dashboard/api/policy", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.exists) {
+      openModal("AGENTS.md", "Global Policy", [], [el("div", "empty", "Global AGENTS.md has not been created yet.")]);
+      return;
+    }
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(data.content || "", "AGENTS.md"); });
+    openModal(
+      "AGENTS.md",
+      "Global Policy · " + (data.bytes || 0) + " bytes",
+      [copyBtn],
+      [el("pre", "sec-pre", data.content || "")]
+    );
+  } catch {
+    openModal("Error", "AGENTS.md", [], [el("div", "empty", "Failed to load AGENTS.md.")]);
+  }
+}
+
+function openUpstreamMcpModal(m) {
+  activeModalSessionId = null;
+  const toggleBtn = el(
+    "button",
+    m.enabled ? "status-btn-reopen" : "status-btn-done",
+    m.enabled ? "Disable" : "Enable"
+  );
+  toggleBtn.type = "button";
+  toggleBtn.addEventListener("click", () => { void toggleUpstreamMcp(m.id, !m.enabled); closeModal(); });
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Configuration"));
+  const lines = [
+    "ID: " + m.id,
+    "Transport: " + m.transport,
+    "Status: " + (m.enabled ? "ENABLED" : "DISABLED"),
+    "Origin Node: " + (m.originNode || "-"),
+    "Updated: " + fmtTime(m.updatedAtMs)
+  ];
+  if (m.transport === "stdio") {
+    lines.push("Command: " + (m.command || "-") + (m.args && m.args.length ? " " + m.args.join(" ") : ""));
+    if (m.idleTimeoutMs) lines.push("Idle Timeout: " + Math.round(m.idleTimeoutMs / 60000) + " min");
+  } else {
+    lines.push("URL: " + (m.url || "-"));
+  }
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
+  nodes.push(meta);
+  if (m.description) {
+    const ds = el("div");
+    ds.appendChild(el("div", "sec-label", "Description"));
+    ds.appendChild(el("div", "sec-text", m.description));
+    nodes.push(ds);
+  }
+  const mapObj = m.transport === "stdio" ? m.env : m.headers;
+  if (mapObj && Object.keys(mapObj).length) {
+    const es = el("div");
+    es.appendChild(el("div", "sec-label", m.transport === "stdio" ? "Env Placeholders" : "Header Placeholders"));
+    es.appendChild(el("pre", "sec-pre", JSON.stringify(mapObj, null, 2)));
+    nodes.push(es);
+  }
+  openModal(m.name || m.id, m.transport.toUpperCase() + " MCP · " + (m.enabled ? "ENABLED" : "DISABLED"), [toggleBtn], nodes);
+}
+
+async function toggleUpstreamMcp(id, enabled) {
+  try {
+    const res = await fetch("/dashboard/api/upstream-mcp/toggle", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id, enabled })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Toggle failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast((enabled ? "Enabled " : "Disabled ") + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
+function openRelayModal(r) {
+  activeModalSessionId = null;
+  const toggleBtn = el(
+    "button",
+    r.enabled ? "status-btn-reopen" : "status-btn-done",
+    r.enabled ? "Disable" : "Enable"
+  );
+  toggleBtn.type = "button";
+  toggleBtn.addEventListener("click", () => { void toggleRelay(r.id, !r.enabled); closeModal(); });
+  const testBtn = el("button", "", "Test");
+  testBtn.type = "button";
+  testBtn.addEventListener("click", () => { void testRelayChannel(r.id); });
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Configuration"));
+  const lines = [
+    "ID: " + r.id,
+    "Provider: " + r.provider,
+    "Status: " + (r.enabled ? "ENABLED" : "DISABLED"),
+    "Events: " + ((r.events && r.events.length) ? r.events.join(", ") : "manual only"),
+    "Deliveries: " + (r.delivery ? r.delivery.deliveryCount : 0),
+    "Last Delivered: " + (r.delivery && r.delivery.lastDeliveredAtMs ? fmtTime(r.delivery.lastDeliveredAtMs) : "-"),
+    "Last Error: " + (r.delivery && r.delivery.lastError ? r.delivery.lastError : "none"),
+    "Origin Node: " + (r.originNode || "-"),
+    "Updated: " + fmtTime(r.updatedAtMs)
+  ];
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
+  nodes.push(meta);
+  if (r.description) {
+    const ds = el("div");
+    ds.appendChild(el("div", "sec-label", "Description"));
+    ds.appendChild(el("div", "sec-text", r.description));
+    nodes.push(ds);
+  }
+  if (r.config && Object.keys(r.config).length) {
+    const cs = el("div");
+    cs.appendChild(el("div", "sec-label", "Channel Config (Placeholders)"));
+    cs.appendChild(el("pre", "sec-pre", JSON.stringify(r.config, null, 2)));
+    nodes.push(cs);
+  }
+  openModal(r.name || r.id, "RELAY · " + r.provider.toUpperCase() + " · " + (r.enabled ? "ENABLED" : "DISABLED"), [testBtn, toggleBtn], nodes);
+}
+
+async function toggleRelay(id, enabled) {
+  try {
+    const res = await fetch("/dashboard/api/relay/toggle", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id, enabled })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Toggle failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast((enabled ? "Enabled relay " : "Disabled relay ") + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
+async function testRelayChannel(id) {
+  try {
+    const res = await fetch("/dashboard/api/relay/test", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Test failed: " + (body.error || res.status));
+      return;
+    }
+    await loadOverview();
+    showToast("Test sent to " + id);
+  } catch {
+    showToast("Network error");
+  }
+}
+
+async function openSkillModal(skillName, fileName) {
+  activeModalSessionId = null;
+  openModal(skillName, fileName || "SKILL.md", [], [el("div", "empty", "Loading skill...")]);
+  try {
+    const qs = "name=" + encodeURIComponent(skillName) + (fileName ? "&file=" + encodeURIComponent(fileName) : "");
+    const res = await fetch("/dashboard/api/skill?" + qs, { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!data.exists) {
+      openModal("Not found", skillName, [], [el("div", "empty", "Skill not found.")]);
+      return;
+    }
+    const copyBtn = el("button", "", "Copy");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => { void copyText(data.content || "", skillName); });
+    const nodes = [];
+    if (data.files && data.files.length > 1) {
+      const pills = el("div", "file-pills");
+      for (const f of data.files) {
+        const b = el("button", "file-pill" + (f === data.file ? " active" : ""), f);
+        b.type = "button";
+        b.addEventListener("click", () => { void openSkillModal(skillName, f); });
+        pills.appendChild(b);
+      }
+      nodes.push(pills);
+    }
+    nodes.push(el("pre", "sec-pre", data.content || ""));
+    openModal(skillName, (data.file || "SKILL.md") + " · " + (data.bytes || 0) + " bytes", [copyBtn], nodes);
+  } catch {
+    openModal("Error", skillName, [], [el("div", "empty", "Failed to load skill.")]);
+  }
+}
+
+function openDeviceModal(d) {
+  activeModalSessionId = null;
+  const roleLabel = d.category === "cluster"
+    ? "Cluster Node (Hub)"
+    : d.category === "support"
+      ? "Remote Support"
+      : d.category === "ssh"
+        ? "SSH Target (Agentless)"
+        : "Agent Computer";
+  const lines = [
+    "Role: " + roleLabel,
+    d.deviceId ? ("Device ID: " + d.deviceId) : null,
+    d.hostname && d.hostname !== d.displayName ? ("Hostname: " + d.hostname) : null,
+    d.sshHost ? ("SSH Endpoint: " + (d.sshUsername || "?") + "@" + d.sshHost + ":" + (d.sshPort || 22)) : null,
+    d.sshViaNode ? ("Via Node: " + d.sshViaNode) : null,
+    d.sshLastError ? ("Last Error: " + d.sshLastError) : null,
+    d.sshMeshDeviceId
+      ? ("SSH Mesh: " + (d.sshMeshRevoked ? "Revoked" : ((d.sshMeshUser ? d.sshMeshUser + "@" : "") + (d.sshMeshIp || "-") + ":" + (d.sshMeshPort || 22))))
+      : null,
+    "Platform: " + (d.platform || "unknown") + " / " + (d.arch || "unknown"),
+    d.version && d.category !== "ssh" ? ("Version: " + (/^\d/.test(d.version) ? "v" : "") + d.version) : null,
+    "Status: " + (d.online ? "ONLINE" : "OFFLINE"),
+    d.hostNode ? ("Host hub: " + d.hostNode) : null,
+    d.supportMode ? ("Support mode: " + (d.supportMode === "persistent" ? "Permanent" : "Temporary")) : null,
+    "Last seen: " + (d.lastSeenAt ? (fmtRelativeTime(d.lastSeenAt) + " (" + fmtTime(Date.parse(d.lastSeenAt)) + ")") : "-"),
+    d.firstPairedAt ? ("First connected: " + fmtTime(Date.parse(d.firstPairedAt))) : null
+  ].filter(Boolean);
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Device Info"));
+  meta.appendChild(el("div", "sec-text", lines.join("\\n")));
+  nodes.push(meta);
+  if (d.capabilities && d.capabilities.length) {
+    const capSec = el("div");
+    capSec.appendChild(el("div", "sec-label", "Capabilities (" + d.capabilities.length + ")"));
+    const tg = el("div", "tags");
+    for (const c of d.capabilities) tg.appendChild(el("span", "tag", c));
+    capSec.appendChild(tg);
+    nodes.push(capSec);
+  }
+  const actions = [];
+  if (d.category === "support") {
+    const renameBtn = el("button", "status-btn", "Rename");
+    renameBtn.type = "button";
+    renameBtn.addEventListener("click", () => {
+      closeModal();
+      void renameSupportSessionUi(d.supportSessionId || d.deviceId, d.displayName, null);
+    });
+    actions.push(renameBtn);
+  }
+  if (d.category === "ssh") {
+    const tbtn = el("button", "status-btn", "Test SSH");
+    tbtn.type = "button";
+    tbtn.addEventListener("click", () => {
+      void testSshTargetUi(d.sshTargetId || d.deviceId, tbtn);
+    });
+    actions.push(tbtn);
+    const sbtn = el("button", "status-btn", "Sync Keys");
+    sbtn.type = "button";
+    sbtn.addEventListener("click", () => {
+      void syncSshTargetKeysUi(d.sshTargetId || d.deviceId, sbtn, true);
+    });
+    actions.push(sbtn);
+    const kbtn = el("button", "status-btn", "Key Cmd");
+    kbtn.type = "button";
+    kbtn.addEventListener("click", () => {
+      closeModal();
+      openSshKeyCmdModal(d.displayName);
+    });
+    actions.push(kbtn);
+  }
+  if ((d.category === "cluster" || d.category === "agent") && d.sshMeshDeviceId && !d.sshMeshRevoked) {
+    const revBtn = el("button", "btn-danger", "Revoke SSH Key");
+    revBtn.type = "button";
+    revBtn.addEventListener("click", () => {
+      void revokeSshNode(d.sshMeshDeviceId, d.hostname || d.displayName, revBtn);
+    });
+    actions.push(revBtn);
+  }
+  openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · " + roleLabel, actions, nodes);
+}
+
+function openAuditModal(entry) {
+  activeModalSessionId = null;
+  const nodes = [];
+  const meta = el("div");
+  meta.appendChild(el("div", "sec-label", "Execution"));
+  meta.appendChild(el("div", "sec-text",
+    "Status: " + (entry.ok ? "OK" : "ERROR") + "\\n" +
+    "Duration: " + (entry.durationMs || 0) + " ms\\n" +
+    "Device: " + (entry.deviceName || entry.deviceId || "cluster") + "\\n" +
+    "Time: " + fmtTime(Date.parse(entry.ts))
+  ));
+  nodes.push(meta);
+  if (entry.error) {
+    const es = el("div");
+    es.appendChild(el("div", "sec-label", "Error"));
+    es.appendChild(el("pre", "sec-pre", entry.error));
+    nodes.push(es);
+  }
+  if (entry.args !== undefined) {
+    const as = el("div");
+    as.appendChild(el("div", "sec-label", "Arguments (Redacted)"));
+    as.appendChild(el("pre", "sec-pre", JSON.stringify(entry.args, null, 2)));
+    nodes.push(as);
+  }
+  openModal(entry.tool, (entry.ok ? "OK" : "ERROR") + " · " + (entry.durationMs || 0) + "ms", [], nodes);
+}
+
+async function revokeSshNode(deviceId, hostname, btnEl) {
+  const confirmed = await showConfirmDialog({
+    title: "Revoke SSH Mesh Access",
+    message: "Revoke SSH mesh access for " + (hostname || deviceId) + "?",
+    confirmLabel: "Revoke"
+  });
+  if (!confirmed) return;
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Revoking...";
+  }
+  try {
+    const res = await fetch("/dashboard/api/ssh-mesh/revoke", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ deviceId })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Revoke failed: " + (body.error || res.status));
+      return;
+    }
+    showToast("Revoked " + (hostname || deviceId));
+    closeModal();
+    await loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+}
+
+async function openClusterSyncModal() {
+  activeModalSessionId = null;
+  openModal("Cluster Sync Status", "Checking stores...", [], [el("div", "empty", "Loading...")]);
+  try {
+    const res = await fetch("/dashboard/api/ssh-mesh", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    const stores = Array.isArray(data.stores) ? data.stores : [];
+    const nodes = [];
+
+    if (data.releaseCockpit) {
+      const rc = data.releaseCockpit;
+      const rcSec = el("div");
+      rcSec.appendChild(el("div", "sec-label", "Release & Cluster Cockpit"));
+      const grid = el("div", "cockpit-grid");
+      const stats = [
+        ["Release", rc.activeReleaseId || (lastData && lastData.version ? "v" + lastData.version : "-")],
+        ["Runtime", rc.runtimeAlive ? "ALIVE" : "DOWN"],
+        ["Tunnel", rc.tunnelReady ? "READY" : "NOT READY"],
+        ["Drain", rc.drainRecommended ? "RECOMMENDED" : "NORMAL"],
+        ["Consistency", rc.consistent ? "OK" : ("MISSING " + (rc.missingDevices || 0))]
+      ];
+      for (const [k, v] of stats) {
+        const st = el("div", "cockpit-stat");
+        st.appendChild(el("div", "k", k));
+        st.appendChild(el("div", "v", v));
+        grid.appendChild(st);
+      }
+      rcSec.appendChild(grid);
+      if (Array.isArray(rc.peers) && rc.peers.length > 0) {
+        const pg = el("div", "sync-grid");
+        pg.style.marginTop = "6px";
+        for (const p of rc.peers) {
+          const r = el("div", "sync-row");
+          const left = el("div", "item-title-wrap");
+          left.appendChild(el("span", "dot " + (p.reachable ? "ok" : "warn")));
+          left.appendChild(el("span", "", p.gatewayNode || p.hubId || "peer"));
+          r.appendChild(left);
+          const meta = p.reachable
+            ? (p.devices || 0) + " dev · tunnel " + (p.tunnelReady ? "ready" : "down")
+            : "unreachable";
+          r.appendChild(el("span", "mono-meta" + (p.reachable ? "" : " sync-err"), meta));
+          pg.appendChild(r);
+        }
+        rcSec.appendChild(pg);
+      }
+      nodes.push(rcSec);
+    }
+
+    const modalActions = [];
+    if (data.syncReposEnabled) {
+      const syncRepoBtn = el("button", "btn-ghost", "Sync Dev Repos");
+      syncRepoBtn.type = "button";
+      syncRepoBtn.addEventListener("click", async () => {
+        const prev = syncRepoBtn.textContent;
+        syncRepoBtn.disabled = true;
+        syncRepoBtn.textContent = "Syncing...";
+        try {
+          const sr = await fetch("/dashboard/api/cluster/sync-repos", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+            body: "{}"
+          });
+          if (sr.status === 401) { location.reload(); return; }
+          const sb = await sr.json().catch(() => ({}));
+          if (!sr.ok || !sb.ok) {
+            showToast("Repo sync failed: " + (sb.error || sr.status));
+          } else {
+            const summary = (sb.results || []).map(x => x.node + ": " + x.status).join(", ") || "Done";
+            showToast("Repos synced — " + summary);
+            void loadOverview();
+            void openClusterSyncModal();
+          }
+        } catch {
+          showToast("Network error during repo sync");
+        } finally {
+          syncRepoBtn.disabled = false;
+          syncRepoBtn.textContent = prev;
+        }
+      });
+      modalActions.push(syncRepoBtn);
+    }
+
+    if (lastData && Array.isArray(lastData.alerts) && lastData.alerts.length > 0) {
+      const alertSec = el("div");
+      alertSec.appendChild(el("div", "sec-label", "Active Alerts (" + lastData.alerts.length + ")"));
+      const al = el("ul", "sec-list");
+      for (const a of lastData.alerts) {
+        const li = el("li", "sync-err", a);
+        al.appendChild(li);
+      }
+      alertSec.appendChild(al);
+      nodes.push(alertSec);
+    }
+
+    const syncSec = el("div");
+    syncSec.appendChild(el("div", "sec-label", "Cluster Stores (" + stores.length + ")"));
+    const sg = el("div", "sync-grid");
+    for (const st of stores) {
+      const r = el("div", "sync-row");
+      const left = el("div", "item-title-wrap");
+      const dotCls = st.lastSyncError ? "warn" : (st.lastSyncAt ? "ok" : "");
+      left.appendChild(el("span", "dot " + dotCls));
+      left.appendChild(el("span", "", st.name));
+      r.appendChild(left);
+      const rightText = st.lastSyncError
+        ? "ERR: " + st.lastSyncError
+        : (st.lastSyncPeersReached || 0) + " peer(s) · " + (st.lastSyncAt ? fmtShortTime(Date.parse(st.lastSyncAt)) : "pending");
+      r.appendChild(el("span", "mono-meta" + (st.lastSyncError ? " sync-err" : ""), rightText));
+      sg.appendChild(r);
+    }
+    syncSec.appendChild(sg);
+    nodes.push(syncSec);
+
+    const errCount = stores.filter(st => Boolean(st.lastSyncError)).length;
+    const sub = errCount > 0
+      ? errCount + " store error(s) · " + stores.length + " stores"
+      : stores.length + " stores healthy";
+    openModal("Cluster Sync Status", sub, modalActions, nodes);
+  } catch {
+    openModal("Error", "Cluster Sync Status", [], [el("div", "empty", "Failed to load cluster sync status.")]);
+  }
+}
+
+`;

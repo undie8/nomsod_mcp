@@ -1,6 +1,6 @@
 [package]
 name = "nomsod-native"
-version = "0.4.121"
+version = "0.4.122"
 edition = "2021"
 description = "Optional zero-node-gyp Rust native helper for Nomsod MCP (fast file search)"
 

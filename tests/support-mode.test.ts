@@ -926,12 +926,12 @@ describe("6. Security review regressions & hardening", () => {
     expect(hub.updateSupportDeviceLabel(session.deviceId, "\r\n\t")).toBe(false);
   });
 
-  it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", () => {
+  it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", async () => {
     const dashSource = readFileSync(path.resolve("src/supervisor/dashboard.ts"), "utf8");
     const scriptMatch = dashSource.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
     const clientScript = scriptMatch![1].includes("DASHBOARD_CLIENT_SCRIPT")
-      ? readFileSync(path.resolve("src/supervisor/dashboard-client.ts"), "utf8")
+      ? (await import("../src/supervisor/dashboard-client.js")).DASHBOARD_CLIENT_SCRIPT
       : scriptMatch![1];
     expect(clientScript).not.toMatch(/\brenameSupportSession\s*\(/);
     expect(clientScript).toMatch(/renameSupportSessionUi\(d\.supportSessionId \|\| d\.deviceId, d\.displayName, rbtn\)/);
