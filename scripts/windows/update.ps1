@@ -429,8 +429,27 @@ try {
       return $true
     }
 
+    function Get-NomsodGatewayBaseUrl {
+      $gwHost = "127.0.0.1"
+      $gwPort = "3219"
+      $envPath = Join-Path $Root ".env"
+      if (Test-Path $envPath) {
+        try {
+          foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+            if ($line -match '^\s*NOMSOD_GATEWAY_HOST\s*=\s*"?([^"\s#]+)"?\s*$') {
+              $h = $Matches[1].Trim()
+              if ($h -and $h -notin @("0.0.0.0", "::", "[::]")) { $gwHost = $h }
+            } elseif ($line -match '^\s*NOMSOD_GATEWAY_PORT\s*=\s*"?(\d+)"?\s*$') {
+              $gwPort = $Matches[1]
+            }
+          }
+        } catch {}
+      }
+      return "http://${gwHost}:${gwPort}"
+    }
+
     function Wait-NomsodSupervisorHealth {
-      param([int]$TimeoutSeconds = 10)
+      param([int]$TimeoutSeconds = 15)
 
       $gwHost = "127.0.0.1"
       $gwPort = "3219"
@@ -460,8 +479,45 @@ try {
       return $false
     }
 
+    function Invoke-NomsodPreRestartDrain {
+      $cfTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
+      if ($null -eq $cfTask -or [string]$cfTask.State -ne "Running") { return $false }
+
+      $healthUrl = (Get-NomsodGatewayBaseUrl) + "/health"
+      $health = $null
+      try {
+        $health = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+      } catch {
+        return $false
+      }
+
+      $readyPeers = 0
+      if ($health -and $health.cluster -and $null -ne $health.cluster.readyTunnelPeers) {
+        $readyPeers = [int]$health.cluster.readyTunnelPeers
+      }
+      if ($readyPeers -lt 1) { return $false }
+
+      Write-UpdaterLog ("INFO draining local cloudflared before Supervisor restart (readyTunnelPeers={0})" -f $readyPeers)
+      try { & schtasks.exe /End /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+      Start-Sleep -Milliseconds 1500
+
+      $drainDeadline = [DateTime]::UtcNow.AddSeconds(15)
+      while ([DateTime]::UtcNow -lt $drainDeadline) {
+        try {
+          $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+          $inFlight = if ($h -and $h.runtime -and $null -ne $h.runtime.inFlight) { [int]$h.runtime.inFlight } else { 0 }
+          if ($inFlight -le 0) { break }
+        } catch {
+          break
+        }
+        Start-Sleep -Milliseconds 300
+      }
+      return $true
+    }
+
     # Start Supervisor first and wait briefly for /health before restarting Agent
     # so Agent connects cleanly without an ECONNREFUSED storm.
+    $tunnelDrainedForUpdate = $false
     if ($role -in @("Supervisor", "Both")) {
       $canRestartSupervisor = $true
       if (Get-Command Get-NomsodTaskWriteBlockers -ErrorAction SilentlyContinue) {
@@ -469,18 +525,20 @@ try {
         if ($supBlockers.Count -gt 0) { $canRestartSupervisor = $false }
       }
       if ($canRestartSupervisor) {
+        $tunnelDrainedForUpdate = Invoke-NomsodPreRestartDrain
         $restarted = Restart-NomsodTask "NomsodMCP-Supervisor" -AllowFailureWhenNonElevated
         if ($restarted) {
           Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
-          [void](Wait-NomsodSupervisorHealth -TimeoutSeconds 10)
+          [void](Wait-NomsodSupervisorHealth -TimeoutSeconds 15)
         }
       } else {
         Write-UpdaterLog "INFO skipping restart of elevated NomsodMCP-Supervisor from non-elevated updater; existing service and runtime-state.json preserved."
       }
-      # install.ps1 ran with -NoStart; ensure Cloudflared tunnel task is running if configured.
+      # install.ps1 ran with -NoStart (or we drained cloudflared above); bring Cloudflared back once Supervisor is healthy.
       $cfTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
-      if ($null -ne $cfTask -and [string]$cfTask.State -ne "Running") {
+      if ($null -ne $cfTask -and ($tunnelDrainedForUpdate -or [string]$cfTask.State -ne "Running")) {
         try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+        $tunnelDrainedForUpdate = $false
       }
     }
     if ($role -in @("Agent", "Both")) {
@@ -506,6 +564,9 @@ try {
       Write-UpdaterLog ("update complete version={0} (unresolved drift kept under cooldown: {1})" -f $manifest.version, ($remainingDrift -join ", ")) -Incident
     }
   } finally {
+    if ($tunnelDrainedForUpdate) {
+      try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+    }
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
   }
 } catch {

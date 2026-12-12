@@ -417,7 +417,11 @@ fi
 if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
   if [ -f "$ROOT/scripts/macos/install-cloudflared-background.sh" ]; then
     if [ "$DRY_RUN" -ne 1 ]; then
-      /bin/sh "$ROOT/scripts/macos/install-cloudflared-background.sh" "$ROOT" "$NO_START"
+      CF_NO_START=$NO_START
+      if [ "${NOMSOD_TUNNEL_DRAINED_FOR_UPDATE:-0}" = "1" ]; then
+        CF_NO_START=1
+      fi
+      /bin/sh "$ROOT/scripts/macos/install-cloudflared-background.sh" "$ROOT" "$CF_NO_START"
     else
       echo "[dry-run] would run $ROOT/scripts/macos/install-cloudflared-background.sh"
     fi

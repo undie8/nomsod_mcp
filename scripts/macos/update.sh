@@ -47,6 +47,7 @@ TMP=
 BACKUP_DIR=
 UPDATE_STARTED=0
 UPDATE_COMMITTED=0
+TUNNEL_DRAINED=0
 HAD_VERSION=0
 CURRENT=0.0.0
 mkdir -p "$LOG_DIR"
@@ -64,9 +65,23 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
+restore_tunnel_if_drained() {
+  [ "$TUNNEL_DRAINED" = "1" ] || return 0
+  TUNNEL_DRAINED=0
+  TUNNEL_DOMAIN="gui/$(id -u)"
+  TUNNEL_LABEL="com.nomsod.mcp.cloudflared"
+  TUNNEL_PLIST="$HOME/Library/LaunchAgents/${TUNNEL_LABEL}.plist"
+  if [ -f "$TUNNEL_PLIST" ]; then
+    /bin/launchctl bootstrap "$TUNNEL_DOMAIN" "$TUNNEL_PLIST" >/dev/null 2>&1 || true
+    /bin/launchctl kickstart "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" >/dev/null 2>&1 || true
+  fi
+}
+
 cleanup() {
   STATUS=$?
   trap - EXIT HUP INT TERM
+
+  restore_tunnel_if_drained
 
   if [ "$UPDATE_STARTED" = "1" ] && [ "$UPDATE_COMMITTED" != "1" ]; then
     if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
@@ -308,6 +323,70 @@ case "$ROLE" in
   *) ROLE=agent ;;
 esac
 
+GW_HOST=127.0.0.1
+GW_PORT=3219
+if [ -f "$ROOT/.env" ]; then
+  ENV_GW_HOST=$(sed -n 's/^[[:space:]]*NOMSOD_GATEWAY_HOST[[:space:]]*=[[:space:]]*"\{0,1\}\([^"[:space:]#]*\)"\{0,1\}[[:space:]]*$/\1/p' "$ROOT/.env" | tail -n 1 || true)
+  case "$ENV_GW_HOST" in
+    ''|0.0.0.0|::|'[::]') ;;
+    *) GW_HOST=$ENV_GW_HOST ;;
+  esac
+  ENV_GW_PORT=$(sed -n 's/^[[:space:]]*NOMSOD_GATEWAY_PORT[[:space:]]*=[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' "$ROOT/.env" | tail -n 1 || true)
+  if [ -n "$ENV_GW_PORT" ]; then
+    GW_PORT=$ENV_GW_PORT
+  fi
+fi
+
+drain_tunnel_for_supervisor_restart() {
+  case "$ROLE" in
+    both|supervisor) ;;
+    *) return 0 ;;
+  esac
+  TUNNEL_DOMAIN="gui/$(id -u)"
+  TUNNEL_LABEL="com.nomsod.mcp.cloudflared"
+  TUNNEL_PLIST="$HOME/Library/LaunchAgents/${TUNNEL_LABEL}.plist"
+  [ -f "$TUNNEL_PLIST" ] || return 0
+  /bin/launchctl print "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" 2>/dev/null | grep -q 'state = running' || return 0
+
+  HEALTH_JSON=$(/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" 2>/dev/null || true)
+  [ -n "$HEALTH_JSON" ] || return 0
+  READY_PEERS=$(printf '%s' "$HEALTH_JSON" | /usr/bin/plutil -extract cluster.readyTunnelPeers raw -o - - 2>/dev/null || echo 0)
+  case "$READY_PEERS" in
+    ''|*[!0-9]*) READY_PEERS=0 ;;
+  esac
+  [ "$READY_PEERS" -ge 1 ] || return 0
+
+  log "draining local cloudflared before Supervisor restart (readyTunnelPeers=${READY_PEERS})"
+  /bin/launchctl bootout "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" >/dev/null 2>&1 || true
+  TUNNEL_DRAINED=1
+  sleep 2
+
+  DRAIN_DEADLINE=$(( $(date +%s) + 15 ))
+  while [ "$(date +%s)" -lt "$DRAIN_DEADLINE" ]; do
+    H_JSON=$(/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" 2>/dev/null || true)
+    [ -n "$H_JSON" ] || break
+    IN_FLIGHT=$(printf '%s' "$H_JSON" | /usr/bin/plutil -extract runtime.inFlight raw -o - - 2>/dev/null || echo 0)
+    case "$IN_FLIGHT" in
+      ''|*[!0-9]*) IN_FLIGHT=0 ;;
+    esac
+    [ "$IN_FLIGHT" -le 0 ] && break
+    sleep 1
+  done
+}
+
+wait_for_supervisor_health() {
+  HEALTH_DEADLINE=$(( $(date +%s) + 15 ))
+  while [ "$(date +%s)" -lt "$HEALTH_DEADLINE" ]; do
+    if /usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 0
+}
+
+drain_tunnel_for_supervisor_restart
+
 set -- "$ROLE"
 if [ "$SKIP_CUA_DRIVER" -eq 1 ]; then
   set -- "$@" --skip-cua-driver
@@ -315,7 +394,12 @@ fi
 if [ "$SKIP_SSH_MESH" -eq 1 ]; then
   set -- "$@" --skip-ssh-mesh
 fi
-NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$@"
+NOMSOD_UPDATE_IN_PROGRESS=1 NOMSOD_TUNNEL_DRAINED_FOR_UPDATE="$TUNNEL_DRAINED" /bin/sh "$ROOT/scripts/macos/install.sh" "$@"
+
+if [ "$TUNNEL_DRAINED" = "1" ]; then
+  wait_for_supervisor_health
+  restore_tunnel_if_drained
+fi
 
 INSTALLED=$(tr -d ' \r\n\t' < "$ROOT/VERSION")
 if [ "$INSTALLED" != "$LATEST" ]; then

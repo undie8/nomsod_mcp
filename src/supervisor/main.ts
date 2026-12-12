@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
@@ -193,6 +193,13 @@ function startMacHousekeeping(): void {
     tunnelCheckInFlight = true;
     try {
       if (!domain || !process.env.NOMSOD_TUNNEL_ID || !existsSync(tunnelPlist)) return;
+      const updateLockDir = path.join(root, "data", "update.lock");
+      try {
+        const lockStat = statSync(updateLockDir);
+        if (Date.now() - lockStat.mtimeMs < 10 * 60_000) return;
+      } catch {
+        // No active update lock.
+      }
       await refreshTunnelReady();
       const printed = await launchctl(["print", `${domain}/${tunnelLabel}`]);
       const decision = decideTunnelAction(tunnelState, {
@@ -3005,8 +3012,13 @@ const publicServer = http.createServer(async (req, res) => {
       deviceSetHash: deviceSetHash(deviceIds()),
       tunnelReady: localTunnelReady,
       peer: peerListener.publicStatus(),
-      cluster: (({ consistent, missingDevices, drainRecommended, checkedAt }) =>
-        ({ consistent, missingDevices, drainRecommended, checkedAt }))(clusterMonitor.current())
+      cluster: (({ consistent, missingDevices, drainRecommended, checkedAt, peers }) => ({
+        consistent,
+        missingDevices,
+        drainRecommended,
+        checkedAt,
+        readyTunnelPeers: peers.filter(p => p.reachable && p.tunnelReady).length
+      }))(clusterMonitor.current())
     });
     return;
   }

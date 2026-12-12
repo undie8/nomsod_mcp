@@ -137,6 +137,16 @@ if (-not $TunnelId -and $AssumeProcess -eq "auto") {
   exit 2
 }
 
+if (-not $DryRun) {
+  $updaterLock = Join-Path $Root "data\updater.lock"
+  if (Test-Path -LiteralPath $updaterLock) {
+    try {
+      $lockAge = ([DateTime]::UtcNow - (Get-Item -LiteralPath $updaterLock).LastWriteTimeUtc).TotalMinutes
+      if ($lockAge -lt 10) { exit 0 }
+    } catch {}
+  }
+}
+
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 Invoke-TruncateLogIfOversize (Join-Path $Root "data\logs\cloudflared.log") 5242880
 $state = Read-State
