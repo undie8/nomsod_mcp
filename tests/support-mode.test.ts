@@ -927,7 +927,7 @@ describe("6. Security review regressions & hardening", () => {
   });
 
   it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", async () => {
-    const dashSource = readFileSync(path.resolve("src/supervisor/dashboard.ts"), "utf8");
+    const dashSource = readFileSync(path.resolve("src/supervisor/dashboard-html.ts"), "utf8");
     const scriptMatch = dashSource.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
     const clientScript = scriptMatch![1].includes("DASHBOARD_CLIENT_SCRIPT")
