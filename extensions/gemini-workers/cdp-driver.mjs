@@ -216,7 +216,31 @@ export async function checkGeminiUsage({ profileDir, headless = true, timeoutMs 
     url: GEMINI_USAGE_URL,
   });
   try {
-    return await readUsageFromOpenCdp(browser.cdp, timeoutMs);
+    const res = await readUsageFromOpenCdp(browser.cdp, timeoutMs);
+    if (res?.ok && res.usage) {
+      try {
+        await browser.cdp.send("Page.navigate", { url: GEMINI_APP_URL });
+        const modelDeadline = Date.now() + 10_000;
+        while (Date.now() < modelDeadline) {
+          const found = await browser.cdp
+            .evalJs(`Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"]'))`)
+            .catch(() => false);
+          if (found) break;
+          await sleep(450);
+        }
+        await sleep(500);
+        const modelInfo = await discoverAndOptionallySelectModel(browser.cdp, null);
+        if (modelInfo.availableModels.length > 0) {
+          res.usage.availableModels = modelInfo.availableModels;
+          res.usage.currentModel = modelInfo.currentModel;
+        } else if (modelInfo.currentModel) {
+          res.usage.currentModel = modelInfo.currentModel;
+        }
+      } catch {
+        // Model discovery is best-effort during quota check
+      }
+    }
+    return res;
   } finally {
     await browser.close().catch(() => {});
   }
@@ -1289,11 +1313,7 @@ function buildFindModelMenuButtonJs() {
 
 async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
   try {
-    const info = await cdp.evalJs(buildFindModelMenuButtonJs());
-    if (!info?.found) return { currentModel: null, availableModels: [] };
-
-    // Click model selector button to read the account's live available model list
-    await cdp.evalJs(`(() => {
+    const btnInfo = await cdp.evalJs(`(() => {
       const isVisible = (el) => {
         if (!el) return false;
         const r = el.getBoundingClientRect();
@@ -1311,9 +1331,21 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
           });
         }
       }
-      if (btn) btn.click();
+      if (!btn || !isVisible(btn)) return { found: false, currentModel: null };
+      const r = btn.getBoundingClientRect();
+      return {
+        found: true,
+        currentModel: (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim() || null,
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+      };
     })()`);
-    await sleep(450);
+    if (!btnInfo?.found) return { currentModel: null, availableModels: [] };
+
+    // Use a real trusted CDP mouse click so Angular/Material gem-menu opens reliably
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: btnInfo.x, y: btnInfo.y, button: "left", clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: btnInfo.x, y: btnInfo.y, button: "left", clickCount: 1 });
+    await sleep(650);
 
     const menuRes = await cdp.evalJs(`(() => {
       const isVisible = (el) => {
@@ -1321,29 +1353,48 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
-      const items = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container button.bard-mode-list-button, .cdk-overlay-container .mat-mdc-menu-item')).filter(isVisible);
+      const items = Array.from(document.querySelectorAll(
+        'gem-menu-item[role="menuitemradio"], [data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container button.bard-mode-list-button'
+      )).filter(isVisible);
       const seen = new Set();
       const models = [];
-      let selectedLabel = null;
+      let selectedTarget = null;
       const desired = ${JSON.stringify(String(desiredModel || "").trim().toLowerCase())};
       for (const el of items) {
+        const testId = String(el.getAttribute("data-test-id") || "");
+        if (/upsell/i.test(testId) || el.getAttribute("aria-disabled") === "true") continue;
         const lines = (el.innerText || el.textContent || "").split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
         if (!lines.length) continue;
-        const label = lines[0].slice(0, 60);
-        const description = lines.slice(1).join(" · ").slice(0, 120);
+        let label = lines[0].slice(0, 60);
+        let description = lines.slice(1).join(" · ").slice(0, 120);
+        // Gemini Web (TH/EN) often puts short model name on line 2 (e.g. "ความช่วยเหลือในเรื่องทั่วๆ ไป\\n4 Hydrogen")
+        if (lines.length >= 2 && lines[1].length <= 28 && lines[0].length > lines[1].length) {
+          label = lines[1].slice(0, 60);
+          description = lines[0].slice(0, 120);
+        }
         if (!label || seen.has(label.toLowerCase())) continue;
         seen.add(label.toLowerCase());
         models.push({ label, description });
-        if (desired && !selectedLabel && (label.toLowerCase() === desired || label.toLowerCase().includes(desired))) {
-          el.click();
-          selectedLabel = label;
+        const fullLower = lines.join(" ").toLowerCase();
+        if (desired && !selectedTarget && (label.toLowerCase() === desired || label.toLowerCase().includes(desired) || fullLower.includes(desired))) {
+          const r = el.getBoundingClientRect();
+          selectedTarget = {
+            label,
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+          };
         }
       }
-      return { models, selectedLabel };
+      return { models, selectedTarget };
     })()`);
 
-    if (menuRes?.selectedLabel) {
-      emit?.("model", `Selected model "${menuRes.selectedLabel}"`);
+    let selectedLabel = null;
+    if (menuRes?.selectedTarget) {
+      const t = menuRes.selectedTarget;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: t.x, y: t.y, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: t.x, y: t.y, button: "left", clickCount: 1 });
+      selectedLabel = t.label;
+      emit?.("model", `Selected model "${selectedLabel}"`);
       await sleep(350);
     } else {
       // Close menu cleanly with Escape
@@ -1353,7 +1404,7 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
     }
 
     return {
-      currentModel: menuRes?.selectedLabel || info.currentModel || null,
+      currentModel: selectedLabel || btnInfo.currentModel || null,
       availableModels: Array.isArray(menuRes?.models) ? menuRes.models : [],
     };
   } catch {

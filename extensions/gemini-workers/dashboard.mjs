@@ -444,6 +444,7 @@ const HTML = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Nomsod Gemini Workers</title>
+  <link id="appFavicon" rel="icon" type="image/png" href="/api/nomsod-icon.png" />
   <style>
     :root {
       color-scheme: light dark;
@@ -507,9 +508,11 @@ const HTML = `<!doctype html>
     }
     .brand { display: flex; align-items: center; gap: 8px; }
     .logo {
-      width: 28px; height: 28px; border-radius: 6px; background: var(--inv-bg);
-      display: flex; align-items: center; justify-content: center; color: var(--inv-fg); flex-shrink: 0;
+      width: 30px; height: 30px; border-radius: 7px; background: var(--subtle);
+      border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0; overflow: hidden;
     }
+    .logo img { width: 22px; height: 22px; object-fit: contain; display: block; }
     .brand-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; }
     .brand-sub { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
     .btn {
@@ -524,7 +527,20 @@ const HTML = `<!doctype html>
     .btn.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
     .btn.ghost:hover { background: var(--subtle); color: var(--text); border-color: transparent; }
     .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+    .btn.icon-btn { width: 30px; height: 30px; padding: 0; flex-shrink: 0; }
+    .btn.icon-btn.sm { width: 26px; height: 26px; }
     .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .mode-toggle {
+      display: inline-flex; align-items: center; background: var(--bg);
+      border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; flex-shrink: 0;
+    }
+    .mode-btn {
+      background: transparent; border: none; color: var(--text-3);
+      padding: 3px 8px; border-radius: 4px; font-size: 11.5px; font-weight: 500;
+      cursor: pointer; line-height: 1.2; transition: background .12s, color .12s;
+    }
+    .mode-btn:hover { color: var(--text); }
+    .mode-btn.active { background: var(--inv-bg); color: var(--inv-fg); }
 
     .thread-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 3px; }
     .thread-item {
@@ -542,17 +558,31 @@ const HTML = `<!doctype html>
     .dot.warn { background: var(--warn); }
     .dot.err { background: var(--err); }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
-    .del-btn {
-      background: transparent; border: none; color: var(--text-3); padding: 4px; border-radius: 5px;
-      cursor: pointer; opacity: 0; transition: opacity .12s, color .12s;
+    .thread-actions {
+      display: flex; align-items: center; gap: 1px; flex-shrink: 0;
     }
-    .thread-item:hover .del-btn { opacity: 1; }
-    .del-btn:hover { color: var(--err); background: var(--subtle); }
+    .th-act-btn {
+      background: transparent; border: none; color: var(--text-3); padding: 4px; border-radius: 5px;
+      cursor: pointer; opacity: 0; display: inline-flex; align-items: center; justify-content: center;
+      transition: opacity .12s, color .12s, background .12s;
+    }
+    .thread-item:hover .th-act-btn, .thread-item:focus-within .th-act-btn { opacity: 1; }
+    .th-act-btn.pinned { opacity: 1; color: var(--text); }
+    .th-act-btn:hover { color: var(--text); background: var(--subtle); }
+    .th-act-btn.del:hover { color: var(--err); background: var(--subtle); }
 
     .side-footer {
-      border-top: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
+      border-top: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
       background: var(--bg);
     }
+    .side-footer-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 0 4px 4px; border-bottom: 1px solid var(--border); margin-bottom: 2px;
+    }
+    .side-footer-title {
+      font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-3);
+    }
+    .side-footer-list { display: flex; flex-direction: column; gap: 2px; }
     .mini-acc {
       display: flex; align-items: center; justify-content: space-between; font-size: 11.5px;
       padding: 4px 6px; border-radius: 5px; cursor: pointer;
@@ -712,10 +742,11 @@ const HTML = `<!doctype html>
       width: 100%; background: transparent; border: none; color: var(--text); resize: none;
       font-family: inherit; font-size: 13px; outline: none; min-height: 40px; max-height: 180px;
     }
-    .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
+    .composer-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1; }
     select {
       background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
-      padding: 4px 8px; font-size: 11.5px; outline: none;
+      padding: 4px 8px; font-size: 11.5px; outline: none; max-width: 185px;
     }
 
     /* Pool View */
@@ -767,9 +798,7 @@ const HTML = `<!doctype html>
       <div class="side-header">
         <div class="brand">
           <div class="logo">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-            </svg>
+            <img id="brandLogoImg" src="/api/nomsod-icon.png" alt="Nomsod" />
           </div>
           <div>
             <div class="brand-title">Nomsod Workers</div>
@@ -782,7 +811,16 @@ const HTML = `<!doctype html>
         </button>
       </div>
       <div class="thread-list" id="threadList"></div>
-      <div class="side-footer" id="sidePoolSummary"></div>
+      <div class="side-footer">
+        <div class="side-footer-hdr">
+          <span class="side-footer-title">โควตาไอดี</span>
+          <button class="btn sm" id="btnCheckAll" type="button" title="ตรวจสอบโควตาและโมเดลของทุกไอดี">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            Check All Quotas
+          </button>
+        </div>
+        <div class="side-footer-list" id="sidePoolSummary"></div>
+      </div>
     </aside>
 
     <main class="main">
@@ -793,15 +831,19 @@ const HTML = `<!doctype html>
         </div>
         <div class="top-right">
           <a id="backToMcp" href="/" style="display:none;text-decoration:none;"><button class="btn ghost sm" type="button">← Nomsod MCP</button></a>
-          <button class="btn sm ghost" id="btnRefresh">Refresh</button>
-          <button class="btn sm primary" id="btnCheckAll">Check All Quotas</button>
+          <button class="btn ghost icon-btn sm" id="btnRefresh" type="button" title="รีเฟรชข้อมูล">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
         </div>
       </header>
 
       <section class="chat-view" id="chatView">
         <div class="chat-subbar" id="chatSubbar">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
             <span class="chat-room-title" id="roomTitle">แชทใหม่</span>
+            <button class="btn ghost icon-btn sm" id="btnRenameActive" type="button" title="แก้ชื่อห้องแชท" style="display:none;width:22px;height:22px;" onclick="renameActiveThread()">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+            </button>
             <span id="roomBadges"></span>
           </div>
           <div id="roomLinks" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"></div>
@@ -813,25 +855,19 @@ const HTML = `<!doctype html>
             <textarea id="chatInput" rows="2" placeholder="พิมพ์คำสั่งให้ Gemini Worker หรือวาง/ลากรูปภาพและไฟล์เข้ามาได้เลย (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)..."></textarea>
             <input type="file" id="fileInput" multiple style="display:none;" />
             <div class="composer-bar">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <button class="btn sm ghost" id="btnAttach" type="button" title="แนบไฟล์หรือรูปภาพ">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                  แนบไฟล์/รูป
+              <div class="composer-tools">
+                <button class="btn ghost icon-btn" id="btnAttach" type="button" title="แนบไฟล์หรือรูปภาพ">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 </button>
-                <span class="brand-sub">โหมด:</span>
-                <select id="chatModeSelect" title="เลือกโหมดการทำงานของ Worker">
-                  <option value="work" selected>โหมดงาน (Work + MCP)</option>
-                  <option value="chat">โหมดแชท (Chat ทั่วไป)</option>
-                </select>
-                <span class="brand-sub">ไอดี:</span>
-                <select id="chatAccountSelect"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
-                <span class="brand-sub">โมเดล:</span>
-                <select id="chatModelSelect" title="โมเดลของไอดีที่เลือก (ดึงจาก Gemini Web ของไอดีนั้นจริง)"><option value="">ค่าเริ่มต้นของไอดี</option></select>
-                <span class="brand-sub" id="stickyHint"></span>
+                <div class="mode-toggle" id="chatModeToggle" role="group" aria-label="โหมดการทำงาน">
+                  <button type="button" class="mode-btn active" data-mode="work" title="โหมดงาน (Work + MCP)">งาน</button>
+                  <button type="button" class="mode-btn" data-mode="chat" title="โหมดแชททั่วไป">แชท</button>
+                </div>
+                <select id="chatAccountSelect" title="เลือกไอดี Worker"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
+                <select id="chatModelSelect" title="โมเดลของไอดีที่เลือก (ดึงจาก Gemini Web จริง)"><option value="">โมเดล: ค่าเริ่มต้น</option></select>
               </div>
-              <button class="btn primary" id="btnSendChat">
-                ส่งข้อความ
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              <button class="btn primary icon-btn" id="btnSendChat" type="button" title="ส่งข้อความ (Enter)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
               </button>
             </div>
           </div>
@@ -869,6 +905,17 @@ const HTML = `<!doctype html>
     if (API_BASE) {
       const back = document.getElementById("backToMcp");
       if (back) back.style.display = "inline-block";
+      const fav = document.getElementById("appFavicon");
+      if (fav) fav.href = API_BASE + "/api/nomsod-icon.png";
+      const logoImg = document.getElementById("brandLogoImg");
+      if (logoImg) logoImg.src = API_BASE + "/api/nomsod-icon.png";
+    }
+    let currentChatMode = "work";
+    function setChatMode(mode) {
+      currentChatMode = mode === "chat" ? "chat" : "work";
+      document.querySelectorAll("#chatModeToggle .mode-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mode === currentChatMode);
+      });
     }
     const PAGE_SIZE = 30;
     let boardData = null;
@@ -1002,7 +1049,7 @@ const HTML = `<!doctype html>
       const threads = board.threads || [];
       const sig = JSON.stringify({
         activeThreadId,
-        t: threads.map(th => [th.threadId, th.title, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
+        t: threads.map(th => [th.threadId, th.title, th.pinned, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
         a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.usage?.currentUsedPct, a.nodeStates]),
       });
       if (sig === lastSidebarSig) return;
@@ -1021,9 +1068,17 @@ const HTML = `<!doctype html>
                 \${th.linkedSessionId ? '<span>·</span><span title="Linked Nomsod Session">' + esc(th.linkedSessionId) + '</span>' : ''}
               </div>
             </div>
-            <button class="del-btn" title="ลบห้องนี้" onclick="event.stopPropagation(); removeThread('\${esc(th.threadId)}')">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
-            </button>
+            <div class="thread-actions">
+              <button class="th-act-btn \${th.pinned ? "pinned" : ""}" title="\${th.pinned ? "เลิกปักหมุด" : "ปักหมุดไว้ด้านบน"}" onclick="event.stopPropagation(); togglePinThread('\${esc(th.threadId)}', \${th.pinned ? "false" : "true"})">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="\${th.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>
+              </button>
+              <button class="th-act-btn" title="แก้ชื่อห้องแชท" onclick="event.stopPropagation(); renameThread('\${esc(th.threadId)}', '\${esc(th.title)}')">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+              </button>
+              <button class="th-act-btn del" title="ลบห้องนี้" onclick="event.stopPropagation(); removeThread('\${esc(th.threadId)}')">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+              </button>
+            </div>
           </div>
         \`;
 
@@ -1153,8 +1208,8 @@ const HTML = `<!doctype html>
 
       const prevVal = modelSel.value;
       modelSel.innerHTML =
-        '<option value="">ค่าเริ่มต้นของไอดี' + esc(curHint) + '</option>' +
-        modelList.map(m => '<option value="' + esc(m.label) + '">' + esc(m.label) + (m.description ? ' — ' + esc(m.description.slice(0, 42)) : '') + '</option>').join("");
+        '<option value="">โมเดล: ค่าเริ่มต้น' + esc(curHint) + '</option>' +
+        modelList.map(m => '<option value="' + esc(m.label) + '">' + esc(m.label) + (m.description ? ' — ' + esc(m.description.slice(0, 32)) : '') + '</option>').join("");
       if (prevVal && modelList.some(m => m.label === prevVal)) {
         modelSel.value = prevVal;
       } else {
@@ -1179,28 +1234,28 @@ const HTML = `<!doctype html>
       }
 
       const titleEl = document.getElementById("roomTitle");
+      const renameActiveBtn = document.getElementById("btnRenameActive");
       const badgesEl = document.getElementById("roomBadges");
       const linksEl = document.getElementById("roomLinks");
-      const hintEl = document.getElementById("stickyHint");
       const btnSend = document.getElementById("btnSendChat");
 
       if (!activeThreadMeta) {
         lastSyncedModeThreadId = null;
         titleEl.textContent = "แชทใหม่";
+        if (renameActiveBtn) renameActiveBtn.style.display = "none";
         badgesEl.innerHTML = "";
         linksEl.innerHTML = "";
         sel.disabled = false;
-        hintEl.textContent = "ส่งครั้งแรกจะเลือกไอดีที่โควตาเหลือน้อยสุด";
         btnSend.disabled = isSending;
         renderModelSelect();
         return;
       }
 
+      if (renameActiveBtn) renameActiveBtn.style.display = "inline-flex";
       if (lastSyncedModeThreadId !== activeThreadMeta.threadId) {
         lastSyncedModeThreadId = activeThreadMeta.threadId;
-        const modeSel = document.getElementById("chatModeSelect");
-        if (modeSel && activeThreadMeta.activeMode) {
-          modeSel.value = activeThreadMeta.activeMode === "chat" ? "chat" : "work";
+        if (activeThreadMeta.activeMode) {
+          setChatMode(activeThreadMeta.activeMode);
         }
       }
       renderModelSelect();
@@ -1237,12 +1292,8 @@ const HTML = `<!doctype html>
       if (loadedMessages.length > 0 && activeThreadMeta.activeAccountId) {
         sel.value = activeThreadMeta.activeAccountId;
         sel.disabled = true;
-        hintEl.textContent = activeThreadMeta.isRunning
-          ? "กำลังรอคำตอบจาก " + activeThreadMeta.activeAccountId + "..."
-          : "ใช้ไอดีเดิมต่อแชทอัตโนมัติ (สลับเองเมื่อโควตาเต็ม)";
       } else {
         sel.disabled = false;
-        hintEl.textContent = "";
       }
 
       btnSend.disabled = isSending || Boolean(activeThreadMeta.isRunning);
@@ -1615,6 +1666,48 @@ const HTML = `<!doctype html>
       await refresh();
     };
 
+    window.togglePinThread = async (threadId, nextPinned) => {
+      const res = await api("/api/threads/" + encodeURIComponent(threadId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: Boolean(nextPinned) }),
+      });
+      if (!res.ok) {
+        showToast("อัปเดตหมุดไม่สำเร็จ: " + (res.error || "error"));
+        return;
+      }
+      showToast(nextPinned ? "ปักหมุดห้องแชทแล้ว" : "เลิกปักหมุดห้องแชทแล้ว");
+      lastSidebarSig = "";
+      await refresh();
+    };
+
+    window.renameThread = async (threadId, currentTitle) => {
+      const next = prompt("แก้ไขชื่อห้องแชท:", currentTitle || "");
+      if (next === null) return;
+      const trimmed = next.trim();
+      if (!trimmed) return;
+      const res = await api("/api/threads/" + encodeURIComponent(threadId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      if (!res.ok) {
+        showToast("เปลี่ยนชื่อห้องไม่สำเร็จ: " + (res.error || "error"));
+        return;
+      }
+      if (activeThreadMeta && activeThreadMeta.threadId === threadId) {
+        activeThreadMeta.title = res.thread?.title || trimmed;
+      }
+      showToast("เปลี่ยนชื่อห้องแชทแล้ว");
+      lastSidebarSig = "";
+      await refresh();
+    };
+
+    window.renameActiveThread = () => {
+      if (!activeThreadMeta) return;
+      window.renameThread(activeThreadMeta.threadId, activeThreadMeta.title || "");
+    };
+
     window.bindThreadSession = async () => {
       if (!activeThreadId) return;
       const current = activeThreadMeta?.linkedSessionId || "";
@@ -1755,7 +1848,7 @@ const HTML = `<!doctype html>
         const preferredAccountId = document.getElementById("chatAccountSelect").disabled
           ? undefined
           : (document.getElementById("chatAccountSelect").value || undefined);
-        const mode = document.getElementById("chatModeSelect")?.value === "chat" ? "chat" : "work";
+        const mode = currentChatMode === "chat" ? "chat" : "work";
         const selectedModel = document.getElementById("chatModelSelect")?.value || null;
 
         const res = await api("/api/threads/" + encodeURIComponent(tid) + "/send", {
@@ -1811,6 +1904,9 @@ const HTML = `<!doctype html>
     document.getElementById("btnRefresh").onclick = refresh;
     document.getElementById("btnCheckAll").onclick = () => checkQuota(null);
     document.getElementById("btnSendChat").onclick = sendChatMessage;
+    document.querySelectorAll("#chatModeToggle .mode-btn").forEach((btn) => {
+      btn.onclick = () => setChatMode(btn.dataset.mode);
+    });
     document.getElementById("chatAccountSelect").addEventListener("change", () => {
       lastModelSig = "";
       renderModelSelect();
@@ -1881,12 +1977,29 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 403, { ok: false, error: "forbidden_remote_or_token" });
       return;
     }
-    if ((req.method === "POST" || req.method === "DELETE") && !isSafeOriginForMutation(req)) {
+    if ((req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") && !isSafeOriginForMutation(req)) {
       sendJson(res, 403, { ok: false, error: "cross_origin_forbidden" });
       return;
     }
     const url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${PORT}`}`);
     const pathname = url.pathname;
+
+    if (req.method === "GET" && (pathname === "/favicon.ico" || pathname === "/api/nomsod-icon.png")) {
+      const isIco = pathname === "/favicon.ico";
+      const iconPath = path.resolve(__dirname, "../../assets", isIco ? "nomsod-mcp-transparent.ico" : "nomsod-mcp-transparent.png");
+      if (!fs.existsSync(iconPath)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": isIco ? "image/x-icon" : "image/png",
+        "Cache-Control": "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      });
+      fs.createReadStream(iconPath).pipe(res);
+      return;
+    }
 
     if (req.method === "GET" && pathname === "/") {
       res.writeHead(200, {
@@ -2140,6 +2253,26 @@ const server = http.createServer(async (req, res) => {
         linkedSessionId: body.linkedSessionId || "",
       });
       sendJson(res, 200, { ok: true, thread });
+      return;
+    }
+
+    const threadPatchMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
+    if (req.method === "PATCH" && threadPatchMatch) {
+      const threadId = decodeURIComponent(threadPatchMatch[1]);
+      const body = await readBody(req);
+      const patch = {};
+      if (typeof body.title === "string" && body.title.trim()) {
+        patch.title = body.title.trim().slice(0, 100);
+      }
+      if (typeof body.pinned === "boolean") {
+        patch.pinned = body.pinned;
+      }
+      if (!Object.keys(patch).length) {
+        return sendJson(res, 400, { ok: false, error: "No valid fields to update" });
+      }
+      const updated = updateThreadMeta(threadId, patch);
+      if (!updated) return sendJson(res, 404, { ok: false, error: "Thread not found" });
+      sendJson(res, 200, { ok: true, thread: updated });
       return;
     }
 

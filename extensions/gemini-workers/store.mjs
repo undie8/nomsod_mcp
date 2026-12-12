@@ -310,6 +310,9 @@ function initSchema(db) {
   if (!threadCols.includes("active_mode")) {
     db.exec("ALTER TABLE threads ADD COLUMN active_mode TEXT DEFAULT 'work'");
   }
+  if (!threadCols.includes("pinned")) {
+    db.exec("ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
+  }
   const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
   if (!taskCols.includes("started_at")) {
     db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT");
@@ -1385,6 +1388,7 @@ export function getThreadMeta(threadId) {
     activeAccountId: th.active_account_id || null,
     activeTabUrl: th.active_tab_url || null,
     activeMode: th.active_mode === "chat" ? "chat" : "work",
+    pinned: Boolean(th.pinned),
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -1416,10 +1420,10 @@ export function exportThreadsSnapshot({ limitThreads = 100, limitMessagesPerThre
   const db = getDb();
   const threadRows = db
     .prepare(
-      `SELECT thread_id, title, active_account_id, active_tab_url, rolling_summary,
+      `SELECT thread_id, title, active_account_id, active_tab_url, active_mode, pinned, rolling_summary,
               summary_upto_seq, linked_session_id, origin, created_at, updated_at
        FROM threads
-       ORDER BY updated_at DESC
+       ORDER BY pinned DESC, updated_at DESC
        LIMIT ?`,
     )
     .all(Math.max(1, Math.min(200, Number(limitThreads) || 100)));
@@ -1459,6 +1463,8 @@ export function exportThreadsSnapshot({ limitThreads = 100, limitMessagesPerThre
       title: th.title || "แชทใหม่",
       activeAccountId: th.active_account_id || null,
       activeTabUrl: th.active_tab_url || null,
+      activeMode: th.active_mode === "chat" ? "chat" : "work",
+      pinned: Boolean(th.pinned),
       rollingSummary: th.rolling_summary || "",
       summaryUptoSeq: Number(th.summary_upto_seq || 0),
       linkedSessionId: th.linked_session_id || "",
@@ -1552,14 +1558,16 @@ export function mergeThreadsSnapshot(payload) {
       if (!localThread) {
         db.prepare(
           `INSERT INTO threads (
-             thread_id, title, active_account_id, active_tab_url, rolling_summary,
+             thread_id, title, active_account_id, active_tab_url, active_mode, pinned, rolling_summary,
              summary_upto_seq, linked_session_id, origin, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           threadId,
           String(rt.title || "แชทใหม่").slice(0, 120),
           rt.activeAccountId || null,
           rt.activeTabUrl || null,
+          rt.activeMode === "chat" ? "chat" : "work",
+          rt.pinned ? 1 : 0,
           String(rt.rollingSummary || ""),
           Number(rt.summaryUptoSeq || 0),
           String(rt.linkedSessionId || ""),
@@ -1584,6 +1592,14 @@ export function mergeThreadsSnapshot(payload) {
           remoteIsNewer && rt.activeTabUrl
             ? rt.activeTabUrl
             : localThread.active_tab_url;
+        const nextActiveMode =
+          remoteIsNewer && rt.activeMode
+            ? (rt.activeMode === "chat" ? "chat" : "work")
+            : (localThread.active_mode || "work");
+        const nextPinned =
+          remoteIsNewer && typeof rt.pinned === "boolean"
+            ? (rt.pinned ? 1 : 0)
+            : Number(localThread.pinned || 0);
         const nextRollingSummary =
           rt.rollingSummary && (!localThread.rolling_summary || remoteIsNewer)
             ? String(rt.rollingSummary)
@@ -1602,6 +1618,8 @@ export function mergeThreadsSnapshot(payload) {
           nextTitle !== localThread.title ||
           nextActiveAccount !== localThread.active_account_id ||
           nextActiveTabUrl !== localThread.active_tab_url ||
+          nextActiveMode !== (localThread.active_mode || "work") ||
+          nextPinned !== Number(localThread.pinned || 0) ||
           nextRollingSummary !== (localThread.rolling_summary || "") ||
           nextSummarySeq !== Number(localThread.summary_upto_seq || 0) ||
           nextLinkedSession !== (localThread.linked_session_id || "") ||
@@ -1610,13 +1628,15 @@ export function mergeThreadsSnapshot(payload) {
         if (changed) {
           db.prepare(
             `UPDATE threads
-             SET title = ?, active_account_id = ?, active_tab_url = ?, rolling_summary = ?,
+             SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, rolling_summary = ?,
                  summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
              WHERE thread_id = ?`,
           ).run(
             nextTitle,
             nextActiveAccount,
             nextActiveTabUrl,
+            nextActiveMode,
+            nextPinned,
             nextRollingSummary,
             nextSummarySeq,
             nextLinkedSession,
@@ -1795,6 +1815,7 @@ export function updateThreadMeta(threadId, patch) {
     const nextAcc = patch.activeAccountId !== undefined ? patch.activeAccountId : th.active_account_id;
     const nextUrl = patch.activeTabUrl !== undefined ? patch.activeTabUrl : th.active_tab_url;
     const nextMode = patch.activeMode !== undefined ? (patch.activeMode === "chat" ? "chat" : "work") : (th.active_mode || "work");
+    const nextPinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : Number(th.pinned || 0);
     const nextSummary = patch.rollingSummary !== undefined ? String(patch.rollingSummary || "") : th.rolling_summary;
     const nextUpto = patch.summaryUptoSeq !== undefined ? Number(patch.summaryUptoSeq) : th.summary_upto_seq;
     const nextLinkedSession =
@@ -1804,9 +1825,9 @@ export function updateThreadMeta(threadId, patch) {
 
     db.prepare(`
       UPDATE threads
-      SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
+      SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
       WHERE thread_id = ?
-    `).run(nextTitle, nextAcc, nextUrl, nextMode, nextSummary, nextUpto, nextLinkedSession, now, threadId);
+    `).run(nextTitle, nextAcc, nextUrl, nextMode, nextPinned, nextSummary, nextUpto, nextLinkedSession, now, threadId);
 
     return {
       threadId,
@@ -1814,6 +1835,7 @@ export function updateThreadMeta(threadId, patch) {
       activeAccountId: nextAcc,
       activeTabUrl: nextUrl,
       activeMode: nextMode,
+      pinned: Boolean(nextPinned),
       rollingSummary: nextSummary,
       summaryUptoSeq: nextUpto,
       linkedSessionId: nextLinkedSession,
@@ -2050,6 +2072,7 @@ export function getThreadWithLiveEvents(threadId, { limit = 30, beforeSeq = null
     activeAccountId: th.active_account_id || null,
     activeTabUrl: th.active_tab_url || null,
     activeMode: th.active_mode === "chat" ? "chat" : "work",
+    pinned: Boolean(th.pinned),
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -2075,13 +2098,14 @@ export function listThreadsCompact(limit = 50) {
       (SELECT text FROM messages m WHERE m.thread_id = t.thread_id ORDER BY m.seq DESC LIMIT 1) AS last_text,
       (SELECT 1 FROM tasks tk WHERE tk.thread_id = t.thread_id AND tk.status = 'running' LIMIT 1) AS is_running
     FROM threads t
-    ORDER BY t.updated_at DESC
+    ORDER BY t.pinned DESC, t.updated_at DESC
     LIMIT ?
   `).all(safeLimit);
 
   return rows.map((r) => ({
     threadId: r.thread_id,
     title: r.title,
+    pinned: Boolean(r.pinned),
     activeAccountId: r.active_account_id || null,
     activeTabUrl: r.active_tab_url || null,
     linkedSessionId: r.linked_session_id || "",
