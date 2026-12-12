@@ -38,11 +38,28 @@ import type { RelayEventType, RelayMessageLevel } from "../shared/relay-types.js
 import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import {
   HEALTH_NONCE_RE,
+  createPeerRequestAuth,
   mapControlErrorStatus,
   normalizeSocketHostPort,
   safeEqualString,
-  signPeerHealthProof
+  signPeerHealthProof,
+  signPeerResponse,
+  verifyPeerAuthRequest,
+  verifyPeerResponseSig
 } from "./cluster-sync-utils.js";
+import {
+  SupportRateLimiter,
+  SupportSessionStore,
+  extractClientIp,
+  toPublicSupportSessionView
+} from "./support-sessions.js";
+import type {
+  SupportRedeemResult,
+  SupportSessionCreateResult,
+  SupportSessionEndResult,
+  SupportSessionRecord,
+  SupportVerifyResult
+} from "../shared/support-types.js";
 
 function loadOrCreateControlKey(rootDir: string): string {
   const configured = (process.env.NOMSOD_CONTROL_KEY || "").trim();
@@ -271,7 +288,400 @@ if (googleAuth) {
 const oauth = new OAuthService(publicBase, ownerKey, undefined, { googleAuth });
 await oauth.initialize();
 
-const hub = new AgentHub(registry, pairingToken, clusterId);
+const supportSessions = new SupportSessionStore({
+  rootDir: root,
+  nodeName
+});
+await supportSessions.initialize();
+const supportRateLimiter = new SupportRateLimiter(30, 60_000);
+
+async function peerJsonRequest(
+  baseUrl: string,
+  method: "GET" | "POST",
+  requestTarget: string,
+  bodyObj?: unknown,
+  timeoutMs = 10_000,
+  maxResponseBytes = 20 * 1024 * 1024
+): Promise<{ status: number; json: any } | null> {
+  if (!clusterKey) return null;
+  const auth = createPeerRequestAuth(clusterId, clusterKey, method, baseUrl, requestTarget);
+  const payloadStr = method === "POST" ? JSON.stringify(bodyObj ?? {}) : undefined;
+  const targetUrl = baseUrl.replace(/\/+$/, "") + requestTarget;
+
+  return new Promise(resolve => {
+    let settled = false;
+    let req: http.ClientRequest | undefined;
+    const finish = (value: { status: number; json: any } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      resolve(value);
+    };
+
+    const wallTimer = setTimeout(() => {
+      try { req?.destroy(); } catch {}
+      finish(null);
+    }, timeoutMs);
+    wallTimer.unref();
+
+    try {
+      const headers: Record<string, string> = {
+        ...auth.headers
+      };
+      if (payloadStr !== undefined) {
+        headers["content-type"] = "application/json; charset=utf-8";
+        headers["content-length"] = String(Buffer.byteLength(payloadStr, "utf8"));
+      }
+      req = http.request(targetUrl, { method, timeout: timeoutMs, headers }, res => {
+        const declaredLen = Number(res.headers["content-length"] || "");
+        if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+          req?.destroy();
+          res.destroy();
+          finish(null);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on("data", chunk => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buf.length;
+          if (size > maxResponseBytes) {
+            req?.destroy();
+            res.destroy();
+            finish(null);
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          const bodyBuf = Buffer.concat(chunks);
+          const status = res.statusCode || 0;
+          const sig =
+            typeof res.headers["x-nomsod-peer-sig"] === "string"
+              ? res.headers["x-nomsod-peer-sig"]
+              : undefined;
+          if (!verifyPeerResponseSig(clusterId, clusterKey, auth.reqNonce, status, bodyBuf, sig)) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString("utf8")) : {};
+            finish({ status, json: parsed });
+          } catch {
+            finish(null);
+          }
+        });
+        res.on("error", () => finish(null));
+        res.on("close", () => {
+          if (!settled) finish(null);
+        });
+      });
+      req.on("timeout", () => {
+        req?.destroy();
+        finish(null);
+      });
+      req.on("error", () => finish(null));
+      if (payloadStr !== undefined) req.write(payloadStr);
+      req.end();
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+let resolveAuthenticatedPeersRef: () => Promise<string[]> = async () => [];
+
+async function syncSupportSessionsWithPeers(): Promise<{ peersReached: number; applied: number }> {
+  if (!clusterKey) return { peersReached: 0, applied: 0 };
+  let peers: string[];
+  try {
+    peers = await resolveAuthenticatedPeersRef();
+  } catch {
+    return { peersReached: 0, applied: 0 };
+  }
+  if (peers.length === 0) return { peersReached: 0, applied: 0 };
+
+  const localRecords = supportSessions.exportRecords();
+  let peersReached = 0;
+  let totalApplied = 0;
+
+  await Promise.all(
+    peers.map(async baseUrl => {
+      const res = await peerJsonRequest(
+        baseUrl,
+        "POST",
+        "/internal/support/sync",
+        { records: localRecords },
+        5_000,
+        4 * 1024 * 1024
+      );
+      if (!res || res.status !== 200 || !res.json?.ok) return;
+      peersReached += 1;
+      if (Array.isArray(res.json.records)) {
+        const merged = await supportSessions.mergePeerRecords(res.json.records);
+        totalApplied += merged.applied;
+        for (const revokedDeviceId of merged.newlyRevokedDeviceIds) {
+          void hub.endSupportDevice(revokedDeviceId, "revoked_via_peer_sync");
+        }
+      }
+    })
+  );
+
+  return { peersReached, applied: totalApplied };
+}
+
+async function redeemSupportTokenAuthoritative(rawToken: string): Promise<SupportRedeemResult> {
+  let pending = supportSessions.findPendingByRedeemToken(rawToken);
+  if (!pending && clusterKey) {
+    await syncSupportSessionsWithPeers();
+    pending = supportSessions.findPendingByRedeemToken(rawToken);
+  }
+
+  if (pending && (pending.originNode === nodeName || !clusterKey)) {
+    const res = await supportSessions.redeemSession(rawToken);
+    if (res.ok) {
+      void syncSupportSessionsWithPeers();
+    }
+    return res;
+  }
+
+  if (clusterKey) {
+    let peers: string[] = [];
+    try {
+      peers = await resolveAuthenticatedPeersRef();
+    } catch {}
+
+    for (const baseUrl of peers) {
+      const res = await peerJsonRequest(
+        baseUrl,
+        "POST",
+        "/internal/support/redeem",
+        { redeemToken: rawToken },
+        5_000,
+        256 * 1024
+      );
+      if (!res) continue;
+      if (res.status === 200 && res.json?.ok && res.json.session && typeof res.json.supportToken === "string") {
+        await supportSessions.mergePeerRecords([res.json.session]);
+        return {
+          ok: true,
+          session: res.json.session as SupportSessionRecord,
+          supportToken: res.json.supportToken
+        };
+      }
+      if (res.status === 401 && res.json?.reason) {
+        return {
+          ok: false,
+          reason: res.json.reason
+        };
+      }
+    }
+  }
+
+  if (pending && pending.originNode !== nodeName) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  const localRes = await supportSessions.redeemSession(rawToken);
+  if (localRes.ok) {
+    void syncSupportSessionsWithPeers();
+  }
+  return localRes;
+}
+
+type SupportLiveDevice = ReturnType<AgentHub["listDevices"]>[number] & { hostNode?: string };
+
+async function fetchPeerSupportDevices(): Promise<SupportLiveDevice[]> {
+  if (!clusterKey) return [];
+  let peers: string[];
+  try {
+    peers = await resolveAuthenticatedPeersRef();
+  } catch {
+    return [];
+  }
+  if (peers.length === 0) return [];
+
+  const results = await Promise.all(
+    peers.map(async baseUrl => {
+      const res = await peerJsonRequest(baseUrl, "GET", "/internal/support/devices", undefined, 3_000, 1024 * 1024);
+      if (!res || res.status !== 200 || !Array.isArray(res.json?.devices)) return [];
+      const hostNode = typeof res.json.nodeName === "string" ? res.json.nodeName : undefined;
+      return (res.json.devices as SupportLiveDevice[]).map(d => ({
+        ...d,
+        ...(hostNode ? { hostNode } : {})
+      }));
+    })
+  );
+  return results.flat();
+}
+
+async function forwardSupportRequestToPeers(
+  deviceId: string,
+  method: string,
+  params: unknown,
+  timeoutMs?: number
+): Promise<unknown> {
+  if (!clusterKey) {
+    throw new Error(`Device is offline or unknown: ${deviceId}`);
+  }
+  const peers = await resolveAuthenticatedPeersRef();
+  const forwardTimeout = Math.min(330_000, (timeoutMs ?? 120_000) + 10_000);
+
+  for (const baseUrl of peers) {
+    const res = await peerJsonRequest(
+      baseUrl,
+      "POST",
+      "/internal/support/request",
+      { deviceId, method, params, timeoutMs },
+      forwardTimeout,
+      20 * 1024 * 1024
+    );
+    if (!res) continue;
+    if (res.status === 404 && res.json?.error === "device_not_local") {
+      continue;
+    }
+    if (res.status >= 200 && res.status < 300 && res.json?.ok) {
+      return res.json.result;
+    }
+    throw new Error(res.json?.error || `Remote support request failed: HTTP ${res.status}`);
+  }
+
+  throw new Error(`Device is offline or unknown: ${deviceId}`);
+}
+
+async function endSupportSessionAcrossCluster(
+  sessionIdOrDeviceId: string,
+  reason = "support_session_revoked"
+): Promise<SupportSessionEndResult> {
+  const target = sessionIdOrDeviceId.trim();
+  if (!target) {
+    throw new Error("Invalid sessionIdOrDeviceId: required.");
+  }
+
+  let revoked = await supportSessions.revokeSession(target);
+  if (!revoked && clusterKey) {
+    await syncSupportSessionsWithPeers();
+    revoked = await supportSessions.revokeSession(target);
+  }
+
+  let resolvedSessionId = revoked?.sessionId;
+  let resolvedDeviceId = revoked?.deviceId ?? (target.startsWith("support_") ? target : undefined);
+  let disconnected = resolvedDeviceId ? await hub.endSupportDevice(resolvedDeviceId, reason) : false;
+  let hostNode: string | undefined = disconnected ? nodeName : undefined;
+
+  if (clusterKey) {
+    let peers: string[] = [];
+    try {
+      peers = await resolveAuthenticatedPeersRef();
+    } catch {}
+
+    await Promise.all(
+      peers.map(async baseUrl => {
+        const res = await peerJsonRequest(
+          baseUrl,
+          "POST",
+          "/internal/support/end",
+          { sessionIdOrDeviceId: resolvedSessionId || target, reason },
+          8_000,
+          256 * 1024
+        );
+        if (!res || res.status !== 200 || !res.json?.ok) return;
+        if (!resolvedSessionId && typeof res.json.sessionId === "string") {
+          resolvedSessionId = res.json.sessionId;
+        }
+        if (!resolvedDeviceId && typeof res.json.deviceId === "string") {
+          resolvedDeviceId = res.json.deviceId;
+        }
+        if (res.json.disconnected) {
+          disconnected = true;
+          if (!hostNode && typeof res.json.nodeName === "string") {
+            hostNode = res.json.nodeName;
+          }
+        }
+      })
+    );
+    void syncSupportSessionsWithPeers();
+  }
+
+  if (!revoked && !resolvedSessionId && !disconnected) {
+    return {
+      ok: false,
+      error: `Support session not found: ${target}`
+    };
+  }
+
+  return {
+    ok: true,
+    sessionId: resolvedSessionId,
+    deviceId: resolvedDeviceId,
+    status: "revoked",
+    disconnected,
+    ...(hostNode ? { hostNode } : {})
+  };
+}
+
+function psSingleQuote(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+function renderSupportRunPs1(redeemToken: string, session: SupportSessionRecord): string {
+  const wsUrl = publicBase.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://") + "/agent";
+  const templatePath = path.join(root, "scripts", "windows", "support-bootstrap.ps1");
+  const template = readFileSync(templatePath, "utf8");
+  return template
+    .replace(/(\[string\]\$WsUrl\s*=\s*)"[^"]*"/, `$1'${psSingleQuote(wsUrl)}'`)
+    .replace(/(\[string\]\$PublicBaseUrl\s*=\s*)"[^"]*"/, `$1'${psSingleQuote(publicBase)}'`)
+    .replace(/(\[string\]\$RedeemToken\s*=\s*)"[^"]*"/, `$1'${psSingleQuote(redeemToken)}'`)
+    .replace(/(\[string\]\$SessionId\s*=\s*)"[^"]*"/, `$1'${psSingleQuote(session.sessionId)}'`)
+    .replace(
+      /(\[string\]\$Persistent\s*=\s*)"[^"]*"/,
+      `$1'${session.persistent ? "true" : "false"}'`
+    )
+    .replace(/__WS_URL__/g, wsUrl)
+    .replace(/__PUBLIC_BASE_URL__/g, publicBase)
+    .replace(/__REDEEM_TOKEN__/g, redeemToken)
+    .replace(/__SESSION_ID__/g, session.sessionId)
+    .replace(/__PERSISTENT__/g, session.persistent ? "true" : "false")
+    .replace(/__LABEL__/g, session.label);
+}
+
+function renderSupportCmd(redeemToken: string): string {
+  const ps1Url = `${publicBase}/support/${encodeURIComponent(redeemToken)}/run.ps1`;
+  const lines = [
+    "@echo off",
+    "setlocal",
+    'set "TMP_PS1=%TEMP%\\nomsod-support-%RANDOM%-%RANDOM%.ps1"',
+    `powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Headers @{'Cache-Control'='no-store'} -Uri '${psSingleQuote(ps1Url)}' -OutFile $env:TMP_PS1"`,
+    "if errorlevel 1 (",
+    "  echo Failed to download Nomsod Support script.",
+    "  pause",
+    "  exit /b 1",
+    ")",
+    'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%TMP_PS1%" -SelfDeletePath "%~f0"',
+    'del /f /q "%TMP_PS1%" >nul 2>&1',
+    "endlocal",
+    ""
+  ];
+  return lines.join("\r\n");
+}
+
+async function verifySupportTokenWithSync(rawToken: string): Promise<SupportVerifyResult> {
+  const first = supportSessions.verifySupportToken(rawToken);
+  if (first.ok || first.reason !== "invalid" || !clusterKey) {
+    return first;
+  }
+  await syncSupportSessionsWithPeers();
+  return supportSessions.verifySupportToken(rawToken);
+}
+
+const hub = new AgentHub(registry, pairingToken, clusterId, 120_000, {
+  supportSessions,
+  onRedeemSupportToken: redeemSupportTokenAuthoritative,
+  onVerifySupportToken: verifySupportTokenWithSync,
+  onSupportSessionExpired: () => {
+    void syncSupportSessionsWithPeers();
+  }
+});
 // Mutually-authenticated peer resolver for distribution / tempMedia / clusterMonitor
 const resolveDistributionPeers = createDistributionPeerResolver(peerPort, clusterId, 5_000, clusterKey || undefined, {
   requireProof: Boolean(clusterKey),
@@ -282,6 +692,7 @@ const resolveAuthenticatedPeers = createDistributionPeerResolver(peerPort, clust
   requireProof: true,
   localHubId: hub.id
 });
+resolveAuthenticatedPeersRef = resolveAuthenticatedPeers;
 const tempMediaDefaultTtlSeconds = Number(process.env.NOMSOD_TEMP_MEDIA_TTL_SECONDS || 600);
 const tempMedia = new TempMediaStore({
   publicBase,
@@ -473,7 +884,7 @@ const dashboard = new ClusterDashboard({
     );
   },
   listBackups: async () => {
-    const devices = hub.listDevices().filter(d => d.online);
+    const devices = hub.listDevices().filter(d => d.online && !d.isSupportGuest);
     const perDevice = await Promise.all(
       devices.map(async d => {
         try {
@@ -520,7 +931,7 @@ const runtimeManager = new RuntimeManager(
 
 await runtimeManager.initialize();
 
-const deviceIds = () => hub.listDevices().map(device => device.deviceId);
+const deviceIds = () => hub.listDevices().filter(d => !d.isSupportGuest).map(device => device.deviceId);
 const clusterMonitor = new ClusterMonitor({
   resolvePeers: resolveDistributionPeers,
   localDeviceIds: deviceIds,
@@ -555,7 +966,19 @@ const controlServer = http.createServer(async (req, res) => {
 
   try {
     if (req.method === "GET" && url.pathname === "/devices") {
-      sendJson(res, 200, { devices: hub.listDevices() });
+      const localDevices: SupportLiveDevice[] = hub.listDevices().map(d =>
+        d.isSupportGuest ? { ...d, hostNode: nodeName } : d
+      );
+      const localIds = new Set(localDevices.map(d => d.deviceId));
+      const peerSupportDevices = await fetchPeerSupportDevices();
+      const merged = [...localDevices];
+      for (const peerDev of peerSupportDevices) {
+        if (!localIds.has(peerDev.deviceId)) {
+          localIds.add(peerDev.deviceId);
+          merged.push(peerDev);
+        }
+      }
+      sendJson(res, 200, { devices: merged });
       return;
     }
 
@@ -587,13 +1010,87 @@ const controlServer = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/request") {
       const body = await readJsonBody(req);
-      const result = await hub.request(
-        String(body.deviceId || ""),
-        String(body.method || body.action || ""),
-        body.params,
-        typeof body.timeoutMs === "number" ? body.timeoutMs : undefined
-      );
+      const targetDeviceId = String(body.deviceId || "");
+      const method = String(body.method || body.action || "");
+      const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
+      const result =
+        targetDeviceId.startsWith("support_") && !hub.hasDevice(targetDeviceId)
+          ? await forwardSupportRequestToPeers(targetDeviceId, method, body.params, timeoutMs)
+          : await hub.request(targetDeviceId, method, body.params, timeoutMs);
       sendJson(res, 200, { result });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/support/sessions") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const { session, redeemToken } = await supportSessions.createSession({
+        label: typeof body.label === "string" ? body.label : undefined,
+        persistent: typeof body.persistent === "boolean" ? body.persistent : undefined,
+        ttlMinutes:
+          body.ttlMinutes === null
+            ? null
+            : typeof body.ttlMinutes === "number"
+              ? body.ttlMinutes
+              : undefined
+      });
+      void syncSupportSessionsWithPeers();
+      const encodedToken = encodeURIComponent(redeemToken);
+      const cmdUrl = `${publicBase}/support/${encodedToken}/NomsodSupport.cmd`;
+      const ps1Url = `${publicBase}/support/${encodedToken}/run.ps1`;
+      const responseBody: SupportSessionCreateResult = {
+        sessionId: session.sessionId,
+        deviceId: session.deviceId,
+        label: session.label,
+        persistent: session.persistent,
+        supportMode: session.persistent ? "persistent" : "ephemeral",
+        status: session.status,
+        originNode: session.originNode,
+        redeemExpiresAt: new Date(session.redeemExpiresAtMs).toISOString(),
+        expiresAt: session.expiresAtMs !== null ? new Date(session.expiresAtMs).toISOString() : null,
+        cmdUrl,
+        ps1Url,
+        oneLiner: `irm '${psSingleQuote(ps1Url)}' | iex`
+      };
+      sendJson(res, 200, responseBody);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/support/sessions") {
+      const liveByDeviceId = new Map<
+        string,
+        { online: boolean; hostNode?: string; sessionType?: "interactive" | "service_session0" }
+      >();
+      for (const dev of hub.listDevices()) {
+        if (!dev.isSupportGuest) continue;
+        liveByDeviceId.set(dev.deviceId, {
+          online: dev.online,
+          hostNode: nodeName,
+          sessionType: dev.sessionType
+        });
+      }
+      const peerSupportDevices = await fetchPeerSupportDevices();
+      for (const dev of peerSupportDevices) {
+        if (!liveByDeviceId.has(dev.deviceId)) {
+          liveByDeviceId.set(dev.deviceId, {
+            online: dev.online,
+            hostNode: dev.hostNode,
+            sessionType: dev.sessionType
+          });
+        }
+      }
+      const sessions = supportSessions.listSessions().map(rec =>
+        toPublicSupportSessionView(rec, liveByDeviceId.get(rec.deviceId) ?? { online: false })
+      );
+      sendJson(res, 200, { sessions });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/support/sessions/end") {
+      const body = await readJsonBody(req, 32 * 1024);
+      const id = String(body.sessionIdOrDeviceId || body.sessionId || body.deviceId || "");
+      const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
+      const ended = await endSupportSessionAcrossCluster(id, reason);
+      sendJson(res, ended.ok ? 200 : 404, ended);
       return;
     }
 
@@ -994,7 +1491,7 @@ const controlServer = http.createServer(async (req, res) => {
         const targetDeviceId =
           typeof body.deviceId === "string" && body.deviceId.trim()
             ? body.deviceId.trim()
-            : hub.listDevices().find(d => d.online)?.deviceId;
+            : hub.listDevices().find(d => d.online && !d.isSupportGuest)?.deviceId;
         if (!targetDeviceId) {
           sendJson(res, 400, { error: "No online device available to stop stdio MCP." });
           return;
@@ -1065,7 +1562,7 @@ const controlServer = http.createServer(async (req, res) => {
       const targetDeviceId =
         typeof body.deviceId === "string" && body.deviceId.trim()
           ? body.deviceId.trim()
-          : hub.listDevices().find(d => d.online)?.deviceId;
+          : hub.listDevices().find(d => d.online && !d.isSupportGuest)?.deviceId;
       if (!targetDeviceId) {
         sendJson(res, 400, { error: "No online device available to run stdio upstream MCP." });
         return;
@@ -1241,7 +1738,7 @@ const controlServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/cluster/health") {
-      const devices = hub.listDevices();
+      const devices = hub.listDevices().filter(d => !d.isSupportGuest);
       const onlineDevices = devices.filter(d => d.online);
       const profileSt = profileStore.status();
       const sessionsSt = sessionStore.status();
@@ -1372,6 +1869,87 @@ const publicServer = http.createServer(async (req, res) => {
 
   if (await tempMedia.serveHttp(req, res, url, resolveDistributionPeers)) return;
 
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    url.pathname.startsWith("/support/")
+  ) {
+    const supportSecurityHeaders: Record<string, string> = {
+      "cache-control": "private, no-store, max-age=0",
+      "x-content-type-options": "nosniff",
+      "x-robots-tag": "noindex, nofollow",
+      "referrer-policy": "no-referrer"
+    };
+    const clientIp = extractClientIp(req);
+    if (!supportRateLimiter.allow(clientIp)) {
+      res.writeHead(429, {
+        ...supportSecurityHeaders,
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "60"
+      });
+      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "rate_limited" }));
+      return;
+    }
+
+    const match = url.pathname.match(/^\/support\/([^/]+)\/(NomsodSupport\.cmd|run\.ps1)$/);
+    if (!match) {
+      res.writeHead(404, {
+        ...supportSecurityHeaders,
+        "content-type": "application/json; charset=utf-8"
+      });
+      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "not_found" }));
+      return;
+    }
+
+    let redeemToken = "";
+    try {
+      redeemToken = decodeURIComponent(match[1]);
+    } catch {
+      res.writeHead(400, {
+        ...supportSecurityHeaders,
+        "content-type": "application/json; charset=utf-8"
+      });
+      res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "invalid_token" }));
+      return;
+    }
+    const artifact = match[2];
+
+    let pending = supportSessions.findPendingByRedeemToken(redeemToken);
+    if (!pending && clusterKey) {
+      await syncSupportSessionsWithPeers();
+      pending = supportSessions.findPendingByRedeemToken(redeemToken);
+    }
+
+    if (!pending) {
+      res.writeHead(404, {
+        ...supportSecurityHeaders,
+        "content-type": "text/plain; charset=utf-8"
+      });
+      res.end(req.method === "HEAD" ? undefined : "Invalid or expired support link.");
+      return;
+    }
+
+    if (artifact === "NomsodSupport.cmd") {
+      const body = renderSupportCmd(redeemToken);
+      res.writeHead(200, {
+        ...supportSecurityHeaders,
+        "content-type": "application/octet-stream",
+        "content-disposition": 'attachment; filename="NomsodSupport.cmd"',
+        "content-length": String(Buffer.byteLength(body, "utf8"))
+      });
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+
+    const body = renderSupportRunPs1(redeemToken, pending);
+    res.writeHead(200, {
+      ...supportSecurityHeaders,
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": String(Buffer.byteLength(body, "utf8"))
+    });
+    res.end(req.method === "HEAD" ? undefined : body);
+    return;
+  }
+
   if (url.pathname === "/health") {
     sendJson(res, 200, {
       ok: true,
@@ -1379,7 +1957,7 @@ const publicServer = http.createServer(async (req, res) => {
       version,
       clusterId,
       supervisorPid: process.pid,
-      connectedDevices: hub.listDevices().length,
+      connectedDevices: hub.listDevices().filter(d => !d.isSupportGuest).length,
       transport: "streamable-http-stateless",
       publicBase,
       runtime: runtimeManager.status().active,
@@ -1502,7 +2080,7 @@ function createPeerServer(): http.Server {
           version,
           clusterId,
           gatewayNode: nodeName,
-          connectedDevices: hub.listDevices().length,
+          connectedDevices: hub.listDevices().filter(d => !d.isSupportGuest).length,
           hubId: hub.id,
           deviceIds: deviceIds(),
           tunnelReady: localTunnelReady
@@ -1549,6 +2127,128 @@ function createPeerServer(): http.Server {
 
       if (await enrollment.servePeerHttp(req, res, url)) return;
 
+      if (url.pathname.startsWith("/internal/support/")) {
+        if (!clusterKey) {
+          sendJson(res, 503, { error: "cluster_key_unavailable" });
+          return;
+        }
+        const requestTarget = url.pathname + url.search;
+        const auth = verifyPeerAuthRequest(req, requestTarget, clusterId, clusterKey);
+        if (!auth.ok) {
+          sendJson(res, 401, { error: "unauthorized" });
+          return;
+        }
+        const sendSignedPeer = (status: number, value: unknown): void => {
+          const bodyStr = JSON.stringify(value);
+          const sig = signPeerResponse(clusterId, clusterKey, auth.reqNonce, status, bodyStr);
+          res.writeHead(status, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-nomsod-peer-sig": sig
+          });
+          res.end(bodyStr);
+        };
+
+        if (req.method === "GET" && url.pathname === "/internal/support/sessions") {
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            records: supportSessions.exportRecords()
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/internal/support/sync") {
+          const body = await readJsonBody(req, 4 * 1024 * 1024);
+          const merged = await supportSessions.mergePeerRecords(body.records);
+          for (const revokedDeviceId of merged.newlyRevokedDeviceIds) {
+            void hub.endSupportDevice(revokedDeviceId, "revoked_via_peer_sync");
+          }
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            applied: merged.applied,
+            records: supportSessions.exportRecords()
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/internal/support/redeem") {
+          const body = await readJsonBody(req, 32 * 1024);
+          const rawToken = typeof body.redeemToken === "string" ? body.redeemToken : "";
+          if (!rawToken) {
+            sendSignedPeer(400, { ok: false, error: "missing_redeem_token" });
+            return;
+          }
+          const candidate = supportSessions.findByRedeemToken(rawToken);
+          if (!candidate) {
+            sendSignedPeer(404, { ok: false, error: "session_not_found" });
+            return;
+          }
+          if (candidate.originNode !== nodeName) {
+            sendSignedPeer(404, { ok: false, error: "wrong_origin_node" });
+            return;
+          }
+          const redeemed = await supportSessions.redeemSession(rawToken);
+          if (!redeemed.ok) {
+            sendSignedPeer(401, redeemed);
+            return;
+          }
+          void syncSupportSessionsWithPeers();
+          sendSignedPeer(200, redeemed);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/internal/support/devices") {
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            devices: hub.listDevices().filter(d => d.isSupportGuest)
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/internal/support/request") {
+          const body = await readJsonBody(req, 20 * 1024 * 1024);
+          const targetDeviceId = String(body.deviceId || "");
+          const method = String(body.method || "");
+          const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
+          if (!targetDeviceId || !hub.hasDevice(targetDeviceId) || !hub.isSupportGuestDevice(targetDeviceId)) {
+            sendSignedPeer(404, { ok: false, error: "device_not_local" });
+            return;
+          }
+          try {
+            const result = await hub.request(targetDeviceId, method, body.params, timeoutMs);
+            sendSignedPeer(200, { ok: true, result });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            sendSignedPeer(500, { ok: false, error: message });
+          }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/internal/support/end") {
+          const body = await readJsonBody(req, 32 * 1024);
+          const target = String(body.sessionIdOrDeviceId || "");
+          const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
+          const revoked = target ? await supportSessions.revokeSession(target) : null;
+          const targetDeviceId = revoked?.deviceId ?? (target.startsWith("support_") ? target : undefined);
+          const disconnected = targetDeviceId ? await hub.endSupportDevice(targetDeviceId, reason) : false;
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            revoked: Boolean(revoked),
+            sessionId: revoked?.sessionId,
+            deviceId: targetDeviceId,
+            disconnected
+          });
+          return;
+        }
+
+        sendSignedPeer(404, { error: "not_found" });
+        return;
+      }
+
       sendJson(res, 404, { error: "not_found" });
     } catch {
       if (!res.headersSent) {
@@ -1561,7 +2261,7 @@ function createPeerServer(): http.Server {
 
   peerServer.keepAliveTimeout = 10_000;
   peerServer.headersTimeout = 15_000;
-  peerServer.requestTimeout = 30_000;
+  peerServer.requestTimeout = 330_000;
 
   peerServer.on("upgrade", (req, socket, head) => {
     let url: URL;
@@ -1597,6 +2297,12 @@ sshMeshStore.start();
 upstreamMcpStore.start();
 relayStore.start();
 clusterSecretsStore.start();
+const supportSyncIntervalMs = envOptionalInt("NOMSOD_SUPPORT_SYNC_MS") ?? 30_000;
+const supportSyncTimer = setInterval(() => {
+  void syncSupportSessionsWithPeers();
+}, Math.max(5_000, supportSyncIntervalMs));
+supportSyncTimer.unref();
+void syncSupportSessionsWithPeers();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -1624,6 +2330,7 @@ async function shutdown(): Promise<void> {
   for (const timer of macHousekeepingTimers) clearTimeout(timer);
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);
+  clearInterval(supportSyncTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
   await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);

@@ -39,6 +39,13 @@ import type {
   RelaySendParams,
   RelaySendResult
 } from "../shared/relay-types.js";
+import type {
+  SupportSessionCreateParams,
+  SupportSessionCreateResult,
+  SupportSessionEndParams,
+  SupportSessionEndResult,
+  SupportSessionListResult
+} from "../shared/support-types.js";
 
 export interface TempMediaCreateParams {
   base64: string;
@@ -96,6 +103,9 @@ export interface ComputerHub {
   deleteRelay?(params: { id: string }): Promise<unknown>;
   testRelay?(params: { id: string; accountEmail?: string }): Promise<unknown>;
   sendRelayMessage?(params: RelaySendParams): Promise<RelaySendResult>;
+  createSupportSession?(params?: SupportSessionCreateParams): Promise<SupportSessionCreateResult>;
+  listSupportSessions?(): Promise<SupportSessionListResult>;
+  endSupportSession?(params: SupportSessionEndParams): Promise<SupportSessionEndResult>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -360,6 +370,24 @@ export class RemoteComputerHub implements ComputerHub {
 
   async sendRelayMessage(params: RelaySendParams): Promise<RelaySendResult> {
     return this.call("/relays/send", {
+      method: "POST",
+      body: JSON.stringify(params)
+    });
+  }
+
+  async createSupportSession(params?: SupportSessionCreateParams): Promise<SupportSessionCreateResult> {
+    return this.call("/support/sessions", {
+      method: "POST",
+      body: JSON.stringify(params || {})
+    });
+  }
+
+  async listSupportSessions(): Promise<SupportSessionListResult> {
+    return this.call("/support/sessions");
+  }
+
+  async endSupportSession(params: SupportSessionEndParams): Promise<SupportSessionEndResult> {
+    return this.call("/support/sessions/end", {
       method: "POST",
       body: JSON.stringify(params)
     });

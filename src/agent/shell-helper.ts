@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
+import { resolveAgentTempDir } from "./temp-dir.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -194,7 +195,7 @@ export async function prepareShellInvocation(options: {
 
     // Write UTF-8 with BOM so both Windows PowerShell 5.1 and PowerShell 7 parse Thai/UTF-8 cleanly.
     const tempScriptPath = path.join(
-      os.tmpdir(),
+      resolveAgentTempDir(),
       `nomsod-cmd-${process.pid}-${crypto.randomUUID()}.ps1`
     );
     const scriptBody = `${POWERSHELL_UTF8_PRELUDE}\r\n${options.command}\r\n`;

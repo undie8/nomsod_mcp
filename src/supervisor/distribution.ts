@@ -286,7 +286,7 @@ function parseManifestVersion(body: Buffer): string | undefined {
 
 async function manifestCandidates(
   baseDir: string,
-  platform: "windows" | "macos",
+  platform: "windows" | "macos" | "support-windows",
   peers: string[]
 ): Promise<ManifestCandidate[]> {
   const pathname = "/releases/latest/" + platform + ".json";
@@ -323,9 +323,10 @@ function platformForInstall(pathname: string): "windows" | "macos" | undefined {
   return undefined;
 }
 
-function platformForLatest(pathname: string): "windows" | "macos" | undefined {
+function platformForLatest(pathname: string): "windows" | "macos" | "support-windows" | undefined {
   if (pathname === "/releases/latest/windows.json") return "windows";
   if (pathname === "/releases/latest/macos.json") return "macos";
+  if (pathname === "/releases/latest/support-windows.json") return "support-windows";
   return undefined;
 }
 

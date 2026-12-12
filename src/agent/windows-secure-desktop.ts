@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { loadOrCreateBootBridgeKey } from "./windows-autologon.js";
+import { isEphemeralSupportMode } from "./temp-dir.js";
 
 export type SecureDesktopCommand =
   | "screenshot"
@@ -80,6 +81,9 @@ export async function dispatchSecureDesktopBridge(
   args: string[] = [],
   timeoutMs = 10_000
 ): Promise<Record<string, unknown>> {
+  if (isEphemeralSupportMode()) {
+    throw new Error("Windows Secure Desktop bridge is unavailable in ephemeral support mode.");
+  }
   if (!isSecureDesktopCommand(command)) {
     throw new Error(`Unsupported secure desktop bridge command: ${command}`);
   }

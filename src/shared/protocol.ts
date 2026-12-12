@@ -11,6 +11,11 @@ export interface DeviceDescriptor {
   arch: string;
   version: string;
   capabilities: string[];
+  isSupportGuest?: boolean;
+  supportMode?: "persistent" | "ephemeral";
+  supportSessionId?: string;
+  expiresAtMs?: number | null;
+  sessionType?: "interactive" | "service_session0";
 }
 
 export type AgentHello = {
@@ -18,12 +23,18 @@ export type AgentHello = {
   device: DeviceDescriptor;
   deviceToken?: string;
   pairingToken?: string;
+  supportRedeemToken?: string;
+  supportToken?: string;
 };
 
 export type GatewayPaired = {
   type: "paired";
   deviceId: string;
   deviceToken: string;
+  supportToken?: string;
+  supportSessionId?: string;
+  persistent?: boolean;
+  expiresAtMs?: number | null;
 };
 
 export type GatewayReady = {

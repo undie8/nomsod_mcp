@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { findWindowsDesktopBinary } from "./desktop-helper.js";
+import { resolveAgentTempDir } from "./temp-dir.js";
 import { dispatchSecureDesktopBridge } from "./windows-secure-desktop.js";
 import type { DesktopGeometry, ImageResult, ScreenshotParams, ScreenshotResult } from "../shared/visual-types.js";
 
@@ -153,7 +154,7 @@ export async function captureScreenshot(params: ScreenshotParams = {}): Promise<
   // Linux grim/import path always writes PNG unless converted; keep extension/mimeType truthful
   const format = process.platform === "linux" ? "png" : requestedFormat;
   const ext = format === "jpeg" ? ".jpg" : ".png";
-  const tempPath = path.join(os.tmpdir(), `nomsod-screenshot-${tempId}${ext}`);
+  const tempPath = path.join(resolveAgentTempDir(), `nomsod-screenshot-${tempId}${ext}`);
   const rawScreenMode = params.screenMode ?? "primary";
   if (rawScreenMode !== "primary" && rawScreenMode !== "virtual") {
     throw new Error(`Invalid screenMode: ${String(rawScreenMode)}. Expected 'primary' or 'virtual'.`);
@@ -375,7 +376,7 @@ public static class NomsodDpi {
       }
       }
     } else if (process.platform === "darwin") {
-      const rawPng = path.join(os.tmpdir(), `nomsod-screenshot-raw-${tempId}.png`);
+      const rawPng = path.join(resolveAgentTempDir(), `nomsod-screenshot-raw-${tempId}.png`);
       try {
         await execFileAsync("/usr/sbin/screencapture", ["-x", rawPng], { timeout: 15_000 });
         // Query logical point bounds from CoreGraphics (CGEvent uses logical points, not Retina 2x pixels)
@@ -654,9 +655,9 @@ export async function annotateImageWithBoxes(
   const isJpeg = mimeType === "image/jpeg";
   const ext = isJpeg ? ".jpg" : ".png";
   const tempId = crypto.randomBytes(6).toString("hex");
-  const inPath = path.join(os.tmpdir(), `nomsod-som-in-${tempId}${ext}`);
-  const outPath = path.join(os.tmpdir(), `nomsod-som-out-${tempId}${ext}`);
-  const boxesPath = path.join(os.tmpdir(), `nomsod-som-boxes-${tempId}.json`);
+  const inPath = path.join(resolveAgentTempDir(), `nomsod-som-in-${tempId}${ext}`);
+  const outPath = path.join(resolveAgentTempDir(), `nomsod-som-out-${tempId}${ext}`);
+  const boxesPath = path.join(resolveAgentTempDir(), `nomsod-som-boxes-${tempId}.json`);
 
   try {
     await fsp.writeFile(inPath, Buffer.from(imageBase64, "base64"));

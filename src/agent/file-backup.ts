@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { assertSafeSystemWritePath } from "./file-safety-and-lint.js";
+import { isEphemeralSupportMode } from "./temp-dir.js";
 
 export interface FileBackupEntry {
   backupId: string;
@@ -127,6 +128,9 @@ export async function captureFileBackup(
   reason: FileBackupEntry["reason"],
   options?: { backupDir?: string; maxBackups?: number; maxBytes?: number }
 ): Promise<FileBackupEntry | null> {
+  if (isEphemeralSupportMode()) {
+    return null;
+  }
   const resolvedTarget = path.resolve(targetPath);
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BACKUP_BYTES;
   const maxBackups = options?.maxBackups ?? DEFAULT_MAX_BACKUPS;
@@ -198,6 +202,9 @@ export async function listFileBackups(options?: {
   limit?: number;
   backupDir?: string;
 }): Promise<{ backupDir: string; total: number; backups: FileBackupEntry[] }> {
+  if (isEphemeralSupportMode()) {
+    return { backupDir: "", total: 0, backups: [] };
+  }
   const dir = resolveBackupDir(options?.backupDir);
   const index = await readIndex(dir);
   const filterNorm = options?.path ? path.resolve(options.path).toLowerCase() : "";
@@ -225,6 +232,9 @@ export async function restoreFileBackup(
   bytes: number;
   preRestoreBackupId: string | null;
 }> {
+  if (isEphemeralSupportMode()) {
+    throw new Error("File backups are disabled in ephemeral support mode.");
+  }
   if (!BACKUP_ID_RE.test(backupId)) {
     throw new Error(`Invalid backupId "${backupId}".`);
   }

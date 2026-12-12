@@ -20,6 +20,7 @@ import { registerBrowserTools } from "./tools/browser.js";
 import { registerDesktopTools } from "./tools/desktop.js";
 import { registerCommandsRuntimeTools } from "./tools/commands-runtime.js";
 import { registerRelayTools } from "./tools/relay.js";
+import { registerSupportTools } from "./tools/support.js";
 
 export {
   applyToolApprovalPolicy,
@@ -319,6 +320,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     registerDesktopTools(ctx);
     registerCommandsRuntimeTools(ctx);
     registerRelayTools(ctx);
+    registerSupportTools(ctx);
 
     return server;
   }, {

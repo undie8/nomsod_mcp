@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { dispatchSecureDesktopBridge, isSecureDesktopCommand } from "./windows-secure-desktop.js";
+import { isEphemeralSupportMode, resolveAgentTempDir } from "./temp-dir.js";
 import type {
   DesktopClickParams,
   DesktopClickResult,
@@ -51,6 +52,10 @@ export function findWindowsDesktopBinary(): string | undefined {
   if (envPath && fs.existsSync(envPath)) return envPath;
 
   const root = process.cwd();
+  if (isEphemeralSupportMode()) {
+    const ephemeralCandidate = path.join(root, "build", "windows", "NomsodDesktopWin.exe");
+    return fs.existsSync(ephemeralCandidate) ? ephemeralCandidate : undefined;
+  }
   const appData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const directCandidates = [
     path.join(root, "build", "windows", "NomsodDesktopWin.exe"),
@@ -100,7 +105,9 @@ async function runWindowsDesktopCommand(args: string[]): Promise<any> {
 
     // Compile on the fly to a source-hashed private cache exe atomically (never shared tmpdir)
     const srcHash = createHash("sha256").update(fs.readFileSync(csSourcePath)).digest("hex").slice(0, 12);
-    const cacheDir = path.join(process.cwd(), "data", "cache");
+    const cacheDir = isEphemeralSupportMode()
+      ? path.join(resolveAgentTempDir(), "cache")
+      : path.join(process.cwd(), "data", "cache");
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     const tempExe = path.join(cacheDir, `nomsod-desktop-fallback-${srcHash}.exe`);
     if (!fs.existsSync(tempExe)) {

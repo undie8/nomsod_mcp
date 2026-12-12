@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { promisify } from "node:util";
+import { resolveAgentTempDir } from "./temp-dir.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -153,7 +154,7 @@ export async function locateBrowser(options: BrowserLauncherOptions = {}): Promi
 
 async function removeEphemeralDirSafely(userDataDir: string, isEphemeral: boolean): Promise<void> {
   if (!isEphemeral) return;
-  const tmpRoot = path.resolve(os.tmpdir());
+  const tmpRoot = path.resolve(resolveAgentTempDir());
   const resolved = path.resolve(userDataDir);
   const prefix = tmpRoot.endsWith(path.sep) ? tmpRoot : `${tmpRoot}${path.sep}`;
   if (!resolved.startsWith(prefix)) return;
@@ -194,7 +195,7 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
   const isEphemeral = options.userDataDir ? options.isEphemeral === true : true;
   const userDataDir = options.userDataDir
     ? path.resolve(options.userDataDir)
-    : path.join(os.tmpdir(), `nomsod-browser-profile-${crypto.randomUUID()}`);
+    : path.join(resolveAgentTempDir(), `nomsod-browser-profile-${crypto.randomUUID()}`);
   await fsp.mkdir(userDataDir, { recursive: true, mode: 0o700 });
 
   const cacheBytes =

@@ -1,0 +1,431 @@
+param(
+  [string]$WsUrl = "wss://mcp.nomsod.net/agent",
+  [string]$PublicBaseUrl = "https://mcp.nomsod.net",
+  [string]$RedeemToken = "",
+  [string]$SessionId = "",
+  [string]$Persistent = "false",
+  [string]$TaskName = "",
+  [string]$SelfDeletePath = "",
+  [string]$PayloadFile = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$preElevationUserSid = ""
+$cleanupElevDir = ""
+
+if ($PayloadFile -and (Test-Path -LiteralPath $PayloadFile)) {
+  try {
+    $payloadObj = [IO.File]::ReadAllText($PayloadFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($payloadObj.WsUrl) { $WsUrl = [string]$payloadObj.WsUrl }
+    if ($payloadObj.PublicBaseUrl) { $PublicBaseUrl = [string]$payloadObj.PublicBaseUrl }
+    if ($payloadObj.RedeemToken) { $RedeemToken = [string]$payloadObj.RedeemToken }
+    if ($payloadObj.SessionId) { $SessionId = [string]$payloadObj.SessionId }
+    if ($null -ne $payloadObj.Persistent -and [string]$payloadObj.Persistent) { $Persistent = [string]$payloadObj.Persistent }
+    if ($payloadObj.TaskName) { $TaskName = [string]$payloadObj.TaskName }
+    if ($payloadObj.SelfDeletePath) { $SelfDeletePath = [string]$payloadObj.SelfDeletePath }
+    if ($payloadObj.UserSid) { $preElevationUserSid = [string]$payloadObj.UserSid }
+    if ($payloadObj.CleanupDir) { $cleanupElevDir = [string]$payloadObj.CleanupDir }
+  } finally {
+    Remove-Item -LiteralPath $PayloadFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
+$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$currentPrincipal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
+$currentUserSid = $currentIdentity.User.Value
+if (-not $preElevationUserSid) {
+  $preElevationUserSid = $currentUserSid
+}
+
+if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  $elevDir = Join-Path $env:TEMP ("nomsod-support-elev-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $elevDir | Out-Null
+  & icacls.exe $elevDir /inheritance:r /grant:r "*${currentUserSid}:(OI)(CI)(R,W,D)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" 1>$null 2>$null
+
+  $tempPs1 = Join-Path $elevDir "support-bootstrap.ps1"
+  $tempPayload = Join-Path $elevDir "payload.json"
+
+  try {
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+      Copy-Item -LiteralPath $PSCommandPath -Destination $tempPs1 -Force
+    } elseif ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.ScriptContents) {
+      [IO.File]::WriteAllText($tempPs1, [string]$MyInvocation.MyCommand.ScriptContents, $utf8NoBom)
+    } else {
+      $bootstrapUrl = $PublicBaseUrl.TrimEnd("/") + "/install/support-bootstrap.ps1"
+      Invoke-WebRequest -UseBasicParsing -Headers @{ "User-Agent" = "Nomsod-MCP-Support"; "Cache-Control" = "no-cache" } -Uri $bootstrapUrl -OutFile $tempPs1
+    }
+
+    $payloadData = [ordered]@{
+      WsUrl = $WsUrl
+      PublicBaseUrl = $PublicBaseUrl
+      RedeemToken = $RedeemToken
+      SessionId = $SessionId
+      Persistent = $Persistent
+      TaskName = $TaskName
+      SelfDeletePath = $SelfDeletePath
+      UserSid = $currentUserSid
+      CleanupDir = $elevDir
+    } | ConvertTo-Json -Compress
+
+    [IO.File]::WriteAllText($tempPayload, $payloadData, $utf8NoBom)
+    & icacls.exe $tempPs1 /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+    & icacls.exe $tempPayload /inheritance:r /grant:r "*${currentUserSid}:(R,W,D)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" 1>$null 2>$null
+
+    $argList = @(
+      "-NoLogo",
+      "-NoProfile",
+      "-ExecutionPolicy", "Bypass",
+      "-File", $tempPs1,
+      "-PayloadFile", $tempPayload
+    )
+
+    $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru -Wait
+    $exitCode = 1
+    if ($proc) {
+      $exitCode = $proc.ExitCode
+    }
+    if ($exitCode -ne 0) {
+      exit $exitCode
+    }
+    exit 0
+  } finally {
+    if (Test-Path -LiteralPath $elevDir) {
+      Remove-Item -LiteralPath $elevDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Test-SidInLocalAdministrators([string]$SidValue) {
+  if (-not $SidValue) { return $false }
+  try {
+    $adminGroupSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $adminGroupName = $adminGroupSid.Translate([System.Security.Principal.NTAccount]).Value
+    $shortGroupName = $adminGroupName.Split('\')[-1]
+    $members = Get-LocalGroupMember -Group $shortGroupName -ErrorAction Stop
+    foreach ($m in $members) {
+      if ($m.SID -and ($m.SID.Value -eq $SidValue)) {
+        return $true
+      }
+    }
+  } catch {
+    try {
+      $curId = [Security.Principal.WindowsIdentity]::GetCurrent()
+      if ($curId.User.Value -eq $SidValue) {
+        $curPrin = New-Object Security.Principal.WindowsPrincipal($curId)
+        return $curPrin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      }
+    } catch {}
+  }
+  return $false
+}
+
+function Resolve-NodeExecutable([string]$WorkDir, [string]$TmpDir) {
+  $candidates = New-Object System.Collections.Generic.List[string]
+  $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { $candidates.Add([string]$cmd.Source) }
+  if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles "nodejs\node.exe")) }
+  $pfX86 = ${env:ProgramFiles(x86)}
+  if ($pfX86) { $candidates.Add((Join-Path $pfX86 "nodejs\node.exe")) }
+
+  foreach ($cand in $candidates) {
+    if ($cand -and (Test-Path -LiteralPath $cand)) {
+      try {
+        $verOut = (& $cand --version 2>$null)
+        if ($verOut -and ($verOut.Trim() -match '^v(\d+)\.')) {
+          $major = [int]$Matches[1]
+          if ($major -ge 20) {
+            return [IO.Path]::GetFullPath($cand)
+          }
+        }
+      } catch {}
+    }
+  }
+
+  $nodeDir = Join-Path $WorkDir "node"
+  $localNodeExe = Join-Path $nodeDir "node.exe"
+  if (Test-Path -LiteralPath $localNodeExe) {
+    return $localNodeExe
+  }
+
+  $nodeVersion = "24.13.0"
+  $arch = "x64"
+  if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+    $arch = "arm64"
+  }
+
+  $base = "https://nodejs.org/dist/v$nodeVersion"
+  $archiveName = "node-v$nodeVersion-win-$arch.zip"
+  $dlDir = Join-Path $TmpDir ("node-dl-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+  try {
+    $archivePath = Join-Path $dlDir $archiveName
+    $sumPath = Join-Path $dlDir "SHASUMS256.txt"
+    $headers = @{ "User-Agent" = "Nomsod-MCP-Support" }
+
+    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/$archiveName" -OutFile $archivePath
+    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$base/SHASUMS256.txt" -OutFile $sumPath
+
+    $expectedLine = Get-Content -LiteralPath $sumPath | Where-Object { $_ -match ("\s+" + [Regex]::Escape($archiveName) + "$") } | Select-Object -First 1
+    if (-not $expectedLine) {
+      throw "Node.js checksum entry not found for $archiveName."
+    }
+    $expectedSha = ($expectedLine -split "\s+")[0].ToLowerInvariant()
+    $actualSha = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+    if ($actualSha -ne $expectedSha) {
+      throw "Node.js checksum mismatch. Expected $expectedSha, got $actualSha."
+    }
+
+    $extractDir = Join-Path $dlDir "extract"
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+    $extractedNodeDir = Join-Path $extractDir ("node-v" + $nodeVersion + "-win-" + $arch)
+    if (-not (Test-Path -LiteralPath (Join-Path $extractedNodeDir "node.exe"))) {
+      throw "Downloaded Node.js archive did not contain node.exe."
+    }
+
+    if (Test-Path -LiteralPath $nodeDir) {
+      Remove-Item -LiteralPath $nodeDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Move-Item -LiteralPath $extractedNodeDir -Destination $nodeDir
+    return $localNodeExe
+  } finally {
+    Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Find-CscExecutable {
+  $windir = if ($env:WINDIR) { $env:WINDIR } else { "C:\Windows" }
+  $candidates = @(
+    (Join-Path $windir "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+    (Join-Path $windir "Microsoft.NET\Framework\v4.0.30319\csc.exe")
+  )
+  foreach ($c in $candidates) {
+    if (Test-Path -LiteralPath $c) { return $c }
+  }
+  return ""
+}
+
+function Escape-CSharpString([string]$Value) {
+  if ($null -eq $Value) { return "" }
+  return $Value.Replace('\', '\\').Replace('"', '\"')
+}
+
+function Build-SupportLauncherExe(
+  [string]$WorkDir,
+  [string]$NodeExe,
+  [string]$AppDir,
+  [string]$EntryJs,
+  [string]$TmpDir,
+  [string]$ProfilesDir,
+  [string]$TargetWsUrl,
+  [string]$TargetTaskName,
+  [string]$TargetSessionType
+) {
+  $csc = Find-CscExecutable
+  if (-not $csc) {
+    throw "Built-in .NET Framework csc.exe not found."
+  }
+
+  $launcherCs = Join-Path $TmpDir "NomsodSupportLauncher.cs"
+  $launcherExe = Join-Path $WorkDir "NomsodSupportLauncher.exe"
+
+  $csLines = @(
+    'using System;',
+    'using System.Diagnostics;',
+    'namespace NomsodSupportLauncher {',
+    '  internal static class Program {',
+    '    [STAThread]',
+    '    private static int Main() {',
+    '      var psi = new ProcessStartInfo {',
+    ('        FileName = "' + (Escape-CSharpString $NodeExe) + '",'),
+    ('        Arguments = "\"' + (Escape-CSharpString $EntryJs) + '\"",'),
+    ('        WorkingDirectory = "' + (Escape-CSharpString $AppDir) + '",'),
+    '        UseShellExecute = false,',
+    '        CreateNoWindow = true,',
+    '        WindowStyle = ProcessWindowStyle.Hidden',
+    '      };',
+    '      psi.EnvironmentVariables["NOMSOD_EPHEMERAL_SUPPORT"] = "true";',
+    ('      psi.EnvironmentVariables["NOMSOD_EPHEMERAL_TMP_DIR"] = "' + (Escape-CSharpString $TmpDir) + '";'),
+    ('      psi.EnvironmentVariables["NOMSOD_BROWSER_PROFILES_DIR"] = "' + (Escape-CSharpString $ProfilesDir) + '";'),
+    ('      psi.EnvironmentVariables["NOMSOD_SUPPORT_WORK_DIR"] = "' + (Escape-CSharpString $WorkDir) + '";'),
+    ('      psi.EnvironmentVariables["NOMSOD_SUPPORT_WS_URL"] = "' + (Escape-CSharpString $TargetWsUrl) + '";'),
+    '      psi.EnvironmentVariables["NOMSOD_SUPPORT_PERSISTENT"] = "true";',
+    ('      psi.EnvironmentVariables["NOMSOD_SUPPORT_TASK_NAME"] = "' + (Escape-CSharpString $TargetTaskName) + '";'),
+    ('      psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = "' + (Escape-CSharpString $TargetSessionType) + '";'),
+    '      try {',
+    '        using (var p = Process.Start(psi)) {',
+    '          if (p == null) return 70;',
+    '          p.WaitForExit();',
+    '          return p.ExitCode;',
+    '        }',
+    '      } catch {',
+    '        return 70;',
+    '      }',
+    '    }',
+    '  }',
+    '}'
+  )
+
+  [IO.File]::WriteAllLines($launcherCs, $csLines, $utf8NoBom)
+  try {
+    & $csc /nologo /target:winexe /optimize+ ("/out:" + $launcherExe) $launcherCs 1>$null 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $launcherExe)) {
+      throw "Failed to compile NomsodSupportLauncher.exe (csc exit $LASTEXITCODE)."
+    }
+  } finally {
+    Remove-Item -LiteralPath $launcherCs -Force -ErrorAction SilentlyContinue
+  }
+
+  return $launcherExe
+}
+
+try {
+  $isPersistent = $false
+  if ($Persistent -match '^(?i)(true|1|yes)$') {
+    $isPersistent = $true
+  }
+
+  $cleanSessionId = ($SessionId -replace '[^a-zA-Z0-9_-]', '')
+  if (-not $cleanSessionId) {
+    $cleanSessionId = "s-" + [guid]::NewGuid().ToString("N").Substring(0, 12)
+  }
+
+  if ($isPersistent -and -not $TaskName) {
+    $shortLen = [Math]::Min(12, $cleanSessionId.Length)
+    $TaskName = "NomsodSupport-" + $cleanSessionId.Substring(0, $shortLen)
+  }
+
+  $programData = if ($env:ProgramData) { $env:ProgramData } else { "C:\ProgramData" }
+  $supportRoot = Join-Path $programData "NomsodSupport"
+  $workDir = Join-Path $supportRoot $cleanSessionId
+  $tmpDir = Join-Path $workDir "tmp"
+  $profilesDir = Join-Path $workDir "browser-profiles"
+  $appDir = Join-Path $workDir "app"
+
+  New-Item -ItemType Directory -Force -Path $workDir, $tmpDir, $profilesDir, $appDir | Out-Null
+  & icacls.exe $workDir /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" 1>$null 2>$null
+
+  $nodeExe = Resolve-NodeExecutable -WorkDir $workDir -TmpDir $tmpDir
+
+  $baseUrl = $PublicBaseUrl.TrimEnd("/")
+  $headers = @{
+    "User-Agent" = "Nomsod-MCP-Support"
+    "Cache-Control" = "no-cache"
+    "Pragma" = "no-cache"
+  }
+  $manifestUrl = $baseUrl + "/releases/latest/support-windows.json?t=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $manifest = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri $manifestUrl
+  if (-not $manifest -or -not $manifest.url -or -not $manifest.sha256) {
+    throw "Invalid support-windows.json manifest."
+  }
+
+  $bundleZip = Join-Path $tmpDir ("support-windows-" + [guid]::NewGuid().ToString("N") + ".zip")
+  try {
+    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri ([string]$manifest.url) -OutFile $bundleZip
+    $actualSha = (Get-FileHash -Algorithm SHA256 -Path $bundleZip).Hash.ToLowerInvariant()
+    $expectedSha = ([string]$manifest.sha256).ToLowerInvariant()
+    if ($actualSha -ne $expectedSha) {
+      throw "Support bundle checksum mismatch. Expected $expectedSha, got $actualSha."
+    }
+
+    Expand-Archive -LiteralPath $bundleZip -DestinationPath $appDir -Force
+  } finally {
+    Remove-Item -LiteralPath $bundleZip -Force -ErrorAction SilentlyContinue
+  }
+
+  $entryJs = Join-Path $appDir "dist\agent\support-main.js"
+  if (-not (Test-Path -LiteralPath $entryJs)) {
+    throw "Support bundle is missing dist\agent\support-main.js."
+  }
+
+  $sessionType = "interactive"
+  if ($isPersistent) {
+    $isAdminUser = Test-SidInLocalAdministrators -SidValue $preElevationUserSid
+    if ($isAdminUser) {
+      $sessionType = "interactive"
+    } else {
+      $sessionType = "service_session0"
+    }
+
+    $launcherExe = Build-SupportLauncherExe `
+      -WorkDir $workDir `
+      -NodeExe $nodeExe `
+      -AppDir $appDir `
+      -EntryJs $entryJs `
+      -TmpDir $tmpDir `
+      -ProfilesDir $profilesDir `
+      -TargetWsUrl $WsUrl `
+      -TargetTaskName $TaskName `
+      -TargetSessionType $sessionType
+
+    $action = New-ScheduledTaskAction -Execute $launcherExe -WorkingDirectory $appDir
+    $settings = New-ScheduledTaskSettingsSet `
+      -AllowStartIfOnBatteries `
+      -DontStopIfGoingOnBatteries `
+      -StartWhenAvailable `
+      -MultipleInstances IgnoreNew `
+      -ExecutionTimeLimit ([TimeSpan]::Zero) `
+      -RestartCount 999 `
+      -RestartInterval (New-TimeSpan -Minutes 1)
+
+    if ($isAdminUser) {
+      $triggerUser = $preElevationUserSid
+      try {
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier($preElevationUserSid)
+        $triggerUser = $sidObj.Translate([System.Security.Principal.NTAccount]).Value
+      } catch {}
+      $trigger = New-ScheduledTaskTrigger -AtLogOn -User $triggerUser
+      $taskPrincipal = New-ScheduledTaskPrincipal -UserId $preElevationUserSid -LogonType Interactive -RunLevel Highest
+    } else {
+      $trigger = New-ScheduledTaskTrigger -AtStartup
+      $trigger.Delay = "PT5S"
+      $taskPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    }
+
+    Register-ScheduledTask `
+      -TaskName $TaskName `
+      -Action $action `
+      -Trigger $trigger `
+      -Principal $taskPrincipal `
+      -Settings $settings `
+      -Description "Nomsod MCP Support Mode temporary guest agent" `
+      -Force | Out-Null
+  }
+
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $nodeExe
+  $psi.Arguments = '"' + $entryJs + '"'
+  $psi.WorkingDirectory = $appDir
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+
+  $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_SUPPORT"] = "true"
+  $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_TMP_DIR"] = $tmpDir
+  $psi.EnvironmentVariables["NOMSOD_BROWSER_PROFILES_DIR"] = $profilesDir
+  $psi.EnvironmentVariables["NOMSOD_SUPPORT_WORK_DIR"] = $workDir
+  $psi.EnvironmentVariables["NOMSOD_SUPPORT_WS_URL"] = $WsUrl
+  if ($RedeemToken) {
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_REDEEM_TOKEN"] = $RedeemToken
+  }
+  $psi.EnvironmentVariables["NOMSOD_SUPPORT_PERSISTENT"] = if ($isPersistent) { "true" } else { "false" }
+  if ($isPersistent -and $TaskName) {
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_TASK_NAME"] = $TaskName
+  }
+  $psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = $sessionType
+
+  [System.Diagnostics.Process]::Start($psi) | Out-Null
+} finally {
+  if ($SelfDeletePath -and (Test-Path -LiteralPath $SelfDeletePath)) {
+    Remove-Item -LiteralPath $SelfDeletePath -Force -ErrorAction SilentlyContinue
+  }
+  if ($cleanupElevDir -and (Test-Path -LiteralPath $cleanupElevDir)) {
+    Remove-Item -LiteralPath $cleanupElevDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}

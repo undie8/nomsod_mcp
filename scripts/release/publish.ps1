@@ -45,6 +45,10 @@ New-Item -ItemType Directory -Force -Path $releaseDir,$latestDir,$installDir | O
 
 Copy-Item (Join-Path $Root "scripts\bootstrap\windows.ps1") (Join-Path $installDir "windows.ps1") -Force
 Copy-Item (Join-Path $Root "scripts\bootstrap\macos.sh") (Join-Path $installDir "macos.sh") -Force
+$supportBootstrapSrc = Join-Path $Root "scripts\windows\support-bootstrap.ps1"
+if (Test-Path $supportBootstrapSrc) {
+  Copy-Item $supportBootstrapSrc (Join-Path $installDir "support-bootstrap.ps1") -Force
+}
 
 $stageRoot = Join-Path $Root "data\release-build"
 Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -88,17 +92,35 @@ Copy-Item (Join-Path $Root "scripts\macos") (Join-Path $macStage "scripts\macos"
 New-Item -ItemType Directory -Force -Path (Join-Path $macStage "scripts\bootstrap") | Out-Null
 Copy-Item (Join-Path $Root "scripts\bootstrap\macos.sh") (Join-Path $macStage "scripts\bootstrap\macos.sh") -Force
 
+$supportWindowsStage = Join-Path $stageRoot "support-windows"
+New-Item -ItemType Directory -Force -Path $supportWindowsStage | Out-Null
+Copy-Item (Join-Path $Root "VERSION") (Join-Path $supportWindowsStage "VERSION") -Force
+Copy-Item (Join-Path $Root "package.json") (Join-Path $supportWindowsStage "package.json") -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $supportWindowsStage "dist") | Out-Null
+Copy-Item (Join-Path $Root "dist\agent") (Join-Path $supportWindowsStage "dist\agent") -Recurse -Force
+Copy-Item (Join-Path $Root "dist\shared") (Join-Path $supportWindowsStage "dist\shared") -Recurse -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $supportWindowsStage "node_modules") | Out-Null
+Copy-Item (Join-Path $Root "node_modules\ws") (Join-Path $supportWindowsStage "node_modules\ws") -Recurse -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $supportWindowsStage "scripts\windows") | Out-Null
+Copy-Item (Join-Path $Root "scripts\windows\NomsodDesktopWin.cs") (Join-Path $supportWindowsStage "scripts\windows\NomsodDesktopWin.cs") -Force
+if (Test-Path (Join-Path $Root "scripts\windows\NomsodMcpBackground.cs")) {
+  Copy-Item (Join-Path $Root "scripts\windows\NomsodMcpBackground.cs") (Join-Path $supportWindowsStage "scripts\windows\NomsodMcpBackground.cs") -Force
+}
+
 $windowsArchive = Join-Path $releaseDir ("nomsod-mcp-windows-" + $version + ".zip")
 $macArchive = Join-Path $releaseDir ("nomsod-mcp-macos-" + $version + ".tar.gz")
-Remove-Item $windowsArchive,$macArchive -Force -ErrorAction SilentlyContinue
+$supportWindowsArchive = Join-Path $releaseDir ("nomsod-support-windows-" + $version + ".zip")
+Remove-Item $windowsArchive,$macArchive,$supportWindowsArchive -Force -ErrorAction SilentlyContinue
 
 Compress-Archive -Path (Join-Path $windowsStage "*") -DestinationPath $windowsArchive -CompressionLevel Optimal
+Compress-Archive -Path (Join-Path $supportWindowsStage "*") -DestinationPath $supportWindowsArchive -CompressionLevel Optimal
 
 & tar.exe -czf $macArchive -C $macStage .
 if ($LASTEXITCODE -ne 0) { throw "macOS release archive failed" }
 
 $windowsSha = (Get-FileHash -Algorithm SHA256 -Path $windowsArchive).Hash.ToLowerInvariant()
 $macSha = (Get-FileHash -Algorithm SHA256 -Path $macArchive).Hash.ToLowerInvariant()
+$supportWindowsSha = (Get-FileHash -Algorithm SHA256 -Path $supportWindowsArchive).Hash.ToLowerInvariant()
 $publishedAt = [DateTime]::UtcNow.ToString("o")
 $base = $PublicBaseUrl.TrimEnd("/")
 
@@ -124,14 +146,28 @@ $macManifest = [ordered]@{
   checkIntervalSeconds = 60
 }
 
+$supportWindowsManifest = [ordered]@{
+  version = $version
+  platform = "windows"
+  kind = "support-agent"
+  publishedAt = $publishedAt
+  url = "$base/releases/$version/nomsod-support-windows-$version.zip"
+  sha256 = $supportWindowsSha
+  bytes = (Get-Item $supportWindowsArchive).Length
+  bootstrap = "$base/install/support-bootstrap.ps1"
+}
+
 $utf8 = New-Object Text.UTF8Encoding($false)
 $windowsJson = $windowsManifest | ConvertTo-Json -Depth 5
 $macJson = $macManifest | ConvertTo-Json -Depth 5
+$supportWindowsJson = $supportWindowsManifest | ConvertTo-Json -Depth 5
 
 [IO.File]::WriteAllText((Join-Path $releaseDir "windows.json"), $windowsJson + [Environment]::NewLine, $utf8)
 [IO.File]::WriteAllText((Join-Path $releaseDir "macos.json"), $macJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText((Join-Path $releaseDir "support-windows.json"), $supportWindowsJson + [Environment]::NewLine, $utf8)
 [IO.File]::WriteAllText((Join-Path $latestDir "windows.json"), $windowsJson + [Environment]::NewLine, $utf8)
 [IO.File]::WriteAllText((Join-Path $latestDir "macos.json"), $macJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText((Join-Path $latestDir "support-windows.json"), $supportWindowsJson + [Environment]::NewLine, $utf8)
 
 $promotedTo = ""
 if ($DistributionTarget) {
@@ -159,10 +195,14 @@ if ($DistributionTarget) {
 
     Copy-Item (Join-Path $installDir "windows.ps1") (Join-Path $targetInstallDir "windows.ps1") -Force
     Copy-Item (Join-Path $installDir "macos.sh") (Join-Path $targetInstallDir "macos.sh") -Force
+    if (Test-Path (Join-Path $installDir "support-bootstrap.ps1")) {
+      Copy-Item (Join-Path $installDir "support-bootstrap.ps1") (Join-Path $targetInstallDir "support-bootstrap.ps1") -Force
+    }
 
     # Publish latest pointers last so clients cannot observe a manifest before its immutable artifacts exist.
     Copy-Item (Join-Path $latestDir "windows.json") (Join-Path $targetLatestDir "windows.json") -Force
     Copy-Item (Join-Path $latestDir "macos.json") (Join-Path $targetLatestDir "macos.json") -Force
+    Copy-Item (Join-Path $latestDir "support-windows.json") (Join-Path $targetLatestDir "support-windows.json") -Force
     $promotedTo = $targetDistribution
   } else {
     $promotedTo = $sourceDistribution
@@ -188,6 +228,8 @@ Write-Host ""
 Write-Host "Nomsod MCP v$version release built."
 Write-Host "Windows: $windowsArchive"
 Write-Host "  SHA256: $windowsSha"
+Write-Host "Support: $supportWindowsArchive"
+Write-Host "  SHA256: $supportWindowsSha"
 Write-Host "macOS:   $macArchive"
 Write-Host "  SHA256: $macSha"
 Write-Host "Distribution: $distribution"

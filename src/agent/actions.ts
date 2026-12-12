@@ -39,6 +39,7 @@ import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
+import { resolveAgentTempDir } from "./temp-dir.js";
 import { UpstreamMcpManager } from "./upstream-mcp-client.js";
 
 const upstreamMcpManager = new UpstreamMcpManager();
@@ -803,7 +804,7 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         if (append) {
           throw new Error("append=true requires an explicit path");
         }
-        const uploadDir = path.join(os.tmpdir(), "nomsod-uploads");
+        const uploadDir = path.join(resolveAgentTempDir(), "nomsod-uploads");
         await fs.mkdir(uploadDir, { recursive: true, mode: 0o700 });
         if (process.platform !== "win32") {
           await fs.chmod(uploadDir, 0o700).catch(() => undefined);
