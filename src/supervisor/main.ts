@@ -1898,6 +1898,80 @@ const dashboard = new ClusterDashboard({
   },
   isTunnelReady: () => localTunnelReady,
   isRuntimeAlive: () => Boolean(runtimeManager.status().active?.alive),
+  getClusterReleaseStatus: () => {
+    const rt = runtimeManager.status();
+    const cl = clusterMonitor.current();
+    return {
+      activeReleaseId: rt.active?.id ?? null,
+      runtimeAlive: Boolean(rt.active?.alive),
+      tunnelReady: localTunnelReady,
+      drainRecommended: cl.drainRecommended,
+      consistent: cl.consistent,
+      missingDevices: cl.missingDevices,
+      checkedAt: cl.checkedAt,
+      peers: cl.peers
+    };
+  },
+  syncClusterRepos: async () => {
+    const mjsScript = path.join(root, "scripts", "release", "sync-cluster-repos.mjs");
+    const ps1Script = path.join(root, "scripts", "release", "sync-cluster-repos.ps1");
+    const runExec = (file: string, args: string[], cwdDir?: string) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+        execFile(
+          file,
+          args,
+          { cwd: cwdDir || root, timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true },
+          (err, stdout, stderr) => {
+            const code = err && typeof (err as NodeJS.ErrnoException).code === "number"
+              ? Number((err as NodeJS.ErrnoException).code)
+              : err
+                ? 1
+                : 0;
+            resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+          }
+        );
+      });
+    if (existsSync(mjsScript)) {
+      const r = await runExec(process.execPath, [mjsScript, "--json"]);
+      try {
+        const parsed = JSON.parse(r.stdout.trim()) as {
+          ok?: boolean;
+          results?: Array<{ node: string; status: string; detail?: string }>;
+        };
+        if (Array.isArray(parsed.results)) {
+          return { ok: parsed.ok ?? r.code === 0, results: parsed.results };
+        }
+      } catch {
+        // Fallback to plain line summary below.
+      }
+      return {
+        ok: r.code === 0,
+        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
+      };
+    }
+    if (process.platform === "win32" && existsSync(ps1Script)) {
+      const pwsh = existsSync("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+        ? "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+        : "powershell.exe";
+      const r = await runExec(pwsh, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1Script]);
+      return {
+        ok: r.code === 0,
+        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
+      };
+    }
+    const devRepoDir = (process.env.NOMSOD_DEV_REPO_DIR || "").trim();
+    if (devRepoDir && existsSync(path.join(devRepoDir, ".git"))) {
+      const r = await runExec("git", ["pull", "--ff-only"], devRepoDir);
+      return {
+        ok: r.code === 0,
+        results: [{ node: nodeName, status: r.code === 0 ? "synced" : "error", detail: (r.stdout || r.stderr).trim().slice(0, 400) }]
+      };
+    }
+    return {
+      ok: true,
+      results: [{ node: nodeName, status: "skipped", detail: "No sync script or NOMSOD_DEV_REPO_DIR configured" }]
+    };
+  },
   profileStore,
   sessionStore,
   memoryStore,

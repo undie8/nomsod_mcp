@@ -26,12 +26,12 @@ Baseline: `v0.4.108` (`a688c87`) — Overall 3-Agent Review Score: **7.9 / 10**
 - [x] Unit tests + Subagent Review + Release `v0.4.110`.
 
 ## Phase 3 — Dashboard UX Upgrade, Smart Polling, Command Palette (`⌘K`) & Release Cockpit (`v0.4.111`)
-- [ ] Fix 15s polling form-focus loss in `src/supervisor/dashboard.ts` (skip `listContainer` re-render while an input/select/textarea inside it has focus; pause polling when `document.hidden`).
-- [ ] Replace `window.prompt` / `window.confirm` with native monochrome modal dialogs.
-- [ ] Add keyboard-first **Command Palette (`⌘K` / `/`)** for jumping across tabs, devices, sessions, memories, and quick actions.
-- [ ] Add **Cluster Release & Repo Sync Cockpit** in Cluster Sync modal / Devices tab (live release IDs, `tunnelReady`/`drainRecommended`, one-click **Sync Dev Repos**).
-- [ ] Add tests for the 10 untested `/dashboard/api/*` routes.
-- [ ] Subagent Review + Release `v0.4.111`.
+- [x] Fix 15s polling form-focus loss in `src/supervisor/dashboard.ts` (skip `listContainer` re-render while an input/select/textarea inside it has focus; pause polling when `document.hidden`).
+- [x] Replace `window.prompt` / `window.confirm` with native monochrome modal dialogs.
+- [x] Add keyboard-first **Command Palette (`⌘K` / `/`)** for jumping across tabs, devices, sessions, memories, and quick actions.
+- [x] Add **Cluster Release & Repo Sync Cockpit** in Cluster Sync modal / Devices tab (live release IDs, `tunnelReady`/`drainRecommended`, one-click **Sync Dev Repos**).
+- [x] Add tests for the 10 untested `/dashboard/api/*` routes.
+- [x] Subagent Review + Release `v0.4.111`.
 
 ## Phase 4 — Cross-Platform DX (`npm run doctor`, Parallel Node Repo Sync) & Docs Refresh (`v0.4.112`)
 - [ ] Add `scripts/doctor.mjs` (`npm run doctor`) for cross-OS preflight checks (`VERSION` == `package.json` == `package-lock.json`, `.env` vs `.env.example`, SOT drift, local health, `NOMSOD_DEV_REPO_DIR`).

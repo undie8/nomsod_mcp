@@ -110,6 +110,28 @@ export interface DashboardDeviceInventoryItem {
   sshMeshRevoked?: boolean;
 }
 
+export interface DashboardReleaseCockpit {
+  activeReleaseId?: string | null;
+  runtimeAlive: boolean;
+  tunnelReady: boolean;
+  drainRecommended: boolean;
+  consistent: boolean;
+  missingDevices: number;
+  checkedAt?: string;
+  peers: Array<{
+    gatewayNode?: string;
+    hubId?: string;
+    reachable: boolean;
+    devices: number;
+    tunnelReady: boolean;
+  }>;
+}
+
+export interface DashboardRepoSyncResult {
+  ok: boolean;
+  results: Array<{ node: string; status: string; detail?: string }>;
+}
+
 export interface DashboardDeps {
   oauth: OAuthService;
   nodeName: string;
@@ -154,6 +176,8 @@ export interface DashboardDeps {
   listDeviceInventory?: () => Promise<DashboardDeviceInventoryItem[]>;
   isTunnelReady: () => boolean;
   isRuntimeAlive: () => boolean;
+  getClusterReleaseStatus?: () => DashboardReleaseCockpit;
+  syncClusterRepos?: () => Promise<DashboardRepoSyncResult>;
   profileStore: ClusterProfileStore;
   sessionStore: ClusterSessionStore;
   memoryStore: ClusterMemoryStore;
@@ -654,6 +678,70 @@ function renderDashboardPage(version: string, email: string): string {
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
   .toast button { background: transparent; color: var(--inv-fg); border: 1px solid currentColor; padding: 2px 8px; font-size: 11px; opacity: 0.9; }
+
+  /* Monochrome Confirm / Prompt Dialog (above detail modal) */
+  .dialog-backdrop {
+    position: fixed; inset: 0; z-index: 65; background: rgba(0,0,0,0.56);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .dialog-backdrop.open { display: flex; }
+  .dialog-card {
+    width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden; display: flex; flex-direction: column;
+  }
+  .dialog-head { padding: 12px 14px 8px; }
+  .dialog-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+  .dialog-msg { margin: 6px 0 0; font-size: 12.5px; color: var(--text-2); line-height: 1.45; white-space: pre-wrap; }
+  .dialog-input-wrap { padding: 4px 14px 10px; }
+  .dialog-input {
+    width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 13px; font-family: inherit;
+  }
+  .dialog-input:focus { outline: none; border-color: var(--text-2); }
+  .dialog-foot {
+    display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px;
+    border-top: 1px solid var(--border); background: var(--subtle);
+  }
+  .btn-primary { background: var(--inv-bg); color: var(--inv-fg); border-color: var(--inv-bg); }
+  .btn-primary:hover { opacity: 0.9; }
+
+  /* Command Palette (Cmd+K / /) */
+  .cmd-trigger { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; font-size: 12px; }
+  .cmd-kbd {
+    font-family: var(--mono); font-size: 10.5px; padding: 1px 4px; border-radius: 4px;
+    border: 1px solid var(--border); color: var(--text-3); background: var(--bg);
+  }
+  .cmd-backdrop {
+    position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,0.48);
+    display: none; align-items: flex-start; justify-content: center; padding: 12vh 16px 16px;
+  }
+  .cmd-backdrop.open { display: flex; }
+  .cmd-card {
+    width: 100%; max-width: 560px; max-height: 70vh; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .cmd-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .cmd-input {
+    flex: 1; border: 0; background: transparent; color: var(--text); font-size: 13.5px;
+    font-family: inherit; outline: none;
+  }
+  .cmd-list { overflow-y: auto; max-height: 52vh; padding: 6px; display: grid; gap: 2px; }
+  .cmd-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+    text-align: left; padding: 7px 10px; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text); font-size: 12.5px; cursor: pointer;
+  }
+  .cmd-item:hover, .cmd-item.active { background: var(--subtle); border-color: var(--border); }
+  .cmd-item-sub { font-size: 11px; color: var(--text-3); font-family: var(--mono); white-space: nowrap; }
+  .cmd-foot {
+    display: flex; align-items: center; justify-content: space-between; padding: 6px 12px;
+    border-top: 1px solid var(--border); font-size: 11px; color: var(--text-3); background: var(--subtle);
+  }
+  .cockpit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; }
+  .cockpit-stat { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); }
+  .cockpit-stat .k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-3); }
+  .cockpit-stat .v { font-family: var(--mono); font-size: 12px; color: var(--text); margin-top: 2px; }
 </style>
 </head>
 <body>
@@ -666,6 +754,7 @@ function renderDashboardPage(version: string, email: string): string {
     </div>
     <div class="head-right">
       <span class="email">${escapeHtml(email)}</span>
+      <button id="cmdPaletteBtn" type="button" class="btn-ghost cmd-trigger" title="Command Palette (Ctrl/Cmd+K or /)" aria-label="Open Command Palette"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="cmd-kbd">⌘K</span></button>
       <button id="refreshBtn" type="button" class="btn-ghost">Refresh</button>
       <form method="POST" action="/dashboard/logout" style="margin:0">
         <button type="submit">Sign out</button>
@@ -723,6 +812,37 @@ function renderDashboardPage(version: string, email: string): string {
   </div>
 </div>
 
+<div id="cmdBackdrop" class="cmd-backdrop" role="dialog" aria-modal="true" aria-label="Command Palette">
+  <div class="cmd-card">
+    <div class="cmd-head">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmdInput" class="cmd-input" type="search" placeholder="Jump to tab, device, session, memory, or action..." autocomplete="off" />
+      <span class="cmd-kbd">Esc</span>
+    </div>
+    <div id="cmdList" class="cmd-list"></div>
+    <div class="cmd-foot">
+      <span>↑↓ Navigate · ↵ Select · Esc Close</span>
+      <span>Nomsod Command Palette</span>
+    </div>
+  </div>
+</div>
+
+<div id="dialogBackdrop" class="dialog-backdrop" role="alertdialog" aria-modal="true">
+  <div class="dialog-card">
+    <div class="dialog-head">
+      <h3 id="dialogTitle" class="dialog-title"></h3>
+      <p id="dialogMsg" class="dialog-msg"></p>
+    </div>
+    <div id="dialogInputWrap" class="dialog-input-wrap" style="display:none">
+      <input id="dialogInput" class="dialog-input" type="text" />
+    </div>
+    <div class="dialog-foot">
+      <button id="dialogCancelBtn" type="button" class="btn-ghost">Cancel</button>
+      <button id="dialogConfirmBtn" type="button" class="btn-primary">Confirm</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -742,6 +862,158 @@ let sshFormState = { label: "", host: "", username: "", port: "22", platform: "l
 let lastSshRegistered = null;
 let lastSupportLabel = "";
 let lastSupportMode = "permanent";
+let deferredListRender = false;
+let overviewSeq = 0;
+let overviewInFlight = false;
+let lastOverviewOkAt = 0;
+let focusoutTimer = null;
+let dialogResolve = null;
+let dialogIsPrompt = false;
+let cmdItems = [];
+let cmdActiveIdx = 0;
+
+function isFormControlFocusedInList() {
+  const box = document.getElementById("listContainer");
+  const active = document.activeElement;
+  if (!box || !active || !box.contains(active)) return false;
+  const tag = (active.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(active.isContentEditable);
+}
+
+function closeDialog(result) {
+  const bd = document.getElementById("dialogBackdrop");
+  bd.classList.remove("open");
+  const resolve = dialogResolve;
+  dialogResolve = null;
+  dialogIsPrompt = false;
+  if (resolve) resolve(result);
+}
+
+function showConfirmDialog(opts) {
+  if (dialogResolve) closeDialog(dialogIsPrompt ? null : false);
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+    dialogIsPrompt = false;
+    document.getElementById("dialogTitle").textContent = opts.title || "Confirm";
+    document.getElementById("dialogMsg").textContent = opts.message || "";
+    document.getElementById("dialogInputWrap").style.display = "none";
+    const okBtn = document.getElementById("dialogConfirmBtn");
+    okBtn.textContent = opts.confirmLabel || "Confirm";
+    document.getElementById("dialogBackdrop").classList.add("open");
+    okBtn.focus();
+  });
+}
+
+function showPromptDialog(opts) {
+  if (dialogResolve) closeDialog(dialogIsPrompt ? null : false);
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+    dialogIsPrompt = true;
+    document.getElementById("dialogTitle").textContent = opts.title || "Input";
+    document.getElementById("dialogMsg").textContent = opts.message || "";
+    const wrap = document.getElementById("dialogInputWrap");
+    const inp = document.getElementById("dialogInput");
+    wrap.style.display = "block";
+    inp.value = opts.defaultValue || "";
+    inp.placeholder = opts.placeholder || "";
+    document.getElementById("dialogConfirmBtn").textContent = opts.confirmLabel || "Save";
+    document.getElementById("dialogBackdrop").classList.add("open");
+    inp.focus();
+    inp.select();
+  });
+}
+
+function buildCommandItems() {
+  const items = [
+    { label: "Switch to Sessions", sub: "Tab", run: () => switchTab("sessions") },
+    { label: "Switch to Devices", sub: "Tab", run: () => switchTab("devices") },
+    { label: "Switch to Memories", sub: "Tab", run: () => switchTab("memories") },
+    { label: "Switch to Profile & Skills", sub: "Tab", run: () => switchTab("skills") },
+    { label: "Switch to Integrations", sub: "Tab", run: () => switchTab("integrations") },
+    { label: "Switch to Activity & Backups", sub: "Tab", run: () => switchTab("activity") },
+    { label: "Switch to Install & MCP URLs", sub: "Tab", run: () => switchTab("install") },
+    { label: "Cluster Sync & Release Cockpit", sub: "Action", run: () => { void openClusterSyncModal(); } },
+    { label: "Refresh Cluster Overview", sub: "Action", run: () => { void loadOverview(); } },
+    { label: "Copy MCP Endpoint URL", sub: "Action", run: () => { const base = (lastData && lastData.publicBaseUrl) || location.origin; void copyText(base + "/mcp", "MCP URL"); } },
+    { label: "Open Global Policy (AGENTS.md)", sub: "Profile", run: () => { void openPolicyModal(); } }
+  ];
+  if (lastData) {
+    for (const d of (lastData.deviceInventory || lastData.devices || []).slice(0, 20)) {
+      items.push({
+        label: d.displayName || d.deviceId,
+        sub: "Device · " + (d.online ? "ONLINE" : "OFFLINE"),
+        run: () => openDeviceModal(d)
+      });
+    }
+    for (const s of (lastData.sessions || []).slice(0, 20)) {
+      items.push({
+        label: s.title || s.sessionId,
+        sub: "Session · " + (s.status || "active"),
+        run: () => { void openSessionModal(s.sessionId); }
+      });
+    }
+    for (const m of (lastData.memories || []).slice(0, 20)) {
+      items.push({
+        label: m.title || m.memoryId,
+        sub: "Memory · " + (m.category || "note"),
+        run: () => { void openMemoryModal(m.memoryId); }
+      });
+    }
+    for (const sk of (lastData.skills || []).slice(0, 20)) {
+      items.push({
+        label: sk.name,
+        sub: "Skill",
+        run: () => { void openSkillModal(sk.name); }
+      });
+    }
+  }
+  return items;
+}
+
+function renderCommandList() {
+  const q = (document.getElementById("cmdInput").value || "").trim().toLowerCase();
+  const all = buildCommandItems();
+  cmdItems = q
+    ? all.filter(it => it.label.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q))
+    : all.slice(0, 14);
+  if (cmdActiveIdx >= cmdItems.length) cmdActiveIdx = 0;
+  const listEl = document.getElementById("cmdList");
+  listEl.innerHTML = "";
+  if (cmdItems.length === 0) {
+    listEl.appendChild(el("div", "empty", "No matching commands or items."));
+    return;
+  }
+  cmdItems.forEach((it, idx) => {
+    const btn = el("button", "cmd-item" + (idx === cmdActiveIdx ? " active" : ""));
+    btn.type = "button";
+    btn.appendChild(el("span", "", it.label));
+    btn.appendChild(el("span", "cmd-item-sub", it.sub));
+    btn.addEventListener("mouseenter", () => { cmdActiveIdx = idx; updateCommandHighlight(); });
+    btn.addEventListener("click", () => { closeCommandPalette(); closeModal(); it.run(); });
+    listEl.appendChild(btn);
+  });
+}
+
+function updateCommandHighlight() {
+  const btns = document.querySelectorAll("#cmdList .cmd-item");
+  btns.forEach((b, i) => {
+    b.classList.toggle("active", i === cmdActiveIdx);
+    if (i === cmdActiveIdx) b.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function openCommandPalette() {
+  cmdActiveIdx = 0;
+  const inp = document.getElementById("cmdInput");
+  inp.value = "";
+  document.getElementById("cmdBackdrop").classList.add("open");
+  renderCommandList();
+  inp.focus();
+}
+
+function closeCommandPalette() {
+  document.getElementById("cmdBackdrop").classList.remove("open");
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -816,6 +1088,8 @@ async function copyText(text, label) {
 }
 
 function switchTab(tab) {
+  clearTimeout(focusoutTimer);
+  deferredListRender = false;
   currentTab = tab;
   for (const b of document.querySelectorAll(".tab")) {
     b.classList.toggle("active", b.dataset.tab === tab);
@@ -1380,7 +1654,12 @@ function openAuditModal(entry) {
 }
 
 async function revokeSshNode(deviceId, hostname, btnEl) {
-  if (!confirm("Revoke SSH mesh access for " + (hostname || deviceId) + "?")) return;
+  const confirmed = await showConfirmDialog({
+    title: "Revoke SSH Mesh Access",
+    message: "Revoke SSH mesh access for " + (hostname || deviceId) + "?",
+    confirmLabel: "Revoke"
+  });
+  if (!confirmed) return;
   const prev = btnEl ? btnEl.textContent : "";
   if (btnEl) {
     btnEl.disabled = true;
@@ -1422,6 +1701,80 @@ async function openClusterSyncModal() {
     const stores = Array.isArray(data.stores) ? data.stores : [];
     const nodes = [];
 
+    if (data.releaseCockpit) {
+      const rc = data.releaseCockpit;
+      const rcSec = el("div");
+      rcSec.appendChild(el("div", "sec-label", "Release & Cluster Cockpit"));
+      const grid = el("div", "cockpit-grid");
+      const stats = [
+        ["Release", rc.activeReleaseId || (lastData && lastData.version ? "v" + lastData.version : "-")],
+        ["Runtime", rc.runtimeAlive ? "ALIVE" : "DOWN"],
+        ["Tunnel", rc.tunnelReady ? "READY" : "NOT READY"],
+        ["Drain", rc.drainRecommended ? "RECOMMENDED" : "NORMAL"],
+        ["Consistency", rc.consistent ? "OK" : ("MISSING " + (rc.missingDevices || 0))]
+      ];
+      for (const [k, v] of stats) {
+        const st = el("div", "cockpit-stat");
+        st.appendChild(el("div", "k", k));
+        st.appendChild(el("div", "v", v));
+        grid.appendChild(st);
+      }
+      rcSec.appendChild(grid);
+      if (Array.isArray(rc.peers) && rc.peers.length > 0) {
+        const pg = el("div", "sync-grid");
+        pg.style.marginTop = "6px";
+        for (const p of rc.peers) {
+          const r = el("div", "sync-row");
+          const left = el("div", "item-title-wrap");
+          left.appendChild(el("span", "dot " + (p.reachable ? "ok" : "warn")));
+          left.appendChild(el("span", "", p.gatewayNode || p.hubId || "peer"));
+          r.appendChild(left);
+          const meta = p.reachable
+            ? (p.devices || 0) + " dev · tunnel " + (p.tunnelReady ? "ready" : "down")
+            : "unreachable";
+          r.appendChild(el("span", "mono-meta" + (p.reachable ? "" : " sync-err"), meta));
+          pg.appendChild(r);
+        }
+        rcSec.appendChild(pg);
+      }
+      nodes.push(rcSec);
+    }
+
+    const modalActions = [];
+    if (data.syncReposEnabled) {
+      const syncRepoBtn = el("button", "btn-ghost", "Sync Dev Repos");
+      syncRepoBtn.type = "button";
+      syncRepoBtn.addEventListener("click", async () => {
+        const prev = syncRepoBtn.textContent;
+        syncRepoBtn.disabled = true;
+        syncRepoBtn.textContent = "Syncing...";
+        try {
+          const sr = await fetch("/dashboard/api/cluster/sync-repos", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+            body: "{}"
+          });
+          if (sr.status === 401) { location.reload(); return; }
+          const sb = await sr.json().catch(() => ({}));
+          if (!sr.ok || !sb.ok) {
+            showToast("Repo sync failed: " + (sb.error || sr.status));
+          } else {
+            const summary = (sb.results || []).map(x => x.node + ": " + x.status).join(", ") || "Done";
+            showToast("Repos synced — " + summary);
+            void loadOverview();
+            void openClusterSyncModal();
+          }
+        } catch {
+          showToast("Network error during repo sync");
+        } finally {
+          syncRepoBtn.disabled = false;
+          syncRepoBtn.textContent = prev;
+        }
+      });
+      modalActions.push(syncRepoBtn);
+    }
+
     if (lastData && Array.isArray(lastData.alerts) && lastData.alerts.length > 0) {
       const alertSec = el("div");
       alertSec.appendChild(el("div", "sec-label", "Active Alerts (" + lastData.alerts.length + ")"));
@@ -1457,7 +1810,7 @@ async function openClusterSyncModal() {
     const sub = errCount > 0
       ? errCount + " store error(s) · " + stores.length + " stores"
       : stores.length + " stores healthy";
-    openModal("Cluster Sync Status", sub, [], nodes);
+    openModal("Cluster Sync Status", sub, modalActions, nodes);
   } catch {
     openModal("Error", "Cluster Sync Status", [], [el("div", "empty", "Failed to load cluster sync status.")]);
   }
@@ -1725,7 +2078,13 @@ async function generateSupportLink(labelVal, modeVal, btnEl) {
 }
 
 async function renameSupportSessionUi(sessionId, currentLabel, btnEl) {
-  const next = window.prompt("Rename support device:", currentLabel || "");
+  const next = await showPromptDialog({
+    title: "Rename Support Device",
+    message: "Enter a new display name for this support device.",
+    defaultValue: currentLabel || "",
+    placeholder: "Device display name",
+    confirmLabel: "Rename"
+  });
   if (next === null) return;
   const trimmed = next.trim();
   if (!trimmed) {
@@ -1922,7 +2281,12 @@ async function syncSshTargetKeysUi(idOrDeviceId, btnEl, force) {
 }
 
 async function deleteSshTargetUi(idOrDeviceId, displayName, btnEl) {
-  if (!window.confirm("Remove SSH target " + (displayName || idOrDeviceId) + "?")) return;
+  const confirmed = await showConfirmDialog({
+    title: "Remove SSH Target",
+    message: "Remove SSH target " + (displayName || idOrDeviceId) + "?",
+    confirmLabel: "Remove"
+  });
+  if (!confirmed) return;
   const prev = btnEl ? btnEl.textContent : "";
   if (btnEl) {
     btnEl.disabled = true;
@@ -2664,12 +3028,27 @@ function renderList() {
   box.appendChild(list);
 }
 
-async function loadOverview() {
-  const q = document.getElementById("searchBox").value.trim();
-  const url = "/dashboard/api/overview" + (q ? "?q=" + encodeURIComponent(q) : "");
-  const res = await fetch(url, { credentials: "same-origin" });
-  if (res.status === 401) { location.reload(); return; }
-  const data = await res.json();
+async function loadOverview(opts) {
+  const isBg = Boolean(opts && opts.background);
+  if (isBg && (document.hidden || overviewInFlight)) return;
+  const seq = ++overviewSeq;
+  overviewInFlight = true;
+  let data;
+  try {
+    const q = document.getElementById("searchBox").value.trim();
+    const url = "/dashboard/api/overview" + (q ? "?q=" + encodeURIComponent(q) : "");
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    if (seq !== overviewSeq) return;
+    lastOverviewOkAt = Date.now();
+  } catch {
+    if (!isBg) showToast("Failed to refresh overview");
+    return;
+  } finally {
+    if (seq === overviewSeq) overviewInFlight = false;
+  }
   lastData = data;
 
   const chip = document.getElementById("statusChip");
@@ -2727,7 +3106,13 @@ async function loadOverview() {
     sr.appendChild(b);
   }
 
-  renderList();
+  if (isBg && isFormControlFocusedInList()) {
+    deferredListRender = true;
+  } else {
+    clearTimeout(focusoutTimer);
+    deferredListRender = false;
+    renderList();
+  }
 }
 
 for (const btn of document.querySelectorAll(".tab")) {
@@ -2746,11 +3131,87 @@ document.getElementById("copyMcpBtn").addEventListener("click", () => {
   void copyText(base + "/mcp", "MCP URL");
 });
 document.getElementById("openInstallTabBtn").addEventListener("click", () => switchTab("install"));
+document.getElementById("cmdPaletteBtn").addEventListener("click", openCommandPalette);
+document.getElementById("cmdBackdrop").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeCommandPalette();
+});
+document.getElementById("cmdInput").addEventListener("input", () => {
+  cmdActiveIdx = 0;
+  renderCommandList();
+});
+document.getElementById("cmdInput").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (cmdItems.length) { cmdActiveIdx = (cmdActiveIdx + 1) % cmdItems.length; updateCommandHighlight(); }
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (cmdItems.length) { cmdActiveIdx = (cmdActiveIdx - 1 + cmdItems.length) % cmdItems.length; updateCommandHighlight(); }
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    const chosen = cmdItems[cmdActiveIdx];
+    if (chosen) { closeCommandPalette(); closeModal(); chosen.run(); }
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    closeCommandPalette();
+  }
+});
+document.getElementById("dialogBackdrop").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeDialog(dialogIsPrompt ? null : false);
+});
+document.getElementById("dialogCancelBtn").addEventListener("click", () => {
+  closeDialog(dialogIsPrompt ? null : false);
+});
+document.getElementById("dialogConfirmBtn").addEventListener("click", () => {
+  closeDialog(dialogIsPrompt ? document.getElementById("dialogInput").value : true);
+});
+document.getElementById("dialogInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    closeDialog(document.getElementById("dialogInput").value);
+  }
+});
+document.getElementById("listContainer").addEventListener("focusout", () => {
+  clearTimeout(focusoutTimer);
+  focusoutTimer = setTimeout(() => {
+    if (deferredListRender && !isFormControlFocusedInList()) {
+      deferredListRender = false;
+      renderList();
+    }
+  }, 50);
+});
 document.getElementById("modalBackdrop").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeModal();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeModal();
+  const dialogOpen = document.getElementById("dialogBackdrop").classList.contains("open");
+  const cmdOpen = document.getElementById("cmdBackdrop").classList.contains("open");
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    if (cmdOpen) closeCommandPalette();
+    else if (!dialogOpen) openCommandPalette();
+    return;
+  }
+  if (e.key === "/" && !e.isComposing && !e.metaKey && !e.ctrlKey && !e.altKey && !dialogOpen && !cmdOpen) {
+    const active = document.activeElement;
+    const tag = active ? (active.tagName || "").toUpperCase() : "";
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(active && active.isContentEditable);
+    if (!inField && !document.getElementById("modalBackdrop").classList.contains("open")) {
+      e.preventDefault();
+      openCommandPalette();
+      return;
+    }
+  }
+  if (e.key === "Escape") {
+    if (dialogOpen) { closeDialog(dialogIsPrompt ? null : false); return; }
+    if (cmdOpen) { closeCommandPalette(); return; }
+    closeModal();
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && Date.now() - lastOverviewOkAt > 3000) {
+    void loadOverview({ background: true });
+  }
 });
 
 let searchTimer = null;
@@ -2763,7 +3224,7 @@ document.getElementById("searchBox").addEventListener("input", () => {
 });
 
 loadOverview();
-setInterval(loadOverview, 15000);
+setInterval(() => { void loadOverview({ background: true }); }, 15000);
 </script>
 </body>
 </html>`;
@@ -3189,11 +3650,24 @@ export class ClusterDashboard {
         ...(relaysSt ? [{ name: "Relays", ...relaysSt }] : []),
         ...(secretsSt ? [{ name: "Secrets", ...secretsSt }] : [])
       ];
+      const releaseCockpit = this.deps.getClusterReleaseStatus
+        ? this.deps.getClusterReleaseStatus()
+        : {
+            activeReleaseId: null,
+            runtimeAlive: this.deps.isRuntimeAlive(),
+            tunnelReady: this.deps.isTunnelReady(),
+            drainRecommended: false,
+            consistent: true,
+            missingDevices: 0,
+            peers: []
+          };
       sendJson(res, 200, {
         enabled: sshMeshSt.enabled,
         activeNodes: nodes.filter(n => !n.revoked).length,
         revokedNodes: nodes.filter(n => n.revoked).length,
         nodes,
+        releaseCockpit,
+        syncReposEnabled: typeof this.deps.syncClusterRepos === "function",
         stores: storeList.map(s => ({
           name: s.name,
           lastSyncAt: s.lastSyncAt,
@@ -3620,6 +4094,29 @@ export class ClusterDashboard {
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_key_sync_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/cluster/sync-repos") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.syncClusterRepos) {
+        sendJson(res, 501, { error: "repo_sync_unavailable" });
+        return true;
+      }
+      try {
+        const result = await this.deps.syncClusterRepos();
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "repo_sync_failed" });
       }
       return true;
     }
