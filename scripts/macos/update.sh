@@ -407,5 +407,36 @@ if [ "$INSTALLED" != "$LATEST" ]; then
   exit 5
 fi
 
+sync_dev_repo_best_effort() {
+  [ -f "$ROOT/.env" ] || return 0
+  REPO_DIR=$(sed -n 's/^[[:space:]]*NOMSOD_DEV_REPO_DIR[[:space:]]*=[[:space:]]*//p' "$ROOT/.env" | tail -n 1 | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")
+  [ -n "$REPO_DIR" ] && [ -d "$REPO_DIR/.git" ] || return 0
+  command -v git >/dev/null 2>&1 || return 0
+
+  CUR_BRANCH=$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  if [ "$CUR_BRANCH" != "main" ]; then
+    log "skipping dev repo sync ($REPO_DIR): branch=$CUR_BRANCH"
+    return 0
+  fi
+  if [ -n "$(git -C "$REPO_DIR" status --porcelain 2>/dev/null || true)" ]; then
+    log "skipping dev repo sync ($REPO_DIR): working tree dirty"
+    return 0
+  fi
+  BEFORE_SHA=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)
+  if ! git -C "$REPO_DIR" fetch --prune origin >/dev/null 2>&1; then
+    log "WARN dev repo fetch failed ($REPO_DIR)"
+    return 0
+  fi
+  if ! git -C "$REPO_DIR" pull --ff-only origin main >/dev/null 2>&1; then
+    log "skipping dev repo sync ($REPO_DIR): cannot fast-forward"
+    return 0
+  fi
+  AFTER_SHA=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || true)
+  if [ -n "$AFTER_SHA" ] && [ "$AFTER_SHA" != "$BEFORE_SHA" ]; then
+    log "dev repo synced ($REPO_DIR): $BEFORE_SHA -> $AFTER_SHA"
+  fi
+}
+
 UPDATE_COMMITTED=1
+sync_dev_repo_best_effort
 log "update complete version=$LATEST"

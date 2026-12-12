@@ -552,7 +552,54 @@ try {
       throw "Installed version mismatch. Expected $($manifest.version), got $installedVersion"
     }
 
+    function Sync-NomsodDevRepo {
+      $envPath = Join-Path $Root ".env"
+      if (-not (Test-Path $envPath)) { return }
+      $repoDir = ""
+      try {
+        foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+          if ($line -match '^\s*NOMSOD_DEV_REPO_DIR\s*=\s*(.+?)\s*$') {
+            $repoDir = $Matches[1].Trim().Trim('"').Trim("'")
+            break
+          }
+        }
+      } catch { return }
+      if (-not $repoDir -or -not (Test-Path (Join-Path $repoDir ".git"))) { return }
+      if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return }
+
+      try {
+        $branch = (& git -C $repoDir rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+        if ($branch -ne "main") {
+          Write-UpdaterLog ("INFO skipping dev repo sync ({0}): branch={1}" -f $repoDir, $branch)
+          return
+        }
+        $dirty = (& git -C $repoDir status --porcelain 2>$null | Out-String).Trim()
+        if ($dirty) {
+          Write-UpdaterLog ("INFO skipping dev repo sync ({0}): working tree dirty" -f $repoDir)
+          return
+        }
+        $beforeSha = (& git -C $repoDir rev-parse --short HEAD 2>$null | Out-String).Trim()
+        & git -C $repoDir fetch --prune origin 1>$null 2>$null
+        if ($LASTEXITCODE -ne 0) {
+          Write-UpdaterLog ("WARN dev repo fetch failed ({0})" -f $repoDir)
+          return
+        }
+        & git -C $repoDir pull --ff-only origin main 1>$null 2>$null
+        if ($LASTEXITCODE -ne 0) {
+          Write-UpdaterLog ("INFO skipping dev repo sync ({0}): cannot fast-forward" -f $repoDir)
+          return
+        }
+        $afterSha = (& git -C $repoDir rev-parse --short HEAD 2>$null | Out-String).Trim()
+        if ($afterSha -and $afterSha -ne $beforeSha) {
+          Write-UpdaterLog ("INFO dev repo synced ({0}): {1} -> {2}" -f $repoDir, $beforeSha, $afterSha)
+        }
+      } catch {
+        Write-UpdaterLog ("WARN dev repo sync error: {0}" -f $_.Exception.Message)
+      }
+    }
+
     $updateCommitted = $true
+    Sync-NomsodDevRepo
     $remainingDrift = @()
     if ($driftReasons.Count -gt 0 -and (Get-Command Get-NomsodInstallDriftReasons -ErrorAction SilentlyContinue)) {
       $remainingDrift = @(Get-NomsodInstallDriftReasons -Root $Root -TargetVersion ([string]$manifest.version) -Role $role)

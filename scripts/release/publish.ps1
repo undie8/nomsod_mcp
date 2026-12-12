@@ -1,7 +1,9 @@
 param(
   [string]$Root = "",
   [string]$PublicBaseUrl = "https://mcp.nomsod.net",
-  [string]$DistributionTarget = ""
+  [string]$DistributionTarget = "",
+  [switch]$Push,
+  [switch]$SyncPeers
 )
 
 $ErrorActionPreference = "Stop"
@@ -246,3 +248,22 @@ Write-Host "  SHA256: $macSha"
 Write-Host "Distribution: $distribution"
 if ($promotedTo) { Write-Host "Promoted to:  $promotedTo" }
 if ($nasBootstrapSynced) { Write-Host "NAS bootstrap: KKSM2 / KKS updated" }
+
+if ($Push -or $SyncPeers) {
+  $curBranch = (& git rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
+  if ($curBranch -eq "main") {
+    Write-Host "Pushing origin/main..."
+    & git push origin main
+    if ($LASTEXITCODE -ne 0) { throw "git push origin main failed" }
+  } else {
+    Write-Warning "Skipping git push: current branch is '$curBranch' (expected 'main')."
+  }
+}
+
+if ($SyncPeers) {
+  $peerSyncScript = Join-Path $PSScriptRoot "sync-cluster-repos.ps1"
+  if (Test-Path $peerSyncScript) {
+    Write-Host "Syncing registered dev repos across SSH Mesh peers..."
+    & $peerSyncScript
+  }
+}
