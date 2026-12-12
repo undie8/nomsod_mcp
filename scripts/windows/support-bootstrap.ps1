@@ -541,7 +541,14 @@ try {
   }
   $psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = $sessionType
 
-  [System.Diagnostics.Process]::Start($psi) | Out-Null
+  $startedProc = [System.Diagnostics.Process]::Start($psi)
+  if (-not $startedProc) {
+    throw "Failed to launch Nomsod Support agent process."
+  }
+  Start-Sleep -Milliseconds 1500
+  if ($startedProc.HasExited) {
+    throw ("Nomsod Support agent exited immediately after startup (exit code " + $startedProc.ExitCode + ").")
+  }
 
   Write-SupportStatus ""
   Write-SupportStatus "[SUCCESS] Nomsod Support installed and running in the background."

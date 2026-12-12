@@ -39,14 +39,24 @@ import { browserManager } from "./browser-manager.js";
 import { cuaManager } from "./cua-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
-import { resolveAgentTempDir } from "./temp-dir.js";
-import { UpstreamMcpManager } from "./upstream-mcp-client.js";
+import { isEphemeralSupportMode, resolveAgentTempDir } from "./temp-dir.js";
+import type { UpstreamMcpManager } from "./upstream-mcp-client.js";
 
-const upstreamMcpManager = new UpstreamMcpManager();
+let upstreamMcpManagerInstance: UpstreamMcpManager | null = null;
+async function getUpstreamMcpManager(): Promise<UpstreamMcpManager> {
+  if (isEphemeralSupportMode()) {
+    throw new Error("Upstream MCP is disabled in Support Mode.");
+  }
+  if (!upstreamMcpManagerInstance) {
+    const mod = await import("./upstream-mcp-client.js");
+    upstreamMcpManagerInstance = new mod.UpstreamMcpManager();
+  }
+  return upstreamMcpManagerInstance;
+}
 
 export async function shutdownActions(): Promise<void> {
   await Promise.allSettled([
-    Promise.resolve().then(() => upstreamMcpManager.closeAll()),
+    Promise.resolve().then(() => upstreamMcpManagerInstance?.closeAll()),
     browserManager.close(),
     cuaManager.close()
   ]);
@@ -2238,7 +2248,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
         idleTimeoutMs: typeof params.idleTimeoutMs === "number" ? params.idleTimeoutMs : undefined
       };
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-      return { tools: await upstreamMcpManager.listTools(spec, timeoutMs) };
+      const mgr = await getUpstreamMcpManager();
+      return { tools: await mgr.listTools(spec, timeoutMs) };
     }
 
     case "upstream_mcp.describe_tool": {
@@ -2254,7 +2265,8 @@ export async function executeAction(method: string, rawParams: unknown): Promise
       };
       const toolName = requiredString(params, "toolName");
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-      const tool = await upstreamMcpManager.describeTool(spec, toolName, timeoutMs);
+      const mgr = await getUpstreamMcpManager();
+      const tool = await mgr.describeTool(spec, toolName, timeoutMs);
       return { found: Boolean(tool), tool };
     }
 
@@ -2275,12 +2287,13 @@ export async function executeAction(method: string, rawParams: unknown): Promise
           ? (params.arguments as Record<string, unknown>)
           : {};
       const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-      return upstreamMcpManager.callTool(spec, toolName, toolArgs, timeoutMs);
+      const mgr = await getUpstreamMcpManager();
+      return mgr.callTool(spec, toolName, toolArgs, timeoutMs);
     }
 
     case "upstream_mcp.close": {
       const id = requiredString(params, "id");
-      return { ok: true, id, closed: upstreamMcpManager.closeSession(id, "manual stop") };
+      return { ok: true, id, closed: upstreamMcpManagerInstance ? upstreamMcpManagerInstance.closeSession(id, "manual stop") : false };
     }
 
     default:
