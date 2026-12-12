@@ -8,6 +8,7 @@
  * callback (`worker_task_report`) with DOM extraction as fallback.
  */
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,7 @@ import {
   getTaskCompact,
   getTaskRaw,
   getThreadMeta,
+  getUploadsDir,
   isProcessAlive,
   listAccounts,
   pickAvailableAccount,
@@ -447,11 +449,38 @@ async function handleToolCall(name, args = {}) {
         ? args.artifactPaths.map((p) => String(p).trim()).filter(Boolean)
         : [];
 
+      // Auto-ingest local image artifacts (e.g. screenshots, charts) into /api/uploads/ so dashboard renders them inline!
+      const embeddedImgLines = [];
+      if (!resultSummary.includes("/api/uploads/")) {
+        const uploadsDir = getUploadsDir();
+        let imgIdx = 0;
+        for (const p of artifactPaths) {
+          if (imgIdx >= 4) break;
+          const ext = path.extname(p).toLowerCase();
+          if (![".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) continue;
+          try {
+            if (!fs.existsSync(p)) continue;
+            const st = fs.statSync(p);
+            if (!st.isFile() || st.size < 256 || st.size > 20 * 1024 * 1024) continue;
+            const storedName = `art_${taskId}_${imgIdx}${ext}`;
+            fs.copyFileSync(p, path.join(uploadsDir, storedName));
+            const label = path.basename(p).replace(/[\[\]()\r\n]/g, " ");
+            embeddedImgLines.push(`![${label}](/api/uploads/${storedName})`);
+            imgIdx += 1;
+          } catch {
+            // ignore unreadable artifact
+          }
+        }
+      }
+      const enrichedSummary = embeddedImgLines.length
+        ? [embeddedImgLines.join("\n\n"), resultSummary].filter(Boolean).join("\n\n")
+        : resultSummary;
+
       const updated = updateTask(
         taskId,
         {
           status,
-          resultSummary,
+          resultSummary: enrichedSummary,
           resultSource: "mcp_report",
           artifactPaths,
           nomsodSessionId: args.nomsodSessionId || undefined,

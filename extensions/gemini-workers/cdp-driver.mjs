@@ -661,7 +661,9 @@ export async function launchProfileBrowser({
     }
     args.push(url);
 
-    const spawnDetached = detach || headless;
+    // On Windows, chrome-headless-shell.exe is a console-subsystem binary: detached:true forces CREATE_NEW_CONSOLE (visible black terminal).
+    // Setting detached:false + windowsHide:true uses CREATE_NO_WINDOW so no console window ever pops up.
+    const spawnDetached = detach || (headless && !(process.platform === "win32" && isHeadlessShell));
     const child = spawn(chromeBin, args, {
       stdio: "ignore",
       detached: spawnDetached,

@@ -396,14 +396,15 @@ function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionI
     return handoffContext ? `${handoffContext}\n\n${prompt}` : prompt;
   }
   const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
+  const localNode = getLocalNodeName();
   const parts = [
     `[NOMSOD_WORKER_TASK:${taskId}]`,
     "You are running as a background Gemini Web Worker dispatched by Nomsod.",
     "Rules:",
     "- Do NOT call worker_task_dispatch (no nested worker spawning).",
     "- Execute the task directly using Nomsod MCP tools as needed.",
-    "- If the user asks to generate images, generate and display them directly in this chat (do NOT upload to Google Drive or inspect dashboard source code — the worker captures and renders inline images automatically).",
-    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
+    "- If the user asks for screenshots or images, include any local saved image path(s) in artifactPaths (or display generated images directly in this chat) — the worker automatically ingests and renders them inline in the dashboard.",
+    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" (target device: "${localNode}") with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
   ];
   if (handoffContext) {
     parts.push("", handoffContext);

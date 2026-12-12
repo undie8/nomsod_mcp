@@ -445,8 +445,13 @@ try {
   if (res.outcome === "reported" || isExternallyCompleted()) {
     const latestBefore = getTaskCompact(taskId);
     const patchReported = { tabUrl: res.tabUrl || null };
-    if (savedImgs.markdownBlock && latestBefore && !String(latestBefore.resultSummary || "").includes("/api/uploads/gen_")) {
-      patchReported.resultSummary = [String(latestBefore.resultSummary || "").trim(), savedImgs.markdownBlock]
+    if (
+      savedImgs.markdownBlock &&
+      latestBefore &&
+      !String(latestBefore.resultSummary || "").includes("/api/uploads/gen_") &&
+      !String(latestBefore.resultSummary || "").includes("/api/uploads/art_")
+    ) {
+      patchReported.resultSummary = [savedImgs.markdownBlock, String(latestBefore.resultSummary || "").trim()]
         .filter(Boolean)
         .join("\n\n");
     }
