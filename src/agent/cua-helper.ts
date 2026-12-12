@@ -23,7 +23,6 @@ import type {
 } from "../shared/cua-types.js";
 import { getNomsodVersion } from "../shared/version.js";
 import {
-  CLOSE_GRACE_MS,
   DEFAULT_CALL_TIMEOUT_MS,
   DEFAULT_STDERR_TAIL_BYTES,
   MCP_PROTOCOL_VERSION,
@@ -38,6 +37,13 @@ import {
   parseIdleTimeout,
   summarizeActionDescription
 } from "./cua-utils.js";
+import {
+  buildCuaKeyPressCall,
+  buildCuaMoveCursorArgs,
+  buildCuaRunScriptCall,
+  buildCuaRunStepsCall,
+  terminateCuaChildProcess
+} from "./cua-process-utils.js";
 
 export {
   findCuaDriverBinary,
@@ -682,59 +688,12 @@ export class CuaDriverManager {
   }
 
   async keyPress(params: CuaKeyPressParams): Promise<CuaToolCallResult> {
-    if (params.pid === undefined && !params.elementToken) {
-      throw new Error("Provide pid or elementToken for background desktop_key_press.");
-    }
-    const rawKey = params.key.trim().toLowerCase();
-    const normKey = rawKey === "enter" ? "return" : rawKey;
-    const modifiers = Array.isArray(params.modifiers) ? params.modifiers : [];
-    if (modifiers.length > 0) {
-      const normMods = modifiers.map(m => {
-        const lower = String(m).trim().toLowerCase();
-        if (lower === "meta") return "cmd";
-        if (lower === "alt") return "option";
-        return lower;
-      });
-      return this.callTool(
-        "hotkey",
-        compactArgs({
-          pid: params.pid,
-          window_id: params.windowId,
-          element_token: params.elementToken,
-          keys: [...normMods, normKey],
-          delivery_mode: params.deliveryMode,
-          session: params.session
-        }),
-        30_000
-      );
-    }
-    return this.callTool(
-      "press_key",
-      compactArgs({
-        pid: params.pid,
-        window_id: params.windowId,
-        element_token: params.elementToken,
-        key: normKey,
-        delivery_mode: params.deliveryMode,
-        session: params.session
-      }),
-      30_000
-    );
+    const { tool, args } = buildCuaKeyPressCall(params);
+    return this.callTool(tool, args, 30_000);
   }
 
   async moveCursor(params: CuaMoveCursorParams): Promise<CuaToolCallResult> {
-    const args: Record<string, unknown> = {
-      x: params.x,
-      y: params.y,
-      delivery_mode: params.deliveryMode,
-      session: params.session
-    };
-    if (params.pid !== undefined && params.windowId !== undefined) {
-      args.target = { kind: "window", pid: params.pid, window_id: params.windowId };
-    } else if (params.pid !== undefined) {
-      args.pid = params.pid;
-    }
-    return this.callTool("move_cursor", compactArgs(args), 30_000);
+    return this.callTool("move_cursor", buildCuaMoveCursorArgs(params), 30_000);
   }
 
   async setValue(params: CuaSetValueParams): Promise<CuaToolCallResult> {
@@ -770,46 +729,13 @@ export class CuaDriverManager {
   }
 
   async runSteps(params: CuaRunStepsParams): Promise<CuaToolCallResult> {
-    if (!Array.isArray(params.steps) || params.steps.length === 0 || params.steps.length > 64) {
-      throw new Error("steps must contain 1 to 64 items.");
-    }
-    const timeoutMs = clampTimeout(params.timeoutMs, 150_000);
-    return this.callTool(
-      "run_steps",
-      compactArgs({
-        steps: params.steps,
-        app: params.app,
-        window: params.window,
-        pid: params.pid,
-        window_id: params.windowId,
-        delivery_mode: params.deliveryMode,
-        foreground_fallback: params.foregroundFallback,
-        delay_ms: params.delayMs,
-        observe: params.observe,
-        session: params.session
-      }),
-      timeoutMs
-    );
+    const { args, timeoutMs } = buildCuaRunStepsCall(params);
+    return this.callTool("run_steps", args, timeoutMs);
   }
 
   async runScript(params: CuaRunScriptParams): Promise<CuaToolCallResult> {
-    if (!params.script || Buffer.byteLength(params.script, "utf8") > 65_536) {
-      throw new Error("script must be non-empty and at most 65536 UTF-8 bytes.");
-    }
-    const scriptTimeout = params.timeoutMs !== undefined
-      ? Math.min(Math.max(Math.trunc(params.timeoutMs), 1_000), 120_000)
-      : undefined;
-    const rpcTimeout = clampTimeout((scriptTimeout ?? 30_000) + 30_000, 60_000);
-    return this.callTool(
-      "run_script",
-      compactArgs({
-        script: params.script,
-        timeout_ms: scriptTimeout,
-        max_calls: params.maxCalls,
-        session: params.session
-      }),
-      rpcTimeout
-    );
+    const { args, timeoutMs } = buildCuaRunScriptCall(params);
+    return this.callTool("run_script", args, timeoutMs);
   }
 
   async rawCall(params: CuaRawCallParams): Promise<CuaToolCallResult> {
@@ -835,66 +761,7 @@ export class CuaDriverManager {
     this.closing = true;
     this.rejectAllPending(new Error("Cua Driver client closed."));
 
-    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
-    if (!alreadyExited) {
-      await new Promise<void>(resolve => {
-        let done = false;
-        let killEscalationTimer: NodeJS.Timeout | undefined;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(forceTimer);
-          if (killEscalationTimer) clearTimeout(killEscalationTimer);
-          child.off("exit", finish);
-          resolve();
-        };
-
-        child.once("exit", finish);
-        try {
-          child.stdin.end();
-        } catch {}
-
-        const signalChildTree = (sig: NodeJS.Signals) => {
-          if (process.platform !== "win32" && child.pid && Number.isInteger(child.pid) && child.pid > 0) {
-            try {
-              process.kill(-child.pid, sig);
-              return;
-            } catch (err: unknown) {
-              if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return;
-            }
-          }
-          try {
-            child.kill(sig);
-          } catch {}
-        };
-
-        const forceTimer = setTimeout(() => {
-          if (process.platform === "win32" && child.pid && Number.isInteger(child.pid) && child.pid > 0) {
-            execFile(
-              "taskkill",
-              ["/pid", String(child.pid), "/t", "/f"],
-              { windowsHide: true, timeout: 5_000 },
-              () => {
-                if (child.exitCode === null && child.signalCode === null) {
-                  try { child.kill("SIGKILL"); } catch {}
-                }
-                finish();
-              }
-            );
-            return;
-          }
-          signalChildTree("SIGTERM");
-          killEscalationTimer = setTimeout(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              signalChildTree("SIGKILL");
-            }
-            finish();
-          }, 300);
-          killEscalationTimer.unref();
-        }, CLOSE_GRACE_MS);
-        forceTimer.unref();
-      });
-    }
+    await terminateCuaChildProcess(child);
 
     this.resetProcessState();
     this.closing = false;

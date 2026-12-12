@@ -150,7 +150,7 @@ describe("Phase 13: Extracted browser frame, snapshot & input action modules", (
     const send = vi.fn((method: string, params?: Record<string, unknown>) => {
       if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
         // Simulate Chrome blocking mouseReleased ACK until dialog is handled
-        return new Promise<void>(() => {
+        return new Promise<Record<string, unknown>>(() => {
           setTimeout(() => dialogListener?.(), 15);
         });
       }

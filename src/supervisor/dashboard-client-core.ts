@@ -4,6 +4,7 @@ let lastData = null;
 let activityData = null;
 let backupsData = null;
 let activityMode = "all"; // "all" | "errors" | "backups"
+let activityReqId = "";
 let deviceFilter = "all"; // "all" | "online" | "offline"
 let integrationFilter = "all"; // "all" | "mcp" | "relay"
 const busySessions = new Set();

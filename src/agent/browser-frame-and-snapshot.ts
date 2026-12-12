@@ -7,6 +7,7 @@ import type {
   BrowserSnapshotResult
 } from "../shared/browser-types.js";
 import { buildSnapshotExpression } from "./browser-cdp-scripts.js";
+import { asCdpRecord, type CdpSendFn } from "./browser-cdp-types.js";
 import {
   computeSnapshotDiff,
   filterSnapshotLinesByQuery,
@@ -25,7 +26,7 @@ export interface ResolvedFrameContext {
 export interface BrowserFrameAndSnapshotContext {
   ensureBrowser: () => Promise<void>;
   assertNoActiveDialog: () => void;
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
+  send: CdpSendFn;
   safeUrl: (raw: string) => string;
   isAttachedMode: () => boolean;
   getRefMetadata: () => Map<string, RefSnapshotMeta>;
@@ -125,8 +126,8 @@ export async function resolveBrowserFrameContext(
           },
           5000
         ).catch(() => null);
-        const v = rectRes?.result?.value;
-        if (v && typeof v.left === "number" && typeof v.top === "number") {
+        const v = asCdpRecord(rectRes?.result?.value);
+        if (typeof v.left === "number" && typeof v.top === "number") {
           stepX = v.left;
           stepY = v.top;
         }
@@ -188,7 +189,7 @@ export async function executeBrowserSnapshot(
     returnByValue: true,
     ...(frameCtx.executionContextId !== undefined ? { contextId: frameCtx.executionContextId } : {})
   });
-  const val = res?.result?.value || {};
+  const val = asCdpRecord(res?.result?.value);
   const currentUrl = ctx.safeUrl(typeof val.url === "string" ? val.url : "");
 
   const refMetadata = ctx.getRefMetadata();
@@ -217,7 +218,7 @@ export async function executeBrowserSnapshot(
     truncated = rawHtml.length > maxChars;
     finalSnippet = rawHtml.slice(0, maxChars);
   } else {
-    let lines: string[] = Array.isArray(val.lines) ? val.lines : [];
+    let lines: string[] = Array.isArray(val.lines) ? (val.lines as string[]) : [];
     const baseLinesForHistory = [...lines];
 
     if (query) {
@@ -241,7 +242,7 @@ export async function executeBrowserSnapshot(
   const consoleLogs = ctx.getConsoleLogs();
   const result: BrowserSnapshotResult = {
     url: currentUrl,
-    title: val.title || "",
+    title: typeof val.title === "string" ? val.title : "",
     mode,
     htmlSnippet: finalSnippet,
     hasErrors: ctx.getHasErrors(),

@@ -1,5 +1,6 @@
 mod json;
 mod search;
+mod tree;
 
 use std::env;
 
@@ -11,7 +12,7 @@ fn main() {
     match cmd {
         "version" | "--version" | "-V" => {
             println!(
-                "{{\"name\":\"nomsod-native\",\"version\":{},\"capabilities\":[\"search\",\"search_parallel\"]}}",
+                "{{\"name\":\"nomsod-native\",\"version\":{},\"capabilities\":[\"search\",\"search_parallel\",\"tree\"]}}",
                 json::json_escape(VERSION)
             );
         }
@@ -21,8 +22,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "tree" => {
+            if let Err(err) = tree::run_tree() {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("Usage: nomsod-native <version|search>");
+            eprintln!("Usage: nomsod-native <version|search|tree>");
             std::process::exit(2);
         }
     }
@@ -217,6 +224,65 @@ mod tests {
         let seq_files: Vec<&str> = seq_state.matches.iter().map(|m| m.file.as_str()).collect();
         let par_files: Vec<&str> = par_state.matches.iter().map(|m| m.file.as_str()).collect();
         assert_eq!(seq_files, par_files);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_request_validates_and_clamps_bounds() {
+        use super::tree::*;
+        let req = parse_tree_request(
+            r#"{"path":"/tmp","includeHidden":true,"maxDepth":999,"maxEntries":999999,"topLargest":999,"timeoutMs":999999}"#,
+        )
+        .expect("parse valid tree request");
+        assert_eq!(req.path, "/tmp");
+        assert!(req.include_hidden);
+        assert_eq!(req.max_depth, ABSOLUTE_MAX_DEPTH);
+        assert_eq!(req.max_entries, ABSOLUTE_MAX_ENTRIES);
+        assert_eq!(req.top_largest, ABSOLUTE_TOP_LARGEST);
+        assert_eq!(req.timeout_ms, MAX_TREE_TIMEOUT_MS);
+
+        assert!(parse_tree_request(r#"{}"#).is_err());
+        assert!(parse_tree_request(r#"{"path":"   "}"#).is_err());
+    }
+
+    #[test]
+    fn tree_summary_counts_extensions_ignores_dirs_and_ranks_largest() {
+        use super::tree::*;
+        let dir = make_temp_dir("tree");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join("README.md"), "hello").unwrap();
+        fs::write(dir.join("src/a.ts"), "a".repeat(120)).unwrap();
+        fs::write(dir.join("src/b.ts"), "b".repeat(40)).unwrap();
+        fs::write(dir.join("node_modules/pkg/ignored.js"), "x".repeat(500)).unwrap();
+        fs::write(dir.join(".hidden/secret.txt"), "secret").unwrap();
+
+        let req = TreeRequest {
+            path: dir.to_string_lossy().to_string(),
+            include_hidden: false,
+            max_depth: 8,
+            max_entries: 1000,
+            top_largest: 2,
+            timeout_ms: 5_000,
+        };
+        let summary = summarize_directory(&req).expect("summarize dir");
+        assert_eq!(summary.file_count, 3);
+        assert_eq!(summary.dir_count, 1);
+        assert_eq!(summary.total_bytes, 165);
+        assert_eq!(summary.skipped_ignored_dirs, 1);
+        assert!(!summary.truncated);
+        assert!(!summary.timed_out);
+        assert_eq!(summary.extension_counts.get(".ts"), Some(&2));
+        assert_eq!(summary.extension_counts.get(".md"), Some(&1));
+        assert_eq!(summary.top_largest_files.len(), 2);
+        assert_eq!(summary.top_largest_files[0].path, "src/a.ts");
+        assert_eq!(summary.top_largest_files[0].bytes, 120);
+
+        let json = format_tree_json(&summary);
+        assert!(json.contains("\"fileCount\":3"));
+        assert!(json.contains("\"src/a.ts\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

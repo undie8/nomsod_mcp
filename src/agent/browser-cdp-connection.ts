@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import type { BrowserCloseResult, BrowserDialogInfo } from "../shared/browser-types.js";
+import type { CdpEventListener, CdpSendFn, CdpSendRawFn } from "./browser-cdp-types.js";
 import type { LaunchedBrowser } from "./browser-launcher.js";
 import type { ProfileLockHandle } from "./browser-profiles.js";
 import {
@@ -52,7 +53,7 @@ export interface BrowserCdpConnectionContext {
   getCloseGeneration: () => number;
   bumpCloseGeneration: () => number;
   getPendingRequests: () => Map<number, PendingCdpRequest>;
-  getEventListeners: () => Map<string, Set<(params: any) => void>>;
+  getEventListeners: () => Map<string, Set<CdpEventListener>>;
   setActiveDialog: (dialog: BrowserDialogInfo | null) => void;
   clearInflightRequests: () => void;
   getActiveProfileLock: () => ProfileLockHandle | null;
@@ -64,13 +65,8 @@ export interface BrowserCdpConnectionContext {
   tryAutoApproveRemoteDebuggingDialog: (signal: AbortSignal) => Promise<boolean>;
   assertLoopbackWsUrl: (wsUrl: string, port: number) => URL;
   safeUrl: (raw: string) => string;
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
-  sendRaw: (
-    method: string,
-    params?: Record<string, unknown>,
-    timeoutMs?: number,
-    sessionId?: string
-  ) => Promise<any>;
+  send: CdpSendFn;
+  sendRaw: CdpSendRawFn;
   closeCurrentWs: (reason?: string) => void;
   connectWs: (url: string, timeoutMs?: number) => Promise<void>;
   handleMessage: (data: string) => void;
@@ -356,7 +352,7 @@ export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: s
     if (listeners) {
       for (const cb of listeners) {
         try {
-          cb(msg.params);
+          cb(msg.params ?? {});
         } catch {}
       }
     }

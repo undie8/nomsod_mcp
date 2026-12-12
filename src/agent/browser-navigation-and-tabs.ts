@@ -8,6 +8,7 @@ import type {
 } from "../shared/browser-types.js";
 import type { LaunchedBrowser } from "./browser-launcher.js";
 import type { BrowserTargetInfo } from "./browser-chrome-discovery.js";
+import { asCdpRecord, type CdpEventListener, type CdpSendFn } from "./browser-cdp-types.js";
 
 export interface BrowserNavigationAndTabsContext {
   assertNavigableUrl: (url: string) => void;
@@ -23,9 +24,9 @@ export interface BrowserNavigationAndTabsContext {
   getActiveTargetId: () => string | null;
   getCloseGeneration: () => number;
   resetActiveSessionOnClose: (reason: string) => void;
-  on: (event: string, listener: (params: any) => void) => () => void;
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
-  sendRaw: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
+  on: (event: string, listener: CdpEventListener) => () => void;
+  send: CdpSendFn;
+  sendRaw: CdpSendFn;
   targets: (port: number) => Promise<BrowserTargetInfo[]>;
   connectTarget: (target: BrowserTargetInfo, port: number) => Promise<void>;
   discoverBrowserWsUrl: (port: number) => Promise<string | null>;
@@ -56,11 +57,11 @@ export async function executeBrowserNavigate(
         },
         remainingMs
       );
-      const val = evalRes?.result?.value || {};
+      const val = asCdpRecord(evalRes?.result?.value);
       return {
         ok: true,
-        url: ctx.safeUrl(val.url || params.url),
-        title: val.title || ""
+        url: ctx.safeUrl(typeof val.url === "string" ? val.url : params.url),
+        title: typeof val.title === "string" ? val.title : ""
       };
     } catch {
       return {

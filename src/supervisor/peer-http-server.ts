@@ -1,6 +1,7 @@
 import http from "node:http";
 import { URL } from "node:url";
 import type { AgentHub } from "../gateway/agent-hub.js";
+import type { OAuthService } from "../gateway/oauth.js";
 import type { DeviceRegistry } from "../gateway/registry.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import {
@@ -56,6 +57,7 @@ export interface PeerHttpServerDeps {
   relayStore: Pick<ClusterRelayStore, "servePeerHttp" | "status">;
   clusterSecretsStore: Pick<ClusterSecretsStore, "servePeerHttp" | "status">;
   enrollment: Pick<EnrollmentService, "servePeerHttp">;
+  oauth?: Pick<OAuthService, "exportRevokedTokens" | "mergeRevokedTokens">;
   supportSessions: Pick<
     SupportSessionStore,
     | "exportRecords"
@@ -90,6 +92,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
     relayStore,
     clusterSecretsStore,
     enrollment,
+    oauth,
     supportSessions
   } = deps;
 
@@ -157,7 +160,8 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
       if (
         url.pathname.startsWith("/internal/support/") ||
         url.pathname === "/internal/devices/inventory" ||
-        url.pathname === "/internal/sync/digest"
+        url.pathname === "/internal/sync/digest" ||
+        url.pathname === "/internal/oauth/revocations"
       ) {
         if (!clusterKey) {
           sendJson(res, 503, { error: "cluster_key_unavailable" });
@@ -358,6 +362,22 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
             const message = err instanceof Error ? err.message : String(err);
             sendSignedPeer(500, { ok: false, error: message });
           }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/internal/oauth/revocations") {
+          if (!oauth) {
+            sendSignedPeer(503, { ok: false, error: "oauth_unavailable" });
+            return;
+          }
+          const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
+          const applied = await oauth.mergeRevokedTokens(body.revocations);
+          sendSignedPeer(200, {
+            ok: true,
+            nodeName,
+            applied,
+            revocations: oauth.exportRevokedTokens()
+          });
           return;
         }
 

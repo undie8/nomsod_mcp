@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
+import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
 import {
   normalizeRelayEvents,
   validateRelayId,
@@ -102,10 +103,7 @@ export class ClusterRelayStore {
   private readonly mutex = new AsyncMutex();
 
   private manifest: RelayManifest;
-  private timer: NodeJS.Timeout | null = null;
-  private stopped = false;
-  private syncInFlight: Promise<{ peersReached: number; applied: number }> | undefined;
-  private syncPending = false;
+  private readonly syncController: CoalescedSyncController<{ peersReached: number; applied: number }>;
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
   private lastSyncApplied = 0;
@@ -138,6 +136,15 @@ export class ClusterRelayStore {
       updatedAtMs: 0,
       entries: nullProtoRecord<RelayManifestEntry>()
     };
+    this.syncController = createCoalescedSyncController({
+      intervalMs: this.syncIntervalMs,
+      canRun: () => Boolean(this.resolvePeers && this.clusterKey),
+      emptyResult: () => ({ peersReached: 0, applied: 0 }),
+      runOnce: () => this.syncWithPeersInternal(),
+      onBackgroundError: err => {
+        this.lastSyncError = err instanceof Error ? err.message : String(err);
+      }
+    });
   }
 
   getStoreDir(): string {
@@ -191,7 +198,7 @@ export class ClusterRelayStore {
       clusterKey: this.clusterKey,
       mutex: this.mutex,
       resolvePeers: this.resolvePeers,
-      isStopped: () => this.stopped,
+      isStopped: () => this.syncController.isStopped(),
       now: this.now,
       log: this.log,
       getManifest: () => this.manifest,
@@ -222,27 +229,12 @@ export class ClusterRelayStore {
   }
 
   start(): void {
-    this.stopped = false;
-    if (this.timer || !this.resolvePeers) return;
-    this.timer = setInterval(() => {
-      if (this.stopped) return;
-      void this.syncWithPeers().catch(err => {
-        this.lastSyncError = err instanceof Error ? err.message : String(err);
-      });
-    }, this.syncIntervalMs);
-    this.timer.unref?.();
-    void this.syncWithPeers().catch(() => {});
+    if (!this.resolvePeers) return;
+    this.syncController.start();
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => undefined);
-    }
+    await this.syncController.stop();
   }
 
   status(): RelaySyncStatus {
@@ -760,31 +752,11 @@ export class ClusterRelayStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.stopped || !this.resolvePeers || !this.clusterKey) {
-      return { peersReached: 0, applied: 0 };
-    }
-    if (this.syncInFlight) {
-      this.syncPending = true;
-      return this.syncInFlight;
-    }
-    const run = (async () => {
-      let last = { peersReached: 0, applied: 0 };
-      do {
-        this.syncPending = false;
-        last = await this.syncWithPeersInternal();
-      } while (this.syncPending && !this.stopped);
-      return last;
-    })().finally(() => {
-      if (this.syncInFlight === run) {
-        this.syncInFlight = undefined;
-      }
-    });
-    this.syncInFlight = run;
-    return run;
+    return this.syncController.runNow();
   }
 
   private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {
-    if (this.stopped || !this.resolvePeers || !this.clusterKey) {
+    if (this.syncController.isStopped() || !this.resolvePeers || !this.clusterKey) {
       return { peersReached: 0, applied: 0 };
     }
     let peersReached = 0;
@@ -794,7 +766,7 @@ export class ClusterRelayStore {
       const ctx = this.peerSyncContext();
       const peers = await this.resolvePeers();
       for (const peer of peers) {
-        if (this.stopped) break;
+        if (this.syncController.isStopped()) break;
         try {
           const res = await pullRelaysFromPeer(ctx, peer);
           if (res.reached) {

@@ -51,7 +51,8 @@ async function loadBackups() {
 
 async function loadActivity() {
   try {
-    const qs = "?limit=60&errorsOnly=" + (activityMode === "errors" ? "1" : "0");
+    let qs = "?limit=60&errorsOnly=" + (activityMode === "errors" ? "1" : "0");
+    if (activityReqId) qs += "&reqId=" + encodeURIComponent(activityReqId);
     const res = await fetch("/dashboard/api/activity" + qs, { credentials: "same-origin" });
     if (res.status === 401) { location.reload(); return; }
     activityData = await res.json();
@@ -122,6 +123,42 @@ function renderActivityView(box) {
       if (j.status === "running") runningJobs.push({ device: dj.displayName, ...j });
     }
   }
+  const reqWrap = el("div", "act-pills");
+  const reqInput = el("input");
+  reqInput.type = "text";
+  reqInput.placeholder = "Filter reqId...";
+  reqInput.value = activityReqId;
+  reqInput.style.padding = "4px 8px";
+  reqInput.style.borderRadius = "6px";
+  reqInput.style.border = "1px solid var(--border)";
+  reqInput.style.background = "var(--bg)";
+  reqInput.style.color = "var(--text)";
+  reqInput.style.fontSize = "12px";
+  reqInput.style.width = "140px";
+  reqInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      activityReqId = reqInput.value.trim();
+      void loadActivity();
+    }
+  });
+  reqWrap.appendChild(reqInput);
+  const reqApplyBtn = el("button", "act-pill", "Trace");
+  reqApplyBtn.type = "button";
+  reqApplyBtn.addEventListener("click", () => {
+    activityReqId = reqInput.value.trim();
+    void loadActivity();
+  });
+  reqWrap.appendChild(reqApplyBtn);
+  if (activityReqId) {
+    const reqClearBtn = el("button", "act-pill", "Clear");
+    reqClearBtn.type = "button";
+    reqClearBtn.addEventListener("click", () => {
+      activityReqId = "";
+      void loadActivity();
+    });
+    reqWrap.appendChild(reqClearBtn);
+  }
+  bar.appendChild(reqWrap);
   bar.appendChild(el("span", "mono-meta", runningJobs.length + " running job(s)"));
   box.appendChild(bar);
 
@@ -148,10 +185,11 @@ function renderActivityView(box) {
     !q ||
     (e.tool || "").toLowerCase().includes(q) ||
     (e.deviceName || e.deviceId || "").toLowerCase().includes(q) ||
-    (e.error || "").toLowerCase().includes(q)
+    (e.error || "").toLowerCase().includes(q) ||
+    (e.reqId || "").toLowerCase().includes(q)
   );
   if (!runningJobs.length && !entries.length) {
-    box.appendChild(el("div", "empty", activityMode === "errors" ? "No recent errors." : "No recent tool activity recorded on this node."));
+    box.appendChild(el("div", "empty", activityReqId ? "No activity matching reqId " + activityReqId + "." : (activityMode === "errors" ? "No recent errors." : "No recent tool activity recorded on this node.")));
     return;
   }
   for (const e of entries) {
@@ -167,6 +205,18 @@ function renderActivityView(box) {
     if (e.error) row.appendChild(el("div", "item-desc", e.error));
     const foot = el("div", "item-foot");
     foot.appendChild(el("span", "mono-meta", (e.deviceName || "cluster") + " · " + fmtShortTime(Date.parse(e.ts))));
+    if (e.reqId) {
+      const reqBtn = el("button", "tag", "req:" + String(e.reqId).slice(0, 12));
+      reqBtn.type = "button";
+      reqBtn.title = "Filter by reqId " + e.reqId;
+      reqBtn.style.cursor = "pointer";
+      reqBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        activityReqId = String(e.reqId);
+        void loadActivity();
+      });
+      foot.appendChild(reqBtn);
+    }
     row.appendChild(foot);
     list.appendChild(row);
   }

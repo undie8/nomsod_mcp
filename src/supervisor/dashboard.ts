@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { URL } from "node:url";
 import { validateSessionId } from "./session-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
@@ -72,33 +75,71 @@ export class ClusterDashboard {
         }
         return true;
       }
+      if (isApi && method !== "GET" && method !== "HEAD") {
+        if (!isSameOriginAction(req, url, false, this.deps.publicBaseUrl)) {
+          sendJson(res, 403, { ok: false, error: "cross_origin_forbidden" });
+          return true;
+        }
+      }
+
       const targets = [
         process.env.NOMSOD_WORKERS_DASHBOARD_URL || "http://127.0.0.1:8771",
         process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "http://100.109.221.123:8771"
       ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
+      // Resolve shared token for Tailscale auth (env or local data dir)
+      let workersToken = (process.env.NOMSOD_WORKERS_TOKEN || "").trim();
+      if (!workersToken) {
+        const home = os.homedir();
+        const base =
+          process.platform === "win32"
+            ? path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Nomsod MCP")
+            : process.platform === "darwin"
+              ? path.join(home, "Library", "Application Support", "Nomsod MCP")
+              : path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "nomsod-mcp");
+        const tokFile = path.join(base, "data", "gemini-workers", ".dashboard-token");
+        try {
+          if (fs.existsSync(tokFile)) workersToken = fs.readFileSync(tokFile, "utf8").trim();
+        } catch {
+          // ignore
+        }
+      }
+
       const strippedPath = url.pathname.slice("/workers".length) || "/";
       const upstreamPath = `${strippedPath}${url.search}`;
+      const maxBodyBytes = strippedPath === "/api/uploads" ? 26 * 1024 * 1024 : 2 * 1024 * 1024;
       const bodyChunks: Buffer[] = [];
       let bodyBytes = 0;
       for await (const chunk of req) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bodyBytes += buf.length;
-        if (bodyBytes > 2 * 1024 * 1024) {
+        if (bodyBytes > maxBodyBytes) {
           sendJson(res, 413, { ok: false, error: "payload_too_large" });
           return true;
         }
         bodyChunks.push(buf);
       }
       const reqBody = bodyChunks.length ? Buffer.concat(bodyChunks) : null;
+      const isIdempotent = method === "GET" || method === "HEAD";
 
       let proxied = false;
+      let timedOut = false;
       for (const targetUrl of targets) {
         const targetBase = new URL(targetUrl);
-        const ok = await new Promise<boolean>(resolve => {
+        const result = await new Promise<"ok" | "connect_error" | "timeout">(resolve => {
+          let settled = false;
+          const finish = (s: "ok" | "connect_error" | "timeout") => {
+            if (!settled) {
+              settled = true;
+              resolve(s);
+            }
+          };
           const headers: Record<string, string | string[] | undefined> = { ...req.headers };
           delete headers.host;
           delete headers.connection;
+          delete headers.cookie;
+          delete headers.authorization;
+          if (workersToken) headers["x-workers-token"] = workersToken;
           if (reqBody) headers["content-length"] = String(reqBody.length);
           const proxyReq = http.request(
             {
@@ -111,25 +152,37 @@ export class ClusterDashboard {
             proxyRes => {
               res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
               proxyRes.pipe(res);
-              proxyRes.once("end", () => resolve(true));
-              proxyRes.once("error", () => resolve(true));
+              proxyRes.once("end", () => finish("ok"));
+              proxyRes.once("error", () => finish("ok"));
             }
           );
-          proxyReq.setTimeout(120_000, () => {
+          proxyReq.setTimeout(90_000, () => {
             proxyReq.destroy(new Error("Workers dashboard upstream timeout"));
+            finish("timeout");
           });
-          proxyReq.once("error", () => resolve(false));
+          proxyReq.once("error", () => finish("connect_error"));
           if (reqBody) proxyReq.write(reqBody);
           proxyReq.end();
         });
-        if (ok) {
+        if (result === "ok") {
           proxied = true;
           break;
+        }
+        if (result === "timeout") {
+          timedOut = true;
+          // Never retry non-idempotent POST/DELETE on timeout (prevents duplicate dispatch)
+          if (!isIdempotent) break;
         }
       }
 
       if (!proxied && !res.headersSent) {
-        if (isApi) {
+        if (timedOut) {
+          sendJson(res, 504, {
+            ok: false,
+            error: "workers_dashboard_timeout",
+            hint: "Upstream Gemini Workers dashboard timed out (>90s)."
+          });
+        } else if (isApi) {
           sendJson(res, 503, {
             ok: false,
             error: "workers_dashboard_offline",

@@ -9,6 +9,7 @@ import { IN_PAGE_FINDER_JS, normalizeTargetSpec } from "./browser-dom-helpers.js
 import { resolveBrowserSelector } from "./browser-helpers.js";
 import type { LaunchedBrowser } from "./browser-launcher.js";
 import { assertProfileEnvironmentAllowed } from "./browser-profiles.js";
+import { asCdpRecord, type CdpSendFn } from "./browser-cdp-types.js";
 
 export interface BrowserTakeoverState {
   active: boolean;
@@ -33,7 +34,7 @@ export interface BrowserTakeoverContext {
   hasReadyPageSession(): boolean;
   readCurrentUrlAndTitle(): Promise<{ rawUrl: string; safeUrl: string; title: string }>;
   resolveNavigableCarryoverUrl(rawUrl?: string | null): string;
-  send(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<any>;
+  send: CdpSendFn;
   navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult>;
   close(): Promise<unknown>;
   launchAndConnectManagedBrowser(options: {
@@ -198,8 +199,9 @@ export async function executeBrowserTakeover(
           try {
             const res = await ctx.send("Runtime.evaluate", { expression: checkExpr, returnByValue: true }, 4000);
             assertTakeoverSessionAlive();
-            const val = res?.result?.value;
-            if (val && typeof val === "object") {
+            const rawVal = res?.result?.value;
+            if (rawVal && typeof rawVal === "object") {
+              const val = asCdpRecord(rawVal);
               lastSafeUrl = ctx.safeUrl(typeof val.url === "string" ? val.url : "");
               const matched = hasExplicitCondition
                 ? val.matched === true

@@ -265,7 +265,10 @@ describe("Round 15 Slice C — Agent, Worker, Browser, CUA, File Safety & Update
   });
 
   it("7. spawns CUA driver detached on POSIX with process-group kill and tracks/clears restartTimer in worker-manager", async () => {
-    const cuaSrc = await fs.readFile(path.resolve("src/agent/cua-helper.ts"), "utf8");
+    const cuaSrc =
+      (await fs.readFile(path.resolve("src/agent/cua-helper.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/cua-process-utils.ts"), "utf8"));
     expect(cuaSrc).toContain('detached: process.platform !== "win32"');
     expect(cuaSrc).toContain("process.kill(-child.pid, sig)");
 

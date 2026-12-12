@@ -15,6 +15,7 @@ import {
 } from "./browser-profiles.js";
 import type { BrowserRecorder } from "./browser-recorder.js";
 import type { BrowserTargetInfo } from "./browser-chrome-discovery.js";
+import { asCdpRecord, type CdpSendFn } from "./browser-cdp-types.js";
 
 export interface ManagedBrowserLaunchOptions {
   headless: boolean;
@@ -46,7 +47,7 @@ export interface BrowserManagedSessionContext {
   close: () => Promise<unknown>;
   targets: (port: number) => Promise<BrowserTargetInfo[]>;
   connectTarget: (target: BrowserTargetInfo, port: number) => Promise<void>;
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
+  send: CdpSendFn;
   navigate: (params: BrowserNavigateParams) => Promise<BrowserNavigateResult>;
   scheduleHeadlessIdleClose: () => void;
   readCurrentUrlAndTitle: () => Promise<{ rawUrl: string; safeUrl: string; title: string }>;
@@ -65,7 +66,7 @@ export async function readCurrentUrlAndTitleHelper(
       },
       5000
     );
-    const val = res?.result?.value || {};
+    const val = asCdpRecord(res?.result?.value);
     const rawUrl = typeof val.url === "string" ? val.url : "about:blank";
     return {
       rawUrl,

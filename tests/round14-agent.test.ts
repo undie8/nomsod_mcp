@@ -297,7 +297,10 @@ describe("Round 14 Slice C — Agent, Worker, Browser, CUA & Updater", () => {
   });
 
   it("8. computes alreadyExited from exitCode/signalCode (not child.killed) and uses taskkill /t /f on Windows in CuaDriverManager.close()", async () => {
-    const cuaSrc = await fs.readFile(path.resolve("src/agent/cua-helper.ts"), "utf8");
+    const cuaSrc =
+      (await fs.readFile(path.resolve("src/agent/cua-helper.ts"), "utf8")) +
+      "\n" +
+      (await fs.readFile(path.resolve("src/agent/cua-process-utils.ts"), "utf8"));
     expect(cuaSrc).toContain("const alreadyExited = child.exitCode !== null || child.signalCode !== null;");
     expect(cuaSrc).toContain('"/pid", String(child.pid), "/t", "/f"');
 

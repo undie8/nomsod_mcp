@@ -253,6 +253,41 @@ export class OAuthStore {
     await this.persist();
   }
 
+  exportRevokedTokens(now = Date.now()): Record<string, number> {
+    this.ensureLoadedSync();
+    const out: Record<string, number> = {};
+    const map = this.data.revokedClusterTokens;
+    if (!map) return out;
+    for (const [key, exp] of Object.entries(map)) {
+      if (typeof exp === "number" && Number.isFinite(exp) && exp > now) {
+        out[key] = exp;
+      }
+    }
+    return out;
+  }
+
+  async mergeRevokedTokens(entries: unknown, now = Date.now()): Promise<number> {
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return 0;
+    this.ensureLoadedSync();
+    if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
+    let applied = 0;
+    for (const [key, rawExp] of Object.entries(entries as Record<string, unknown>)) {
+      if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      if (key.length > 160) continue;
+      if (typeof rawExp !== "number" || !Number.isFinite(rawExp) || rawExp <= now) continue;
+      const existing = this.data.revokedClusterTokens[key] ?? 0;
+      if (rawExp > existing) {
+        this.data.revokedClusterTokens[key] = rawExp;
+        applied += 1;
+      }
+    }
+    if (applied > 0) {
+      this.prune();
+      await this.persist();
+    }
+    return applied;
+  }
+
   private consumeReplayOnce(map: Map<string, number>, token: string, expiresAt: number, now: number): boolean {
     for (const [k, exp] of map) {
       if (exp <= now) map.delete(k);

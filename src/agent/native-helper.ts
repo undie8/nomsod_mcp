@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,4 +188,189 @@ export async function tryNativeSearch(
   } catch {
     return null;
   }
+}
+
+export interface NativeTreeSummaryParams {
+  path: string;
+  includeHidden?: boolean;
+  maxDepth?: number;
+  maxEntries?: number;
+  topLargest?: number;
+  timeoutMs?: number;
+}
+
+export interface NativeTreeSummaryResult {
+  path: string;
+  fileCount: number;
+  dirCount: number;
+  totalBytes: number;
+  truncated: boolean;
+  timedOut: boolean;
+  skippedIgnoredDirs: number;
+  extensionCounts: Record<string, number>;
+  topLargestFiles: Array<{ path: string; bytes: number }>;
+  engine: "native" | "ts";
+}
+
+const TREE_IGNORED_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "target",
+  "dist",
+  ".next",
+  ".nuxt",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".cache",
+  "coverage"
+]);
+
+export async function tryNativeTreeSummary(
+  params: NativeTreeSummaryParams
+): Promise<NativeTreeSummaryResult | null> {
+  const binaryPath = resolveNativeHelperBinary();
+  if (!binaryPath) return null;
+
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+      ? Math.min(Math.max(Math.trunc(params.timeoutMs), 500), 60_000)
+      : 10_000;
+
+  const payload = JSON.stringify({
+    path: params.path,
+    includeHidden: params.includeHidden === true,
+    ...(typeof params.maxDepth === "number" ? { maxDepth: params.maxDepth } : {}),
+    ...(typeof params.maxEntries === "number" ? { maxEntries: params.maxEntries } : {}),
+    ...(typeof params.topLargest === "number" ? { topLargest: params.topLargest } : {}),
+    timeoutMs
+  });
+
+  const stdout = await runNativeSubcommand(binaryPath, "tree", payload, timeoutMs + 2_000);
+  if (!stdout) return null;
+
+  try {
+    const parsed = JSON.parse(stdout) as Omit<NativeTreeSummaryResult, "engine">;
+    if (
+      !parsed ||
+      typeof parsed.fileCount !== "number" ||
+      typeof parsed.dirCount !== "number" ||
+      typeof parsed.totalBytes !== "number" ||
+      typeof parsed.truncated !== "boolean" ||
+      typeof parsed.timedOut !== "boolean" ||
+      !parsed.extensionCounts ||
+      typeof parsed.extensionCounts !== "object" ||
+      !Array.isArray(parsed.topLargestFiles)
+    ) {
+      return null;
+    }
+    return { ...parsed, engine: "native" };
+  } catch {
+    return null;
+  }
+}
+
+export async function summarizeDirectoryTree(
+  params: NativeTreeSummaryParams
+): Promise<NativeTreeSummaryResult> {
+  const nativeResult = await tryNativeTreeSummary(params);
+  if (nativeResult) return nativeResult;
+
+  const rootPath = path.resolve(params.path);
+  const rootStat = await fs.stat(rootPath);
+  if (!rootStat.isDirectory()) {
+    throw new Error(`Not a directory: ${rootPath}`);
+  }
+
+  const includeHidden = params.includeHidden === true;
+  const maxDepth = Math.min(Math.max(Math.trunc(params.maxDepth ?? 8), 0), 32);
+  const maxEntries = Math.min(Math.max(Math.trunc(params.maxEntries ?? 20_000), 1), 200_000);
+  const topLargest = Math.min(Math.max(Math.trunc(params.topLargest ?? 10), 0), 50);
+  const timeoutMs = Math.min(Math.max(Math.trunc(params.timeoutMs ?? 10_000), 500), 60_000);
+  const deadline = Date.now() + timeoutMs;
+
+  const summary: NativeTreeSummaryResult = {
+    path: rootPath,
+    fileCount: 0,
+    dirCount: 0,
+    totalBytes: 0,
+    truncated: false,
+    timedOut: false,
+    skippedIgnoredDirs: 0,
+    extensionCounts: {},
+    topLargestFiles: [],
+    engine: "ts"
+  };
+
+  const recordLargest = (relPath: string, bytes: number) => {
+    if (topLargest === 0) return;
+    if (
+      summary.topLargestFiles.length === topLargest &&
+      bytes <= summary.topLargestFiles[summary.topLargestFiles.length - 1]!.bytes
+    ) {
+      return;
+    }
+    summary.topLargestFiles.push({ path: relPath, bytes });
+    summary.topLargestFiles.sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path));
+    if (summary.topLargestFiles.length > topLargest) {
+      summary.topLargestFiles.length = topLargest;
+    }
+  };
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (summary.truncated || summary.timedOut) return;
+    if (Date.now() >= deadline) {
+      summary.timedOut = true;
+      return;
+    }
+    let names: string[];
+    try {
+      names = (await fs.readdir(dir)).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (Date.now() >= deadline) {
+        summary.timedOut = true;
+        return;
+      }
+      if (!includeHidden && name.startsWith(".")) continue;
+      const fullPath = path.join(dir, name);
+      let st;
+      try {
+        st = await fs.lstat(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (TREE_IGNORED_DIRS.has(name)) {
+          summary.skippedIgnoredDirs += 1;
+          continue;
+        }
+        if (summary.fileCount + summary.dirCount >= maxEntries) {
+          summary.truncated = true;
+          return;
+        }
+        summary.dirCount += 1;
+        if (depth < maxDepth) {
+          await walk(fullPath, depth + 1);
+        }
+      } else if (st.isFile()) {
+        if (summary.fileCount + summary.dirCount >= maxEntries) {
+          summary.truncated = true;
+          return;
+        }
+        summary.fileCount += 1;
+        summary.totalBytes += st.size;
+        const ext = path.extname(name).toLowerCase() || "(none)";
+        summary.extensionCounts[ext] = (summary.extensionCounts[ext] ?? 0) + 1;
+        const rel = path.relative(rootPath, fullPath).replace(/\\/g, "/");
+        recordLargest(rel, st.size);
+      }
+    }
+  };
+
+  await walk(rootPath, 0);
+  return summary;
 }

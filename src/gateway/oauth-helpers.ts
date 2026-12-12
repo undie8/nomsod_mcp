@@ -11,6 +11,7 @@ export interface GoogleAuthConfig {
 export interface OAuthServiceOptions {
   googleAuth?: GoogleAuthConfig;
   fetchImpl?: typeof fetch;
+  onTokenRevoked?: (tokenKey: string, expiresAtMs: number) => void | Promise<void>;
 }
 
 export const CONSENT_CSP =

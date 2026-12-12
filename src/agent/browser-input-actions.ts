@@ -11,6 +11,7 @@ import {
   buildTypeDomExpression,
   buildTypeProbeExpression
 } from "./browser-cdp-scripts.js";
+import { asCdpRecord, type CdpEventListener, type CdpSendFn } from "./browser-cdp-types.js";
 import {
   IN_PAGE_FINDER_JS,
   type normalizeTargetSpec,
@@ -23,8 +24,8 @@ import type { RecordCaptureContext } from "./browser-recorder.js";
 export interface BrowserInputActionsContext {
   ensureBrowser: () => Promise<void>;
   assertNoActiveDialog: () => void;
-  send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
-  on: (method: string, callback: (params: any) => void) => () => void;
+  send: CdpSendFn;
+  on: (method: string, callback: CdpEventListener) => () => void;
   resolveFrameContext: (frame?: string | number) => Promise<ResolvedFrameContext>;
   buildTargetSpecWithHealing: (
     selector?: string,
@@ -178,9 +179,9 @@ export async function executeBrowserClick(
     },
     params.timeoutMs || 30000
   );
-  const val = res?.result?.value;
-  if (!val || !val.success) {
-    throw new Error(val?.error || `Failed to click target: ${spec.rawLabel}`);
+  const val = asCdpRecord(res?.result?.value);
+  if (!val.success) {
+    throw new Error(typeof val.error === "string" ? val.error : `Failed to click target: ${spec.rawLabel}`);
   }
 
   if (!val.syntheticUsed && typeof val.x === "number" && typeof val.y === "number") {
@@ -234,9 +235,9 @@ export async function executeBrowserType(
   });
 
   const probeRes = await ctx.send("Runtime.evaluate", { expression: probeExpr, returnByValue: true, ...evalContext });
-  const probe = probeRes?.result?.value;
-  if (!probe || !probe.found) {
-    throw new Error(probe?.error || `Failed to type into target: ${spec.rawLabel}`);
+  const probe = asCdpRecord(probeRes?.result?.value);
+  if (!probe.found) {
+    throw new Error(typeof probe.error === "string" ? probe.error : `Failed to type into target: ${spec.rawLabel}`);
   }
 
   let finalLength = text.length;
@@ -268,9 +269,9 @@ export async function executeBrowserType(
     });
 
     const res = await ctx.send("Runtime.evaluate", { expression: expr, returnByValue: true, ...evalContext });
-    const val = res?.result?.value;
-    if (!val || !val.success) {
-      throw new Error(val?.error || `Failed to type into target: ${spec.rawLabel}`);
+    const val = asCdpRecord(res?.result?.value);
+    if (!val.success) {
+      throw new Error(typeof val.error === "string" ? val.error : `Failed to type into target: ${spec.rawLabel}`);
     }
     finalLength = typeof val.length === "number" ? val.length : text.length;
   }
@@ -321,8 +322,10 @@ export async function executeBrowserHover(
   const { spec, fallbackSemantic } = ctx.buildTargetSpecWithHealing(params.selector, params.target);
   const expression = buildHoverPointExpression({ spec, fallbackSemantic });
   const result = await ctx.send("Runtime.evaluate", { expression, returnByValue: true });
-  const point = result?.result?.value;
-  if (!point) throw new Error("Hover target missing or hidden: " + spec.rawLabel);
+  const point = asCdpRecord(result?.result?.value);
+  if (typeof point.x !== "number" || typeof point.y !== "number") {
+    throw new Error("Hover target missing or hidden: " + spec.rawLabel);
+  }
   await ctx.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(point.x), y: Math.round(point.y) });
   ctx.recordStep(
     { action: "hover", selector: params.selector, target: params.target },

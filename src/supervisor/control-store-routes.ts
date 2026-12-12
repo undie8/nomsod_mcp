@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { URL } from "node:url";
-import type { RelayEventType, RelayMessageLevel } from "../shared/relay-types.js";
+import { ALLOWED_RELAY_EVENTS, type RelayEventType, type RelayMessageLevel } from "../shared/relay-types.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterProfileStore } from "./profile-store.js";
@@ -350,6 +350,25 @@ export async function handleControlStoreRoutes(
       return true;
     }
     const provider: "telegram" | "webhook" = body.provider;
+    let validatedEvents: RelayEventType[] | undefined;
+    if (body.events !== undefined) {
+      if (!Array.isArray(body.events)) {
+        sendJson(res, 400, { error: "Relay events must be an array of valid event types." });
+        return true;
+      }
+      const nextEvents: RelayEventType[] = [];
+      for (const rawEv of body.events) {
+        const ev = String(rawEv);
+        if (!ALLOWED_RELAY_EVENTS.has(ev as RelayEventType)) {
+          sendJson(res, 400, {
+            error: `Invalid relay event '${ev}'. Allowed: ${[...ALLOWED_RELAY_EVENTS].join(", ")}.`
+          });
+          return true;
+        }
+        nextEvents.push(ev as RelayEventType);
+      }
+      validatedEvents = nextEvents;
+    }
     sendJson(
       res,
       200,
@@ -359,7 +378,7 @@ export async function handleControlStoreRoutes(
         description: typeof body.description === "string" ? body.description : undefined,
         provider,
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
-        events: Array.isArray(body.events) ? (body.events.map(String) as RelayEventType[]) : undefined,
+        events: validatedEvents,
         config:
           body.config && typeof body.config === "object" && !Array.isArray(body.config)
             ? (body.config as Record<string, string>)
@@ -409,13 +428,21 @@ export async function handleControlStoreRoutes(
       levelRaw === "info" || levelRaw === "success" || levelRaw === "warn" || levelRaw === "error"
         ? levelRaw
         : undefined;
+    const eventRaw = typeof body.event === "string" ? body.event.trim() : "";
+    if (eventRaw && !ALLOWED_RELAY_EVENTS.has(eventRaw as RelayEventType)) {
+      sendJson(res, 400, {
+        error: `Invalid relay event '${eventRaw}'. Allowed: ${[...ALLOWED_RELAY_EVENTS].join(", ")}.`
+      });
+      return true;
+    }
+    const validatedEvent: RelayEventType = eventRaw ? (eventRaw as RelayEventType) : "manual";
     sendJson(
       res,
       200,
       await relayStore.sendMessage(
         {
           relayId: typeof body.relayId === "string" ? body.relayId : undefined,
-          event: typeof body.event === "string" ? (body.event as RelayEventType) : "manual",
+          event: validatedEvent,
           title: typeof body.title === "string" ? body.title : undefined,
           summary: typeof body.summary === "string" ? body.summary : undefined,
           text: typeof body.text === "string" ? body.text : undefined,

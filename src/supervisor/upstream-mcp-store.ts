@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { URL } from "node:url";
+import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
 import {
   assertNoLiteralSecretsInMap,
   sanitizeToolFilterList,
@@ -150,10 +151,7 @@ export class ClusterUpstreamMcpStore {
   private manifest: UpstreamMcpManifest;
   private cache = new Map<string, UpstreamMcpRecord>();
   private initialized = false;
-  private stopped = false;
-  private syncTimer: NodeJS.Timeout | undefined;
-  private syncInFlight: Promise<{ peersReached: number; applied: number }> | null = null;
-  private syncPending = false;
+  private readonly syncController: CoalescedSyncController<{ peersReached: number; applied: number }>;
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
   private lastSyncApplied = 0;
@@ -168,6 +166,14 @@ export class ClusterUpstreamMcpStore {
     );
     this.resolvePeers = options.resolvePeers;
     this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 30_000);
+    this.syncController = createCoalescedSyncController({
+      intervalMs: this.syncIntervalMs,
+      emptyResult: () => ({ peersReached: 0, applied: 0 }),
+      runOnce: () => this.syncWithPeersInternal(),
+      onBackgroundError: err => {
+        this.lastSyncError = err instanceof Error ? err.message : String(err);
+      }
+    });
     this.now = options.now ?? (() => Date.now());
     this.log =
       options.log ??
@@ -227,31 +233,11 @@ export class ClusterUpstreamMcpStore {
   }
 
   start(): void {
-    this.stopped = false;
-    void this.initialize()
-      .then(() => this.syncWithPeers())
-      .catch(err => {
-        this.lastSyncError = err instanceof Error ? err.message : String(err);
-      });
-    if (this.syncTimer) return;
-    this.syncTimer = setInterval(() => {
-      if (this.stopped) return;
-      void this.syncWithPeers().catch(err => {
-        this.lastSyncError = err instanceof Error ? err.message : String(err);
-      });
-    }, this.syncIntervalMs);
-    this.syncTimer.unref();
+    this.syncController.start();
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer);
-      this.syncTimer = undefined;
-    }
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => undefined);
-    }
+    await this.syncController.stop();
   }
 
   private pruneTombstonesLocked(nowMs = this.now()): boolean {
@@ -565,7 +551,7 @@ export class ClusterUpstreamMcpStore {
   }
 
   async notifyPeers(): Promise<number> {
-    if (this.stopped || !this.resolvePeers || !this.clusterId || !this.clusterKey) return 0;
+    if (this.syncController.isStopped() || !this.resolvePeers || !this.clusterId || !this.clusterKey) return 0;
     let peers: string[];
     try {
       peers = await this.resolvePeers();
@@ -591,26 +577,11 @@ export class ClusterUpstreamMcpStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number }> {
-    if (this.syncInFlight) {
-      this.syncPending = true;
-      return this.syncInFlight;
-    }
-    const run = (async () => {
-      let last = { peersReached: 0, applied: 0 };
-      do {
-        this.syncPending = false;
-        last = await this.syncWithPeersInternal();
-      } while (this.syncPending && !this.stopped);
-      return last;
-    })().finally(() => {
-      if (this.syncInFlight === run) this.syncInFlight = null;
-    });
-    this.syncInFlight = run;
-    return run;
+    return this.syncController.runNow();
   }
 
   private async syncWithPeersInternal(): Promise<{ peersReached: number; applied: number }> {
-    if (this.stopped) return { peersReached: 0, applied: 0 };
+    if (this.syncController.isStopped()) return { peersReached: 0, applied: 0 };
     if (!this.initialized) await this.initialize();
     if (!this.resolvePeers || !this.clusterId || !this.clusterKey) {
       return { peersReached: 0, applied: 0 };
@@ -636,7 +607,7 @@ export class ClusterUpstreamMcpStore {
     });
 
     for (const base of peers) {
-      if (this.stopped) break;
+      if (this.syncController.isStopped()) break;
       const clean = base.replace(/\/$/, "");
       try {
         const target = "/internal/upstream-mcps/manifest";
@@ -652,7 +623,7 @@ export class ClusterUpstreamMcpStore {
         const remoteEntries = Object.entries(remote.entries).slice(0, MAX_REMOTE_MANIFEST_ENTRIES);
         let peerApplied = 0;
         for (const [id, remoteEntry] of remoteEntries) {
-          if (this.stopped) break;
+          if (this.syncController.isStopped()) break;
           if (!ID_RE.test(id) || isWindowsReservedSegment(id) || !remoteEntry || typeof remoteEntry !== "object") continue;
           if (!isValidRemoteTimestamp(remoteEntry.updatedAtMs, nowMs)) continue;
 

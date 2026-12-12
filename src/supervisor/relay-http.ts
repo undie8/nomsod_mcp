@@ -13,7 +13,12 @@ import {
   type RelayRecord
 } from "../shared/relay-types.js";
 import { getBlockedNomsodInternalPorts } from "./cluster-sync-utils.js";
-import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
+import {
+  extractMappedIpv4,
+  isBlockedTransitionIpv6,
+  isIpv6Loopback,
+  isIpv6Unspecified
+} from "../shared/ssrf-ip.js";
 
 export type RelayDnsLookup = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 export type PinnedRelayAddress = { address: string; family: 4 | 6 };
@@ -94,7 +99,7 @@ function assertSafeRelayHostOrIp(rawHost: string, port: number, label: string): 
   if (
     host === "0.0.0.0" ||
     host.startsWith("0.") ||
-    host === "::" ||
+    isIpv6Unspecified(host) ||
     host === "metadata" ||
     host.startsWith("metadata.") ||
     host === "metadata.google.internal" ||
@@ -110,7 +115,7 @@ function assertSafeRelayHostOrIp(rawHost: string, port: number, label: string): 
   const isLoopback =
     host === "localhost" ||
     host.endsWith(".localhost") ||
-    host === "::1" ||
+    isIpv6Loopback(host) ||
     host.startsWith("127.");
   if (isLoopback) {
     if (getBlockedNomsodPorts().has(port)) {

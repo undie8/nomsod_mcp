@@ -100,7 +100,33 @@ if (googleAuth) {
   );
 }
 
-const oauth = new OAuthService(publicBase, ownerKey, undefined, { googleAuth });
+const peerJsonRequest = createPeerJsonRequester(clusterId, clusterKey);
+
+let resolveAuthenticatedPeersRef: () => Promise<string[]> = async () => [];
+
+async function broadcastOAuthRevocation(tokenKey: string, expiresAtMs: number): Promise<void> {
+  if (!clusterKey) return;
+  const peers = await resolveAuthenticatedPeersRef().catch(() => [] as string[]);
+  if (peers.length === 0) return;
+  await Promise.allSettled(
+    peers.map(peer =>
+      peerJsonRequest(
+        peer,
+        "POST",
+        "/internal/oauth/revocations",
+        { revocations: { [tokenKey]: expiresAtMs } },
+        5_000
+      )
+    )
+  );
+}
+
+const oauth = new OAuthService(publicBase, ownerKey, undefined, {
+  googleAuth,
+  onTokenRevoked: (tokenKey, expiresAtMs) => {
+    void broadcastOAuthRevocation(tokenKey, expiresAtMs);
+  }
+});
 await oauth.initialize();
 
 const supportSessions = new SupportSessionStore({
@@ -109,10 +135,6 @@ const supportSessions = new SupportSessionStore({
 });
 await supportSessions.initialize();
 const supportRateLimiter = new SupportRateLimiter(30, 60_000);
-
-const peerJsonRequest = createPeerJsonRequester(clusterId, clusterKey);
-
-let resolveAuthenticatedPeersRef: () => Promise<string[]> = async () => [];
 
 const {
   getLocalDeviceId,
@@ -651,6 +673,7 @@ const createPeerServer = (): http.Server =>
     relayStore,
     clusterSecretsStore,
     enrollment,
+    oauth,
     supportSessions
   });
 

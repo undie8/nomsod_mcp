@@ -52,6 +52,7 @@ export class OAuthService {
   private readonly revokedDashboardTokens = new Map<string, number>();
   private googleAuth?: GoogleAuthConfig;
   private readonly fetchImpl: typeof fetch;
+  private readonly onTokenRevoked?: (tokenKey: string, expiresAtMs: number) => void | Promise<void>;
 
   constructor(
     private readonly publicBase: string,
@@ -61,6 +62,7 @@ export class OAuthService {
   ) {
     this.googleAuth = options.googleAuth;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.onTokenRevoked = options.onTokenRevoked;
   }
 
   private checkAndRecordTokenRateLimit(ip: string, now = Date.now()): boolean {
@@ -260,7 +262,19 @@ export class OAuthService {
       }
     }
     this.revokedDashboardTokens.set(tokenHash, expiresAt);
-    return this.store.revokeTokenKey(`dash:${tokenHash}`, expiresAt).catch(() => {});
+    const key = `dash:${tokenHash}`;
+    if (this.onTokenRevoked) {
+      void Promise.resolve(this.onTokenRevoked(key, expiresAt)).catch(() => {});
+    }
+    return this.store.revokeTokenKey(key, expiresAt).catch(() => {});
+  }
+
+  exportRevokedTokens(): Record<string, number> {
+    return this.store.exportRevokedTokens();
+  }
+
+  mergeRevokedTokens(entries: unknown): Promise<number> {
+    return this.store.mergeRevokedTokens(entries);
   }
 
   verifyDashboardSession(req: IncomingMessage): { email: string } | null {

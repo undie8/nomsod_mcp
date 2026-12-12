@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
+import { createCoalescedSyncController, type CoalescedSyncController } from "./cluster-store-sync-core.js";
 
 export const DEFAULT_SSH_ONLINE_STALE_MS = 15 * 60_000;
 
@@ -75,13 +76,9 @@ export class ClusterSshTargetStore {
   private readonly syncIntervalMs: number;
   private readonly activityPersistDebounceMs: number;
   private targets: Record<string, SshTargetRecord> = nullProtoRecord();
-  private initialTimer?: NodeJS.Timeout;
-  private timer?: NodeJS.Timeout;
   private activityPersistTimer?: NodeJS.Timeout;
   private activityPersistDirty = false;
-  private stopped = false;
-  private syncPending = false;
-  private syncInFlight?: Promise<{ peersReached: number; applied: number; error: string | null }>;
+  private readonly syncController: CoalescedSyncController<{ peersReached: number; applied: number; error: string | null }>;
   private lastSyncAt: string | null = null;
   private lastSyncPeersReached = 0;
   private lastSyncApplied = 0;
@@ -94,6 +91,13 @@ export class ClusterSshTargetStore {
       : path.join(options.rootDir, "data", "ssh-targets.json");
     this.syncIntervalMs = Math.max(5_000, options.syncIntervalMs ?? 60_000);
     this.activityPersistDebounceMs = Math.max(0, options.activityPersistDebounceMs ?? 15_000);
+    this.syncController = createCoalescedSyncController({
+      intervalMs: this.syncIntervalMs,
+      initialDelayMs: 4_000,
+      canRun: () => this.enabled && Boolean(this.options.clusterKey),
+      emptyResult: () => ({ peersReached: 0, applied: 0, error: null }),
+      runOnce: () => this.syncWithPeersOnce()
+    });
   }
 
   async initialize(): Promise<void> {
@@ -119,19 +123,8 @@ export class ClusterSshTargetStore {
     });
   }
 
-  private clearTimers(): void {
-    if (this.initialTimer) {
-      clearTimeout(this.initialTimer);
-      this.initialTimer = undefined;
-    }
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
-  }
-
   private scheduleActivityPersist(): void {
-    if (this.activityPersistTimer || this.stopped) return;
+    if (this.activityPersistTimer || this.syncController.isStopped()) return;
     this.activityPersistTimer = setTimeout(() => {
       this.activityPersistTimer = undefined;
       void this.flushActivityPersist().catch(err => {
@@ -158,26 +151,11 @@ export class ClusterSshTargetStore {
 
   start(): void {
     if (!this.enabled) return;
-    this.clearTimers();
-    this.stopped = false;
-    this.initialTimer = setTimeout(() => {
-      this.initialTimer = undefined;
-      void this.syncWithPeers();
-    }, 4_000);
-    this.initialTimer.unref();
-    this.timer = setInterval(() => {
-      void this.syncWithPeers();
-    }, this.syncIntervalMs);
-    this.timer.unref();
+    this.syncController.start();
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
-    this.syncPending = false;
-    this.clearTimers();
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => {});
-    }
+    await this.syncController.stop();
     await this.flushActivityPersist().catch(() => {});
   }
 
@@ -528,82 +506,66 @@ export class ClusterSshTargetStore {
   }
 
   async syncWithPeers(): Promise<{ peersReached: number; applied: number; error: string | null }> {
-    if (!this.enabled || this.stopped || !this.options.clusterKey) {
-      return { peersReached: 0, applied: 0, error: null };
-    }
-    if (this.syncInFlight) {
-      this.syncPending = true;
-      return this.syncInFlight;
-    }
-    const run = (async () => {
-      let lastResult = { peersReached: 0, applied: 0, error: null as string | null };
-      do {
-        this.syncPending = false;
-        let peersReached = 0;
-        let totalApplied = 0;
-        let lastError: string | null = null;
+    return this.syncController.runNow();
+  }
+
+  private async syncWithPeersOnce(): Promise<{ peersReached: number; applied: number; error: string | null }> {
+    let peersReached = 0;
+    let totalApplied = 0;
+    let lastError: string | null = null;
+    try {
+      const peers = await this.options.resolvePeers();
+      for (const peerBase of peers) {
+        if (this.syncController.isStopped()) break;
         try {
-          const peers = await this.options.resolvePeers();
-          for (const peerBase of peers) {
-            if (this.stopped) break;
-            try {
-              const auth = createPeerRequestAuth(
-                this.options.clusterId,
-                this.options.clusterKey,
-                "GET",
-                peerBase,
-                PEER_STATE_PATH
-              );
-              const res = await httpRequestBuffer(
-                `${peerBase.replace(/\/+$/, "")}${PEER_STATE_PATH}`,
-                "GET",
-                MAX_STATE_BYTES,
-                5_000,
-                auth.headers
-              );
-              if (!res || res.status !== 200) continue;
-              const providedSig =
-                typeof res.headers["x-nomsod-peer-sig"] === "string"
-                  ? res.headers["x-nomsod-peer-sig"]
-                  : undefined;
-              if (
-                !verifyPeerResponseSig(
-                  this.options.clusterId,
-                  this.options.clusterKey,
-                  auth.reqNonce,
-                  res.status,
-                  res.body,
-                  providedSig
-                )
-              ) {
-                continue;
-              }
-              const rawText = res.body.toString("utf8");
-              const parsed = JSON.parse(rawText) as { targets?: Record<string, unknown> };
-              peersReached++;
-              if (parsed && parsed.targets && typeof parsed.targets === "object") {
-                totalApplied += await this.mergeRemoteTargets(parsed.targets);
-              }
-            } catch (err) {
-              lastError = err instanceof Error ? err.message : String(err);
-            }
+          const auth = createPeerRequestAuth(
+            this.options.clusterId,
+            this.options.clusterKey,
+            "GET",
+            peerBase,
+            PEER_STATE_PATH
+          );
+          const res = await httpRequestBuffer(
+            `${peerBase.replace(/\/+$/, "")}${PEER_STATE_PATH}`,
+            "GET",
+            MAX_STATE_BYTES,
+            5_000,
+            auth.headers
+          );
+          if (!res || res.status !== 200) continue;
+          const providedSig =
+            typeof res.headers["x-nomsod-peer-sig"] === "string"
+              ? res.headers["x-nomsod-peer-sig"]
+              : undefined;
+          if (
+            !verifyPeerResponseSig(
+              this.options.clusterId,
+              this.options.clusterKey,
+              auth.reqNonce,
+              res.status,
+              res.body,
+              providedSig
+            )
+          ) {
+            continue;
+          }
+          const rawText = res.body.toString("utf8");
+          const parsed = JSON.parse(rawText) as { targets?: Record<string, unknown> };
+          peersReached++;
+          if (parsed && parsed.targets && typeof parsed.targets === "object") {
+            totalApplied += await this.mergeRemoteTargets(parsed.targets);
           }
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err);
         }
-        this.lastSyncAt = new Date().toISOString();
-        this.lastSyncPeersReached = peersReached;
-        this.lastSyncApplied = totalApplied;
-        this.lastSyncError = peersReached > 0 ? null : lastError;
-        lastResult = { peersReached, applied: totalApplied, error: this.lastSyncError };
-      } while (this.syncPending && !this.stopped);
-      return lastResult;
-    })();
-    this.syncInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (this.syncInFlight === run) this.syncInFlight = undefined;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
+    this.lastSyncAt = new Date().toISOString();
+    this.lastSyncPeersReached = peersReached;
+    this.lastSyncApplied = totalApplied;
+    this.lastSyncError = peersReached > 0 ? null : lastError;
+    return { peersReached, applied: totalApplied, error: this.lastSyncError };
   }
 }

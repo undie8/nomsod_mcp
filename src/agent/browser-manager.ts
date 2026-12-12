@@ -34,14 +34,20 @@ import type {
   BrowserWaitParams,
   BrowserWaitResult
 } from "../shared/browser-types.js";
-import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
+import type { LaunchedBrowser } from "./browser-launcher.js";
+import type { CdpEventListener, CdpResponse } from "./browser-cdp-types.js";
+import {
+  type BrowserAuditResult,
+  ensureBrowserInternalHelper,
+  executeBrowserAudit,
+  executeBrowserDialog
+} from "./browser-lifecycle.js";
 import type { ProfileLockHandle } from "./browser-profiles.js";
 import { BrowserRecorder, type RecordCaptureContext } from "./browser-recorder.js";
 import {
   normalizeTargetSpec,
   type RefSnapshotMeta
 } from "./browser-dom-helpers.js";
-import { buildAuditExpression } from "./browser-cdp-scripts.js";
 import {
   assertLoopbackWsUrl as assertLoopbackWsUrlHelper,
   assertNavigableUrl as assertNavigableUrlHelper,
@@ -123,7 +129,7 @@ export class BrowserManager {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pendingRequests = new Map<number, PendingCdpRequest>();
-  private eventListeners = new Map<string, Set<(params: any) => void>>();
+  private eventListeners = new Map<string, Set<CdpEventListener>>();
   private consoleLogs: BrowserConsoleLog[] = [];
   private hasErrors = false;
   private activeDialog: BrowserDialogInfo | null = null;
@@ -439,68 +445,21 @@ export class BrowserManager {
   }
 
   private async ensureBrowserInternal(): Promise<void> {
-    if (this.hasReadyPageSession()) {
-      this.touchHeadlessActivity();
-      return;
-    }
-    if (this.attachedPort !== null) {
-      this.clearIdleTimer();
-      const available = await this.targets(this.attachedPort);
-      const target = available.find(t => t.id === this.activeTargetId) || available[0];
-      if (!target) throw new Error("Attached Chrome has no accessible page; reconnect or select a tab");
-      await this.connectTarget(target, this.attachedPort);
-      return;
-    }
-    if (this.browser && this.browser.process.exitCode === null) {
-      const reattachGen = this.closeGeneration;
-      try {
-        const available = await this.targets(this.browser.port);
-        if (this.closeGeneration !== reattachGen) {
-          throw new Error("Browser session closed during reattach");
-        }
-        const survivor = available.find(t => t.id === this.activeTargetId) || available[0];
-        if (survivor && this.browser) {
-          await this.connectTarget(survivor, this.browser.port);
-          if (this.closeGeneration !== reattachGen) {
-            throw new Error("Browser session closed during reattach");
-          }
-          this.touchHeadlessActivity();
-          return;
-        }
-      } catch (err) {
-        if (this.closeGeneration !== reattachGen) {
-          throw err;
-        }
-        // Surviving managed browser could not be reattached; fall back to close & relaunch.
-      }
-    }
-    if (this.browser) await this.close();
-    const launchGen = this.closeGeneration;
-    const launched = await launchBrowser({ headless: true });
-    if (this.closeGeneration !== launchGen) {
-      await launched.close().catch(() => {});
-      throw new Error("Browser session closed during launch");
-    }
-    this.browser = launched;
-    this.headlessMode = true;
-    try {
-      const available = await this.targets(this.browser.port);
-      if (this.closeGeneration !== launchGen) {
-        throw new Error("Browser session closed during launch");
-      }
-      const target = available[0];
-      if (!target) throw new Error("No Chrome page found in headless browser");
-      await this.connectTarget(target, this.browser.port);
-      if (this.closeGeneration !== launchGen) {
-        throw new Error("Browser session closed during launch");
-      }
-      this.scheduleHeadlessIdleClose();
-    } catch (err) {
-      if (this.closeGeneration === launchGen) {
-        await this.close().catch(() => {});
-      }
-      throw err;
-    }
+    return ensureBrowserInternalHelper({
+      hasReadyPageSession: () => this.hasReadyPageSession(),
+      touchHeadlessActivity: () => this.touchHeadlessActivity(),
+      clearIdleTimer: () => this.clearIdleTimer(),
+      scheduleHeadlessIdleClose: () => this.scheduleHeadlessIdleClose(),
+      getAttachedPort: () => this.attachedPort,
+      getActiveTargetId: () => this.activeTargetId,
+      getBrowser: () => this.browser,
+      setBrowser: b => { this.browser = b; },
+      setHeadlessMode: h => { this.headlessMode = h; },
+      getCloseGeneration: () => this.closeGeneration,
+      targets: port => this.targets(port),
+      connectTarget: (target, port) => this.connectTarget(target, port),
+      close: () => this.close()
+    });
   }
 
   private async connectWs(url: string, timeoutMs = 10000): Promise<void> {
@@ -511,7 +470,7 @@ export class BrowserManager {
     handleCdpMessageHelper(this.getConnectionContext(), data);
   }
 
-  private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<any> {
+  private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<CdpResponse> {
     return this.withActiveOperation(() => this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined));
   }
 
@@ -520,7 +479,7 @@ export class BrowserManager {
     params: Record<string, unknown> = {},
     timeoutMs = 30000,
     sessionId?: string
-  ): Promise<any> {
+  ): Promise<CdpResponse> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("CDP WebSocket is not connected");
     }
@@ -530,13 +489,19 @@ export class BrowserManager {
     if (sessionId) envelope.sessionId = sessionId;
     const payload = JSON.stringify(envelope);
 
-    return new Promise((resolve, reject) => {
+    return new Promise<CdpResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new Error(`CDP command timeout: ${method} (id: ${id})`));
       }, timeoutMs);
 
-      this.pendingRequests.set(id, { resolve, reject, timer, method, sessionId });
+      this.pendingRequests.set(id, {
+        resolve: resolve as (val: unknown) => void,
+        reject,
+        timer,
+        method,
+        sessionId
+      });
       this.ws!.send(payload, (err) => {
         if (err) {
           clearTimeout(timer);
@@ -547,7 +512,7 @@ export class BrowserManager {
     });
   }
 
-  private on(method: string, callback: (params: any) => void): () => void {
+  private on(method: string, callback: CdpEventListener): () => void {
     if (!this.eventListeners.has(method)) {
       this.eventListeners.set(method, new Set());
     }
@@ -805,55 +770,17 @@ export class BrowserManager {
   }
 
   /** Lightweight, read-only accessibility, responsive and navigation performance check. */
-  public async audit(): Promise<{
-    url: string;
-    viewport: { width: number; height: number; documentWidth: number };
-    horizontalOverflow: boolean;
-    missingImageAlt: number;
-    unlabeledInputs: number;
-    unlabeledButtons: number;
-    navigationTiming: Record<string, number> | null;
-  }> {
-    await this.ensureBrowser();
-    const expression = buildAuditExpression();
-    const result = await this.send("Runtime.evaluate", { expression, returnByValue: true });
-    if (result?.exceptionDetails) throw new Error("Browser audit failed");
-    return result.result.value;
+  public async audit(): Promise<BrowserAuditResult> {
+    return executeBrowserAudit(() => this.ensureBrowser(), (m, p, t) => this.send(m, p, t));
   }
 
   public async dialog(params: BrowserDialogParams): Promise<BrowserDialogResult> {
-    await this.ensureBrowser();
-    const action = params.action;
-    if (action === "inspect") {
-      return {
-        ok: true,
-        action,
-        present: this.activeDialog !== null,
-        dialog: this.activeDialog
-      };
-    }
-    if (!this.activeDialog) {
-      return {
-        ok: false,
-        action,
-        present: false,
-        dialog: null
-      };
-    }
-    const current = this.activeDialog;
-    await this.send("Page.handleJavaScriptDialog", {
-      accept: action === "accept",
-      ...(action === "accept" && typeof params.promptText === "string"
-        ? { promptText: params.promptText }
-        : {})
+    return executeBrowserDialog(params, {
+      ensureBrowser: () => this.ensureBrowser(),
+      getActiveDialog: () => this.activeDialog,
+      setActiveDialog: d => { this.activeDialog = d; },
+      send: (m, p, t) => this.send(m, p, t)
     });
-    this.activeDialog = null;
-    return {
-      ok: true,
-      action,
-      present: true,
-      dialog: current
-    };
   }
 
   public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {

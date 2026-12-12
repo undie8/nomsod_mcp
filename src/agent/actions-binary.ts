@@ -9,7 +9,12 @@ import { captureFileBackup } from "./file-backup.js";
 import { assertSafeSystemWritePath } from "./file-safety-and-lint.js";
 import { renameWithRetry, requiredString } from "./system-info-helper.js";
 import { resolveAgentTempDir } from "./temp-dir.js";
-import { extractMappedIpv4, isBlockedTransitionIpv6 } from "../shared/ssrf-ip.js";
+import {
+  extractMappedIpv4,
+  isBlockedTransitionIpv6,
+  isIpv6Loopback,
+  isIpv6Unspecified
+} from "../shared/ssrf-ip.js";
 
 const BLOCKED_METADATA_HOSTS = new Set([
   "metadata.google.internal",
@@ -54,9 +59,8 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
   let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "");
   const zoneIdx = ip.indexOf("%");
   if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
-  if (ip.startsWith("::ffff:")) {
-    const mapped = extractMappedIpv4(ip);
-    if (!mapped) return "blocked";
+  const mapped = extractMappedIpv4(ip);
+  if (mapped) {
     ip = mapped;
   }
 
@@ -75,8 +79,8 @@ function classifyBinarySourceIp(rawIp: string): "blocked" | "internal" | "public
   }
 
   if (net.isIPv6(ip)) {
-    if (ip === "::" || ip === "0:0:0:0:0:0:0:0") return "blocked";
-    if (ip === "::1") return "internal";
+    if (isIpv6Unspecified(ip)) return "blocked";
+    if (isIpv6Loopback(ip)) return "internal";
     if (isBlockedTransitionIpv6(ip)) return "blocked";
     if (ip.startsWith("::") && ip !== "::1") {
       return "blocked";

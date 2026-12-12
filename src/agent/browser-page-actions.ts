@@ -21,12 +21,13 @@ import {
 } from "./browser-dom-helpers.js";
 import { resolveBrowserSelector } from "./browser-helpers.js";
 import type { RecordCaptureContext } from "./browser-recorder.js";
+import { asCdpRecord, type CdpEventListener, type CdpSendFn } from "./browser-cdp-types.js";
 
 export interface BrowserPageActionsContext {
   ensureBrowser(): Promise<void>;
   assertNoActiveDialog(): void;
-  send(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<any>;
-  on(method: string, callback: (params: any) => void): () => void;
+  send: CdpSendFn;
+  on(method: string, callback: CdpEventListener): () => void;
   getActiveWs(): WebSocket | null;
   click(params: BrowserClickParams): Promise<unknown>;
   withRecordingSuppressed<T>(fn: () => Promise<T>): Promise<T>;
@@ -217,8 +218,9 @@ export async function executeBrowserScroll(
       })()
     `;
     const res = await ctx.send("Runtime.evaluate", { expression: expr, returnByValue: true });
-    if (!res?.result?.value?.ok) {
-      throw new Error(res?.result?.value?.error || `Failed to scroll target: ${spec.rawLabel}`);
+    const scrollVal = asCdpRecord(res?.result?.value);
+    if (!scrollVal.ok) {
+      throw new Error(typeof scrollVal.error === "string" ? scrollVal.error : `Failed to scroll target: ${spec.rawLabel}`);
     }
     ctx.recordStep(
       { action: "scroll", selector: params.selector, target: params.target, direction: params.direction, amount, deltaX, deltaY },
@@ -281,15 +283,17 @@ export async function executeBrowserSelectOption(
     })()
   `;
   const res = await ctx.send("Runtime.evaluate", { expression: expr, returnByValue: true });
-  const val = res?.result?.value;
-  if (!val || !val.ok) {
-    throw new Error(val?.error || `Failed to select option in ${spec.rawLabel}`);
+  const val = asCdpRecord(res?.result?.value);
+  if (!val.ok) {
+    throw new Error(typeof val.error === "string" ? val.error : `Failed to select option in ${spec.rawLabel}`);
   }
+  const selectedValue = typeof val.value === "string" ? val.value : "";
+  const selectedLabel = typeof val.label === "string" ? val.label : "";
   ctx.recordStep(
-    { action: "select", selector: params.selector, target: params.target, value: val.value, label: val.label },
+    { action: "select", selector: params.selector, target: params.target, value: selectedValue, label: selectedLabel },
     { refMeta: ctx.getRefMeta(spec.refId) }
   );
-  return { ok: true, selector: spec.rawLabel, value: val.value, label: val.label };
+  return { ok: true, selector: spec.rawLabel, value: selectedValue, label: selectedLabel };
 }
 
 export async function executeBrowserUploadFiles(
