@@ -209,7 +209,10 @@ describe("Round 5 hardening regressions", () => {
     ] = await Promise.all([
       read("src/agent/upstream-mcp-client.ts"),
       read("src/supervisor/distribution.ts"),
-      read("src/supervisor/memory-store.ts"),
+      Promise.all([
+        read("src/supervisor/memory-store.ts"),
+        read("src/supervisor/memory-store-peer-sync.ts")
+      ]).then(parts => parts.join("\n")),
       read("src/supervisor/runtime-manager.ts"),
       read("scripts/windows/NomsodMcpControl.cs"),
       read("scripts/macos/NomsodMcpMenuBar.swift"),

@@ -1,8 +1,7 @@
-import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { URL } from "node:url";
+import type { URL } from "node:url";
 import type {
   MemoryDeleteParams,
   MemoryDeleteResult,
@@ -27,27 +26,46 @@ import {
   atomicWriteUtf8,
   clampInt,
   clipTextSafe,
-  createPeerRequestAuth,
-  decodeStrictUtf8Buffer,
-  httpRequestBuffer,
-  isRemoteManifestEntryNewer,
-  isValidRemoteTimestamp,
-  isWindowsReservedSegment,
   normalizeOptionalEmail,
   nullProtoRecord,
   readBoundedUtf8File,
   safeUnlink,
-  sha256Utf8,
-  signPeerResponse,
-  verifyPeerAuthRequest,
-  verifyPeerResponseSig
+  sha256Utf8
 } from "./cluster-sync-utils.js";
 import {
   prepareSearchDocument,
   searchWeightedDocuments,
-  type PreparedSearchDocument,
-  type WeightedFieldBucket
+  type PreparedSearchDocument
 } from "./search-index.js";
+import {
+  buildMemorySearchBuckets,
+  bumpRevision,
+  detectMemoryBump,
+  generateMemoryId,
+  mergeMemoryRevisionHistory,
+  normalizeCategory,
+  normalizeRevision,
+  parseRevision,
+  sameTagSet,
+  validateMemoryId,
+  type MemoryQueryMatch
+} from "./memory-store-helpers.js";
+import {
+  notifyMemoryPeers,
+  pullMemoriesFromPeer,
+  serveMemoryPeerHttp,
+  type MemoryPeerSyncContext
+} from "./memory-store-peer-sync.js";
+
+export {
+  bumpRevision,
+  detectMemoryBump,
+  mergeMemoryRevisionHistory,
+  normalizeRevision,
+  parseRevision,
+  validateMemoryId,
+  type MemoryQueryMatch
+};
 
 export type MemoryPeerProvider = () => Promise<string[]>;
 
@@ -74,262 +92,10 @@ export interface ClusterMemoryStoreOptions {
 
 const MANIFEST_FILENAME = ".memories-manifest.json";
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
-const MAX_REMOTE_MANIFEST_ENTRIES = 2_000;
-const MAX_SYNC_BATCH_FILES = 200;
-const MAX_SYNC_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_TOMBSTONES = 1_500;
 const MAX_SEARCH_CONTENT_TOTAL_CHARS = 32_000;
 const RECONCILE_CONCURRENCY = 16;
-const MEMORY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
-const CATEGORY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const REVISION_RE = /^(\d{1,6})\.(\d{1,6})$/;
 const MAX_CHANGE_NOTE_CHARS = 240;
-const THAI_OR_CJK_RE = /[\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
-const THAI_DIFF_SEGMENTER =
-  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter("th", { granularity: "word" })
-    : null;
-
-export function parseRevision(raw?: string): string | null {
-  if (typeof raw !== "string") return null;
-  const m = REVISION_RE.exec(raw.trim());
-  if (!m) return null;
-  return `${Number(m[1])}.${Number(m[2])}`;
-}
-
-export function normalizeRevision(raw?: string): string {
-  return parseRevision(raw) ?? "1.0";
-}
-
-export function bumpRevision(current: string, bump: MemoryVersionBump): string {
-  const m = REVISION_RE.exec(normalizeRevision(current));
-  const major = m ? Number(m[1]) : 1;
-  const minor = m ? Number(m[2]) : 0;
-  return bump === "major" ? `${major + 1}.0` : `${major}.${minor + 1}`;
-}
-
-function addDiffToken(counts: Map<string, number>, tok: string): void {
-  if (!tok) return;
-  counts.set(tok, (counts.get(tok) ?? 0) + 1);
-}
-
-function tokenizeForDiff(text: string): Map<string, number> {
-  const counts = new Map<string, number>();
-  const parts = text
-    .toLowerCase()
-    .split(/[\s.,;:!?()[\]{}<>"'`/\\|+=*-]+/)
-    .filter(Boolean);
-  for (const part of parts) {
-    if (THAI_OR_CJK_RE.test(part)) {
-      let segmented = 0;
-      if (THAI_DIFF_SEGMENTER) {
-        for (const seg of THAI_DIFF_SEGMENTER.segment(part)) {
-          if (seg.isWordLike && seg.segment.trim()) {
-            addDiffToken(counts, seg.segment.trim());
-            segmented += 1;
-          }
-        }
-      }
-      if (segmented <= 1 && part.length >= 4) {
-        const chars = Array.from(part);
-        for (let i = 0; i <= chars.length - 3; i++) {
-          addDiffToken(counts, chars.slice(i, i + 3).join(""));
-        }
-      } else if (segmented === 0) {
-        addDiffToken(counts, part);
-      }
-    } else {
-      addDiffToken(counts, part);
-    }
-  }
-  return counts;
-}
-
-export function detectMemoryBump(
-  prev: { title: string; category: string; content: string },
-  next: { title: string; category: string; content: string }
-): MemoryVersionBump {
-  if (prev.category !== next.category) return "major";
-  const prevText = `${prev.title}\n${prev.content}`;
-  const nextText = `${next.title}\n${next.content}`;
-  const a = tokenizeForDiff(prevText);
-  const b = tokenizeForDiff(nextText);
-  let totalA = 0;
-  let totalB = 0;
-  let overlap = 0;
-  for (const [tok, cnt] of a) {
-    totalA += cnt;
-    const bCnt = b.get(tok);
-    if (bCnt) overlap += Math.min(cnt, bCnt);
-  }
-  for (const cnt of b.values()) totalB += cnt;
-  if (totalA + totalB === 0) return "minor";
-  const diceDistance = 1 - (2 * overlap) / (totalA + totalB);
-  return diceDistance >= 0.35 ? "major" : "minor";
-}
-
-function sameTagSet(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  const setA = new Set(a);
-  if (setA.size !== b.length) return false;
-  for (const item of b) {
-    if (!setA.has(item)) return false;
-  }
-  return true;
-}
-
-export interface MemoryQueryMatch {
-  score: number;
-  matchedFields: string[];
-  snippet: string;
-}
-
-export function validateMemoryId(raw: string): string {
-  const normalized = (raw || "").trim().toLowerCase();
-  if (!MEMORY_ID_RE.test(normalized) || isWindowsReservedSegment(normalized)) {
-    throw new Error(
-      `Invalid memoryId "${raw}": must match /^[a-z0-9][a-z0-9_-]{0,95}$/ and not be a reserved name.`
-    );
-  }
-  return normalized;
-}
-
-function normalizeCategory(raw?: string): string {
-  const cleaned = (raw || "general")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  if (!cleaned || !CATEGORY_RE.test(cleaned)) return "general";
-  return cleaned;
-}
-
-function generateMemoryId(title: string, category: string): string {
-  const slugBase = `${category}-${title}`
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  const rand = randomBytes(4).toString("hex");
-  const candidate = slugBase ? `${slugBase}-${rand}` : `mem-${rand}`;
-  return validateMemoryId(candidate);
-}
-
-function buildMemorySearchBuckets(rec: MemoryRecord): WeightedFieldBucket[] {
-  return [
-    { field: "title", weight: 10, values: [rec.title] },
-    { field: "memoryId", weight: 8, values: [rec.memoryId] },
-    { field: "tags", weight: 8, values: rec.tags },
-    { field: "category", weight: 6, values: [rec.category] },
-    { field: "accountEmail", weight: 6, values: rec.accountEmail ? [rec.accountEmail] : [] },
-    { field: "sourceSessionId", weight: 4, values: rec.sourceSessionId ? [rec.sourceSessionId] : [] },
-    { field: "content", weight: 4, values: [rec.content] }
-  ];
-}
-
-function sendJson(res: ServerResponse, status: number, value: unknown): void {
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store"
-  });
-  res.end(JSON.stringify(value));
-}
-
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function revisionHistoryKey(entry: {
-  revision?: string;
-  updatedAtMs: number;
-  originNode: string;
-  title: string;
-  category: string;
-  content: string;
-}): string {
-  return [
-    normalizeRevision(entry.revision),
-    String(entry.updatedAtMs),
-    entry.originNode,
-    sha256Utf8(`${entry.title}\0${entry.category}\0${entry.content}`)
-  ].join("\0");
-}
-
-export function mergeMemoryRevisionHistory(
-  winner: MemoryRecord,
-  loser: MemoryRecord | null,
-  maxRevisions: number
-): { history: MemoryRevisionEntry[]; changed: boolean } {
-  const cap = Math.max(0, Math.trunc(maxRevisions));
-  const winnerHistory = winner.history ?? [];
-  if (!loser || cap === 0) {
-    return { history: winnerHistory.slice(0, cap), changed: false };
-  }
-
-  const winnerCurrentKey = revisionHistoryKey({
-    revision: winner.revision,
-    updatedAtMs: winner.updatedAtMs,
-    originNode: winner.originNode,
-    title: winner.title,
-    category: winner.category,
-    content: winner.content
-  });
-
-  const byKey = new Map<string, MemoryRevisionEntry>();
-  const addEntry = (entry: MemoryRevisionEntry): void => {
-    const key = revisionHistoryKey(entry);
-    if (key === winnerCurrentKey || byKey.has(key)) return;
-    byKey.set(key, {
-      ...entry,
-      revision: normalizeRevision(entry.revision),
-      tags: [...entry.tags]
-    });
-  };
-
-  for (const item of winnerHistory) {
-    addEntry(item);
-  }
-
-  const differsFromWinner =
-    loser.title !== winner.title ||
-    loser.category !== winner.category ||
-    loser.content !== winner.content ||
-    !sameTagSet(loser.tags, winner.tags);
-  if (differsFromWinner) {
-    addEntry({
-      revision: normalizeRevision(loser.revision),
-      title: loser.title,
-      category: loser.category,
-      tags: [...loser.tags],
-      content: loser.content,
-      updatedAtMs: loser.updatedAtMs,
-      originNode: loser.originNode,
-      changeNote: loser.changeNote || `Merged concurrent edit from ${loser.originNode}`
-    });
-  }
-
-  for (const item of loser.history ?? []) {
-    addEntry(item);
-  }
-
-  const merged = Array.from(byKey.values())
-    .sort((a, b) => {
-      if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
-      const nodeCmp = compareCodeUnits(b.originNode, a.originNode);
-      if (nodeCmp !== 0) return nodeCmp;
-      const revCmp = compareCodeUnits(b.revision, a.revision);
-      if (revCmp !== 0) return revCmp;
-      return compareCodeUnits(revisionHistoryKey(b), revisionHistoryKey(a));
-    })
-    .slice(0, cap);
-
-  const prevKeys = winnerHistory.slice(0, cap).map(revisionHistoryKey);
-  const nextKeys = merged.map(revisionHistoryKey);
-  const changed =
-    prevKeys.length !== nextKeys.length || prevKeys.some((key, idx) => key !== nextKeys[idx]);
-  return { history: merged, changed };
-}
 
 export class ClusterMemoryStore {
   readonly memoriesDir: string;
@@ -1463,437 +1229,46 @@ export class ClusterMemoryStore {
     return { peersReached, applied };
   }
 
-  async notifyPeers(): Promise<number> {
-    if (!this.clusterKey) return 0;
-
-    let reached = 0;
-    const notifyWork = (async () => {
-      let peers: string[];
-      try {
-        peers = await this.resolvePeers();
-      } catch {
-        return;
+  private getPeerSyncContext(): MemoryPeerSyncContext {
+    return {
+      memoriesDir: this.memoriesDir,
+      nodeName: this.nodeName,
+      clusterId: this.clusterId,
+      clusterKey: this.clusterKey,
+      maxFileBytes: this.maxFileBytes,
+      maxMemories: this.maxMemories,
+      maxRevisions: this.maxRevisions,
+      tombstoneRetentionMs: this.tombstoneRetentionMs,
+      notifyWaitMs: this.notifyWaitMs,
+      mutex: this.mutex,
+      inFlightNotifyPeers: this.inFlightNotifyPeers,
+      now: this.now,
+      log: this.log,
+      resolvePeers: this.resolvePeers,
+      isStopped: () => this.stopped,
+      getManifest: () => this.manifest,
+      initializeLocked: () => this.initializeLocked(),
+      saveManifestLocked: () => this.saveManifestLocked(),
+      reconcileLocalDisk: () => this.reconcileLocalDisk(),
+      syncWithPeers: () => this.syncWithPeers(),
+      memoryFilePath: memoryId => this.memoryFilePath(memoryId),
+      tryReadBounded: (filePath, maxBytes) => this.tryReadBounded(filePath, maxBytes),
+      parseMemoryJson: (raw, expectedId) => this.parseMemoryJson(raw, expectedId),
+      readMemoryRecord: memoryId => this.readMemoryRecord(memoryId),
+      setCachedRecord: (record, sha256, mtimeMs, size) =>
+        this.setCachedRecord(record, sha256, mtimeMs, size),
+      deleteCachedRecord: memoryId => {
+        this.recordCache.delete(memoryId);
       }
-      if (peers.length === 0) return;
+    };
+  }
 
-      await Promise.all(
-        peers.map(async peerBase => {
-          if (this.inFlightNotifyPeers.has(peerBase)) return;
-          this.inFlightNotifyPeers.add(peerBase);
-          try {
-            const targetPath = "/peer/memories/notify";
-            const url = new URL(targetPath, peerBase);
-            const { headers, reqNonce } = createPeerRequestAuth(
-              this.clusterId,
-              this.clusterKey,
-              "POST",
-              peerBase,
-              targetPath
-            );
-            const res = await httpRequestBuffer(url.toString(), "POST", 64 * 1024, 2_500, headers);
-            if (res && res.status >= 200 && res.status < 300) {
-              const providedSig = String(res.headers["x-nomsod-res-sig"] || "");
-              const sigOk = verifyPeerResponseSig(
-                this.clusterId,
-                this.clusterKey,
-                reqNonce,
-                res.status,
-                res.body,
-                providedSig
-              );
-              if (sigOk) {
-                reached += 1;
-              }
-            }
-          } catch {
-            // Best-effort push; periodic sync will reconcile
-          } finally {
-            this.inFlightNotifyPeers.delete(peerBase);
-          }
-        })
-      );
-    })();
-
-    if (this.notifyWaitMs <= 0) {
-      void notifyWork;
-      return 0;
-    }
-
-    let timer: NodeJS.Timeout | null = null;
-    try {
-      await Promise.race([
-        notifyWork,
-        new Promise<void>(resolve => {
-          timer = setTimeout(resolve, this.notifyWaitMs);
-          timer.unref();
-        })
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    return reached;
+  async notifyPeers(): Promise<number> {
+    return notifyMemoryPeers(this.getPeerSyncContext());
   }
 
   private async pullFromPeer(peerBase: string): Promise<{ reached: boolean; applied: number }> {
-    const manifestPath = "/peer/memories/manifest";
-    const manifestUrl = new URL(manifestPath, peerBase);
-    const { headers: reqHeaders, reqNonce } = createPeerRequestAuth(
-      this.clusterId,
-      this.clusterKey,
-      "GET",
-      peerBase,
-      manifestPath
-    );
-    const manifestRes = await httpRequestBuffer(
-      manifestUrl.toString(),
-      "GET",
-      MAX_MANIFEST_BYTES,
-      10_000,
-      reqHeaders
-    );
-
-    if (!manifestRes || manifestRes.status !== 200) {
-      return { reached: false, applied: 0 };
-    }
-    const providedSig = String(manifestRes.headers["x-nomsod-res-sig"] || "");
-    const sigOk = verifyPeerResponseSig(
-      this.clusterId,
-      this.clusterKey,
-      reqNonce,
-      manifestRes.status,
-      manifestRes.body,
-      providedSig
-    );
-    if (!sigOk) {
-      throw new Error(`Invalid peer manifest signature from ${peerBase}`);
-    }
-
-    const remoteText = decodeStrictUtf8Buffer(manifestRes.body);
-    const remoteManifest = JSON.parse(remoteText) as Partial<MemoryManifest>;
-    if (!remoteManifest || remoteManifest.version !== 1 || !remoteManifest.entries) {
-      return { reached: true, applied: 0 };
-    }
-
-    const remoteEntries = Object.entries(remoteManifest.entries).slice(
-      0,
-      MAX_REMOTE_MANIFEST_ENTRIES
-    );
-
-    const toFetch: Array<{ id: string; entry: MemoryManifestEntry }> = [];
-    const toDelete: Array<{ id: string; entry: MemoryManifestEntry }> = [];
-
-    await this.mutex.runExclusive(async () => {
-      await this.initializeLocked();
-      for (const [rawId, entry] of remoteEntries) {
-        if (!entry || typeof entry !== "object") continue;
-        let validId: string;
-        try {
-          validId = validateMemoryId(rawId);
-        } catch {
-          continue;
-        }
-        if (!isValidRemoteTimestamp(entry.updatedAtMs, this.now())) continue;
-        const local = Object.hasOwn(this.manifest.entries, validId)
-          ? this.manifest.entries[validId]
-          : undefined;
-        if (!isRemoteManifestEntryNewer(local, entry)) continue;
-        if (entry.deleted) {
-          if ((!local || local.deleted) && entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
-            continue;
-          }
-          toDelete.push({ id: validId, entry });
-        } else if (toFetch.length < MAX_SYNC_BATCH_FILES) {
-          toFetch.push({ id: validId, entry });
-        }
-      }
-    });
-
-    let applied = 0;
-    let totalFetchedBytes = 0;
-    const fetchedPayloads: Array<{ id: string; entry: MemoryManifestEntry; raw: string; sha: string }> = [];
-
-    const BATCH_SIZE = 25;
-    let batchSupported = toFetch.length > 1;
-    const remainingForSingle: Array<{ id: string; entry: MemoryManifestEntry }> = [];
-
-    if (batchSupported) {
-      for (let i = 0; i < toFetch.length && totalFetchedBytes < MAX_SYNC_BUFFER_BYTES; i += BATCH_SIZE) {
-        if (this.stopped) break;
-        const chunk = toFetch.slice(i, i + BATCH_SIZE);
-        const idsParam = chunk.map(c => c.id).join(",");
-        const batchTarget = `/peer/memories/batch?ids=${encodeURIComponent(idsParam)}`;
-        const batchUrl = new URL(batchTarget, peerBase);
-        const { headers: batchHeaders, reqNonce: batchNonce } = createPeerRequestAuth(
-          this.clusterId,
-          this.clusterKey,
-          "GET",
-          peerBase,
-          batchTarget
-        );
-        const batchRes = await httpRequestBuffer(
-          batchUrl.toString(),
-          "GET",
-          MAX_SYNC_BUFFER_BYTES,
-          12_000,
-          batchHeaders
-        );
-        if (!batchRes || batchRes.status === 404) {
-          batchSupported = false;
-          remainingForSingle.push(...toFetch.slice(i));
-          break;
-        }
-        if (batchRes.status !== 200) {
-          remainingForSingle.push(...chunk);
-          continue;
-        }
-        const batchSig = verifyPeerResponseSig(
-          this.clusterId,
-          this.clusterKey,
-          batchNonce,
-          batchRes.status,
-          batchRes.body,
-          String(batchRes.headers["x-nomsod-res-sig"] || "")
-        );
-        if (!batchSig) {
-          remainingForSingle.push(...chunk);
-          continue;
-        }
-        try {
-          const parsedBatch = JSON.parse(decodeStrictUtf8Buffer(batchRes.body)) as {
-            items?: Record<string, string>;
-          };
-          const itemsMap = parsedBatch?.items && typeof parsedBatch.items === "object" ? parsedBatch.items : {};
-          for (const item of chunk) {
-            const raw = Object.hasOwn(itemsMap, item.id) ? itemsMap[item.id] : undefined;
-            if (typeof raw !== "string") continue;
-            const rawBytes = Buffer.byteLength(raw, "utf8");
-            if (rawBytes > this.maxFileBytes) {
-              this.log("warn", `memory batch sync "${item.id}" from ${peerBase} skipped: ${rawBytes} bytes exceeds maxFileBytes (${this.maxFileBytes}).`);
-              continue;
-            }
-            if (totalFetchedBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) continue;
-            const sha = sha256Utf8(raw);
-            if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
-            if (!this.parseMemoryJson(raw, item.id)) continue;
-            totalFetchedBytes += rawBytes;
-            fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
-          }
-        } catch {
-          remainingForSingle.push(...chunk);
-        }
-      }
-    } else {
-      remainingForSingle.push(...toFetch);
-    }
-
-    for (const item of remainingForSingle) {
-      if (this.stopped || totalFetchedBytes >= MAX_SYNC_BUFFER_BYTES) break;
-      try {
-        const itemTarget = `/peer/memories/item?id=${encodeURIComponent(item.id)}`;
-        const itemUrl = new URL(itemTarget, peerBase);
-        const { headers: itemHeaders, reqNonce: itemNonce } = createPeerRequestAuth(
-          this.clusterId,
-          this.clusterKey,
-          "GET",
-          peerBase,
-          itemTarget
-        );
-        const itemRes = await httpRequestBuffer(
-          itemUrl.toString(),
-          "GET",
-          this.maxFileBytes,
-          10_000,
-          itemHeaders
-        );
-        if (!itemRes || itemRes.status !== 200) {
-          continue;
-        }
-        const itemSig = verifyPeerResponseSig(
-          this.clusterId,
-          this.clusterKey,
-          itemNonce,
-          itemRes.status,
-          itemRes.body,
-          String(itemRes.headers["x-nomsod-res-sig"] || "")
-        );
-        if (!itemSig) continue;
-
-        const raw = decodeStrictUtf8Buffer(itemRes.body);
-        const sha = sha256Utf8(raw);
-        if (!SHA256_HEX_RE.test(item.entry.sha256) || sha !== item.entry.sha256) continue;
-        if (!this.parseMemoryJson(raw, item.id)) continue;
-
-        totalFetchedBytes += itemRes.body.length;
-        fetchedPayloads.push({ id: item.id, entry: item.entry, raw, sha });
-      } catch (err) {
-        this.log(
-          "warn",
-          `memory sync fetch "${item.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
-        );
-        continue;
-      }
-    }
-
-    if (fetchedPayloads.length > 0 || toDelete.length > 0) {
-      await this.mutex.runExclusive(async () => {
-        let dirty = false;
-        let activeCount = Object.values(this.manifest.entries).filter(e => !e.deleted).length;
-        let tombstoneCount = Object.values(this.manifest.entries).filter(e => Boolean(e.deleted)).length;
-        const maxTombstones = Math.max(this.maxMemories * 2, 500);
-        try {
-          // Apply deletions first so activeCount frees capacity before additions.
-          for (const d of toDelete) {
-            try {
-              const local = Object.hasOwn(this.manifest.entries, d.id)
-                ? this.manifest.entries[d.id]
-                : undefined;
-              if (!isRemoteManifestEntryNewer(local, d.entry)) continue;
-              if ((!local || local.deleted) && d.entry.updatedAtMs < this.now() - this.tombstoneRetentionMs) {
-                continue;
-              }
-              const isNewTombstone = !local || !local.deleted;
-              if (isNewTombstone && !local && tombstoneCount >= maxTombstones) continue;
-              const targetPath = this.memoryFilePath(d.id);
-              await assertNoSymlinkInside(targetPath, this.memoriesDir);
-              await safeUnlink(targetPath);
-              this.recordCache.delete(d.id);
-              if (local && !local.deleted) {
-                activeCount = Math.max(0, activeCount - 1);
-              }
-              if (isNewTombstone) {
-                tombstoneCount += 1;
-              }
-              this.manifest.entries[d.id] = {
-                memoryId: d.id,
-                sha256: "",
-                bytes: 0,
-                updatedAtMs: d.entry.updatedAtMs,
-                originNode: d.entry.originNode,
-                deleted: true
-              };
-              applied += 1;
-              dirty = true;
-            } catch (err) {
-              this.log(
-                "warn",
-                `memory sync delete "${d.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
-              );
-              continue;
-            }
-          }
-          for (const p of fetchedPayloads) {
-            try {
-              const local = Object.hasOwn(this.manifest.entries, p.id)
-                ? this.manifest.entries[p.id]
-                : undefined;
-              if (!isRemoteManifestEntryNewer(local, p.entry)) continue;
-              const isNewActive = !local || Boolean(local.deleted);
-              if (isNewActive && activeCount >= this.maxMemories) {
-                this.log("warn", `Skipping synced memory "${p.id}": active limit (${this.maxMemories}) reached.`);
-                continue;
-              }
-              const targetPath = this.memoryFilePath(p.id);
-              await assertNoSymlinkInside(targetPath, this.memoriesDir);
-              let finalRaw = p.raw;
-              let finalSha = p.sha;
-              let finalUpdatedAtMs = p.entry.updatedAtMs;
-              let finalOriginNode = p.entry.originNode;
-              let parsedRec = this.parseMemoryJson(p.raw, p.id);
-              if (parsedRec && local && !local.deleted && local.sha256 !== p.sha && this.maxRevisions > 0) {
-                const existingLocal = await this.readMemoryRecord(p.id).catch(() => null);
-                if (existingLocal) {
-                  const merged = mergeMemoryRevisionHistory(
-                    parsedRec,
-                    existingLocal.record,
-                    this.maxRevisions
-                  );
-                  if (merged.changed) {
-                    const mergedAtMs = Math.max(this.now(), p.entry.updatedAtMs + 1);
-                    let hist = merged.history;
-                    let candidate: MemoryRecord = {
-                      ...parsedRec,
-                      updatedAtMs: mergedAtMs,
-                      originNode: this.nodeName,
-                      ...(hist.length > 0 ? { history: hist } : {})
-                    };
-                    let serialized = JSON.stringify(candidate, null, 2);
-                    while (
-                      Buffer.byteLength(serialized, "utf8") > this.maxFileBytes &&
-                      hist.length > 0
-                    ) {
-                      hist = hist.slice(0, -1);
-                      candidate = {
-                        ...parsedRec,
-                        updatedAtMs: mergedAtMs,
-                        originNode: this.nodeName
-                      };
-                      if (hist.length > 0) {
-                        candidate.history = hist;
-                      } else {
-                        delete candidate.history;
-                      }
-                      serialized = JSON.stringify(candidate, null, 2);
-                    }
-                    const remoteHistKeys = new Set(
-                      (parsedRec.history ?? []).map(revisionHistoryKey)
-                    );
-                    const survivingHasNewEntry = hist.some(
-                      entry => !remoteHistKeys.has(revisionHistoryKey(entry))
-                    );
-                    if (
-                      survivingHasNewEntry &&
-                      Buffer.byteLength(serialized, "utf8") <= this.maxFileBytes
-                    ) {
-                      parsedRec = candidate;
-                      finalRaw = serialized;
-                      finalSha = sha256Utf8(serialized);
-                      finalUpdatedAtMs = mergedAtMs;
-                      finalOriginNode = this.nodeName;
-                    }
-                  }
-                }
-              }
-              await atomicWriteUtf8(targetPath, finalRaw);
-              const syncedStat = await fs.lstat(targetPath).catch(() => null);
-              if (parsedRec) {
-                this.setCachedRecord(
-                  parsedRec,
-                  finalSha,
-                  syncedStat?.mtimeMs ?? finalUpdatedAtMs,
-                  syncedStat?.size ?? Buffer.byteLength(finalRaw, "utf8")
-                );
-              } else {
-                this.recordCache.delete(p.id);
-              }
-              this.manifest.entries[p.id] = {
-                memoryId: p.id,
-                sha256: finalSha,
-                bytes: Buffer.byteLength(finalRaw, "utf8"),
-                updatedAtMs: finalUpdatedAtMs,
-                originNode: finalOriginNode
-              };
-              if (isNewActive) {
-                activeCount += 1;
-              }
-              applied += 1;
-              dirty = true;
-            } catch (err) {
-              this.log(
-                "warn",
-                `memory sync apply "${p.id}" from ${peerBase} skipped: ${err instanceof Error ? err.message : String(err)}`
-              );
-              continue;
-            }
-          }
-        } finally {
-          if (dirty) {
-            await this.saveManifestLocked();
-          }
-        }
-      });
-    }
-
-    return { reached: true, applied };
+    return pullMemoriesFromPeer(this.getPeerSyncContext(), peerBase);
   }
 
   async servePeerHttp(
@@ -1901,124 +1276,6 @@ export class ClusterMemoryStore {
     res: ServerResponse,
     url: URL
   ): Promise<boolean> {
-    if (!url.pathname.startsWith("/peer/memories/")) {
-      return false;
-    }
-    if (!this.clusterKey) {
-      sendJson(res, 503, { error: "cluster_sync_not_configured" });
-      return true;
-    }
-
-    const method = (req.method || "GET").toUpperCase();
-    const requestTarget = `${url.pathname}${url.search}`;
-    const auth = verifyPeerAuthRequest(req, requestTarget, this.clusterId, this.clusterKey);
-    if (!auth.ok) {
-      sendJson(res, 403, { error: "unauthorized_peer" });
-      return true;
-    }
-
-    if (method === "GET" && url.pathname === "/peer/memories/manifest") {
-      await this.reconcileLocalDisk();
-      const bodyBuf = Buffer.from(JSON.stringify(this.manifest), "utf8");
-      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-res-sig": sig
-      });
-      res.end(bodyBuf);
-      return true;
-    }
-
-    if (method === "GET" && url.pathname === "/peer/memories/item") {
-      const rawId = url.searchParams.get("id") || "";
-      let validId: string;
-      try {
-        validId = validateMemoryId(rawId);
-      } catch {
-        sendJson(res, 400, { error: "invalid_memory_id" });
-        return true;
-      }
-      const filePath = this.memoryFilePath(validId);
-      try {
-        await assertNoSymlinkInside(filePath, this.memoriesDir);
-      } catch {
-        sendJson(res, 404, { error: "not_found" });
-        return true;
-      }
-      const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
-      if (!raw) {
-        sendJson(res, 404, { error: "not_found" });
-        return true;
-      }
-      const bodyBuf = Buffer.from(raw, "utf8");
-      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-res-sig": sig
-      });
-      res.end(bodyBuf);
-      return true;
-    }
-
-    if (method === "GET" && url.pathname === "/peer/memories/batch") {
-      const rawIds = (url.searchParams.get("ids") || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean)
-        .slice(0, 25);
-      const items = nullProtoRecord<string>();
-      let totalBytes = 0;
-      for (const rawId of rawIds) {
-        let validId: string;
-        try {
-          validId = validateMemoryId(rawId);
-        } catch {
-          continue;
-        }
-        const filePath = this.memoryFilePath(validId);
-        try {
-          await assertNoSymlinkInside(filePath, this.memoriesDir);
-        } catch {
-          continue;
-        }
-        const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
-        if (!raw) continue;
-        const rawBytes = Buffer.byteLength(raw, "utf8");
-        if (totalBytes + rawBytes > MAX_SYNC_BUFFER_BYTES) break;
-        items[validId] = raw;
-        totalBytes += rawBytes;
-      }
-      const bodyBuf = Buffer.from(JSON.stringify({ items }), "utf8");
-      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-res-sig": sig
-      });
-      res.end(bodyBuf);
-      return true;
-    }
-
-    if (method === "POST" && url.pathname === "/peer/memories/notify") {
-      const bodyBuf = Buffer.from(JSON.stringify({ ok: true }), "utf8");
-      const sig = signPeerResponse(this.clusterId, this.clusterKey, auth.reqNonce, 200, bodyBuf);
-      res.writeHead(200, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-nomsod-res-sig": sig
-      });
-      res.end(bodyBuf);
-      if (!this.stopped) {
-        void this.syncWithPeers().catch(err =>
-          this.log("warn", `notify sync failed: ${err instanceof Error ? err.message : String(err)}`)
-        );
-      }
-      return true;
-    }
-
-    sendJson(res, 404, { error: "not_found" });
-    return true;
+    return serveMemoryPeerHttp(this.getPeerSyncContext(), req, res, url);
   }
 }
