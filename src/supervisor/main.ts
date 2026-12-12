@@ -742,6 +742,28 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
     return newestByName.get(key)?.deviceId === item.deviceId;
   });
 
+  // Attach SSH Mesh metadata onto cluster/agent devices (deduped by newest active record)
+  const meshNodesSorted = [...sshMeshStore.listNodes(true)].sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+  const meshByDeviceId = new Map<string, (typeof meshNodesSorted)[number]>();
+  const meshByHost = new Map<string, (typeof meshNodesSorted)[number]>();
+  for (const m of meshNodesSorted) {
+    if (!meshByDeviceId.has(m.deviceId)) meshByDeviceId.set(m.deviceId, m);
+    const h = (m.hostname || "").trim().toLowerCase();
+    if (h && !meshByHost.has(h)) meshByHost.set(h, m);
+  }
+  for (const item of dedupedStandard) {
+    const mesh =
+      meshByDeviceId.get(item.deviceId) ||
+      meshByHost.get((item.hostname || item.displayName || "").trim().toLowerCase());
+    if (mesh) {
+      item.sshMeshDeviceId = mesh.deviceId;
+      item.sshMeshIp = mesh.tailscaleIp || mesh.lanIps?.[0] || undefined;
+      item.sshMeshUser = mesh.sshUser || undefined;
+      item.sshMeshPort = mesh.sshPort || 22;
+      item.sshMeshRevoked = Boolean(mesh.revoked);
+    }
+  }
+
   // 3. Remote Support sessions (non-revoked)
   const supportLiveMap = new Map<string, SupportLiveDevice>();
   for (const d of hub.listDevices().filter(dev => dev.isSupportGuest)) {
@@ -1770,6 +1792,7 @@ const dashboard = new ClusterDashboard({
   sessionStore,
   memoryStore,
   sshMeshStore,
+  sshTargetStore,
   upstreamMcpStore,
   relayStore,
   clusterSecretsStore

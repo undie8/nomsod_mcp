@@ -5,6 +5,7 @@ import type { ClusterProfileStore } from "./profile-store.js";
 import { validateSessionId, type ClusterSessionStore } from "./session-store.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterSshMeshStore } from "./ssh-mesh-store.js";
+import type { ClusterSshTargetStore } from "./ssh-target-store.js";
 import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 import type { ClusterRelayStore } from "./relay-store.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
@@ -102,6 +103,11 @@ export interface DashboardDeviceInventoryItem {
   sshSyncedKeyCount?: number;
   sshLastKeySyncAt?: string;
   sshLastKeySyncError?: string;
+  sshMeshDeviceId?: string;
+  sshMeshIp?: string;
+  sshMeshUser?: string;
+  sshMeshPort?: number;
+  sshMeshRevoked?: boolean;
 }
 
 export interface DashboardDeps {
@@ -152,6 +158,7 @@ export interface DashboardDeps {
   sessionStore: ClusterSessionStore;
   memoryStore: ClusterMemoryStore;
   sshMeshStore: ClusterSshMeshStore;
+  sshTargetStore?: ClusterSshTargetStore;
   upstreamMcpStore?: ClusterUpstreamMcpStore;
   relayStore?: ClusterRelayStore;
   clusterSecretsStore?: ClusterSecretsStore;
@@ -420,7 +427,11 @@ function renderDashboardPage(version: string, email: string): string {
   .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .brand h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
   .ver { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
-  .status-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+  .status-chip {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); white-space: nowrap;
+    background: transparent; border: 1px solid transparent; padding: 2px 7px; border-radius: 999px; cursor: pointer;
+  }
+  .status-chip:hover { border-color: var(--border); background: var(--subtle); color: var(--text); }
   .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text-3); flex-shrink: 0; }
   .dot.ok { background: var(--ok); }
   .dot.warn { background: var(--warn); }
@@ -626,7 +637,7 @@ function renderDashboardPage(version: string, email: string): string {
     <div class="brand">
       <h1>Nomsod MCP</h1>
       <span class="ver">v${escapeHtml(version)}</span>
-      <span id="statusChip" class="status-chip"><span class="dot"></span><span>Loading</span></span>
+      <button id="statusChip" type="button" class="status-chip" title="Cluster Sync Status"><span class="dot"></span><span>Loading</span></button>
     </div>
     <div class="head-right">
       <span class="email">${escapeHtml(email)}</span>
@@ -1194,8 +1205,11 @@ function openDeviceModal(d) {
     d.sshHost ? ("SSH Endpoint: " + (d.sshUsername || "?") + "@" + d.sshHost + ":" + (d.sshPort || 22)) : null,
     d.sshViaNode ? ("Via Node: " + d.sshViaNode) : null,
     d.sshLastError ? ("Last Error: " + d.sshLastError) : null,
+    d.sshMeshDeviceId
+      ? ("SSH Mesh: " + (d.sshMeshRevoked ? "Revoked" : ((d.sshMeshUser ? d.sshMeshUser + "@" : "") + (d.sshMeshIp || "-") + ":" + (d.sshMeshPort || 22))))
+      : null,
     "Platform: " + (d.platform || "unknown") + " / " + (d.arch || "unknown"),
-    "Version: v" + (d.version || "?"),
+    d.version && d.category !== "ssh" ? ("Version: " + (/^\d/.test(d.version) ? "v" : "") + d.version) : null,
     "Status: " + (d.online ? "ONLINE" : "OFFLINE"),
     d.hostNode ? ("Host hub: " + d.hostNode) : null,
     d.supportMode ? ("Support mode: " + (d.supportMode === "persistent" ? "Permanent" : "Temporary")) : null,
@@ -1246,6 +1260,14 @@ function openDeviceModal(d) {
     });
     actions.push(kbtn);
   }
+  if ((d.category === "cluster" || d.category === "agent") && d.sshMeshDeviceId && !d.sshMeshRevoked) {
+    const revBtn = el("button", "btn-danger", "Revoke SSH Key");
+    revBtn.type = "button";
+    revBtn.addEventListener("click", () => {
+      void revokeSshNode(d.sshMeshDeviceId, d.hostname || d.displayName);
+    });
+    actions.push(revBtn);
+  }
   openModal(d.displayName, (d.online ? "ONLINE" : "OFFLINE") + " · " + roleLabel, actions, nodes);
 }
 
@@ -1293,25 +1315,26 @@ async function revokeSshNode(deviceId, hostname) {
     }
     showToast("Revoked " + (hostname || deviceId));
     await loadOverview();
-    void openSshMeshModal();
+    closeModal();
   } catch {
     showToast("Network error");
   }
 }
 
-async function openSshMeshModal() {
+async function openClusterSyncModal() {
   activeModalSessionId = null;
-  openModal("SSH Mesh & Sync Diagnostics", "Cluster state", [], [el("div", "empty", "Loading...")]);
+  openModal("Cluster Sync Status", "Checking stores...", [], [el("div", "empty", "Loading...")]);
   try {
     const res = await fetch("/dashboard/api/ssh-mesh", { credentials: "same-origin" });
     if (res.status === 401) { location.reload(); return; }
     const data = await res.json();
+    const stores = Array.isArray(data.stores) ? data.stores : [];
     const nodes = [];
 
     const syncSec = el("div");
-    syncSec.appendChild(el("div", "sec-label", "Cluster Sync Status"));
+    syncSec.appendChild(el("div", "sec-label", "Cluster Stores (" + stores.length + ")"));
     const sg = el("div", "sync-grid");
-    for (const st of data.stores || []) {
+    for (const st of stores) {
       const r = el("div", "sync-row");
       const left = el("div", "item-title-wrap");
       left.appendChild(el("span", "dot " + (st.lastSyncError ? "warn" : "ok")));
@@ -1326,38 +1349,13 @@ async function openSshMeshModal() {
     syncSec.appendChild(sg);
     nodes.push(syncSec);
 
-    const meshSec = el("div");
-    meshSec.appendChild(el("div", "sec-label", "SSH Mesh Nodes (" + (data.nodes || []).length + ")"));
-    const mg = el("div", "sync-grid");
-    if (!(data.nodes || []).length) {
-      mg.appendChild(el("div", "empty", "No SSH mesh nodes registered."));
-    } else {
-      for (const n of data.nodes) {
-        const r = el("div", "sync-row");
-        const info = el("div", "link-info");
-        const topLine = el("div", "item-title-wrap");
-        topLine.appendChild(el("span", "dot " + (n.revoked ? "" : "ok")));
-        topLine.appendChild(el("span", "link-name", (n.hostname || n.deviceId) + (n.revoked ? " (revoked)" : "")));
-        info.appendChild(topLine);
-        const sub = [n.platform, n.tailscaleIp || (n.lanIps && n.lanIps[0]) || "-", (n.sshUser ? n.sshUser + ":" : "") + (n.sshPort || 22)]
-          .filter(Boolean).join(" · ");
-        info.appendChild(el("div", "link-val", sub));
-        r.appendChild(info);
-        if (!n.revoked) {
-          const revBtn = el("button", "btn-danger", "Revoke");
-          revBtn.type = "button";
-          revBtn.addEventListener("click", () => { void revokeSshNode(n.deviceId, n.hostname); });
-          r.appendChild(revBtn);
-        }
-        mg.appendChild(r);
-      }
-    }
-    meshSec.appendChild(mg);
-    nodes.push(meshSec);
-
-    openModal("SSH Mesh & Sync", (data.activeNodes || 0) + " active · " + (data.revokedNodes || 0) + " revoked", [], nodes);
+    const errCount = stores.filter(st => Boolean(st.lastSyncError)).length;
+    const sub = errCount > 0
+      ? errCount + " store error(s) · " + stores.length + " stores"
+      : stores.length + " stores healthy";
+    openModal("Cluster Sync Status", sub, [], nodes);
   } catch {
-    openModal("Error", "SSH Mesh", [], [el("div", "empty", "Failed to load SSH mesh.")]);
+    openModal("Error", "Cluster Sync Status", [], [el("div", "empty", "Failed to load cluster sync status.")]);
   }
 }
 
@@ -2159,7 +2157,17 @@ function renderDevicesView(box) {
     if (!items.length && (q || deviceFilter !== "all")) continue;
 
     const sec = el("div", "install-group");
-    sec.appendChild(el("div", "install-group-title", grp.title + " · " + onlineInGrp + "/" + totalInGrp.length + " online"));
+    if (grp.key === "ssh" && totalInGrp.length > 0) {
+      const hdr = el("div", "item-top");
+      hdr.appendChild(el("div", "install-group-title", grp.title + " · " + onlineInGrp + "/" + totalInGrp.length + " online"));
+      const syncAllBtn = el("button", "status-btn", "Sync All Keys");
+      syncAllBtn.type = "button";
+      syncAllBtn.addEventListener("click", () => { void syncSshTargetKeysUi(null, syncAllBtn, true); });
+      hdr.appendChild(syncAllBtn);
+      sec.appendChild(hdr);
+    } else {
+      sec.appendChild(el("div", "install-group-title", grp.title + " · " + onlineInGrp + "/" + totalInGrp.length + " online"));
+    }
 
     if (!items.length) {
       const emptyCard = el("div", "install-card");
@@ -2240,9 +2248,12 @@ function renderDevicesView(box) {
         const foot = el("div", "item-foot");
         const parts = [];
         if (d.platform || d.arch) parts.push((d.platform || "?") + "/" + (d.arch || "?"));
-        if (d.version) parts.push("v" + d.version);
+        if (d.version && d.category !== "ssh") parts.push((/^\d/.test(d.version) ? "v" : "") + d.version);
         if (d.hostname && d.hostname.toLowerCase() !== (d.displayName || "").toLowerCase()) {
           parts.push("host: " + d.hostname);
+        }
+        if ((d.category === "cluster" || d.category === "agent") && d.sshMeshIp && !d.sshMeshRevoked) {
+          parts.push("ssh: " + d.sshMeshIp);
         }
         if (d.category === "support" && d.hostNode && d.online) {
           parts.push("via " + d.hostNode);
@@ -2579,16 +2590,14 @@ async function loadOverview() {
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
     ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
-    ["Integrations", String((data.upstreamMcps || []).length + (data.relays || []).length), "integrations"],
-    ["SSH", String(data.stores.sshMesh.activeNodes), "ssh"]
+    ["Integrations", String((data.upstreamMcps || []).length + (data.relays || []).length), "integrations"]
   ];
   for (const [k, v, tab] of stats) {
     const b = el("button", "stat-btn");
     b.type = "button";
     b.appendChild(el("span", "k", k));
     b.appendChild(el("span", "v", v));
-    if (tab === "ssh") b.addEventListener("click", () => { void openSshMeshModal(); });
-    else if (tab) b.addEventListener("click", () => switchTab(tab));
+    if (tab) b.addEventListener("click", () => switchTab(tab));
     sr.appendChild(b);
   }
 
@@ -2598,6 +2607,7 @@ async function loadOverview() {
 for (const btn of document.querySelectorAll(".tab")) {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 }
+document.getElementById("statusChip").addEventListener("click", () => { void openClusterSyncModal(); });
 document.getElementById("refreshBtn").addEventListener("click", () => {
   void loadOverview();
   if (currentTab === "activity") {
@@ -3017,7 +3027,24 @@ export class ClusterDashboard {
       const sessionsSt = this.deps.sessionStore.status();
       const memoriesSt = this.deps.memoryStore.status();
       const sshMeshSt = this.deps.sshMeshStore.status();
-      const nodes = this.deps.sshMeshStore.listNodes(true).map(n => ({
+      const sshTargetsSt = this.deps.sshTargetStore?.status();
+      const upstreamSt = this.deps.upstreamMcpStore?.status();
+      const relaysSt = this.deps.relayStore?.status();
+      const secretsSt = this.deps.clusterSecretsStore?.status();
+
+      // Deduplicate active SSH Mesh entries that share the same hostname + public key (keep newest)
+      const rawNodes = this.deps.sshMeshStore.listNodes(true);
+      const dedupedByHostKey = new Map<string, typeof rawNodes[number]>();
+      for (const n of rawNodes) {
+        const k = n.revoked
+          ? `revoked:${n.deviceId}`
+          : `${(n.hostname || n.deviceId).trim().toLowerCase()}:${(n.clientPublicKey || n.deviceId).trim()}`;
+        const prev = dedupedByHostKey.get(k);
+        if (!prev || (n.updatedAtMs || 0) > (prev.updatedAtMs || 0)) {
+          dedupedByHostKey.set(k, n);
+        }
+      }
+      const nodes = Array.from(dedupedByHostKey.values()).map(n => ({
         deviceId: n.deviceId,
         hostname: n.hostname,
         platform: n.platform,
@@ -3028,17 +3055,22 @@ export class ClusterDashboard {
         revoked: n.revoked,
         updatedAtMs: n.updatedAtMs
       }));
+      const storeList = [
+        { name: "Profile", ...profileSt },
+        { name: "Sessions", ...sessionsSt },
+        { name: "Memories", ...memoriesSt },
+        { name: "SSH Mesh", ...sshMeshSt },
+        ...(sshTargetsSt ? [{ name: "SSH Targets", ...sshTargetsSt }] : []),
+        ...(upstreamSt ? [{ name: "Upstream MCPs", ...upstreamSt }] : []),
+        ...(relaysSt ? [{ name: "Relays", ...relaysSt }] : []),
+        ...(secretsSt ? [{ name: "Secrets", ...secretsSt }] : [])
+      ];
       sendJson(res, 200, {
         enabled: sshMeshSt.enabled,
-        activeNodes: sshMeshSt.activeNodes,
-        revokedNodes: sshMeshSt.revokedNodes,
+        activeNodes: nodes.filter(n => !n.revoked).length,
+        revokedNodes: nodes.filter(n => n.revoked).length,
         nodes,
-        stores: [
-          { name: "Profile", ...profileSt },
-          { name: "Sessions", ...sessionsSt },
-          { name: "Memories", ...memoriesSt },
-          { name: "SSH Mesh", ...sshMeshSt }
-        ].map(s => ({
+        stores: storeList.map(s => ({
           name: s.name,
           lastSyncAt: s.lastSyncAt,
           lastSyncPeersReached: s.lastSyncPeersReached,
