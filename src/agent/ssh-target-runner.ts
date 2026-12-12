@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { normalizeOpenSshPublicKey } from "../shared/ssh-mesh-types.js";
 import {
   validateSshHost,
   validateSshPort,
@@ -432,6 +433,141 @@ export async function executeSshTargetRpc(
     const res = await runSshCommand(spec, `ps aux | head -n ${limit + 1}`, { timeoutMs: 15_000 });
     if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || "system.processes failed over SSH");
     return { rawProcesses: res.stdout };
+  }
+
+  if (method === "ssh.sync_keys") {
+    const rawActive = Array.isArray(params.activeKeys) ? params.activeKeys : [];
+    const rawRevoked = Array.isArray(params.revokedKeys) ? params.revokedKeys : [];
+    const activeKeys = Array.from(
+      new Set(
+        rawActive
+          .filter((k): k is string => typeof k === "string")
+          .map(k => normalizeOpenSshPublicKey(k, true))
+          .filter((k): k is string => Boolean(k))
+      )
+    );
+    const activeBodies = new Set(activeKeys.map(k => k.split(/\s+/).slice(0, 2).join(" ")));
+    const revokedKeys = Array.from(
+      new Set(
+        rawRevoked
+          .filter((k): k is string => typeof k === "string")
+          .map(k => normalizeOpenSshPublicKey(k, true))
+          .filter((k): k is string => Boolean(k))
+      )
+    ).filter(k => !activeBodies.has(k.split(/\s+/).slice(0, 2).join(" ")));
+    const revokedBodies = new Set(revokedKeys.map(k => k.split(/\s+/).slice(0, 2).join(" ")));
+
+    if (activeKeys.length === 0) {
+      throw new Error("Refusing to sync empty activeKeys list to SSH target.");
+    }
+
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        activeKeys,
+        revokedBodies: Array.from(revokedBodies)
+      }),
+      "utf8"
+    ).toString("base64");
+
+    if (isWinTarget) {
+      const script = [
+        `$payload = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payloadB64}')) | ConvertFrom-Json`,
+        `$active = @($payload.activeKeys)`,
+        `$revoked = @($payload.revokedBodies)`,
+        `$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`,
+        `$targetFile = if ($isAdmin) { 'C:\\ProgramData\\ssh\\administrators_authorized_keys' } else { Join-Path (Join-Path $env:USERPROFILE '.ssh') 'authorized_keys' }`,
+        `$dir = Split-Path -Parent $targetFile`,
+        `if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }`,
+        `$curLines = if (Test-Path -LiteralPath $targetFile) { @(Get-Content -LiteralPath $targetFile -ErrorAction SilentlyContinue) } else { @() }`,
+        `$kept = New-Object System.Collections.Generic.List[string]`,
+        `$seenBodies = New-Object 'System.Collections.Generic.HashSet[string]'`,
+        `$removed = 0`,
+        `foreach ($line in $curLines) {`,
+        `  $t = $line.Trim()`,
+        `  if (-not $t) { continue }`,
+        `  $parts = $t -split '\\s+'`,
+        `  $body = if ($parts.Length -ge 2) { $parts[0] + ' ' + $parts[1] } else { '' }`,
+        `  if ($body -and ($revoked -contains $body)) { $removed++; continue }`,
+        `  if ($body) { [void]$seenBodies.Add($body) }`,
+        `  $kept.Add($t)`,
+        `}`,
+        `$added = 0`,
+        `foreach ($k in $active) {`,
+        `  $parts = $k.Trim() -split '\\s+'`,
+        `  $body = if ($parts.Length -ge 2) { $parts[0] + ' ' + $parts[1] } else { '' }`,
+        `  if ($body -and (-not $seenBodies.Contains($body))) {`,
+        `    $kept.Add($k.Trim())`,
+        `    [void]$seenBodies.Add($body)`,
+        `    $added++`,
+        `  }`,
+        `}`,
+        `$outText = ($kept -join "\`n") + "\`n"`,
+        `[System.IO.File]::WriteAllText($targetFile, $outText, [System.Text.Encoding]::ASCII)`,
+        `if ($isAdmin) { & icacls $targetFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' 2>$null | Out-Null }`,
+        `@{ ok = $true; added = $added; removed = $removed; totalClusterKeys = $active.Count; filePath = $targetFile } | ConvertTo-Json -Compress`
+      ].join("; ");
+      const res = await runWindowsPs(spec, script, 25_000);
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr || res.stdout || "ssh.sync_keys failed on Windows target");
+      }
+      return JSON.parse(res.stdout.trim());
+    }
+
+    // POSIX (Linux / macOS): read existing ~/.ssh/authorized_keys, merge in Node, write atomically via base64
+    const readRes = await runSshCommand(
+      spec,
+      `mkdir -p ~/.ssh && chmod 700 ~/.ssh && if [ -f ~/.ssh/authorized_keys ]; then base64 ~/.ssh/authorized_keys | tr -d '\\r\\n'; fi`,
+      { timeoutMs: 15_000 }
+    );
+    if (readRes.exitCode !== 0) {
+      throw new Error(readRes.stderr || readRes.stdout || "Failed to read remote ~/.ssh/authorized_keys");
+    }
+    const existingRaw = readRes.stdout.trim()
+      ? Buffer.from(readRes.stdout.trim(), "base64").toString("utf8")
+      : "";
+    const kept: string[] = [];
+    const seenBodies = new Set<string>();
+    let removed = 0;
+    for (const rawLine of existingRaw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split(/\s+/);
+      const body = parts.length >= 2 ? `${parts[0]} ${parts[1]}` : "";
+      if (body && revokedBodies.has(body)) {
+        removed++;
+        continue;
+      }
+      if (body) seenBodies.add(body);
+      kept.push(line);
+    }
+    let added = 0;
+    for (const k of activeKeys) {
+      const parts = k.split(/\s+/);
+      const body = parts.length >= 2 ? `${parts[0]} ${parts[1]}` : "";
+      if (body && !seenBodies.has(body)) {
+        kept.push(k);
+        seenBodies.add(body);
+        added++;
+      }
+    }
+    if (added > 0 || removed > 0 || !existingRaw) {
+      const nextB64 = Buffer.from(`${kept.join("\n")}\n`, "utf8").toString("base64");
+      const writeRes = await runSshCommand(
+        spec,
+        `base64 -d > ~/.ssh/authorized_keys.nomsod.tmp && chmod 600 ~/.ssh/authorized_keys.nomsod.tmp && mv -f ~/.ssh/authorized_keys.nomsod.tmp ~/.ssh/authorized_keys`,
+        { stdin: nextB64, timeoutMs: 20_000 }
+      );
+      if (writeRes.exitCode !== 0) {
+        throw new Error(writeRes.stderr || writeRes.stdout || "Failed to update remote ~/.ssh/authorized_keys");
+      }
+    }
+    return {
+      ok: true,
+      added,
+      removed,
+      totalClusterKeys: activeKeys.length,
+      filePath: "~/.ssh/authorized_keys"
+    };
   }
 
   throw new Error(

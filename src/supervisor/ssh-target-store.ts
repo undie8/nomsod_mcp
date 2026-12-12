@@ -189,6 +189,14 @@ export class ClusterSshTargetStore {
         ...(existing?.lastSeenAtMs ? { lastSeenAtMs: existing.lastSeenAtMs } : {}),
         ...(existing?.remoteHostname ? { remoteHostname: existing.remoteHostname } : {}),
         ...(existing?.remoteOs ? { remoteOs: existing.remoteOs } : {}),
+        ...(existing && !existing.deleted && existing.host === host && existing.port === port && existing.username === username
+          ? {
+              ...(existing.syncedKeysHash ? { syncedKeysHash: existing.syncedKeysHash } : {}),
+              ...(typeof existing.syncedKeyCount === "number" ? { syncedKeyCount: existing.syncedKeyCount } : {}),
+              ...(existing.lastKeySyncAtMs ? { lastKeySyncAtMs: existing.lastKeySyncAtMs } : {}),
+              ...(existing.lastKeySyncError !== undefined ? { lastKeySyncError: existing.lastKeySyncError } : {})
+            }
+          : {}),
         originNode: this.options.nodeName,
         createdAtMs: existing && !existing.deleted ? existing.createdAtMs : now,
         updatedAtMs: Math.max(now, (existing?.updatedAtMs || 0) + 1)
@@ -237,6 +245,42 @@ export class ClusterSshTargetStore {
         platform: probe.ok && probe.platform && probe.platform !== "unknown" ? probe.platform : existing.platform,
         remoteHostname: probe.ok && probe.remoteHostname ? probe.remoteHostname : existing.remoteHostname,
         remoteOs: probe.ok && probe.remoteOs ? probe.remoteOs : existing.remoteOs,
+        updatedAtMs: Math.max(now, existing.updatedAtMs + 1)
+      };
+      this.targets[id] = next;
+      await this.persistUnlocked();
+      return next;
+    });
+    if (updated) void this.notifyPeers();
+    return updated;
+  }
+
+  async recordKeySyncResult(
+    idOrDeviceId: string,
+    result: { ok: boolean; keysHash: string; keyCount: number; error?: string | null }
+  ): Promise<SshTargetRecord | undefined> {
+    const id = normalizeSshTargetId(idOrDeviceId);
+    const updated = await this.mutex.runExclusive(async () => {
+      const existing = this.targets[id];
+      if (!existing || existing.deleted) return undefined;
+      const now = Date.now();
+      const next: SshTargetRecord = {
+        ...existing,
+        ...(result.ok
+          ? {
+              syncedKeysHash: result.keysHash,
+              syncedKeyCount: result.keyCount,
+              lastKeySyncAtMs: now,
+              lastKeySyncError: null,
+              online: true,
+              lastCheckedAtMs: now,
+              lastSeenAtMs: now,
+              lastError: null
+            }
+          : {
+              lastKeySyncAtMs: now,
+              lastKeySyncError: (result.error || "Key sync failed").slice(0, 400)
+            }),
         updatedAtMs: Math.max(now, existing.updatedAtMs + 1)
       };
       this.targets[id] = next;

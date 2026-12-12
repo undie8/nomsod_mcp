@@ -28,6 +28,9 @@ import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import { ClusterSshTargetStore } from "./ssh-target-store.js";
 import {
   buildSshKeySetupCommands,
+  computeClusterKeysHash,
+  type SshTargetKeySyncItemResult,
+  type SshTargetKeySyncSummary,
   type SshTargetProbeResult,
   type SshTargetSaveParams,
   type SshTargetSetupCommands
@@ -812,7 +815,10 @@ async function buildDeviceInventoryAcrossCluster(): Promise<DashboardDeviceInven
     sshUsername: t.username,
     sshPlatform: t.platform,
     sshViaNode: t.viaNode,
-    sshLastError: t.lastError || undefined
+    sshLastError: t.lastError || undefined,
+    sshSyncedKeyCount: t.syncedKeyCount,
+    sshLastKeySyncAt: t.lastKeySyncAtMs ? new Date(t.lastKeySyncAtMs).toISOString() : undefined,
+    sshLastKeySyncError: t.lastKeySyncError || undefined
   }));
 
   const all = [...dedupedStandard, ...supportItems, ...sshTargetItems];
@@ -1151,7 +1157,11 @@ const sshMeshStore = new ClusterSshMeshStore({
   resolvePeers: resolveAuthenticatedPeers,
   syncIntervalMs: envOptionalInt("NOMSOD_SSH_MESH_SYNC_MS") ?? 60_000,
   enabled: sshMeshEnabled,
-  onChange: nodes => hub.broadcastSshMeshState(nodes)
+  onChange: nodes => {
+    hub.broadcastSshMeshState(nodes);
+    scheduleSshTargetKeySync(3_000);
+    scheduleClusterCatchUpSync(1_500);
+  }
 });
 await sshMeshStore.initialize();
 const sshTargetStore = new ClusterSshTargetStore({
@@ -1164,40 +1174,89 @@ const sshTargetStore = new ClusterSshTargetStore({
 });
 await sshTargetStore.initialize();
 
-function getSshTargetSetupCommands(): SshTargetSetupCommands {
-  const keys: string[] = [];
-  for (const node of sshMeshStore.listNodes(false)) {
-    if (node.clientPublicKey) keys.push(node.clientPublicKey);
+function getClusterSshKeys(): { activeKeys: string[]; revokedKeys: string[]; keysHash: string } {
+  const activeSet = new Set<string>();
+  const revokedSet = new Set<string>();
+  for (const node of sshMeshStore.listNodes(true)) {
+    const key = node.clientPublicKey?.trim();
+    if (!key) continue;
+    if (node.revoked) {
+      revokedSet.add(key);
+    } else {
+      activeSet.add(key);
+    }
   }
   try {
     const localPubPath = path.join(os.homedir(), ".ssh", "nomsod_mesh_ed25519.pub");
     if (existsSync(localPubPath)) {
       const pub = readFileSync(localPubPath, "utf8").trim();
-      if (pub) keys.push(pub);
+      if (pub) activeSet.add(pub);
     }
   } catch {}
-  return buildSshKeySetupCommands(keys);
+  for (const k of activeSet) revokedSet.delete(k);
+  const activeKeys = [...activeSet];
+  const revokedKeys = [...revokedSet];
+  return {
+    activeKeys,
+    revokedKeys,
+    keysHash: computeClusterKeysHash(activeKeys, revokedKeys)
+  };
 }
 
-function resolveSshRelayAgent(preferredViaNode?: string) {
+function getSshTargetSetupCommands(): SshTargetSetupCommands {
+  return buildSshKeySetupCommands(getClusterSshKeys().activeKeys);
+}
+
+function resolveSshRelayCandidates(preferredViaNode?: string) {
   const onlineAgents = hub.listDevices().filter(d => d.online && !d.isSupportGuest);
-  if (onlineAgents.length === 0) return undefined;
+  if (onlineAgents.length === 0) return [];
+  const ordered: typeof onlineAgents = [];
+  const seen = new Set<string>();
+  const add = (d: (typeof onlineAgents)[number] | undefined) => {
+    if (!d || seen.has(d.deviceId)) return;
+    seen.add(d.deviceId);
+    ordered.push(d);
+  };
   const pref = preferredViaNode?.trim().toLowerCase();
   if (pref) {
-    const exact = onlineAgents.find(
-      d =>
-        d.deviceId.toLowerCase() === pref ||
-        d.displayName.toLowerCase() === pref ||
-        d.hostname.toLowerCase() === pref
+    add(
+      onlineAgents.find(
+        d =>
+          d.deviceId.toLowerCase() === pref ||
+          d.displayName.toLowerCase() === pref ||
+          d.hostname.toLowerCase() === pref
+      )
     );
-    if (exact) return exact;
   }
-  const localMatch = onlineAgents.find(
-    d =>
-      d.displayName.toLowerCase() === nodeName.toLowerCase() ||
-      d.hostname.toLowerCase() === nodeName.toLowerCase()
+  add(
+    onlineAgents.find(
+      d =>
+        d.displayName.toLowerCase() === nodeName.toLowerCase() ||
+        d.hostname.toLowerCase() === nodeName.toLowerCase()
+    )
   );
-  return localMatch || onlineAgents[0];
+  for (const d of onlineAgents) add(d);
+  return ordered;
+}
+
+function isSshRelayFailoverError(msg: string): boolean {
+  const m = msg.toLowerCase();
+  return (
+    m.includes("permission denied") ||
+    m.includes("connection timed out") ||
+    m.includes("operation timed out") ||
+    m.includes("connection refused") ||
+    m.includes("no route to host") ||
+    m.includes("network is unreachable") ||
+    m.includes("host is down") ||
+    m.includes("could not resolve") ||
+    m.includes("connection reset") ||
+    m.includes("econnrefused") ||
+    m.includes("ehostunreach") ||
+    m.includes("etimedout") ||
+    m.includes("agent offline") ||
+    m.includes("device not connected")
+  );
 }
 
 async function dispatchSshTargetRequest(
@@ -1211,58 +1270,255 @@ async function dispatchSshTargetRequest(
   if (!target) {
     throw new Error(`Unknown SSH target: ${targetDeviceId}`);
   }
-  const relay = resolveSshRelayAgent(overrideViaNode || target.viaNode);
-  if (!relay) {
+  const allCandidates = resolveSshRelayCandidates(overrideViaNode || target.viaNode);
+  const candidates = overrideViaNode
+    ? allCandidates.filter(d => {
+        const pref = overrideViaNode.trim().toLowerCase();
+        return (
+          d.deviceId.toLowerCase() === pref ||
+          d.displayName.toLowerCase() === pref ||
+          d.hostname.toLowerCase() === pref
+        );
+      })
+    : allCandidates;
+  if (candidates.length === 0) {
     throw new Error(
-      `No online Nomsod cluster agent available to relay SSH request to ${target.deviceId} (${target.host}).`
+      overrideViaNode
+        ? `Requested relay node "${overrideViaNode}" is offline or unavailable for ${target.deviceId}.`
+        : `No online Nomsod cluster agent available to relay SSH request to ${target.deviceId} (${target.host}).`
     );
   }
-  const viaNodeLabel = relay.displayName || relay.hostname || nodeName;
   const rpcTimeout = timeoutMs ? Math.min(timeoutMs + 5_000, 310_000) : 90_000;
-  try {
-    const result = await hub.request(
-      relay.deviceId,
-      "ssh_target.exec_rpc",
-      {
-        target: {
-          id: target.id,
-          deviceId: target.deviceId,
-          host: target.host,
-          port: target.port,
-          username: target.username,
-          platform: target.platform,
-          identityFile: target.identityFile
+  let lastErr: unknown = null;
+  let lastViaNodeLabel = candidates[0].displayName || candidates[0].hostname || nodeName;
+  for (let i = 0; i < candidates.length; i++) {
+    const relay = candidates[i];
+    const viaNodeLabel = relay.displayName || relay.hostname || nodeName;
+    lastViaNodeLabel = viaNodeLabel;
+    try {
+      const result = await hub.request(
+        relay.deviceId,
+        "ssh_target.exec_rpc",
+        {
+          target: {
+            id: target.id,
+            deviceId: target.deviceId,
+            host: target.host,
+            port: target.port,
+            username: target.username,
+            platform: target.platform,
+            identityFile: target.identityFile
+          },
+          method,
+          params: params && typeof params === "object" ? params : {},
+          viaNodeLabel,
+          timeoutMs
         },
-        method,
-        params: params && typeof params === "object" ? params : {},
-        viaNodeLabel,
-        timeoutMs
-      },
-      rpcTimeout
-    );
-    if (method === "ssh.probe" && result && typeof result === "object") {
-      await sshTargetStore.recordProbeResult(target.id, result as SshTargetProbeResult);
-    } else {
-      void sshTargetStore.markActivity(target.id, true);
+        rpcTimeout
+      );
+      if (method === "ssh.probe" && result && typeof result === "object") {
+        const probeRes = result as SshTargetProbeResult;
+        if (!probeRes.ok && i < candidates.length - 1 && isSshRelayFailoverError(probeRes.error || "")) {
+          lastErr = new Error(probeRes.error || "SSH probe failed");
+          continue;
+        }
+        await sshTargetStore.recordProbeResult(target.id, probeRes);
+        if (probeRes.ok) {
+          const { keysHash } = getClusterSshKeys();
+          if (target.syncedKeysHash !== keysHash) {
+            void syncSshTargetKeys({ idOrDeviceId: target.id });
+          }
+        }
+      } else {
+        void sshTargetStore.markActivity(target.id, true);
+      }
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (i < candidates.length - 1 && isSshRelayFailoverError(msg)) {
+        console.log(
+          `[ssh-target] relay ${viaNodeLabel} failed for ${target.deviceId} (${msg}); failing over to next cluster agent`
+        );
+        continue;
+      }
+      break;
     }
-    return result;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (method === "ssh.probe") {
-      const failProbe: SshTargetProbeResult = {
-        ok: false,
+  }
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || "SSH request failed");
+  if (method === "ssh.probe") {
+    const failProbe: SshTargetProbeResult = {
+      ok: false,
+      id: target.id,
+      deviceId: target.deviceId,
+      viaNode: lastViaNodeLabel,
+      latencyMs: 0,
+      error: msg
+    };
+    await sshTargetStore.recordProbeResult(target.id, failProbe);
+    return failProbe;
+  }
+  void sshTargetStore.markActivity(target.id, false, msg);
+  throw lastErr instanceof Error ? lastErr : new Error(msg);
+}
+
+let sshKeySyncInFlight = false;
+let sshKeySyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let clusterCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function syncSshTargetKeys(opts?: {
+  idOrDeviceId?: string;
+  force?: boolean;
+}): Promise<SshTargetKeySyncSummary> {
+  const { activeKeys, revokedKeys, keysHash } = getClusterSshKeys();
+  const targets = opts?.idOrDeviceId
+    ? (() => {
+        const t = sshTargetStore.getTarget(opts.idOrDeviceId);
+        if (!t) throw new Error(`Unknown SSH target: ${opts.idOrDeviceId}`);
+        return [t];
+      })()
+    : sshTargetStore.listTargets();
+
+  const results: SshTargetKeySyncItemResult[] = [];
+  let synced = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const target of targets) {
+    if (!opts?.force && target.syncedKeysHash === keysHash) {
+      skipped++;
+      results.push({
         id: target.id,
         deviceId: target.deviceId,
-        viaNode: viaNodeLabel,
-        latencyMs: 0,
-        error: msg
-      };
-      await sshTargetStore.recordProbeResult(target.id, failProbe);
-      return failProbe;
+        label: target.label,
+        ok: true,
+        skipped: true,
+        totalClusterKeys: target.syncedKeyCount ?? activeKeys.length
+      });
+      continue;
     }
-    void sshTargetStore.markActivity(target.id, false, msg);
-    throw err;
+    try {
+      const res = (await dispatchSshTargetRequest(
+        target.id,
+        "ssh.sync_keys",
+        { activeKeys, revokedKeys },
+        30_000
+      )) as {
+        ok?: boolean;
+        viaNode?: string;
+        added?: number;
+        removed?: number;
+        totalClusterKeys?: number;
+        filePath?: string;
+        error?: string;
+      };
+      if (res && res.ok) {
+        synced++;
+        await sshTargetStore.recordKeySyncResult(target.id, {
+          ok: true,
+          keysHash,
+          keyCount: typeof res.totalClusterKeys === "number" ? res.totalClusterKeys : activeKeys.length
+        });
+        results.push({
+          id: target.id,
+          deviceId: target.deviceId,
+          label: target.label,
+          ok: true,
+          viaNode: res.viaNode,
+          added: res.added,
+          removed: res.removed,
+          totalClusterKeys: res.totalClusterKeys ?? activeKeys.length,
+          filePath: res.filePath
+        });
+      } else {
+        failed++;
+        const errMsg = res?.error || "ssh.sync_keys returned failure";
+        await sshTargetStore.recordKeySyncResult(target.id, {
+          ok: false,
+          keysHash,
+          keyCount: activeKeys.length,
+          error: errMsg
+        });
+        results.push({
+          id: target.id,
+          deviceId: target.deviceId,
+          label: target.label,
+          ok: false,
+          viaNode: res?.viaNode,
+          error: errMsg
+        });
+      }
+    } catch (err) {
+      failed++;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await sshTargetStore.recordKeySyncResult(target.id, {
+        ok: false,
+        keysHash,
+        keyCount: activeKeys.length,
+        error: errMsg
+      });
+      results.push({
+        id: target.id,
+        deviceId: target.deviceId,
+        label: target.label,
+        ok: false,
+        error: errMsg
+      });
+    }
   }
+
+  return {
+    ok: failed === 0,
+    keysHash,
+    activeKeyCount: activeKeys.length,
+    revokedKeyCount: revokedKeys.length,
+    synced,
+    skipped,
+    failed,
+    results
+  };
+}
+
+function scheduleSshTargetKeySync(delayMs = 3_000): void {
+  if (sshKeySyncDebounceTimer) clearTimeout(sshKeySyncDebounceTimer);
+  sshKeySyncDebounceTimer = setTimeout(() => {
+    sshKeySyncDebounceTimer = null;
+    if (sshKeySyncInFlight || sshTargetStore.listTargets().length === 0) return;
+    sshKeySyncInFlight = true;
+    void syncSshTargetKeys()
+      .then(summary => {
+        if (summary.synced > 0 || summary.failed > 0) {
+          console.log(
+            `[ssh-target] auto key sync complete: synced=${summary.synced} skipped=${summary.skipped} failed=${summary.failed} (keys=${summary.activeKeyCount})`
+          );
+        }
+      })
+      .catch(err => {
+        console.warn(`[ssh-target] auto key sync error: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        sshKeySyncInFlight = false;
+      });
+  }, delayMs);
+  sshKeySyncDebounceTimer.unref();
+}
+
+function scheduleClusterCatchUpSync(delayMs = 1_500): void {
+  if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
+  clusterCatchUpTimer = setTimeout(() => {
+    clusterCatchUpTimer = null;
+    void Promise.allSettled([
+      profileStore.syncWithPeers(),
+      sessionStore.syncWithPeers(),
+      memoryStore.syncWithPeers(),
+      sshTargetStore.syncWithPeers(),
+      upstreamMcpStore.syncWithPeers(),
+      relayStore.syncWithPeers(),
+      clusterSecretsStore.syncWithPeers(),
+      syncSupportSessionsWithPeers()
+    ]);
+  }, delayMs);
+  clusterCatchUpTimer.unref();
 }
 
 function buildVirtualSshDevices() {
@@ -1464,6 +1720,8 @@ const dashboard = new ClusterDashboard({
     const res = await sshTargetStore.deleteTarget(idOrDeviceId);
     return { ok: res.deleted, id: res.id, deviceId: `ssh_${res.id}` };
   },
+  syncSshTargetKeys: async (params?: { idOrDeviceId?: string; force?: boolean }) =>
+    syncSshTargetKeys(params),
   listDevices: () => hub.listDevices(),
   listDeviceInventory: buildDeviceInventoryAcrossCluster,
   listJobs: async () => {
@@ -1665,6 +1923,18 @@ const controlServer = http.createServer(async (req, res) => {
       }
       const deleted = await sshTargetStore.deleteTarget(idOrDeviceId);
       sendJson(res, 200, { ok: deleted.deleted, id: deleted.id, deviceId: `ssh_${deleted.id}` });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/ssh-targets/sync-keys") {
+      const body = await readJsonBody(req, 16 * 1024);
+      const idOrDeviceId =
+        typeof body.idOrDeviceId === "string" && body.idOrDeviceId.trim()
+          ? body.idOrDeviceId.trim()
+          : undefined;
+      const force = Boolean(body.force);
+      const summary = await syncSshTargetKeys({ idOrDeviceId, force });
+      sendJson(res, 200, summary);
       return;
     }
 
@@ -2987,6 +3257,12 @@ const supportSyncTimer = setInterval(() => {
 }, Math.max(5_000, supportSyncIntervalMs));
 supportSyncTimer.unref();
 void syncSupportSessionsWithPeers();
+const sshKeySyncIntervalMs = envOptionalInt("NOMSOD_SSH_KEY_SYNC_MS") ?? 300_000;
+const sshKeySyncTimer = setInterval(() => {
+  scheduleSshTargetKeySync(500);
+}, Math.max(30_000, sshKeySyncIntervalMs));
+sshKeySyncTimer.unref();
+scheduleSshTargetKeySync(25_000);
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -3015,6 +3291,9 @@ async function shutdown(): Promise<void> {
   clusterMonitor.stop();
   clearInterval(tunnelReadyTimer);
   clearInterval(supportSyncTimer);
+  clearInterval(sshKeySyncTimer);
+  if (sshKeySyncDebounceTimer) clearTimeout(sshKeySyncDebounceTimer);
+  if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
   macHousekeepingTimers = [];
   await peerListener.stop();
   await Promise.all([profileStore.stop(), sessionStore.stop(), memoryStore.stop(), sshMeshStore.stop(), sshTargetStore.stop(), upstreamMcpStore.stop(), relayStore.stop(), clusterSecretsStore.stop()]);

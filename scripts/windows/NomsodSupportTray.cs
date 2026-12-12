@@ -120,6 +120,29 @@ namespace NomsodSupportLauncher
             catch { }
         }
 
+        private void LogEvent(string message)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(cfg.TmpDir)) return;
+                Directory.CreateDirectory(cfg.TmpDir);
+                var logPath = Path.Combine(cfg.TmpDir, "support-tray.log");
+                try
+                {
+                    if (File.Exists(logPath) && new FileInfo(logPath).Length > 262144)
+                    {
+                        var bakPath = logPath + ".1";
+                        if (File.Exists(bakPath)) File.Delete(bakPath);
+                        File.Move(logPath, bakPath);
+                    }
+                }
+                catch { }
+                var line = "[" + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + "] " + message + Environment.NewLine;
+                File.AppendAllText(logPath, line, Encoding.UTF8);
+            }
+            catch { }
+        }
+
         private void NotifyStatus()
         {
             var handler = StatusChanged;
@@ -208,10 +231,12 @@ namespace NomsodSupportLauncher
                 appliedPrevDir = prevDir;
                 appliedZipPath = zipPath;
                 CurrentVersion = ReadAppVersion();
+                LogEvent("ApplyPendingUpdate succeeded -> version=" + CurrentVersion);
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                LogEvent("ApplyPendingUpdate failed: " + ex.Message);
                 try
                 {
                     if (Directory.Exists(prevDir) && !Directory.Exists(appDir))
@@ -237,6 +262,7 @@ namespace NomsodSupportLauncher
                 if (!Directory.Exists(appDir))
                 {
                     Directory.Move(prevDir, appDir);
+                    LogEvent("RollbackUpdate restored app.prev -> version=" + ReadAppVersion());
                 }
             }
             catch { }
@@ -260,6 +286,7 @@ namespace NomsodSupportLauncher
             int backoffMs = 2000;
             string pendingPrevDir = null;
             string pendingZipPath = null;
+            LogEvent("SupportSupervisor started (workDir=" + cfg.WorkDir + ", version=" + CurrentVersion + ")");
 
             while (!stopRequested)
             {
@@ -329,18 +356,21 @@ namespace NomsodSupportLauncher
                         }
                         lock (procLock) { childProcess = p; }
                         CurrentVersion = ReadAppVersion();
+                        LogEvent("Child started pid=" + p.Id + " version=" + CurrentVersion + " node=" + nodeExe);
                         NotifyStatus();
                         p.WaitForExit();
                         exitCode = p.ExitCode;
+                        LogEvent("Child exited pid=" + p.Id + " exitCode=" + exitCode + " uptimeSec=" + Math.Round((DateTime.UtcNow - startedAt).TotalSeconds, 1));
                         lock (procLock)
                         {
                             if (childProcess == p) childProcess = null;
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     exitCode = 70;
+                    LogEvent("Child start/wait exception: " + ex.Message);
                 }
 
                 if (stopRequested) break;
@@ -389,6 +419,7 @@ namespace NomsodSupportLauncher
                 var stateFile = Path.Combine(cfg.WorkDir, "state.json");
                 if (exitCode == 0 && !File.Exists(stateFile))
                 {
+                    LogEvent("Session revoked (exitCode=0 and state.json missing); stopping tray.");
                     break;
                 }
 

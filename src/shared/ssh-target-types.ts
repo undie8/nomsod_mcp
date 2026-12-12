@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { normalizeOpenSshPublicKey } from "./ssh-mesh-types.js";
 
 export type SshTargetPlatform = "linux" | "macos" | "windows" | "unknown";
@@ -20,6 +21,10 @@ export interface SshTargetRecord {
   lastError?: string | null;
   remoteHostname?: string;
   remoteOs?: string;
+  syncedKeysHash?: string;
+  syncedKeyCount?: number;
+  lastKeySyncAtMs?: number;
+  lastKeySyncError?: string | null;
   originNode: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -62,6 +67,31 @@ export interface SshTargetProbeResult {
   remoteOs?: string;
   username?: string;
   error?: string;
+}
+
+export interface SshTargetKeySyncItemResult {
+  id: string;
+  deviceId: string;
+  label: string;
+  ok: boolean;
+  skipped?: boolean;
+  viaNode?: string;
+  added?: number;
+  removed?: number;
+  totalClusterKeys?: number;
+  filePath?: string;
+  error?: string;
+}
+
+export interface SshTargetKeySyncSummary {
+  ok: boolean;
+  keysHash: string;
+  activeKeyCount: number;
+  revokedKeyCount: number;
+  synced: number;
+  skipped: number;
+  failed: number;
+  results: SshTargetKeySyncItemResult[];
 }
 
 export interface SshTargetSyncStatus {
@@ -195,6 +225,20 @@ export function normalizeSshTargetRecord(input: unknown): SshTargetRecord | null
     ...(typeof r.remoteOs === "string" && r.remoteOs.trim()
       ? { remoteOs: r.remoteOs.trim().slice(0, 160) }
       : {}),
+    ...(typeof r.syncedKeysHash === "string" && /^[a-f0-9]{8,64}$/i.test(r.syncedKeysHash.trim())
+      ? { syncedKeysHash: r.syncedKeysHash.trim().toLowerCase() }
+      : {}),
+    ...(typeof r.syncedKeyCount === "number" && Number.isFinite(r.syncedKeyCount) && r.syncedKeyCount >= 0
+      ? { syncedKeyCount: Math.trunc(r.syncedKeyCount) }
+      : {}),
+    ...(typeof r.lastKeySyncAtMs === "number" && Number.isFinite(r.lastKeySyncAtMs)
+      ? { lastKeySyncAtMs: Math.trunc(r.lastKeySyncAtMs) }
+      : {}),
+    ...(typeof r.lastKeySyncError === "string"
+      ? { lastKeySyncError: r.lastKeySyncError.slice(0, 400) }
+      : r.lastKeySyncError === null
+        ? { lastKeySyncError: null }
+        : {}),
     originNode,
     createdAtMs,
     updatedAtMs,
@@ -208,6 +252,27 @@ function shSingleQuote(s: string): string {
 
 function psSingleQuote(s: string): string {
   return `'${s.replace(/'/g, "''")}'`;
+}
+
+export function computeClusterKeysHash(activeKeys: string[], revokedKeys: string[] = []): string {
+  const normActive = Array.from(
+    new Set(
+      activeKeys
+        .map(k => normalizeOpenSshPublicKey(k, true))
+        .filter((k): k is string => Boolean(k))
+    )
+  ).sort();
+  const normRevoked = Array.from(
+    new Set(
+      revokedKeys
+        .map(k => normalizeOpenSshPublicKey(k, true))
+        .filter((k): k is string => Boolean(k))
+    )
+  ).sort();
+  return createHash("sha256")
+    .update(`active:\n${normActive.join("\n")}\nrevoked:\n${normRevoked.join("\n")}`)
+    .digest("hex")
+    .slice(0, 16);
 }
 
 export function buildSshKeySetupCommands(rawPublicKeys: string[]): SshTargetSetupCommands {

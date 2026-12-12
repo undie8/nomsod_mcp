@@ -102,4 +102,26 @@ export function registerSshTargetTools(ctx: ToolRegistrationContext): void {
       return textResult(await hub.deleteSshTarget({ idOrDeviceId }));
     }
   );
+
+  server.registerTool(
+    "sync_ssh_target_keys",
+    securedToolConfig(
+      {
+        title: "Sync cluster SSH keys to agentless SSH targets",
+        description:
+          "Synchronize all active cluster SSH Mesh public keys (and prune revoked keys) to one or all registered agentless SSH targets automatically via any online authorized cluster node.",
+        inputSchema: z.object({
+          idOrDeviceId: z.string().min(1).max(64).optional(),
+          force: z.boolean().optional()
+        })
+      },
+      writeAnnotations
+    ),
+    async ({ idOrDeviceId, force }) => {
+      if (!hub.syncSshTargetKeys) {
+        throw new Error("SSH target key sync is not available on this gateway.");
+      }
+      return textResult(await hub.syncSshTargetKeys({ idOrDeviceId, force }));
+    }
+  );
 }

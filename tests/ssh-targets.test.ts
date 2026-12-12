@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildSshKeySetupCommands,
+  computeClusterKeysHash,
   isValidSshTargetId,
   normalizeSshTargetId,
   validateSshHost,
@@ -61,6 +62,14 @@ describe("ssh-target-types", () => {
     expect(cmds.windowsAdmin).toContain("administrators_authorized_keys");
     expect(cmds.windowsUser).toContain("authorized_keys");
   });
+
+  it("computes deterministic order-independent cluster keys hash", () => {
+    const k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock1 nomsod@undie";
+    const k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMock2 nomsod@mac";
+    const r1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockOld nomsod@old";
+    expect(computeClusterKeysHash([k1, k2], [r1])).toBe(computeClusterKeysHash([k2, k1, k1], [r1]));
+    expect(computeClusterKeysHash([k1, k2], [])).not.toBe(computeClusterKeysHash([k1, k2], [r1]));
+  });
 });
 
 describe("ClusterSshTargetStore", () => {
@@ -100,6 +109,14 @@ describe("ClusterSshTargetStore", () => {
     expect(probed?.online).toBe(true);
     expect(probed?.remoteHostname).toBe("DESKTOP-5VU4SLK");
 
+    const synced = await store.recordKeySyncResult("ssh_office-ssh", {
+      ok: true,
+      keysHash: "abcdef0123456789",
+      keyCount: 3
+    });
+    expect(synced?.syncedKeysHash).toBe("abcdef0123456789");
+    expect(synced?.syncedKeyCount).toBe(3);
+
     // Reload from disk
     const store2 = new ClusterSshTargetStore({
       rootDir,
@@ -111,6 +128,8 @@ describe("ClusterSshTargetStore", () => {
     await store2.initialize();
     expect(store2.listTargets()).toHaveLength(1);
     expect(store2.getTarget("ssh_office-ssh")?.online).toBe(true);
+    expect(store2.getTarget("ssh_office-ssh")?.syncedKeysHash).toBe("abcdef0123456789");
+    expect(store2.getTarget("ssh_office-ssh")?.syncedKeyCount).toBe(3);
 
     const del = await store2.deleteTarget("ssh_office-ssh");
     expect(del.deleted).toBe(true);

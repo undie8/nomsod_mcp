@@ -10,6 +10,7 @@ import type { ClusterRelayStore } from "./relay-store.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { readRecentAuditEntries } from "../gateway/audit-log.js";
 import type {
+  SshTargetKeySyncSummary,
   SshTargetProbeResult,
   SshTargetRecord,
   SshTargetSaveParams,
@@ -98,6 +99,9 @@ export interface DashboardDeviceInventoryItem {
   sshPlatform?: string;
   sshViaNode?: string;
   sshLastError?: string;
+  sshSyncedKeyCount?: number;
+  sshLastKeySyncAt?: string;
+  sshLastKeySyncError?: string;
 }
 
 export interface DashboardDeps {
@@ -128,6 +132,7 @@ export interface DashboardDeps {
   ) => Promise<{ ok: boolean; target: SshTargetRecord; setupCommands: SshTargetSetupCommands }>;
   testSshTarget?: (idOrDeviceId: string, viaNode?: string) => Promise<SshTargetProbeResult>;
   deleteSshTarget?: (idOrDeviceId: string) => Promise<{ ok: boolean; id: string; deviceId: string }>;
+  syncSshTargetKeys?: (params?: { idOrDeviceId?: string; force?: boolean }) => Promise<SshTargetKeySyncSummary>;
   listJobs?: () => Promise<DashboardDeviceJobs[]>;
   listBackups?: () => Promise<DashboardBackupEntry[]>;
   listDevices: () => Array<{
@@ -1227,6 +1232,12 @@ function openDeviceModal(d) {
       void testSshTargetUi(d.sshTargetId || d.deviceId, tbtn);
     });
     actions.push(tbtn);
+    const sbtn = el("button", "status-btn", "Sync Keys");
+    sbtn.type = "button";
+    sbtn.addEventListener("click", () => {
+      void syncSshTargetKeysUi(d.sshTargetId || d.deviceId, sbtn, true);
+    });
+    actions.push(sbtn);
     const kbtn = el("button", "status-btn", "Key Cmd");
     kbtn.type = "button";
     kbtn.addEventListener("click", () => {
@@ -1772,6 +1783,41 @@ async function testSshTargetUi(idOrDeviceId, btnEl) {
   }
 }
 
+async function syncSshTargetKeysUi(idOrDeviceId, btnEl, force) {
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Syncing...";
+  }
+  try {
+    const res = await fetch("/dashboard/api/ssh-targets/sync-keys", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ idOrDeviceId: idOrDeviceId || undefined, force: Boolean(force) })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data && typeof data.synced === "number") {
+      if (data.failed > 0) {
+        const firstErr = Array.isArray(data.results) ? (data.results.find(r => !r.ok) || {}).error : "";
+        showToast("Key sync: " + data.synced + " ok, " + data.failed + " failed" + (firstErr ? " (" + firstErr + ")" : ""));
+      } else {
+        showToast("Cluster keys synced (" + data.activeKeyCount + " keys · " + data.synced + " updated, " + data.skipped + " up-to-date)");
+      }
+    } else {
+      showToast("Key sync failed: " + ((data && data.error) || res.status));
+    }
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+}
+
 async function deleteSshTargetUi(idOrDeviceId, displayName, btnEl) {
   if (!window.confirm("Remove SSH target " + (displayName || idOrDeviceId) + "?")) return;
   const prev = btnEl ? btnEl.textContent : "";
@@ -2001,7 +2047,10 @@ function renderInstallView(box) {
         testBtn.addEventListener("click", () => { void testSshTargetUi(lastSshRegistered.target.id, testBtn); });
       }
       rssh.appendChild(makeLinkRow("POSIX One-Liner (Linux / macOS / NAS)" + targetTag, cmds.posix, "POSIX SSH Key Command", testBtn));
-      rssh.appendChild(makeLinkRow("Windows Admin PowerShell One-Liner (installs OpenSSH + Firewall + Keys)", cmds.windowsAdmin, "Windows Admin SSH Command"));
+      const syncAllBtn = el("button", "btn-secondary", "Sync Cluster Keys");
+      syncAllBtn.type = "button";
+      syncAllBtn.addEventListener("click", () => { void syncSshTargetKeysUi(null, syncAllBtn, true); });
+      rssh.appendChild(makeLinkRow("Windows Admin PowerShell One-Liner (installs OpenSSH + Firewall + Keys)", cmds.windowsAdmin, "Windows Admin SSH Command", syncAllBtn));
     }
 
     gssh.appendChild(rssh);
@@ -2161,6 +2210,14 @@ function renderDevicesView(box) {
           });
           right.appendChild(tbtn);
 
+          const sbtn = el("button", "status-btn", "Sync Keys");
+          sbtn.type = "button";
+          sbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void syncSshTargetKeysUi(d.sshTargetId || d.deviceId, sbtn, true);
+          });
+          right.appendChild(sbtn);
+
           const kbtn = el("button", "status-btn", "Key Cmd");
           kbtn.type = "button";
           kbtn.addEventListener("click", (e) => {
@@ -2193,6 +2250,7 @@ function renderDevicesView(box) {
         if (d.category === "ssh" && d.sshHost) {
           parts.push((d.sshUsername || "?") + "@" + d.sshHost + ":" + (d.sshPort || 22));
           if (d.hostNode) parts.push("via " + d.hostNode);
+          if (typeof d.sshSyncedKeyCount === "number") parts.push(d.sshSyncedKeyCount + " keys synced");
         }
         const seenStr = d.online
           ? "Active now"
@@ -3374,6 +3432,38 @@ export class ClusterDashboard {
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_target_delete_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/ssh-targets/sync-keys") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.syncSshTargetKeys) {
+        sendJson(res, 501, { error: "ssh_targets_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {}
+      const idOrDeviceId =
+        typeof body.idOrDeviceId === "string" && body.idOrDeviceId.trim()
+          ? body.idOrDeviceId.trim()
+          : undefined;
+      const force = Boolean(body.force);
+      try {
+        const result = await this.deps.syncSshTargetKeys({ idOrDeviceId, force });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "ssh_key_sync_failed" });
       }
       return true;
     }

@@ -49,6 +49,7 @@ import type {
   SupportSessionListResult
 } from "../shared/support-types.js";
 import type {
+  SshTargetKeySyncSummary,
   SshTargetProbeResult,
   SshTargetRecord,
   SshTargetSaveParams,
@@ -119,6 +120,7 @@ export interface ComputerHub {
   saveSshTarget?(params: SshTargetSaveParams): Promise<{ ok: boolean; target: SshTargetRecord; setupCommands: SshTargetSetupCommands }>;
   testSshTarget?(params: { idOrDeviceId: string; viaNode?: string }): Promise<SshTargetProbeResult>;
   deleteSshTarget?(params: { idOrDeviceId: string }): Promise<{ ok: boolean; id: string; deviceId: string }>;
+  syncSshTargetKeys?(params?: { idOrDeviceId?: string; force?: boolean }): Promise<SshTargetKeySyncSummary>;
   reloadRuntime?(): Promise<unknown>;
   rollbackRuntime?(): Promise<unknown>;
   runtimeStatus?(): Promise<unknown>;
@@ -435,6 +437,16 @@ export class RemoteComputerHub implements ComputerHub {
     return this.call("/ssh-targets/delete", {
       method: "POST",
       body: JSON.stringify(params)
+    });
+  }
+
+  async syncSshTargetKeys(params?: {
+    idOrDeviceId?: string;
+    force?: boolean;
+  }): Promise<SshTargetKeySyncSummary> {
+    return this.call("/ssh-targets/sync-keys", {
+      method: "POST",
+      body: JSON.stringify(params || {})
     });
   }
 
