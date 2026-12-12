@@ -281,6 +281,8 @@ async function checkAndApplySupportUpdate(): Promise<void> {
 
     const swapScript = [
       "$ErrorActionPreference = 'Stop'",
+      `$WorkDir = '${psSingleQuote(workDir)}'`,
+      "Set-Location $WorkDir",
       `$ParentPid = ${process.pid}`,
       `$AppDir = '${psSingleQuote(appDir)}'`,
       `$PrevDir = '${psSingleQuote(prevDir)}'`,
@@ -293,10 +295,19 @@ async function checkAndApplySupportUpdate(): Promise<void> {
       "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }",
       "  Start-Sleep -Milliseconds 250",
       "}",
-      "Start-Sleep -Milliseconds 300",
+      "Start-Sleep -Milliseconds 400",
       "try {",
       "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
-      "  if (Test-Path $AppDir) { Move-Item -Force $AppDir $PrevDir }",
+      "  $moved = $false",
+      "  for ($a = 0; $a -lt 8; $a++) {",
+      "    try {",
+      "      if (Test-Path $AppDir) { Move-Item -Force $AppDir $PrevDir }",
+      "      $moved = $true; break",
+      "    } catch {",
+      "      Start-Sleep -Milliseconds 350",
+      "    }",
+      "  }",
+      "  if (-not $moved) { throw 'Failed to move app directory' }",
       "  Move-Item -Force $StageDir $AppDir",
       "  if (Test-Path $PrevDir) { Remove-Item -Recurse -Force $PrevDir -ErrorAction SilentlyContinue }",
       "  if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath -ErrorAction SilentlyContinue }",
@@ -321,7 +332,7 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     const child = spawn(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", swapScriptPath],
-      { detached: true, stdio: "ignore", windowsHide: true }
+      { cwd: workDir, detached: true, stdio: "ignore", windowsHide: true }
     );
     child.unref();
 
