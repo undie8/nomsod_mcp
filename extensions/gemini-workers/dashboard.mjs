@@ -659,6 +659,18 @@ const HTML = `<!doctype html>
       border-radius: 10px; border: 1px solid var(--border); margin: 8px 0;
       object-fit: contain; cursor: pointer; background: var(--subtle);
     }
+    .chip-row {
+      display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px;
+    }
+    .reply-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 999px;
+      background: var(--subtle); border: 1px solid var(--border-strong); color: var(--text);
+      font-size: 12px; font-family: inherit; cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.1s;
+    }
+    .reply-chip:hover { background: var(--hover); border-color: var(--text-2); }
+    .reply-chip:active { transform: scale(0.98); }
     .running-box { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 12.5px; }
     .spinner {
       width: 14px; height: 14px; border: 2px solid var(--border-strong); border-top-color: var(--text);
@@ -908,21 +920,33 @@ const HTML = `<!doctype html>
       const lines = text.split("\\n");
       let html = "";
       let inList = false;
+      let inChips = false;
+      const closeBlocks = () => {
+        if (inList) { html += "</ul>"; inList = false; }
+        if (inChips) { html += "</div>"; inChips = false; }
+      };
       for (const line of lines) {
-        if (/^\\u0000CB_\\d+\\u0000$/.test(line.trim())) {
+        const chipMatch = line.trim().match(/^\\[\\[NOMSOD_CHIP:(.+)\\]\\]$/);
+        if (chipMatch) {
           if (inList) { html += "</ul>"; inList = false; }
+          if (!inChips) { html += '<div class="chip-row">'; inChips = true; }
+          const chipLabel = chipMatch[1].trim();
+          html += '<button class="reply-chip" type="button" data-chip="' + chipLabel + '" onclick="sendQuickReply(this.dataset.chip)">↪ ' + chipLabel + '</button>';
+        } else if (/^\\u0000CB_\\d+\\u0000$/.test(line.trim())) {
+          closeBlocks();
           html += line.trim();
         } else if (/^\\s*[-*]\\s+/.test(line)) {
+          if (inChips) { html += "</div>"; inChips = false; }
           if (!inList) { html += "<ul>"; inList = true; }
           html += "<li>" + line.replace(/^\\s*[-*]\\s+/, "") + "</li>";
         } else if (!line.trim()) {
           if (inList) { html += "</ul>"; inList = false; }
         } else {
-          if (inList) { html += "</ul>"; inList = false; }
+          closeBlocks();
           html += "<p>" + line + "</p>";
         }
       }
-      if (inList) html += "</ul>";
+      closeBlocks();
       inlineCodes.forEach((ic, i) => { html = html.replaceAll("\\u0000IC_" + i + "\\u0000", ic); });
       codeBlocks.forEach((blk, i) => { html = html.replaceAll("\\u0000CB_" + i + "\\u0000", blk); });
       return html;
@@ -1632,10 +1656,20 @@ const HTML = `<!doctype html>
       await refresh();
     };
 
-    async function sendChatMessage() {
+    window.sendQuickReply = (chipText) => {
+      const clean = String(chipText || "").trim();
+      if (!clean) return;
+      if (isSending || activeThreadMeta?.isRunning) {
+        showToast("รอให้คำตอบรอบนี้เสร็จก่อนแล้วค่อยกดตัวเลือกครับ");
+        return;
+      }
+      sendChatMessage(clean);
+    };
+
+    async function sendChatMessage(overrideText = null) {
       if (isSending || activeThreadMeta?.isRunning) return;
       const input = document.getElementById("chatInput");
-      const text = input.value.trim();
+      const text = typeof overrideText === "string" ? overrideText.trim() : input.value.trim();
       if (!text && !pendingAttachments.length) return;
       isSending = true;
       renderChatHeaderAndControls();

@@ -964,7 +964,7 @@ function buildExtractLastBubbleJs() {
   })()`;
 }
 
-function buildExtractLastBubbleImagesJs() {
+function buildExtractLastBubbleStructuredJs() {
   return `(async () => {
     const responses = Array.from(document.querySelectorAll('model-response, .response-container, [data-test-id="model-response"]'));
     let root = responses.length ? responses[responses.length - 1] : null;
@@ -972,24 +972,48 @@ function buildExtractLastBubbleImagesJs() {
       const bubbles = Array.from(document.querySelectorAll(${JSON.stringify(SELECTORS.bubblePrimary)}));
       root = bubbles.length ? (bubbles[bubbles.length - 1].closest('model-response, .response-container') || bubbles[bubbles.length - 1]) : null;
     }
-    if (!root) return [];
+    if (!root) return { orderedMarkdown: "", images: [], chips: [] };
 
-    const imgs = Array.from(root.querySelectorAll('img')).filter((img) => {
+    const isVisible = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const SKIP_TAG = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "MAT-ICON", "MODEL-THOUGHTS", "MESSAGE-ACTIONS", "FEEDBACK-BUTTONS"]);
+    const SKIP_SELECTOR = [
+      'model-thoughts',
+      '.thoughts-container',
+      '[data-test-id="thoughts-container"]',
+      'message-actions',
+      '.response-footer',
+      '.response-actions',
+      '.action-buttons',
+      '.feedback-buttons',
+      '.image-actions',
+      '.overlay-buttons',
+      '.generated-image-controls',
+      'tts-control',
+      '.disclaimer',
+    ].join(",");
+
+    const CHROME_BTN_RE = /^(แก้ไข|edit|คัดลอก|copy|ดาวน์โหลด|download|แชร์|share|ส่งออก|export|ฟัง|listen|เพิ่มเติม|more|แสดงความคิด|show thinking|คิดเสร็จแล้ว|ถูกใจ|ไม่ถูกใจ|ลองอีกครั้ง|regenerate|ไม่อนุญาต|อนุญาตครั้งเดียว|อนุญาตเสมอ|deny|allow once|always allow|หยุด|stop)$/i;
+
+    const images = [];
+    const seenImgSrc = new Set();
+    const chips = [];
+    const seenChips = new Set();
+    const blocks = [];
+
+    const encodeImg = async (img) => {
       const w = img.naturalWidth || img.width || 0;
       const h = img.naturalHeight || img.height || 0;
       const src = img.currentSrc || img.src || "";
-      if (!src || src.startsWith("data:image/svg")) return false;
-      // Skip tiny icons, avatars, and tool badges
-      return w >= 180 && h >= 180;
-    });
-
-    const seen = new Set();
-    const out = [];
-    for (const img of imgs) {
-      if (out.length >= 4) break;
-      const src = img.currentSrc || img.src || "";
-      if (!src || seen.has(src)) continue;
-      seen.add(src);
+      if (!src || src.startsWith("data:image/svg") || w < 180 || h < 180) return null;
+      if (seenImgSrc.has(src) || images.length >= 4) return null;
+      seenImgSrc.add(src);
       let dataUrl = null;
       let mimeType = "image/png";
       try {
@@ -1014,27 +1038,104 @@ function buildExtractLastBubbleImagesJs() {
       if (!dataUrl) {
         try {
           const canvas = document.createElement("canvas");
-          canvas.width = img.naturalWidth || img.width;
-          canvas.height = img.naturalHeight || img.height;
+          canvas.width = w;
+          canvas.height = h;
           const ctx = canvas.getContext("2d");
           ctx.drawImage(img, 0, 0);
           dataUrl = canvas.toDataURL("image/png");
           mimeType = "image/png";
         } catch {
-          continue;
+          return null;
         }
       }
       const m = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
-      if (!m) continue;
-      out.push({
+      if (!m) return null;
+      const idx = images.length;
+      images.push({
         mimeType: m[1] || mimeType,
         dataBase64: m[2],
         alt: (img.getAttribute("alt") || "Generated image").slice(0, 120),
-        width: img.naturalWidth || img.width || 0,
-        height: img.naturalHeight || img.height || 0,
+        width: w,
+        height: h,
       });
-    }
-    return out;
+      return idx;
+    };
+
+    const isInsideImageContainer = (el) => {
+      return Boolean(el.closest('generated-image, single-image, .generated-image, .image-container, .attachment-container'));
+    };
+
+    const walk = async (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = String(node.textContent || "").replace(/\\s+/g, " ").trim();
+        if (t && !CHROME_BTN_RE.test(t)) {
+          blocks.push(t);
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = node.tagName;
+      if (SKIP_TAG.has(tag)) return;
+      if (node.matches && node.matches(SKIP_SELECTOR)) return;
+      if (!isVisible(node)) return;
+
+      if (tag === "IMG") {
+        const idx = await encodeImg(node);
+        if (idx !== null) {
+          blocks.push("[[NOMSOD_IMG:" + idx + "]]");
+        }
+        return;
+      }
+
+      if (tag === "PRE") {
+        const code = (node.innerText || node.textContent || "").trim();
+        if (code) blocks.push("\\n\`\`\`\\n" + code + "\\n\`\`\`\\n");
+        return;
+      }
+
+      if (tag === "BUTTON" || node.getAttribute("role") === "button") {
+        // Ignore overlay buttons sitting on top of generated images (e.g. "แก้ไข" / "Edit" / Download)
+        if (isInsideImageContainer(node)) return;
+        const txt = (node.innerText || node.textContent || "").replace(/\\s+/g, " ").trim();
+        if (!txt || txt.length < 3 || txt.length > 140 || CHROME_BTN_RE.test(txt)) return;
+        if (!seenChips.has(txt)) {
+          seenChips.add(txt);
+          chips.push(txt);
+          blocks.push("[[NOMSOD_CHIP:" + txt.replace(/[\\[\\]\\r\\n]/g, " ").trim() + "]]");
+        }
+        return;
+      }
+
+      if (tag === "UL" || tag === "OL") {
+        const items = Array.from(node.children).filter((c) => c.tagName === "LI");
+        if (items.length) {
+          const lines = items
+            .map((li) => (li.innerText || li.textContent || "").replace(/\\s+/g, " ").trim())
+            .filter(Boolean)
+            .map((t) => "- " + t);
+          if (lines.length) blocks.push(lines.join("\\n"));
+          return;
+        }
+      }
+
+      // Leaf-ish text block (<p>, <h1>..<h4>, <blockquote>) with no nested images/buttons
+      if (/^(P|H1|H2|H3|H4|BLOCKQUOTE)$/.test(tag) && !node.querySelector('img, button, [role="button"], pre')) {
+        const txt = (node.innerText || node.textContent || "").trim();
+        if (txt && !CHROME_BTN_RE.test(txt)) {
+          blocks.push(txt);
+        }
+        return;
+      }
+
+      for (const child of Array.from(node.childNodes)) {
+        await walk(child);
+      }
+    };
+
+    await walk(root);
+    const orderedMarkdown = blocks.filter(Boolean).join("\\n\\n").trim();
+    return { orderedMarkdown, images, chips };
   })()`;
 }
 
@@ -1310,7 +1411,7 @@ export async function runGeminiWebWorker({
       }
       if (isExternallyCompleted?.()) {
         emit("reported", "Worker reported completion directly via worker_task_report");
-        const images = await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => []);
+        const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
         const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
         return {
           outcome: "reported",
@@ -1318,7 +1419,8 @@ export async function runGeminiWebWorker({
           browserBin: browser.browserBin || null,
           isHeadlessShell: Boolean(browser.isHeadlessShell),
           autoApprovedPermissions,
-          images: Array.isArray(images) ? images : [],
+          images: Array.isArray(structured?.images) ? structured.images : [],
+          chips: Array.isArray(structured?.chips) ? structured.chips : [],
           usage: usageRes?.ok ? usageRes.usage : null,
         };
       }
@@ -1408,7 +1510,7 @@ export async function runGeminiWebWorker({
     }
 
     if (isExternallyCompleted?.()) {
-      const images = await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => []);
+      const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
       const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
       return {
         outcome: "reported",
@@ -1416,23 +1518,28 @@ export async function runGeminiWebWorker({
         browserBin: browser.browserBin || null,
         isHeadlessShell: Boolean(browser.isHeadlessShell),
         autoApprovedPermissions,
-        images: Array.isArray(images) ? images : [],
+        images: Array.isArray(structured?.images) ? structured.images : [],
+        chips: Array.isArray(structured?.chips) ? structured.chips : [],
         usage: usageRes?.ok ? usageRes.usage : null,
       };
     }
 
-    // 4. Fallback DOM extraction (text + inline generated images) + quota detection
-    const answer = seenAssistantProgress ? await browser.cdp.evalJs(buildExtractLastBubbleJs()) : "";
-    const images = seenAssistantProgress
-      ? await browser.cdp.evalJs(buildExtractLastBubbleImagesJs(), 20_000).catch(() => [])
-      : [];
+    // 4. Fallback DOM extraction (ordered text + inline generated images + clickable chips) + quota detection
+    const structured = seenAssistantProgress
+      ? await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null)
+      : null;
+    const rawFallbackText = seenAssistantProgress ? await browser.cdp.evalJs(buildExtractLastBubbleJs()).catch(() => "") : "";
+    const answer = structured?.orderedMarkdown || rawFallbackText || "";
+    const images = Array.isArray(structured?.images) ? structured.images : [];
+    const chips = Array.isArray(structured?.chips) ? structured.chips : [];
     const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
     const usage = usageRes?.ok ? usageRes.usage : null;
     const diagMeta = {
       browserBin: browser.browserBin || null,
       isHeadlessShell: Boolean(browser.isHeadlessShell),
       autoApprovedPermissions,
-      images: Array.isArray(images) ? images : [],
+      images,
+      chips,
     };
 
     if (answer && answer.length < 500 && QUOTA_LIMIT_RE.test(answer)) {

@@ -124,36 +124,66 @@ function extFromMime(mime) {
 
 function saveExtractedImages(tid, images) {
   if (!Array.isArray(images) || images.length === 0) {
-    return { markdownBlock: "", savedPaths: [], urls: [] };
+    return { markdownBlock: "", mdByIndex: [], savedPaths: [], urls: [] };
   }
   const uploadsDir = getUploadsDir();
   const mdLines = [];
+  const mdByIndex = [];
   const savedPaths = [];
   const urls = [];
   for (let i = 0; i < images.length; i++) {
     const img = images[i];
-    if (!img?.dataBase64) continue;
+    if (!img?.dataBase64) {
+      mdByIndex[i] = "";
+      continue;
+    }
     try {
       const buf = Buffer.from(String(img.dataBase64), "base64");
-      if (buf.length < 1024 || buf.length > 20 * 1024 * 1024) continue;
+      if (buf.length < 1024 || buf.length > 20 * 1024 * 1024) {
+        mdByIndex[i] = "";
+        continue;
+      }
       const ext = extFromMime(img.mimeType);
       const storedName = `gen_${tid}_${i}${ext}`;
       const absPath = path.join(uploadsDir, storedName);
       fs.writeFileSync(absPath, buf);
       const url = `/api/uploads/${storedName}`;
       const alt = String(img.alt || "Generated image").replace(/[\[\]()\r\n]/g, " ").trim() || "Generated image";
-      mdLines.push(`![${alt}](${url})`);
+      const md = `![${alt}](${url})`;
+      mdLines.push(md);
+      mdByIndex[i] = md;
       savedPaths.push(absPath);
       urls.push(url);
     } catch {
-      // ignore invalid image
+      mdByIndex[i] = "";
     }
   }
   return {
     markdownBlock: mdLines.join("\n\n"),
+    mdByIndex,
     savedPaths,
     urls,
   };
+}
+
+function mergeOrderedAnswerWithImages(rawAnswer, savedImgs) {
+  let text = String(rawAnswer || "").trim();
+  const usedIndices = new Set();
+  if (text.includes("[[NOMSOD_IMG:")) {
+    text = text.replace(/\[\[NOMSOD_IMG:(\d+)\]\]/g, (_, idxStr) => {
+      const idx = Number(idxStr);
+      usedIndices.add(idx);
+      return savedImgs.mdByIndex[idx] || "";
+    });
+  }
+  const remaining = savedImgs.mdByIndex
+    .map((md, idx) => (md && !usedIndices.has(idx) ? md : ""))
+    .filter(Boolean);
+  if (remaining.length > 0) {
+    // If Gemini output had no placeholder tokens, place unreferenced images before text if text starts with follow-up prompt, otherwise append
+    text = [text, ...remaining].filter(Boolean).join("\n\n");
+  }
+  return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function appendWorkerHistory(entry) {
@@ -429,9 +459,7 @@ try {
   }
 
   if (res.outcome === "dom_done") {
-    const finalAnswer = [String(res.answer || "").trim(), savedImgs.markdownBlock]
-      .filter(Boolean)
-      .join("\n\n");
+    const finalAnswer = mergeOrderedAnswerWithImages(res.answer, savedImgs);
     // Final guard against narrow race with worker_task_report
     if (!isExternallyCompleted()) {
       updateTask(
