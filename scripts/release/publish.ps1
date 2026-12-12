@@ -91,6 +91,10 @@ Copy-SharedFiles $macStage
 Copy-Item (Join-Path $Root "scripts\macos") (Join-Path $macStage "scripts\macos") -Recurse -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $macStage "scripts\bootstrap") | Out-Null
 Copy-Item (Join-Path $Root "scripts\bootstrap\macos.sh") (Join-Path $macStage "scripts\bootstrap\macos.sh") -Force
+if (Test-Path (Join-Path $Root "scripts\windows\support-bootstrap.ps1")) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $macStage "scripts\windows") | Out-Null
+  Copy-Item (Join-Path $Root "scripts\windows\support-bootstrap.ps1") (Join-Path $macStage "scripts\windows\support-bootstrap.ps1") -Force
+}
 
 $supportWindowsStage = Join-Path $stageRoot "support-windows"
 New-Item -ItemType Directory -Force -Path $supportWindowsStage | Out-Null

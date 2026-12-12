@@ -626,7 +626,11 @@ function psSingleQuote(value: string): string {
 
 function renderSupportRunPs1(redeemToken: string, session: SupportSessionRecord): string {
   const wsUrl = publicBase.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://") + "/agent";
-  const templatePath = path.join(root, "scripts", "windows", "support-bootstrap.ps1");
+  const templateCandidates = [
+    path.join(root, "scripts", "windows", "support-bootstrap.ps1"),
+    path.join(root, "data", "distribution", "install", "support-bootstrap.ps1")
+  ];
+  const templatePath = templateCandidates.find((candidate) => existsSync(candidate)) ?? templateCandidates[0];
   const template = readFileSync(templatePath, "utf8");
   return template
     .replace(/(\[string\]\$WsUrl\s*=\s*)"[^"]*"/, `$1'${psSingleQuote(wsUrl)}'`)
