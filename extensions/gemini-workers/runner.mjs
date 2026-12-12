@@ -12,6 +12,7 @@ import {
   addTaskEvent,
   appendThreadMessage,
   buildThreadHandoffContext,
+  countRunningTasksForAccount,
   getAccount,
   getLatestThreadMessageSeq,
   getLogsDir,
@@ -267,7 +268,7 @@ function releaseAccountAfterBrowserClosed(usage, lastError = null) {
   }
   const curPct = typeof usage?.currentUsedPct === "number" ? usage.currentUsedPct : 0;
   const wkPct = typeof usage?.weeklyUsedPct === "number" ? usage.weeklyUsedPct : 0;
-  if (curPct < 95 && wkPct < 98) {
+  if (curPct < 95 && wkPct < 98 && countRunningTasksForAccount(account.id) === 0) {
     setAccountState(account.id, { status: "idle", lastError });
   }
 }

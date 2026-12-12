@@ -398,6 +398,134 @@ class SimpleCdpClient {
   }
 }
 
+function getDaemonStatePath(profileDir) {
+  return path.join(profileDir, ".nomsod-cdp.json");
+}
+
+function readDaemonState(profileDir) {
+  try {
+    const p = getDaemonStatePath(profileDir);
+    if (!fs.existsSync(p)) return null;
+    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (raw && Number.isInteger(raw.port) && raw.port > 0) return raw;
+  } catch {
+    // ignore corrupt/stale daemon metadata
+  }
+  return null;
+}
+
+function writeDaemonState(profileDir, data) {
+  try {
+    fs.writeFileSync(getDaemonStatePath(profileDir), JSON.stringify(data), "utf8");
+  } catch {
+    // ignore
+  }
+}
+
+function clearDaemonState(profileDir, expectedPort = null) {
+  try {
+    const p = getDaemonStatePath(profileDir);
+    if (!fs.existsSync(p)) return;
+    if (expectedPort !== null) {
+      const cur = readDaemonState(profileDir);
+      if (cur && cur.port !== expectedPort) return;
+    }
+    fs.unlinkSync(p);
+  } catch {
+    // ignore
+  }
+}
+
+export async function stopSharedHeadlessDaemon(profileDir) {
+  const st = readDaemonState(profileDir);
+  if (!st) return;
+  try {
+    if (st.pid) killPidTree(st.pid);
+    await sleep(400);
+  } catch {
+    // ignore
+  } finally {
+    clearDaemonState(profileDir, st.port);
+  }
+}
+
+async function openTabOnPort(port, url) {
+  const encoded = encodeURIComponent(url);
+  for (const method of ["PUT", "GET"]) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/new?${encoded}`, {
+        method,
+        signal: ctrl.signal,
+      });
+      if (res.ok) {
+        const target = await res.json();
+        if (target?.webSocketDebuggerUrl && target?.id) return target;
+      }
+    } catch {
+      // try next method
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function closeTabOnPort(port, targetId) {
+  if (!port || !targetId) return;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    await fetch(`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`, {
+      signal: ctrl.signal,
+    }).catch(() => {});
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function tryAttachNewTab(profileDir, url) {
+  const st = readDaemonState(profileDir);
+  if (!st || !st.headless) return null;
+  try {
+    const ver = await fetchJson(`http://127.0.0.1:${st.port}/json/version`, 1500);
+    if (!ver?.Browser) throw new Error("CDP version check failed");
+  } catch {
+    clearDaemonState(profileDir, st.port);
+    return null;
+  }
+
+  const target = await openTabOnPort(st.port, url);
+  if (!target) return null;
+
+  const cdp = new SimpleCdpClient(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  await cdp.send("Page.enable").catch(() => {});
+  await cdp.send("DOM.enable").catch(() => {});
+  await cdp.send("Runtime.enable").catch(() => {});
+
+  const close = async () => {
+    try {
+      await closeTabOnPort(st.port, target.id);
+    } catch {
+      // ignore
+    }
+    cdp.close();
+    try {
+      const remaining = await fetchJson(`http://127.0.0.1:${st.port}/json/list`, 1500);
+      const pages = Array.isArray(remaining) ? remaining.filter((t) => t.type === "page") : [];
+      if (pages.length === 0) {
+        clearDaemonState(profileDir, st.port);
+      }
+    } catch {
+      clearDaemonState(profileDir, st.port);
+    }
+  };
+
+  return { pid: st.pid || null, port: st.port, child: null, cdp, targetId: target.id, sharedDaemon: true, close };
+}
+
 export async function launchProfileBrowser({
   profileDir,
   headless = true,
@@ -407,6 +535,15 @@ export async function launchProfileBrowser({
 }) {
   const chromeBin = findChromeBinary();
   fs.mkdirSync(profileDir, { recursive: true });
+
+  // Visible Takeover Login needs exclusive profile lock -> stop any headless daemon first
+  if (detach || !headless) {
+    await stopSharedHeadlessDaemon(profileDir);
+  } else {
+    // Multi-Tab Chrome Pool: attach a new tab to the already-running headless Chrome for this profile
+    const attached = await tryAttachNewTab(profileDir, url);
+    if (attached) return attached;
+  }
 
   const attemptLaunch = async () => {
     const port = await getFreePort();
@@ -423,14 +560,18 @@ export async function launchProfileBrowser({
     if (headless) args.push("--headless=new");
     args.push(url);
 
+    const spawnDetached = detach || headless;
     const child = spawn(chromeBin, args, {
       stdio: "ignore",
-      detached: detach,
+      detached: spawnDetached,
       windowsHide: headless,
     });
     if (detach) {
       child.unref();
       return { pid: child.pid, port, child, close: async () => {} };
+    }
+    if (headless) {
+      child.unref();
     }
 
     const deadline = Date.now() + 20_000;
@@ -462,6 +603,15 @@ export async function launchProfileBrowser({
       throw new Error("Timed out waiting for Chrome CDP endpoint to start.");
     }
 
+    if (headless) {
+      writeDaemonState(profileDir, {
+        pid: child.pid,
+        port,
+        headless: true,
+        startedAt: new Date().toISOString(),
+      });
+    }
+
     const cdp = new SimpleCdpClient(pageTarget.webSocketDebuggerUrl);
     await cdp.connect();
     await cdp.send("Page.enable").catch(() => {});
@@ -469,12 +619,34 @@ export async function launchProfileBrowser({
     await cdp.send("Runtime.enable").catch(() => {});
 
     const close = async () => {
-      try {
-        await cdp.send("Browser.close", {}, 3000).catch(() => {});
-      } catch {
-        // ignore
+      if (headless && pageTarget.id) {
+        try {
+          await closeTabOnPort(port, pageTarget.id);
+        } catch {
+          // ignore
+        }
+        cdp.close();
+        try {
+          const remaining = await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500);
+          const pages = Array.isArray(remaining) ? remaining.filter((t) => t.type === "page") : [];
+          if (pages.length > 0) {
+            // Other concurrent tabs are still running in this shared headless Chrome!
+            return;
+          }
+        } catch {
+          // Browser already exited cleanly after last tab closed
+          clearDaemonState(profileDir, port);
+          return;
+        }
+        clearDaemonState(profileDir, port);
+      } else {
+        try {
+          await cdp.send("Browser.close", {}, 3000).catch(() => {});
+        } catch {
+          // ignore
+        }
+        cdp.close();
       }
-      cdp.close();
       for (let i = 0; i < 10 && child.exitCode === null; i++) {
         await sleep(150);
       }
@@ -484,16 +656,21 @@ export async function launchProfileBrowser({
       }
     };
 
-    return { pid: child.pid, port, child, cdp, close };
+    return { pid: child.pid, port, child, cdp, targetId: pageTarget.id || null, sharedDaemon: headless, close };
   };
 
   try {
     return await attemptLaunch();
   } catch (err) {
-    // One-shot retry if profile was still finishing shutdown (exit code 21)
-    if (retryOnLock && err?.exitCode === 21) {
-      await sleep(1800);
-      return await attemptLaunch();
+    // If another tab just booted the shared headless daemon while we were racing, attach to it!
+    if (retryOnLock && headless && !detach) {
+      await sleep(1200);
+      const attached = await tryAttachNewTab(profileDir, url);
+      if (attached) return attached;
+      if (err?.exitCode === 21) {
+        await sleep(800);
+        return await attemptLaunch();
+      }
     }
     throw err;
   }

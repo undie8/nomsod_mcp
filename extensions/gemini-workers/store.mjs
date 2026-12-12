@@ -768,6 +768,15 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
   );
   const accounts = db.prepare("SELECT * FROM accounts").all().map(rowToAccount);
 
+  const maxTabsPerAcc = getMaxTabsPerAccount();
+  const runningCountByAcc = new Map();
+  for (const row of db
+    .prepare("SELECT assigned_account_id AS acc_id, COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id IS NOT NULL GROUP BY assigned_account_id")
+    .all()) {
+    runningCountByAcc.set(row.acc_id, Number(row.c) || 0);
+  }
+  const hasTabCapacity = (acc) => (runningCountByAcc.get(acc.id) || 0) < maxTabsPerAcc;
+
   let chosen = null;
   if (preferredAccountId) {
     const targetId = sanitizeId(preferredAccountId);
@@ -775,8 +784,8 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
     if (!exact) {
       throw new Error(`Worker account "${preferredAccountId}" not found. Register it first via worker_account_upsert.`);
     }
-    if (exact.status === "busy") {
-      throw new Error(`Worker account "${exact.id}" is currently busy.`);
+    if (exact.status === "busy" && !hasTabCapacity(exact)) {
+      throw new Error(`Worker account "${exact.id}" reached max concurrent tabs (${maxTabsPerAcc}).`);
     }
     if (exact.status === "needs_auth") {
       throw new Error(`Worker account "${exact.id}" needs sign-in. Run worker_account_takeover(accountId="${exact.id}") first.`);
@@ -786,17 +795,26 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
     }
     chosen = exact;
   } else {
-    const idle = accounts.filter(
-      (a) =>
-        !excluded.has(a.id) &&
-        !(a.email && excludedEmailSet.has(a.email.trim().toLowerCase())) &&
-        isAccEligibleForWork(a, nowMs)
-    );
-    if (!idle.length) {
+    const eligible = accounts.filter((a) => {
+      if (excluded.has(a.id)) return false;
+      if (a.email && excludedEmailSet.has(a.email.trim().toLowerCase())) return false;
+      if (isAccEligibleForWork(a, nowMs)) return true;
+      // Multi-tab Chrome pool: allow busy accounts that still have tab capacity and quota
+      if (a.status === "busy" && hasTabCapacity(a)) {
+        const curPct = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 0;
+        const wkPct = typeof a.usage?.weeklyUsedPct === "number" ? a.usage.weeklyUsedPct : 0;
+        return curPct < 95 && wkPct < 98;
+      }
+      return false;
+    });
+    if (!eligible.length) {
       const summary = accounts.map((a) => `${a.id}:${a.status}`).join(", ") || "(no accounts registered)";
       throw new Error(`No idle Gemini Web worker accounts with remaining quota (${summary}).`);
     }
-    idle.sort((a, b) => {
+    eligible.sort((a, b) => {
+      const ra = runningCountByAcc.get(a.id) || 0;
+      const rb = runningCountByAcc.get(b.id) || 0;
+      if (ra !== rb) return ra - rb;
       const ca = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 50;
       const cb = typeof b.usage?.currentUsedPct === "number" ? b.usage.currentUsedPct : 50;
       if (ca !== cb) return ca - cb;
@@ -807,7 +825,7 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
       const tb = b.lastUsedAt ? Date.parse(b.lastUsedAt) : 0;
       return ta - tb;
     });
-    chosen = idle[0];
+    chosen = eligible[0];
   }
 
   const nowIso = new Date(nowMs).toISOString();
@@ -938,10 +956,17 @@ export function reconcileStaleTasks() {
       appendEventInTx(txDb, task.taskId, "reconciled", reason);
 
       if (task.assignedAccountId) {
-        txDb.prepare(`
-          UPDATE accounts SET status = 'idle', last_error = ?, updated_at = ?
-          WHERE id = ? AND status = 'busy'
-        `).run(reason, nowIso, task.assignedAccountId);
+        const remainingForAcc = Number(
+          txDb
+            .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ?")
+            .get(task.assignedAccountId)?.c || 0,
+        );
+        if (remainingForAcc === 0) {
+          txDb.prepare(`
+            UPDATE accounts SET status = 'idle', last_error = ?, updated_at = ?
+            WHERE id = ? AND status = 'busy'
+          `).run(reason, nowIso, task.assignedAccountId);
+        }
       }
       const updated = rowToTask(txDb.prepare("SELECT * FROM tasks WHERE task_id = ?").get(task.taskId));
       syncTaskToThreadInTx(txDb, updated);
@@ -2230,16 +2255,39 @@ function minsUntil(iso, nowMs) {
   return diff > 0 ? diff : 0;
 }
 
+export function getMaxTabsPerAccount() {
+  const raw = Number(process.env.NOMSOD_WORKERS_MAX_TABS_PER_ACCOUNT);
+  if (Number.isFinite(raw) && raw >= 1) return Math.min(Math.floor(raw), 5);
+  return 3;
+}
+
 export function getMaxConcurrentWorkers() {
   const raw = Number(process.env.GEMINI_MAX_CONCURRENT_WORKERS);
-  if (Number.isFinite(raw) && raw >= 1) return Math.min(Math.floor(raw), 10);
-  return 3;
+  if (Number.isFinite(raw) && raw >= 1) return Math.min(Math.floor(raw), 15);
+  return 6;
 }
 
 export function countRunningTasks() {
   const db = getDb();
   const row = db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running'").get();
   return Number(row?.c) || 0;
+}
+
+export function countRunningTasksForAccount(accountId) {
+  if (!accountId) return 0;
+  const db = getDb();
+  const row = db
+    .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ?")
+    .get(sanitizeId(accountId));
+  return Number(row?.c) || 0;
+}
+
+export function listRunningRemoteTasks() {
+  const db = getDb();
+  return db
+    .prepare("SELECT task_id, result_source FROM tasks WHERE status = 'running' AND result_source LIKE 'remote:%:%'")
+    .all()
+    .map((r) => ({ taskId: r.task_id, resultSource: r.result_source }));
 }
 
 export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 6 * 3600_000 } = {}) {

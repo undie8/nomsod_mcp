@@ -35,6 +35,7 @@ import {
   getWorkerHealthReport,
   isAccountLocallyEligible,
   listAccounts,
+  listRunningRemoteTasks,
   mergeAccountRegistry,
   mergeThreadsSnapshot,
   pickAvailableAccount,
@@ -71,7 +72,7 @@ function isRemoteNodeStateEligible(ns, nowMs = Date.now()) {
   if (status === "cooldown" && ns.cooldownUntil && Date.parse(ns.cooldownUntil) <= nowMs) {
     status = "idle";
   }
-  if (status !== "idle") return false;
+  if (status !== "idle" && status !== "busy") return false;
   if (typeof ns.currentUsedPct === "number" && ns.currentUsedPct >= 95) return false;
   if (typeof ns.weeklyUsedPct === "number" && ns.weeklyUsedPct >= 98) return false;
   return true;
@@ -88,12 +89,14 @@ function findOnlineRemotePeersForAccount(acc, nowMs = Date.now()) {
       account: acc,
       peerNode,
       peerBaseUrl: peerInfo.baseUrl,
+      isBusy: ns.status === "busy",
       currentUsedPct: typeof ns.currentUsedPct === "number" ? ns.currentUsedPct : 50,
       weeklyUsedPct: typeof ns.weeklyUsedPct === "number" ? ns.weeklyUsedPct : 50,
       lastUsedAtMs: ns.lastUsedAt ? Date.parse(ns.lastUsedAt) || 0 : 0,
     });
   }
   candidates.sort((a, b) => {
+    if (a.isBusy !== b.isBusy) return a.isBusy ? 1 : -1;
     if (a.currentUsedPct !== b.currentUsedPct) return a.currentUsedPct - b.currentUsedPct;
     if (a.weeklyUsedPct !== b.weeklyUsedPct) return a.weeklyUsedPct - b.weeklyUsedPct;
     return a.lastUsedAtMs - b.lastUsedAtMs;
@@ -2304,7 +2307,7 @@ const server = http.createServer(async (req, res) => {
         });
         updateTask(
           task.taskId,
-          { resultSource: `remote:${remoteTarget.peerNode}` },
+          { resultSource: `remote:${remoteTarget.peerNode}:${remoteDispatched.remoteTaskId}` },
           `Delegated to ${remoteTarget.peerNode} (remote task ${remoteDispatched.remoteTaskId})`
         );
         startRemoteTaskPolling({
@@ -2683,7 +2686,29 @@ async function syncClusterRegistryWithPeers() {
   } finally {
     registrySyncInFlight = false;
   }
+  resumeOrphanedRemoteTasks();
   void syncClusterThreadsWithPeers();
+}
+
+function resumeOrphanedRemoteTasks() {
+  try {
+    for (const row of listRunningRemoteTasks()) {
+      if (remoteTaskMap.has(row.taskId)) continue;
+      const m = String(row.resultSource || "").match(/^remote:([^:]+):([^:]+)$/);
+      if (!m) continue;
+      const [, peerNode, remoteTaskId] = m;
+      const peer = peerDirectory.get(peerNode);
+      if (!peer?.online || !peer.baseUrl) continue;
+      startRemoteTaskPolling({
+        localTaskId: row.taskId,
+        peerBaseUrl: peer.baseUrl,
+        peerNode,
+        remoteTaskId,
+      });
+    }
+  } catch {
+    // ignore
+  }
 }
 
 let threadsSyncInFlight = false;
