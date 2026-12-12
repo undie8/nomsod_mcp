@@ -21,6 +21,7 @@ import {
   deleteThread,
   exportAccountRegistry,
   getAccount,
+  getLatestTaskEvent,
   getLocalNodeName,
   getMaxConcurrentWorkers,
   getOrCreateDashboardToken,
@@ -30,6 +31,7 @@ import {
   getThreadWithLiveEvents,
   getUploadsDir,
   getWorkerHealthReport,
+  isAccountLocallyEligible,
   listAccounts,
   mergeAccountRegistry,
   pickAvailableAccount,
@@ -49,6 +51,201 @@ const PORT = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOM
 const HOST = process.env.NOMSOD_WORKERS_DASHBOARD_HOST || "0.0.0.0";
 const SHARED_TOKEN = getOrCreateDashboardToken();
 const inFlightNudges = new Set();
+const peerDirectory = new Map(); // hostNode -> { baseUrl, hostNode, online, lastSeenAt }
+const remoteTaskMap = new Map(); // localTaskId -> { peerBaseUrl, peerNode, remoteTaskId }
+
+function getOnlinePeerNodesSet() {
+  const out = new Set();
+  for (const [hostNode, info] of peerDirectory.entries()) {
+    if (info?.online) out.add(hostNode);
+  }
+  return out;
+}
+
+function isRemoteNodeStateEligible(ns, nowMs = Date.now()) {
+  if (!ns || typeof ns !== "object") return false;
+  let status = ns.status;
+  if (status === "cooldown" && ns.cooldownUntil && Date.parse(ns.cooldownUntil) <= nowMs) {
+    status = "idle";
+  }
+  if (status !== "idle") return false;
+  if (typeof ns.currentUsedPct === "number" && ns.currentUsedPct >= 95) return false;
+  if (typeof ns.weeklyUsedPct === "number" && ns.weeklyUsedPct >= 98) return false;
+  return true;
+}
+
+function findOnlineRemotePeersForAccount(acc, nowMs = Date.now()) {
+  const localNode = getLocalNodeName();
+  const candidates = [];
+  for (const [peerNode, peerInfo] of peerDirectory.entries()) {
+    if (!peerInfo?.online || peerNode === localNode) continue;
+    const ns = acc?.nodeStates?.[peerNode];
+    if (!isRemoteNodeStateEligible(ns, nowMs)) continue;
+    candidates.push({
+      account: acc,
+      peerNode,
+      peerBaseUrl: peerInfo.baseUrl,
+      currentUsedPct: typeof ns.currentUsedPct === "number" ? ns.currentUsedPct : 50,
+      weeklyUsedPct: typeof ns.weeklyUsedPct === "number" ? ns.weeklyUsedPct : 50,
+      lastUsedAtMs: ns.lastUsedAt ? Date.parse(ns.lastUsedAt) || 0 : 0,
+    });
+  }
+  candidates.sort((a, b) => {
+    if (a.currentUsedPct !== b.currentUsedPct) return a.currentUsedPct - b.currentUsedPct;
+    if (a.weeklyUsedPct !== b.weeklyUsedPct) return a.weeklyUsedPct - b.weeklyUsedPct;
+    return a.lastUsedAtMs - b.lastUsedAtMs;
+  });
+  return candidates;
+}
+
+function listClusterRemoteCandidates(excludeAccountIds = [], nowMs = Date.now()) {
+  const excluded = new Set((excludeAccountIds || []).filter(Boolean).map((x) => sanitizeId(x)));
+  const all = [];
+  for (const acc of listAccounts()) {
+    if (excluded.has(acc.id)) continue;
+    const peers = findOnlineRemotePeersForAccount(acc, nowMs);
+    if (peers.length) all.push(peers[0]);
+  }
+  all.sort((a, b) => {
+    if (a.currentUsedPct !== b.currentUsedPct) return a.currentUsedPct - b.currentUsedPct;
+    if (a.weeklyUsedPct !== b.weeklyUsedPct) return a.weeklyUsedPct - b.weeklyUsedPct;
+    return a.lastUsedAtMs - b.lastUsedAtMs;
+  });
+  return all;
+}
+
+async function dispatchToRemotePeer({
+  peerBaseUrl,
+  peerNode,
+  accountId,
+  prompt,
+  dispatchedPrompt,
+  resumeTabUrl = null,
+  nomsodSessionId = null,
+  title = "",
+  attachmentPaths = [],
+}) {
+  const encodedAttachments = [];
+  for (const absPath of attachmentPaths || []) {
+    try {
+      const stat = fs.statSync(absPath);
+      if (stat.size <= 15 * 1024 * 1024) {
+        encodedAttachments.push({
+          name: path.basename(absPath),
+          dataBase64: fs.readFileSync(absPath).toString("base64"),
+        });
+      }
+    } catch {
+      // ignore unreadable attachment
+    }
+  }
+  const res = await fetch(`${peerBaseUrl}/api/cluster/execute`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-workers-token": SHARED_TOKEN,
+    },
+    body: JSON.stringify({
+      accountId,
+      prompt,
+      dispatchedPrompt,
+      resumeTabUrl,
+      nomsodSessionId,
+      title,
+      attachments: encodedAttachments,
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (!res.ok || !data?.ok || !data.remoteTaskId) {
+    const err = new Error(data?.error || `Remote execute on ${peerNode} failed (HTTP ${res.status})`);
+    err.statusCode = res.status >= 400 ? res.status : 502;
+    throw err;
+  }
+  return data;
+}
+
+function startRemoteTaskPolling({ localTaskId, peerBaseUrl, peerNode, remoteTaskId }) {
+  remoteTaskMap.set(localTaskId, { peerBaseUrl, peerNode, remoteTaskId });
+  let lastMirroredEventId = 0;
+  let consecutiveErrors = 0;
+  const startedAt = Date.now();
+  const maxPollMs = 10 * 60_000;
+
+  const tick = async () => {
+    const local = getTaskRaw(localTaskId);
+    if (!local || local.status !== "running") {
+      remoteTaskMap.delete(localTaskId);
+      return;
+    }
+    if (Date.now() - startedAt > maxPollMs) {
+      remoteTaskMap.delete(localTaskId);
+      updateTask(
+        localTaskId,
+        {
+          status: "failed",
+          error: `Remote task on ${peerNode} timed out after 10 minutes`,
+          completedAt: new Date().toISOString(),
+        },
+        `Remote task on ${peerNode} timed out`
+      );
+      return;
+    }
+    try {
+      const res = await fetch(`${peerBaseUrl}/api/cluster/tasks/${encodeURIComponent(remoteTaskId)}`, {
+        headers: { "x-workers-token": SHARED_TOKEN },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data?.ok || !data.task) throw new Error(data?.error || "Invalid remote task payload");
+      consecutiveErrors = 0;
+      const rt = data.task;
+      if (data.latestEvent && data.latestEvent.eventId > lastMirroredEventId) {
+        lastMirroredEventId = data.latestEvent.eventId;
+        updateTask(localTaskId, {}, `[${peerNode}] ${data.latestEvent.message}`);
+      }
+      if (rt.status !== "running") {
+        remoteTaskMap.delete(localTaskId);
+        updateTask(
+          localTaskId,
+          {
+            status: rt.status,
+            resultSummary: rt.resultSummary || "",
+            resultSource: `remote:${peerNode}`,
+            artifactPaths: Array.isArray(rt.artifactPaths) ? rt.artifactPaths : [],
+            tabUrl: rt.tabUrl || null,
+            error: rt.error || null,
+            completedAt: rt.completedAt || new Date().toISOString(),
+          },
+          `[${peerNode}] finished with status ${rt.status}`
+        );
+        void syncClusterRegistryWithPeers();
+        return;
+      }
+    } catch (err) {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 12) {
+        remoteTaskMap.delete(localTaskId);
+        updateTask(
+          localTaskId,
+          {
+            status: "failed",
+            error: `Lost contact with peer ${peerNode}: ${err instanceof Error ? err.message : String(err)}`,
+            completedAt: new Date().toISOString(),
+          },
+          `Lost contact with peer ${peerNode}`
+        );
+        return;
+      }
+    }
+    const timer = setTimeout(() => void tick(), 2_000);
+    timer.unref();
+  };
+
+  const first = setTimeout(() => void tick(), 1_500);
+  first.unref();
+}
 
 function hasValidWorkersToken(req) {
   const provided = String(req.headers["x-workers-token"] || "").trim();
@@ -1529,7 +1726,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/board") {
       reconcileStaleTasks();
-      sendJson(res, 200, getPoolBoard(25));
+      sendJson(res, 200, getPoolBoard(25, { onlinePeerNodes: getOnlinePeerNodesSet() }));
       return;
     }
 
@@ -1549,6 +1746,86 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const merged = mergeAccountRegistry(body.accounts, { remoteNodeName: body.hostNode });
       sendJson(res, 200, { ok: true, ...merged });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/cluster/execute") {
+      const body = await readBody(req, 25 * 1024 * 1024);
+      const prompt = String(body.prompt || "").trim();
+      if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
+      reconcileStaleTasks();
+      assertConcurrencyCapacity();
+      const account = pickAvailableAccount(body.accountId || null);
+
+      const attachmentPaths = [];
+      for (const att of Array.isArray(body.attachments) ? body.attachments : []) {
+        if (!att?.dataBase64) continue;
+        const safeBase = String(att.name || "file.bin").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(-80) || "file.bin";
+        const storedName = `r_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}_${safeBase}`;
+        const abs = path.join(getUploadsDir(), storedName);
+        fs.writeFileSync(abs, Buffer.from(String(att.dataBase64), "base64"));
+        attachmentPaths.push(abs);
+      }
+
+      const task = createTask({
+        title: String(body.title || prompt).slice(0, 80),
+        prompt,
+        accountId: account.id,
+        resumeTabUrl: body.resumeTabUrl || null,
+        attachments: attachmentPaths,
+        nomsodSessionId: body.nomsodSessionId || null,
+        notifyTelegram: false,
+        headless: account.headless,
+      });
+      const fullPrompt =
+        typeof body.dispatchedPrompt === "string" && body.dispatchedPrompt.trim()
+          ? body.dispatchedPrompt
+          : buildWorkerPrompt({
+              taskId: task.taskId,
+              prompt,
+              nomsodSessionId: body.nomsodSessionId || null,
+            });
+      updateTask(task.taskId, { dispatchedPrompt: fullPrompt });
+      spawnRunnerForTask(task.taskId);
+      sendJson(res, 200, {
+        ok: true,
+        remoteTaskId: task.taskId,
+        hostNode: getLocalNodeName(),
+        assignedAccountId: account.id,
+      });
+      return;
+    }
+
+    const clusterTaskGetMatch = pathname.match(/^\/api\/cluster\/tasks\/([^/]+)$/);
+    if (req.method === "GET" && clusterTaskGetMatch) {
+      reconcileStaleTasks();
+      const taskId = decodeURIComponent(clusterTaskGetMatch[1]);
+      const task = getTaskRaw(taskId);
+      if (!task) return sendJson(res, 404, { ok: false, error: "Task not found" });
+      sendJson(res, 200, {
+        ok: true,
+        hostNode: getLocalNodeName(),
+        task,
+        latestEvent: getLatestTaskEvent(taskId),
+      });
+      return;
+    }
+
+    const clusterTaskCancelMatch = pathname.match(/^\/api\/cluster\/tasks\/([^/]+)\/cancel$/);
+    if (req.method === "POST" && clusterTaskCancelMatch) {
+      const taskId = decodeURIComponent(clusterTaskCancelMatch[1]);
+      const raw = getTaskRaw(taskId);
+      if (!raw) return sendJson(res, 404, { ok: false, error: "Task not found" });
+      if (raw.chromePid) killPidTree(raw.chromePid);
+      if (raw.runnerPid) killPidTree(raw.runnerPid);
+      updateTask(taskId, {
+        status: "cancelled",
+        error: "Cancelled by peer node",
+        chromePid: null,
+        completedAt: new Date().toISOString(),
+      });
+      if (raw.assignedAccountId) setAccountState(raw.assignedAccountId, { status: "idle" });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -1809,12 +2086,87 @@ const server = http.createServer(async (req, res) => {
       if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
 
       reconcileStaleTasks();
-      assertConcurrencyCapacity();
-      const acquired = acquireAccountForThread(threadId, {
-        preferredAccountId: body.accountId || null,
-      });
 
-      const { account, prevAccountId, resumeTabUrl, resumedSameChat, switchedAccount, hasPrior } = acquired;
+      // Per-ID Cluster Routing: try local first when preferred/sticky is locally ready or local wins quota;
+      // otherwise seamlessly delegate execution for that specific accountId to an online peer node!
+      const thBeforeSend = getThreadMeta(threadId);
+      if (!thBeforeSend) return sendJson(res, 404, { ok: false, error: "Thread not found" });
+      const requestedAccId = body.accountId ? sanitizeId(body.accountId) : null;
+      const requestedAcc = requestedAccId ? getAccount(requestedAccId) : null;
+
+      let acquired = null;
+      let remoteTarget = null;
+      let localErr = null;
+
+      // Case A: explicit accountId requested, NOT locally eligible, but an online peer has it idle!
+      if (requestedAccId && requestedAcc && !isAccountLocallyEligible(requestedAcc)) {
+        const peerCandidates = findOnlineRemotePeersForAccount(requestedAcc);
+        if (peerCandidates.length > 0) {
+          remoteTarget = peerCandidates[0];
+        }
+      }
+
+      // Case B: Auto mode — compare all (accountId, node) pairs across local + online peers
+      if (!remoteTarget && !requestedAccId) {
+        const localEligible = listAccounts()
+          .filter((a) => isAccountLocallyEligible(a))
+          .sort((a, b) => (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50));
+        const hasStickyLocal =
+          thBeforeSend.activeAccountId &&
+          localEligible.some((a) => a.id === thBeforeSend.activeAccountId);
+        if (!hasStickyLocal) {
+          // 1) If sticky account is idle on an online peer, keep the SAME account seamlessly on that peer!
+          const stickyAcc = thBeforeSend.activeAccountId ? getAccount(thBeforeSend.activeAccountId) : null;
+          if (stickyAcc) {
+            const stickyPeers = findOnlineRemotePeersForAccount(stickyAcc);
+            if (stickyPeers.length > 0) {
+              remoteTarget = stickyPeers[0];
+            }
+          }
+          // 2) Otherwise pick lowest-quota (account, node) across the entire cluster (preferring local within 5%)
+          if (!remoteTarget) {
+            const remotePool = listClusterRemoteCandidates([]);
+            if (remotePool.length > 0) {
+              const bestLocalPct = localEligible.length
+                ? (typeof localEligible[0].usage?.currentUsedPct === "number" ? localEligible[0].usage.currentUsedPct : 50)
+                : Infinity;
+              if (remotePool[0].currentUsedPct + 5 < bestLocalPct) {
+                remoteTarget = remotePool[0];
+              }
+            }
+          }
+        }
+      }
+
+      if (!remoteTarget) {
+        try {
+          assertConcurrencyCapacity();
+          acquired = acquireAccountForThread(threadId, {
+            preferredAccountId: body.accountId || null,
+          });
+        } catch (err) {
+          localErr = err;
+          // Final fallback: if local acquisition failed (e.g. local accounts all needs_auth/busy/cooldown),
+          // try routing to an online peer node!
+          if (requestedAcc) {
+            const peerCandidates = findOnlineRemotePeersForAccount(requestedAcc);
+            if (peerCandidates.length > 0) remoteTarget = peerCandidates[0];
+          } else {
+            const remotePool = listClusterRemoteCandidates([]);
+            if (remotePool.length > 0) remoteTarget = remotePool[0];
+          }
+          if (!remoteTarget) throw localErr;
+        }
+      }
+
+      const account = acquired ? acquired.account : remoteTarget.account;
+      const prevAccountId = acquired ? acquired.prevAccountId : (thBeforeSend.activeAccountId || null);
+      const resumeTabUrl = acquired ? acquired.resumeTabUrl : null;
+      const resumedSameChat = acquired ? acquired.resumedSameChat : false;
+      const switchedAccount = acquired
+        ? acquired.switchedAccount
+        : Boolean(prevAccountId && prevAccountId !== account.id);
+      const hasPrior = acquired ? acquired.hasPrior : (thBeforeSend.messageCount || 0) > 0;
 
       // Resolve validated local attachment paths (must live inside uploads dir)
       const uploadsDir = path.resolve(getUploadsDir());
@@ -1892,11 +2244,46 @@ const server = http.createServer(async (req, res) => {
         tabUrl: resumeTabUrl || null,
       });
 
+      if (remoteTarget) {
+        const remoteDispatched = await dispatchToRemotePeer({
+          peerBaseUrl: remoteTarget.peerBaseUrl,
+          peerNode: remoteTarget.peerNode,
+          accountId: account.id,
+          prompt,
+          dispatchedPrompt: fullPrompt,
+          resumeTabUrl: null,
+          nomsodSessionId: effectiveSessionId,
+          title: prompt.slice(0, 80),
+          attachmentPaths,
+        });
+        updateTask(
+          task.taskId,
+          { resultSource: `remote:${remoteTarget.peerNode}` },
+          `Delegated to ${remoteTarget.peerNode} (remote task ${remoteDispatched.remoteTaskId})`
+        );
+        startRemoteTaskPolling({
+          localTaskId: task.taskId,
+          peerBaseUrl: remoteTarget.peerBaseUrl,
+          peerNode: remoteTarget.peerNode,
+          remoteTaskId: remoteDispatched.remoteTaskId,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          taskId: task.taskId,
+          assignedAccountId: account.id,
+          executedOnNode: remoteTarget.peerNode,
+          resumedSameChat: false,
+          switchedAccount,
+        });
+        return;
+      }
+
       spawnRunnerForTask(task.taskId);
       sendJson(res, 200, {
         ok: true,
         taskId: task.taskId,
         assignedAccountId: account.id,
+        executedOnNode: getLocalNodeName(),
         resumedSameChat,
         switchedAccount,
       });
@@ -1975,6 +2362,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const raw = getTaskRaw(body.taskId);
       if (!raw) return sendJson(res, 404, { ok: false, error: "Task not found" });
+      const remoteRef = remoteTaskMap.get(body.taskId);
+      if (remoteRef) {
+        remoteTaskMap.delete(body.taskId);
+        void fetch(`${remoteRef.peerBaseUrl}/api/cluster/tasks/${encodeURIComponent(remoteRef.remoteTaskId)}/cancel`, {
+          method: "POST",
+          headers: { "x-workers-token": SHARED_TOKEN },
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => {});
+      }
       if (raw.chromePid) killPidTree(raw.chromePid);
       if (raw.runnerPid) killPidTree(raw.runnerPid);
       updateTask(body.taskId, {
@@ -2036,6 +2432,7 @@ async function syncClusterRegistryWithPeers() {
   try {
     const localExport = exportAccountRegistry();
     for (const peerBase of peers) {
+      let peerHostNode = null;
       try {
         const pullRes = await fetch(`${peerBase}/api/cluster/registry`, {
           headers: { "x-workers-token": SHARED_TOKEN },
@@ -2044,11 +2441,25 @@ async function syncClusterRegistryWithPeers() {
         if (pullRes.ok) {
           const remote = await pullRes.json();
           if (remote?.ok && Array.isArray(remote.accounts)) {
+            peerHostNode = remote.hostNode || null;
+            if (peerHostNode) {
+              peerDirectory.set(peerHostNode, {
+                baseUrl: peerBase,
+                hostNode: peerHostNode,
+                online: true,
+                lastSeenAt: Date.now(),
+              });
+            }
             mergeAccountRegistry(remote.accounts, { remoteNodeName: remote.hostNode });
           }
         }
       } catch {
-        // peer may be offline; ignore
+        // mark any known peer at this baseUrl as offline
+        for (const [k, v] of peerDirectory.entries()) {
+          if (v.baseUrl === peerBase) {
+            peerDirectory.set(k, { ...v, online: false });
+          }
+        }
       }
       try {
         await fetch(`${peerBase}/api/cluster/registry/merge`, {

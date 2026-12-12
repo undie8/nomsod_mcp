@@ -592,6 +592,19 @@ export function getTaskRaw(taskId) {
   return rowToTask(db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId));
 }
 
+export function getLatestTaskEvent(taskId) {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT event_id, type, message, time FROM task_events WHERE task_id = ? ORDER BY event_id DESC LIMIT 1")
+    .get(taskId);
+  if (!row) return null;
+  return { eventId: Number(row.event_id), type: row.type, message: row.message, time: row.time };
+}
+
+export function isAccountLocallyEligible(account, nowMs = Date.now()) {
+  return isAccEligibleForWork(account, nowMs);
+}
+
 // Backwards-compatible snapshot helper for callers expecting loadState()
 export function loadState() {
   const db = getDb();
@@ -1891,7 +1904,7 @@ export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 
 
     if (t.runnerPid && !pidAlive) {
       zombie.push({ ...item, health: "zombie", reason: `Runner PID ${t.runnerPid} is not alive` });
-    } else if (!t.runnerPid && ageSec >= 15) {
+    } else if (!t.runnerPid && !String(t.resultSource || "").startsWith("remote:") && ageSec >= 15) {
       zombie.push({ ...item, health: "zombie", reason: `No runner PID attached after ${ageSec}s` });
     } else if (nowMs - lastMs >= safeStalledMs) {
       stalled.push({ ...item, health: "stalled", reason: `No progress for ${ageSec}s` });
@@ -1968,9 +1981,11 @@ export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 
   };
 }
 
-export function getPoolBoard(limitTasks = 15) {
+export function getPoolBoard(limitTasks = 15, options = {}) {
   const db = getDb();
   const nowMs = Date.now();
+  const localNode = getLocalNodeName();
+  const onlinePeerNodes = options?.onlinePeerNodes instanceof Set ? options.onlinePeerNodes : null;
   const activeCtrlCutoffIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
   const runningTaskRows = db
     .prepare("SELECT assigned_account_id, controller_account_id, controller_email FROM tasks WHERE status = 'running'")
@@ -1996,8 +2011,52 @@ export function getPoolBoard(limitTasks = 15) {
     if (a.status === "cooldown" && a.cooldownUntil && Date.parse(a.cooldownUntil) <= nowMs) {
       effectiveStatus = "idle";
     }
-    const u = a.usage || null;
-    const isWorking = effectiveStatus === "busy" || activeWorkerIds.has(a.id);
+    const nodeStates = withUpdatedLocalNodeState(a.nodeStates, { ...a, status: effectiveStatus }, a.updatedAt);
+
+    // Compute cluster-wide effective status & readyNodes across local + reachable peer nodes
+    const readyNodes = [];
+    const busyNodes = [];
+    const cooldownNodes = [];
+    for (const [nodeName, ns] of Object.entries(nodeStates)) {
+      const isSelf = nodeName === localNode;
+      if (!isSelf && onlinePeerNodes && !onlinePeerNodes.has(nodeName)) continue;
+      let nStatus = ns?.status || "needs_auth";
+      if (nStatus === "cooldown" && ns?.cooldownUntil && Date.parse(ns.cooldownUntil) <= nowMs) {
+        nStatus = "idle";
+      }
+      if (nStatus === "idle") readyNodes.push(nodeName);
+      else if (nStatus === "busy") busyNodes.push(nodeName);
+      else if (nStatus === "cooldown") cooldownNodes.push(nodeName);
+    }
+    const clusterStatus =
+      effectiveStatus === "busy"
+        ? "busy"
+        : effectiveStatus === "idle"
+          ? "idle"
+          : readyNodes.length > 0
+            ? "idle"
+            : busyNodes.length > 0
+              ? "busy"
+              : effectiveStatus === "cooldown" || cooldownNodes.length > 0
+                ? "cooldown"
+                : effectiveStatus;
+
+    let u = a.usage || null;
+    if (!u) {
+      for (const [nodeName, ns] of Object.entries(nodeStates)) {
+        if (nodeName !== localNode && onlinePeerNodes && !onlinePeerNodes.has(nodeName)) continue;
+        if (typeof ns?.currentUsedPct === "number" || typeof ns?.weeklyUsedPct === "number") {
+          u = {
+            plan: ns.plan || null,
+            currentUsedPct: ns.currentUsedPct,
+            weeklyUsedPct: ns.weeklyUsedPct,
+            checkedAt: ns.updatedAt || null,
+          };
+          break;
+        }
+      }
+    }
+    const isWorking = clusterStatus === "busy" || activeWorkerIds.has(a.id);
     const isCoordinating =
       activeCtrlIds.has(a.id) || (a.email && activeCtrlEmails.has(String(a.email).trim().toLowerCase()));
     const liveRole = isWorking ? "working" : isCoordinating ? "controller" : "pool";
@@ -2009,9 +2068,11 @@ export function getPoolBoard(limitTasks = 15) {
       liveRole,
       hostNode: a.hostNode,
       headless: a.headless,
-      status: effectiveStatus,
-      cooldownUntil: effectiveStatus === "cooldown" ? a.cooldownUntil : null,
-      cooldownRemainingMin: effectiveStatus === "cooldown" ? minsUntil(a.cooldownUntil, nowMs) : null,
+      status: clusterStatus,
+      localStatus: effectiveStatus,
+      readyNodes,
+      cooldownUntil: clusterStatus === "cooldown" ? a.cooldownUntil : null,
+      cooldownRemainingMin: clusterStatus === "cooldown" ? minsUntil(a.cooldownUntil, nowMs) : null,
       usage: u
         ? {
             plan: u.plan,
@@ -2029,7 +2090,7 @@ export function getPoolBoard(limitTasks = 15) {
       lastUsedAt: a.lastUsedAt,
       lastError: a.lastError,
       profileExists: fs.existsSync(a.profileDir),
-      nodeStates: withUpdatedLocalNodeState(a.nodeStates, { ...a, status: effectiveStatus }, a.updatedAt),
+      nodeStates,
     };
   });
 
