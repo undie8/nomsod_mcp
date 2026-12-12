@@ -27,6 +27,7 @@ import {
   getMaxConcurrentWorkers,
   getOrCreateDashboardToken,
   getPoolBoard,
+  getProfilesBaseDir,
   getTaskRaw,
   getThreadMeta,
   getThreadWithLiveEvents,
@@ -778,7 +779,10 @@ const HTML = `<!doctype html>
           <div id="healthStrip" style="display:flex;flex-direction:column;gap:8px;margin-bottom:18px;"></div>
           <div class="section-title">
             <span>Accounts &amp; Live Quota Timers</span>
-            <span id="accCount"></span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <button class="btn sm primary" onclick="smartLogin()">+ ล็อกอินบัญชีบนเครื่องนี้</button>
+              <span id="accCount"></span>
+            </div>
           </div>
           <div class="grid" id="accountsGrid"></div>
           <div class="section-title">
@@ -1537,6 +1541,19 @@ const HTML = `<!doctype html>
       });
       showToast(res.ok ? "อัปเดตโควตาแล้ว" : ("Error: " + res.error));
       await refresh();
+    };
+
+    window.smartLogin = async () => {
+      const res = await api("/api/smart-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      showToast(
+        res.ok
+          ? "เปิด Chrome แล้ว — ล็อกอินเมลไหนก็ได้ พอปิดหน้าต่างระบบจะจัดเข้าการ์ดให้อัตโนมัติ"
+          : ("Error: " + res.error)
+      );
     };
 
     window.takeover = async (accountId) => {
@@ -2305,22 +2322,152 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const moveProfileDirSafe = (srcDir, dstDir) => {
+      if (!srcDir || !dstDir || path.resolve(srcDir) === path.resolve(dstDir)) return;
+      if (!fs.existsSync(srcDir)) return;
+      if (fs.existsSync(dstDir)) {
+        fs.rmSync(dstDir, { recursive: true, force: true });
+      }
+      fs.mkdirSync(path.dirname(dstDir), { recursive: true });
+      try {
+        fs.renameSync(srcDir, dstDir);
+      } catch {
+        fs.cpSync(srcDir, dstDir, { recursive: true });
+        fs.rmSync(srcDir, { recursive: true, force: true });
+      }
+    };
+
+    const bindProfileToDetectedEmail = ({ sourceProfileDir, sourceAccountId, detectedEmail, usage }) => {
+      const emailLower = String(detectedEmail || "").trim().toLowerCase();
+      if (!emailLower) {
+        if (sourceAccountId && usage) {
+          recordAccountUsage(sourceAccountId, usage);
+          return { accountId: sourceAccountId, ok: true, detectedEmail: null, routedTo: sourceAccountId, error: null };
+        }
+        return { accountId: sourceAccountId || null, ok: false, detectedEmail: null, error: "ไม่พบอีเมลที่ล็อกอินในหน้า Gemini" };
+      }
+
+      const allAccounts = listAccounts();
+      let targetAcc = allAccounts.find((a) => String(a.email || "").trim().toLowerCase() === emailLower);
+
+      // Same card as expected -> normal usage update
+      if (targetAcc && sourceAccountId && targetAcc.id === sourceAccountId) {
+        recordAccountUsage(targetAcc.id, usage);
+        return { accountId: targetAcc.id, ok: true, detectedEmail: emailLower, routedTo: targetAcc.id, error: null };
+      }
+
+      // Matched a different existing card -> auto-move profile into that card (zero re-login!)
+      if (targetAcc) {
+        if (targetAcc.status === "busy") {
+          return {
+            accountId: targetAcc.id,
+            ok: false,
+            detectedEmail: emailLower,
+            error: `บัญชี ${targetAcc.id} กำลังรันงานอยู่บนเครื่องนี้ กรุณารอให้งานเสร็จก่อน`,
+          };
+        }
+        moveProfileDirSafe(sourceProfileDir, targetAcc.profileDir);
+        if (sourceAccountId && sourceAccountId !== targetAcc.id) {
+          const srcAcc = getAccount(sourceAccountId);
+          if (srcAcc) {
+            fs.mkdirSync(srcAcc.profileDir, { recursive: true });
+            setAccountState(srcAcc.id, { status: "needs_auth", lastError: null });
+          }
+        }
+        recordAccountUsage(targetAcc.id, usage);
+        return {
+          accountId: targetAcc.id,
+          ok: true,
+          detectedEmail: emailLower,
+          routedTo: targetAcc.id,
+          autoMovedFrom: sourceAccountId || "smart-login",
+          error: null,
+        };
+      }
+
+      // Brand-new email not in cluster yet -> auto-create card & bind profile
+      const baseId = sanitizeId(emailLower.split("@")[0], "worker");
+      let newId = baseId;
+      let suffix = 2;
+      while (getAccount(newId)) {
+        newId = `${baseId}-${suffix++}`;
+      }
+      const created = upsertAccount({ id: newId, email: emailLower, status: "idle", role: "pool" });
+      moveProfileDirSafe(sourceProfileDir, created.profileDir);
+      if (sourceAccountId) {
+        const srcAcc = getAccount(sourceAccountId);
+        if (srcAcc) {
+          fs.mkdirSync(srcAcc.profileDir, { recursive: true });
+          setAccountState(srcAcc.id, { status: "needs_auth", lastError: null });
+        }
+      }
+      recordAccountUsage(created.id, usage);
+      return {
+        accountId: created.id,
+        ok: true,
+        detectedEmail: emailLower,
+        routedTo: created.id,
+        createdNew: true,
+        error: null,
+      };
+    };
+
     const verifyAccountQuotaAndEmail = async (acc) => {
       const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
       if (r.needsAuth) {
         setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
         return { accountId: acc.id, ok: false, error: r.error || "Sign-in required" };
       }
-      if (r.detectedEmail && acc.email && r.detectedEmail.toLowerCase() !== acc.email.toLowerCase()) {
-        const mismatchErr = `ล็อกอินผิดอีเมล (พบ ${r.detectedEmail} แต่การ์ดนี้คือ ${acc.email})`;
-        setAccountState(acc.id, { status: "needs_auth", lastError: mismatchErr });
-        return { accountId: acc.id, ok: false, detectedEmail: r.detectedEmail, error: mismatchErr };
-      }
       if (r.ok && r.usage) {
+        if (r.detectedEmail) {
+          return bindProfileToDetectedEmail({
+            sourceProfileDir: acc.profileDir,
+            sourceAccountId: acc.id,
+            detectedEmail: r.detectedEmail,
+            usage: r.usage,
+          });
+        }
         recordAccountUsage(acc.id, r.usage);
       }
       return { accountId: acc.id, ok: r.ok, detectedEmail: r.detectedEmail || null, error: r.error || null };
     };
+
+    if (req.method === "POST" && pathname === "/api/smart-login") {
+      const tempName = `gw-login-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+      const tempDir = path.join(getProfilesBaseDir(), tempName);
+      fs.mkdirSync(tempDir, { recursive: true });
+      const launched = await launchProfileBrowser({ profileDir: tempDir, headless: false, detach: true });
+      if (launched.child && typeof launched.child.once === "function") {
+        launched.child.once("exit", () => {
+          setTimeout(async () => {
+            try {
+              const r = await checkGeminiUsage({ profileDir: tempDir, headless: true });
+              if (r.ok && r.usage && r.detectedEmail) {
+                bindProfileToDetectedEmail({
+                  sourceProfileDir: tempDir,
+                  sourceAccountId: null,
+                  detectedEmail: r.detectedEmail,
+                  usage: r.usage,
+                });
+                void syncClusterRegistryWithPeers();
+              }
+            } catch {
+              // ignore background smart-login errors
+            } finally {
+              try {
+                if (fs.existsSync(tempDir)) {
+                  fs.rmSync(tempDir, { recursive: true, force: true });
+                }
+              } catch {
+                // ignore cleanup errors
+              }
+            }
+          }, 1500);
+        });
+      }
+      sendJson(res, 200, { ok: true, pid: launched.pid });
+      return;
+    }
 
     if (req.method === "POST" && pathname === "/api/quota-check") {
       const body = await readBody(req);
