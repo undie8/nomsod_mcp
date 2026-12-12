@@ -41,6 +41,33 @@ export interface DashboardInstallInvite {
   macosCommand: string;
 }
 
+export interface DashboardSupportCreateResult {
+  sessionId: string;
+  deviceId: string;
+  label?: string;
+  persistent: boolean;
+  supportMode: "ephemeral" | "persistent";
+  status: string;
+  redeemExpiresAt: string;
+  expiresAt: string | null;
+  cmdUrl: string;
+  ps1Url: string;
+  oneLiner: string;
+}
+
+export interface DashboardSupportSessionSummary {
+  sessionId: string;
+  deviceId: string;
+  label?: string;
+  persistent: boolean;
+  supportMode: "ephemeral" | "persistent";
+  status: string;
+  originNode: string;
+  redeemExpiresAt: string;
+  expiresAt: string | null;
+  online: boolean;
+}
+
 export interface DashboardDeps {
   oauth: OAuthService;
   nodeName: string;
@@ -49,6 +76,16 @@ export interface DashboardDeps {
   publicBaseUrl?: string;
   auditLogPath?: string;
   createInstallCommand?: (platform: "windows" | "macos") => DashboardInstallInvite;
+  createSupportSession?: (input: {
+    label?: string;
+    persistent?: boolean;
+    ttlMinutes?: number | null;
+  }) => Promise<DashboardSupportCreateResult>;
+  listSupportSessions?: () => Promise<DashboardSupportSessionSummary[]>;
+  revokeSupportSession?: (
+    sessionIdOrDeviceId: string,
+    reason?: string
+  ) => Promise<{ ok: boolean; status?: string; disconnected?: boolean }>;
   listJobs?: () => Promise<DashboardDeviceJobs[]>;
   listBackups?: () => Promise<DashboardBackupEntry[]>;
   listDevices: () => Array<{
@@ -612,6 +649,9 @@ const busySessions = new Set();
 let activeModalSessionId = null;
 let toastTimer = null;
 let lastEnroll = { windows: null, macos: null };
+let lastSupportInvite = null;
+let lastSupportLabel = "";
+let lastSupportMode = "permanent";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -1407,17 +1447,91 @@ async function generateInstallCommand(platform, boxEl, btnEl) {
   }
 }
 
-function makeLinkRow(name, value, copyLabel) {
+function makeLinkRow(name, value, copyLabel, extraAction) {
   const row = el("div", "link-row");
   const info = el("div", "link-info");
   info.appendChild(el("div", "link-name", name));
   info.appendChild(el("div", "link-val", value));
   row.appendChild(info);
+  const actions = el("div");
+  actions.style.display = "flex";
+  actions.style.gap = "6px";
+  actions.style.flexShrink = "0";
+  if (extraAction) actions.appendChild(extraAction);
   const btn = el("button", "", "Copy");
   btn.type = "button";
   btn.addEventListener("click", () => { void copyText(value, copyLabel || name); });
-  row.appendChild(btn);
+  actions.appendChild(btn);
+  row.appendChild(actions);
   return row;
+}
+
+async function generateSupportLink(labelVal, modeVal, btnEl) {
+  const prevLabel = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = "Generating...";
+  try {
+    const body = { label: (labelVal || "").trim() || undefined };
+    if (modeVal === "temp60") {
+      body.persistent = false;
+      body.ttlMinutes = 60;
+    } else if (modeVal === "temp240") {
+      body.persistent = false;
+      body.ttlMinutes = 240;
+    } else {
+      body.persistent = true;
+      body.ttlMinutes = null;
+    }
+    const res = await fetch("/dashboard/api/support/create", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.cmdUrl) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    lastSupportInvite = data;
+    showToast("Support link generated (valid 15m)");
+    void loadOverview();
+    renderList();
+  } catch {
+    showToast("Network error");
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = prevLabel;
+  }
+}
+
+async function revokeSupportSession(sessionId, btnEl) {
+  const prev = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = "Ending...";
+  try {
+    const res = await fetch("/dashboard/api/support/revoke", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ sessionIdOrDeviceId: sessionId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast("Failed: " + (data.error || res.status));
+      return;
+    }
+    if (lastSupportInvite && lastSupportInvite.sessionId === sessionId) {
+      lastSupportInvite = null;
+    }
+    showToast("Support session ended");
+    void loadOverview();
+  } catch {
+    showToast("Network error");
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = prev;
+  }
 }
 
 function renderInstallView(box) {
@@ -1431,6 +1545,107 @@ function renderInstallView(box) {
   r1.appendChild(makeLinkRow("Cluster Dashboard URL", base + "/", "Dashboard URL"));
   g1.appendChild(r1);
   wrap.appendChild(g1);
+
+  if (lastData && lastData.supportEnabled) {
+    const gs = el("div", "link-group");
+    gs.appendChild(el("h3", "", "Remote Support Mode (Windows Guest PC)"));
+    const rs = el("div", "link-rows");
+
+    const formRow = el("div", "link-row stack-mobile");
+    formRow.style.gap = "8px";
+    formRow.style.flexWrap = "wrap";
+
+    const labelInput = el("input");
+    labelInput.type = "text";
+    labelInput.placeholder = "Device label (e.g. เครื่องงานธุรการ)";
+    labelInput.value = lastSupportLabel;
+    labelInput.style.flex = "1 1 180px";
+    labelInput.style.minWidth = "160px";
+    labelInput.style.padding = "7px 10px";
+    labelInput.style.borderRadius = "7px";
+    labelInput.style.border = "1px solid var(--border)";
+    labelInput.style.background = "var(--bg)";
+    labelInput.style.color = "var(--text)";
+    labelInput.style.fontSize = "12.5px";
+    labelInput.addEventListener("input", () => { lastSupportLabel = labelInput.value; });
+
+    const modeSelect = el("select");
+    modeSelect.style.padding = "7px 10px";
+    modeSelect.style.borderRadius = "7px";
+    modeSelect.style.border = "1px solid var(--border)";
+    modeSelect.style.background = "var(--bg)";
+    modeSelect.style.color = "var(--text)";
+    modeSelect.style.fontSize = "12.5px";
+    for (const [val, txt] of [
+      ["permanent", "Permanent (ถาวร)"],
+      ["temp60", "Temporary (60 min)"],
+      ["temp240", "Temporary (4 hours)"]
+    ]) {
+      const opt = el("option", "", txt);
+      opt.value = val;
+      if (val === lastSupportMode) opt.selected = true;
+      modeSelect.appendChild(opt);
+    }
+    modeSelect.addEventListener("change", () => { lastSupportMode = modeSelect.value; });
+
+    const genBtn = el("button", "btn-primary", "Generate Support Link");
+    genBtn.type = "button";
+    genBtn.addEventListener("click", () => {
+      void generateSupportLink(labelInput.value, modeSelect.value, genBtn);
+    });
+
+    formRow.appendChild(labelInput);
+    formRow.appendChild(modeSelect);
+    formRow.appendChild(genBtn);
+    rs.appendChild(formRow);
+
+    if (lastSupportInvite) {
+      const dlLink = el("a", "btn-primary", "Download .cmd");
+      dlLink.href = lastSupportInvite.cmdUrl;
+      dlLink.setAttribute("download", "NomsodSupport.cmd");
+      dlLink.style.textDecoration = "none";
+      dlLink.style.display = "inline-flex";
+      dlLink.style.alignItems = "center";
+      dlLink.style.padding = "5px 10px";
+      dlLink.style.borderRadius = "7px";
+      dlLink.style.fontSize = "12px";
+
+      const titleLabel = lastSupportInvite.label ? " (" + lastSupportInvite.label + ")" : "";
+      const modeTag = lastSupportInvite.persistent ? "Permanent" : "Temporary";
+      rs.appendChild(makeLinkRow(
+        "Download Link — NomsodSupport.cmd" + titleLabel + " [" + modeTag + "]",
+        lastSupportInvite.cmdUrl,
+        "NomsodSupport.cmd URL",
+        dlLink
+      ));
+      rs.appendChild(makeLinkRow(
+        "PowerShell One-Liner" + titleLabel,
+        lastSupportInvite.oneLiner,
+        "PowerShell One-Liner"
+      ));
+    }
+
+    const activeSessions = (lastData.supportSessions || []).filter(s => s.status !== "revoked");
+    if (activeSessions.length > 0) {
+      for (const s of activeSessions) {
+        const sRow = el("div", "link-row");
+        const sInfo = el("div", "link-info");
+        const statusLabel = s.online ? "ONLINE" : String(s.status || "pending").toUpperCase();
+        const modeLabel = s.persistent ? "Permanent" : "Temporary";
+        sInfo.appendChild(el("div", "link-name", (s.label || s.deviceId) + " — " + statusLabel + " (" + modeLabel + ")"));
+        sInfo.appendChild(el("div", "link-val", s.deviceId + (s.expiresAt ? " • expires " + s.expiresAt : " • no expiry")));
+        sRow.appendChild(sInfo);
+        const endBtn = el("button", "", "End Support");
+        endBtn.type = "button";
+        endBtn.addEventListener("click", () => { void revokeSupportSession(s.sessionId, endBtn); });
+        sRow.appendChild(endBtn);
+        rs.appendChild(sRow);
+      }
+    }
+
+    gs.appendChild(rs);
+    wrap.appendChild(gs);
+  }
 
   if (lastData && lastData.installEnabled) {
     const g2 = el("div", "link-group");
@@ -1465,6 +1680,7 @@ function renderInstallView(box) {
   r3.appendChild(makeLinkRow("Windows Installer Script", base + "/install/windows.ps1", "Windows script URL"));
   r3.appendChild(makeLinkRow("macOS Installer Script", base + "/install/macos.sh", "macOS script URL"));
   r3.appendChild(makeLinkRow("Windows Latest Release JSON", base + "/releases/latest/windows.json", "Windows feed URL"));
+  r3.appendChild(makeLinkRow("Support Windows Latest Release JSON", base + "/releases/latest/support-windows.json", "Support Windows feed URL"));
   r3.appendChild(makeLinkRow("macOS Latest Release JSON", base + "/releases/latest/macos.json", "macOS feed URL"));
   g3.appendChild(r3);
   wrap.appendChild(g3);
@@ -1826,12 +2042,13 @@ export class ClusterDashboard {
         alerts.push(`Offline: ${offline.map(d => d.displayName).join(", ")}`);
       }
 
-      const [ctx, sessRes, memRes, upstreamMcps, relays] = await Promise.all([
+      const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
         this.deps.sessionStore.listSessions({ status: "all", query, limit: 30 }),
         this.deps.memoryStore.searchMemories({ query, limit: 30 }),
         this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([]),
-        this.deps.relayStore ? this.deps.relayStore.list() : Promise.resolve([])
+        this.deps.relayStore ? this.deps.relayStore.list() : Promise.resolve([]),
+        this.deps.listSupportSessions ? this.deps.listSupportSessions() : Promise.resolve([])
       ]);
 
       sendJson(res, 200, {
@@ -1842,6 +2059,8 @@ export class ClusterDashboard {
         version: this.deps.version,
         publicBaseUrl: resolveRequestBaseUrl(req, url, this.deps.publicBaseUrl),
         installEnabled: typeof this.deps.createInstallCommand === "function",
+        supportEnabled: typeof this.deps.createSupportSession === "function",
+        supportSessions,
         tunnelReady,
         alerts,
         devices: devices.map(d => ({
@@ -2288,6 +2507,81 @@ export class ClusterDashboard {
         expiresIn: invite.expiresIn,
         command: platform === "macos" ? invite.macosCommand : invite.windowsCommand
       });
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/support/create") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.createSupportSession) {
+        sendJson(res, 501, { error: "support_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const label = typeof body.label === "string" && body.label.trim() ? body.label.trim().slice(0, 120) : undefined;
+      const persistent = typeof body.persistent === "boolean" ? body.persistent : true;
+      const ttlMinutes =
+        body.ttlMinutes === null
+          ? null
+          : typeof body.ttlMinutes === "number" && Number.isFinite(body.ttlMinutes)
+            ? body.ttlMinutes
+            : undefined;
+      try {
+        const created = await this.deps.createSupportSession({ label, persistent, ttlMinutes });
+        sendJson(res, 200, { ok: true, ...created });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "support_create_failed" });
+      }
+      return true;
+    }
+
+    if (method === "POST" && url.pathname === "/dashboard/api/support/revoke") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!isSameOriginAction(req, url, true, this.deps.publicBaseUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return true;
+      }
+      if (!this.deps.revokeSupportSession) {
+        sendJson(res, 501, { error: "support_unavailable" });
+        return true;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "invalid_body";
+        sendJson(res, msg === "payload_too_large" ? 413 : 400, { error: msg });
+        return true;
+      }
+      const target = typeof body.sessionIdOrDeviceId === "string" ? body.sessionIdOrDeviceId.trim() : "";
+      if (!target) {
+        sendJson(res, 400, { error: "invalid_target" });
+        return true;
+      }
+      try {
+        const result = await this.deps.revokeSupportSession(target, "revoked_from_dashboard");
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "support_revoke_failed" });
+      }
       return true;
     }
 

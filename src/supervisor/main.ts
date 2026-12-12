@@ -885,6 +885,52 @@ const dashboard = new ClusterDashboard({
   publicBaseUrl: publicBase,
   auditLogPath: resolveToolAuditPath(root),
   createInstallCommand: platform => enrollment.createInvite(platform, 600),
+  createSupportSession: async input => {
+    const { session, redeemToken } = await supportSessions.createSession({
+      label: input.label,
+      persistent: input.persistent,
+      ttlMinutes: input.ttlMinutes
+    });
+    void syncSupportSessionsWithPeers();
+    const encodedToken = encodeURIComponent(redeemToken);
+    const cmdUrl = `${publicBase}/support/${encodedToken}/NomsodSupport.cmd`;
+    const ps1Url = `${publicBase}/support/${encodedToken}/run.ps1`;
+    return {
+      sessionId: session.sessionId,
+      deviceId: session.deviceId,
+      label: session.label,
+      persistent: session.persistent,
+      supportMode: session.persistent ? "persistent" : "ephemeral",
+      status: session.status,
+      redeemExpiresAt: new Date(session.redeemExpiresAtMs).toISOString(),
+      expiresAt: session.expiresAtMs !== null ? new Date(session.expiresAtMs).toISOString() : null,
+      cmdUrl,
+      ps1Url,
+      oneLiner: `irm '${psSingleQuote(ps1Url)}' | iex`
+    };
+  },
+  listSupportSessions: async () => {
+    const localOnline = hub.listDevices().filter(d => d.isSupportGuest && d.online).map(d => d.deviceId);
+    const peerLive = await fetchPeerSupportDevices();
+    const onlineSet = new Set<string>([
+      ...localOnline,
+      ...peerLive.filter(d => d.online).map(d => d.deviceId)
+    ]);
+    return supportSessions.listSessions().map(s => ({
+      sessionId: s.sessionId,
+      deviceId: s.deviceId,
+      label: s.label,
+      persistent: s.persistent,
+      supportMode: s.persistent ? "persistent" : "ephemeral",
+      status: s.status,
+      originNode: s.originNode,
+      redeemExpiresAt: new Date(s.redeemExpiresAtMs).toISOString(),
+      expiresAt: s.expiresAtMs !== null ? new Date(s.expiresAtMs).toISOString() : null,
+      online: onlineSet.has(s.deviceId)
+    }));
+  },
+  revokeSupportSession: async (sessionIdOrDeviceId, reason) =>
+    endSupportSessionAcrossCluster(sessionIdOrDeviceId, reason),
   listDevices: () => hub.listDevices(),
   listJobs: async () => {
     const devices = hub.listDevices().filter(d => d.online);
