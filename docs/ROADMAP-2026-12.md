@@ -47,5 +47,5 @@ Baseline: `v0.4.108` (`a688c87`) — Overall 3-Agent Review Score: **7.9 / 10**
 - [x] Full test suite (83/83 files, 602 passed) + Release `v0.4.113`.
 
 ## Phase 6 — Optional Rust Native Helper (`nomsod-native`, Zero `node-gyp`) (`v0.4.114`)
-- [ ] Build optional prebuilt Rust CLI/stdio helper (`native/nomsod-native`) with automatic TS fallback when absent: ripgrep-speed search + true cross-OS PTY (`portable-pty`) for `job-manager.ts`.
-- [ ] Tests + Subagent Review + Release `v0.4.114`.
+- [x] Build optional prebuilt Rust CLI/stdio helper (`native/nomsod-native`, pure Rust stdlib, 0 external crates, ~224 KB release binary) with automatic transparent TS fallback in `src/agent/native-helper.ts` and `src/agent/search-helper.ts`.
+- [x] Tests (`tests/phase6-native-helper.test.ts`) + Subagent Review + Release `v0.4.114`.

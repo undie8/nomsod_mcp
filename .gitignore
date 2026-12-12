@@ -10,3 +10,4 @@ dist/
 .DS_Store
 Thumbs.db
 build/
+native/nomsod-native/target/

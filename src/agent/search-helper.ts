@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import type { SearchMatch, SearchParams, SearchResult } from "../shared/search-types.js";
+import { tryNativeSearch } from "./native-helper.js";
 
 const DEFAULT_IGNORED_DIRS = new Set([
   "node_modules",
@@ -251,6 +252,21 @@ export async function searchFiles(params: SearchParams): Promise<SearchResult> {
     rootStats = await fs.stat(rootPath);
   } catch (err: any) {
     throw new Error(`Search path not found: ${rootPath} (${err?.code || "ENOENT"})`);
+  }
+
+  if (!rootStats.isFile() && !rootStats.isDirectory()) {
+    throw new Error(`Search path must be a file or directory: ${rootPath}`);
+  }
+
+  const nativeResult = await tryNativeSearch(
+    params,
+    rootPath,
+    maxResults,
+    DEFAULT_MAX_FILE_SIZE,
+    timeoutMs
+  );
+  if (nativeResult) {
+    return nativeResult;
   }
 
   if (rootStats.isFile()) {
