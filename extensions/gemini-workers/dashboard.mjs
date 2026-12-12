@@ -1239,10 +1239,9 @@ const HTML = `<!doctype html>
         const nodePillsHtml = nodeStateEntries.length
           ? '<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;">' +
               nodeStateEntries.map(([nodeName, ns]) => {
-                const pct = typeof ns?.currentUsedPct === "number" ? " · " + ns.currentUsedPct + "%" : "";
                 const isSelf = nodeName === board.hostNode;
                 return '<span class="pill ' + esc(ns?.status || "needs_auth") + '" title="สถานะบนเครื่อง ' + esc(nodeName) + '">' +
-                  esc(nodeName) + (isSelf ? " (นี้)" : "") + ": " + esc(ns?.status || "needs_auth") + pct + '</span>';
+                  esc(nodeName) + (isSelf ? " (นี้)" : "") + ": " + esc(ns?.status || "needs_auth") + '</span>';
               }).join("") +
             '</div>'
           : '';
@@ -2371,7 +2370,7 @@ const server = http.createServer(async (req, res) => {
           const srcAcc = getAccount(sourceAccountId);
           if (srcAcc) {
             fs.mkdirSync(srcAcc.profileDir, { recursive: true });
-            setAccountState(srcAcc.id, { status: "needs_auth", lastError: null });
+            setAccountState(srcAcc.id, { status: "needs_auth", lastError: null, clearUsage: true });
           }
         }
         recordAccountUsage(targetAcc.id, usage);
@@ -2398,7 +2397,7 @@ const server = http.createServer(async (req, res) => {
         const srcAcc = getAccount(sourceAccountId);
         if (srcAcc) {
           fs.mkdirSync(srcAcc.profileDir, { recursive: true });
-          setAccountState(srcAcc.id, { status: "needs_auth", lastError: null });
+          setAccountState(srcAcc.id, { status: "needs_auth", lastError: null, clearUsage: true });
         }
       }
       recordAccountUsage(created.id, usage);
@@ -2714,10 +2713,62 @@ async function syncClusterThreadsWithPeers() {
   }
 }
 
+const QUOTA_STALE_MS = Math.max(
+  3 * 60_000,
+  Number(process.env.NOMSOD_WORKERS_QUOTA_POLL_MS || 15 * 60_000),
+);
+let autoQuotaInFlight = false;
+
+async function autoRefreshStaleQuotas() {
+  if (autoQuotaInFlight) return;
+  autoQuotaInFlight = true;
+  try {
+    reconcileStaleTasks();
+    const candidates = listAccounts().filter(
+      (a) => a.status === "idle" || (a.status === "cooldown" && !a.manualCooldown),
+    );
+    let checkedAny = false;
+    for (const acc of candidates) {
+      const checkedAtMs = acc.usage?.checkedAt ? Date.parse(acc.usage.checkedAt) : NaN;
+      const resetAtMs = acc.usage?.currentResetAt ? Date.parse(acc.usage.currentResetAt) : NaN;
+      const resetPassed =
+        Number.isFinite(resetAtMs) &&
+        resetAtMs <= Date.now() &&
+        typeof acc.usage?.currentUsedPct === "number" &&
+        acc.usage.currentUsedPct > 0;
+      const isStale = !Number.isFinite(checkedAtMs) || Date.now() - checkedAtMs >= QUOTA_STALE_MS;
+      if (!isStale && !resetPassed) continue;
+
+      try {
+        const latest = getAccount(acc.id);
+        if (!latest || latest.status === "busy" || latest.status === "needs_auth") continue;
+        const r = await checkGeminiUsage({ profileDir: latest.profileDir, headless: latest.headless });
+        if (r.needsAuth) {
+          setAccountState(latest.id, { status: "needs_auth", lastError: r.error });
+        } else if (r.ok && r.usage) {
+          recordAccountUsage(latest.id, r.usage);
+        }
+        checkedAny = true;
+      } catch {
+        // ignore transient headless check failures during background poll
+      }
+    }
+    if (checkedAny) {
+      void syncClusterRegistryWithPeers();
+    }
+  } finally {
+    autoQuotaInFlight = false;
+  }
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`Nomsod Gemini Workers Dashboard listening at http://${HOST}:${PORT}`);
   const initialSync = setTimeout(() => void syncClusterRegistryWithPeers(), 5_000);
   initialSync.unref();
   const periodicSync = setInterval(() => void syncClusterRegistryWithPeers(), 30_000);
   periodicSync.unref();
+  const initialQuotaPoll = setTimeout(() => void autoRefreshStaleQuotas(), 25_000);
+  initialQuotaPoll.unref();
+  const periodicQuotaPoll = setInterval(() => void autoRefreshStaleQuotas(), 2 * 60_000);
+  periodicQuotaPoll.unref();
 });

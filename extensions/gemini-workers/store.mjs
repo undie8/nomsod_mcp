@@ -48,12 +48,14 @@ function normalizeNodeStates(raw) {
 }
 
 function buildLocalNodeSnapshot(acc, nowIso) {
+  const status = acc.status || "needs_auth";
+  const hasLocalAuth = status !== "needs_auth";
   return normalizeNodeStateEntry({
-    status: acc.status || "needs_auth",
-    cooldownUntil: acc.cooldownUntil || null,
-    currentUsedPct: typeof acc.usage?.currentUsedPct === "number" ? acc.usage.currentUsedPct : null,
-    weeklyUsedPct: typeof acc.usage?.weeklyUsedPct === "number" ? acc.usage.weeklyUsedPct : null,
-    plan: acc.usage?.plan || null,
+    status,
+    cooldownUntil: hasLocalAuth ? (acc.cooldownUntil || null) : null,
+    currentUsedPct: hasLocalAuth && typeof acc.usage?.currentUsedPct === "number" ? acc.usage.currentUsedPct : null,
+    weeklyUsedPct: hasLocalAuth && typeof acc.usage?.weeklyUsedPct === "number" ? acc.usage.weeklyUsedPct : null,
+    plan: hasLocalAuth ? (acc.usage?.plan || null) : null,
     lastUsedAt: acc.lastUsedAt || null,
     lastError: acc.lastError || null,
     updatedAt: nowIso || acc.updatedAt || new Date().toISOString(),
@@ -956,6 +958,9 @@ export function setAccountState(accountId, patch) {
     if (!existing) return null;
     const now = new Date().toISOString();
     const next = { ...existing, ...patch, updatedAt: now };
+    if (patch.clearUsage) {
+      next.usage = null;
+    }
     next.nodeStates = withUpdatedLocalNodeState(existing.nodeStates, next, now);
     const manualCooldown =
       patch.status === "idle"
@@ -966,7 +971,7 @@ export function setAccountState(accountId, patch) {
 
     db.prepare(`
       UPDATE accounts
-      SET status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, note = ?, headless = ?, role = ?, node_states_json = ?, updated_at = ?
+      SET status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, note = ?, headless = ?, role = ?, usage_json = ?, node_states_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       next.status,
@@ -976,6 +981,7 @@ export function setAccountState(accountId, patch) {
       next.note || "",
       next.headless ? 1 : 0,
       next.role || "worker",
+      next.usage ? JSON.stringify(next.usage) : null,
       JSON.stringify(next.nodeStates),
       now,
       id
@@ -1058,6 +1064,7 @@ export function exportAccountRegistry() {
       role: a.role || "pool",
       headless: Boolean(a.headless),
       note: a.note || "",
+      usage: a.usage || null,
       updatedAt: a.updatedAt || nowIso,
       nodeStates,
     };
@@ -1106,11 +1113,12 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
         const resolvedRole = ["pool", "worker", "controller", "both"].includes(raw.role) ? raw.role : "pool";
         const mergedStates = { ...remoteStates };
         mergedStates[localNode] = buildLocalNodeSnapshot({ status: "needs_auth" }, nowIso);
+        const remoteUsageJson = raw.usage && typeof raw.usage === "object" ? JSON.stringify(raw.usage) : null;
         db.prepare(`
           INSERT INTO accounts (
             id, email, profile_name, profile_dir, role, host_node, headless, status,
             cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'needs_auth', NULL, 0, NULL, NULL, ?, NULL, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'needs_auth', NULL, 0, NULL, NULL, ?, ?, ?, ?, ?)
         `).run(
           accountId,
           typeof raw.email === "string" ? raw.email.trim() : "",
@@ -1120,6 +1128,7 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
           localNode,
           raw.headless === false ? 0 : 1,
           typeof raw.note === "string" ? raw.note.trim() : "",
+          remoteUsageJson,
           JSON.stringify(mergedStates),
           nowIso,
           nowIso
@@ -1147,12 +1156,23 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
         changed = true;
       }
 
+      // Account-level quota LWW sync: newest checkedAt wins across all cluster nodes
+      let nextUsage = existing.usage || null;
+      if (raw.usage && typeof raw.usage === "object" && raw.usage.checkedAt) {
+        const incCheckedMs = Date.parse(raw.usage.checkedAt);
+        const curCheckedMs = existing.usage?.checkedAt ? Date.parse(existing.usage.checkedAt) : -1;
+        if (Number.isFinite(incCheckedMs) && (!existing.usage || incCheckedMs > curCheckedMs)) {
+          nextUsage = raw.usage;
+          changed = true;
+        }
+      }
+
       if (changed) {
         db.prepare(`
           UPDATE accounts
-          SET email = ?, note = ?, node_states_json = ?
+          SET email = ?, note = ?, usage_json = ?, node_states_json = ?
           WHERE id = ?
-        `).run(nextEmail, nextNote, JSON.stringify(mergedStates), accountId);
+        `).run(nextEmail, nextNote, nextUsage ? JSON.stringify(nextUsage) : null, JSON.stringify(mergedStates), accountId);
         updated += 1;
       }
     }
