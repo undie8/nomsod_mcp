@@ -88,6 +88,43 @@ Copy-Item (Join-Path $Root "scripts\windows") (Join-Path $windowsStage "scripts\
 New-Item -ItemType Directory -Force -Path (Join-Path $windowsStage "scripts\bootstrap") | Out-Null
 Copy-Item (Join-Path $Root "scripts\bootstrap\windows.ps1") (Join-Path $windowsStage "scripts\bootstrap\windows.ps1") -Force
 
+# Bundle optional prebuilt Rust nomsod-native.exe helper when available (or build via cargo if installed)
+$nativeCrateDir = Join-Path $Root "native\nomsod-native"
+$nativeBinRelease = Join-Path $nativeCrateDir "target\release\nomsod-native.exe"
+$nativeBinPrebuilt = Join-Path $Root "build\windows\nomsod-native.exe"
+$cargoAttempted = $false
+$cargoOk = $false
+if ((Test-Path (Join-Path $nativeCrateDir "Cargo.toml")) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
+  $cargoAttempted = $true
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    Write-Host "Building optional nomsod-native.exe helper..."
+    & cargo build --release --manifest-path (Join-Path $nativeCrateDir "Cargo.toml") 2>&1 | ForEach-Object { Write-Host $_ }
+    if ($LASTEXITCODE -eq 0) {
+      $cargoOk = $true
+    } else {
+      Write-Warning "cargo build for nomsod-native exited with code $LASTEXITCODE; skipping stale release binary."
+    }
+  } catch {
+    Write-Warning ("Optional nomsod-native build skipped: " + $_.Exception.Message)
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+$nativeBinSource = ""
+if ($cargoOk -and (Test-Path $nativeBinRelease)) {
+  $nativeBinSource = $nativeBinRelease
+} elseif (-not $cargoAttempted -and (Test-Path $nativeBinRelease)) {
+  $nativeBinSource = $nativeBinRelease
+} elseif (-not $cargoAttempted -and (Test-Path $nativeBinPrebuilt)) {
+  $nativeBinSource = $nativeBinPrebuilt
+}
+if ($nativeBinSource) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $windowsStage "build\windows") | Out-Null
+  Copy-Item $nativeBinSource (Join-Path $windowsStage "build\windows\nomsod-native.exe") -Force
+}
+
 $macStage = Join-Path $stageRoot "macos"
 Copy-SharedFiles $macStage
 Copy-Item (Join-Path $Root "scripts\macos") (Join-Path $macStage "scripts\macos") -Recurse -Force
