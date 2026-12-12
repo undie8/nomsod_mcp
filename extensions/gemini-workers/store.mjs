@@ -307,9 +307,15 @@ function initSchema(db) {
   if (!threadCols.includes("origin")) {
     db.exec("ALTER TABLE threads ADD COLUMN origin TEXT NOT NULL DEFAULT 'dashboard'");
   }
+  if (!threadCols.includes("active_mode")) {
+    db.exec("ALTER TABLE threads ADD COLUMN active_mode TEXT DEFAULT 'work'");
+  }
   const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
   if (!taskCols.includes("started_at")) {
     db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT");
+  }
+  if (!taskCols.includes("selected_model")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN selected_model TEXT");
   }
   const accCols = db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name);
   if (!accCols.includes("node_states_json")) {
@@ -544,6 +550,7 @@ function rowToTask(r) {
     maxRetries: Number(r.max_retries ?? 2),
     notifyTelegram: r.notify_telegram !== 0,
     nomsodSessionId: r.nomsod_session_id || null,
+    selectedModel: r.selected_model || null,
     headless: Boolean(r.headless),
     timeoutSec: Number(r.timeout_sec) || 300,
     runnerPid: Number.isInteger(r.runner_pid) ? r.runner_pid : null,
@@ -1052,10 +1059,20 @@ export function recordAccountUsage(accountId, usage) {
       nextCooldown = null;
     }
 
+    const mergedUsage = {
+      ...(acc.usage && typeof acc.usage === "object" ? acc.usage : {}),
+      ...(usage && typeof usage === "object" ? usage : {}),
+    };
+    if (!Array.isArray(usage?.availableModels) && Array.isArray(acc.usage?.availableModels)) {
+      mergedUsage.availableModels = acc.usage.availableModels;
+    }
+    if (!usage?.currentModel && acc.usage?.currentModel) {
+      mergedUsage.currentModel = acc.usage.currentModel;
+    }
     const nextLastError = nextStatus === "idle" ? null : acc.lastError;
     const nextAcc = {
       ...acc,
-      usage,
+      usage: mergedUsage,
       status: nextStatus,
       cooldownUntil: nextCooldown,
       lastError: nextLastError,
@@ -1067,7 +1084,7 @@ export function recordAccountUsage(accountId, usage) {
       UPDATE accounts
       SET usage_json = ?, status = ?, cooldown_until = ?, manual_cooldown = ?, last_error = ?, node_states_json = ?, updated_at = ?
       WHERE id = ?
-    `).run(JSON.stringify(usage), nextStatus, nextCooldown || null, manualCooldown, nextLastError, JSON.stringify(nextAcc.nodeStates), nowIso, id);
+    `).run(JSON.stringify(mergedUsage), nextStatus, nextCooldown || null, manualCooldown, nextLastError, JSON.stringify(nextAcc.nodeStates), nowIso, id);
 
     return nextAcc;
   });
@@ -1367,6 +1384,7 @@ export function getThreadMeta(threadId) {
     title: th.title,
     activeAccountId: th.active_account_id || null,
     activeTabUrl: th.active_tab_url || null,
+    activeMode: th.active_mode === "chat" ? "chat" : "work",
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -1776,6 +1794,7 @@ export function updateThreadMeta(threadId, patch) {
     const nextTitle = patch.title !== undefined ? String(patch.title).slice(0, 100) : th.title;
     const nextAcc = patch.activeAccountId !== undefined ? patch.activeAccountId : th.active_account_id;
     const nextUrl = patch.activeTabUrl !== undefined ? patch.activeTabUrl : th.active_tab_url;
+    const nextMode = patch.activeMode !== undefined ? (patch.activeMode === "chat" ? "chat" : "work") : (th.active_mode || "work");
     const nextSummary = patch.rollingSummary !== undefined ? String(patch.rollingSummary || "") : th.rolling_summary;
     const nextUpto = patch.summaryUptoSeq !== undefined ? Number(patch.summaryUptoSeq) : th.summary_upto_seq;
     const nextLinkedSession =
@@ -1785,15 +1804,16 @@ export function updateThreadMeta(threadId, patch) {
 
     db.prepare(`
       UPDATE threads
-      SET title = ?, active_account_id = ?, active_tab_url = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
+      SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
       WHERE thread_id = ?
-    `).run(nextTitle, nextAcc, nextUrl, nextSummary, nextUpto, nextLinkedSession, now, threadId);
+    `).run(nextTitle, nextAcc, nextUrl, nextMode, nextSummary, nextUpto, nextLinkedSession, now, threadId);
 
     return {
       threadId,
       title: nextTitle,
       activeAccountId: nextAcc,
       activeTabUrl: nextUrl,
+      activeMode: nextMode,
       rollingSummary: nextSummary,
       summaryUptoSeq: nextUpto,
       linkedSessionId: nextLinkedSession,
@@ -1814,6 +1834,49 @@ export function getLatestThreadMessageSeq(threadId) {
  * - Plus recent completed turns after summary_upto_seq (up to maxChars = 14,000, preserving newlines/code)
  * - Properly excludes the current turn's own user prompt / running task so mid-task failover never duplicates it.
  */
+export function collectThreadHandoffAttachments(threadId, { maxFiles = 3 } = {}) {
+  if (!threadId) return [];
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT attachments_json, text FROM messages
+       WHERE thread_id = ?
+         AND (role = 'user' OR (role = 'assistant' AND status = 'done'))
+       ORDER BY seq DESC
+       LIMIT 16`
+    )
+    .all(threadId);
+
+  const seen = new Set();
+  const names = [];
+  for (const r of rows) {
+    if (names.length >= maxFiles) break;
+    const atts = safeJsonParse(r.attachments_json, []);
+    if (Array.isArray(atts)) {
+      for (const a of atts) {
+        const fname = a?.storedName ? path.basename(String(a.storedName)) : null;
+        if (fname && !seen.has(fname)) {
+          seen.add(fname);
+          names.push(fname);
+          if (names.length >= maxFiles) break;
+        }
+      }
+    }
+    if (names.length >= maxFiles) break;
+    const text = String(r.text || "");
+    const matches = text.match(/\/api\/uploads\/([a-zA-Z0-9._-]+)/g) || [];
+    for (const m of matches) {
+      const fname = path.basename(m);
+      if (fname && !seen.has(fname)) {
+        seen.add(fname);
+        names.push(fname);
+        if (names.length >= maxFiles) break;
+      }
+    }
+  }
+  return names;
+}
+
 export function buildThreadHandoffContext(
   threadId,
   { maxMessages = 10, maxChars = 14000, excludeTaskId = null, excludeLastUser = false } = {}
@@ -1986,6 +2049,7 @@ export function getThreadWithLiveEvents(threadId, { limit = 30, beforeSeq = null
     title: th.title,
     activeAccountId: th.active_account_id || null,
     activeTabUrl: th.active_tab_url || null,
+    activeMode: th.active_mode === "chat" ? "chat" : "work",
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -2043,6 +2107,7 @@ export function createTask({
   controllerChatUrl,
   wakeOnComplete = false,
   nomsodSessionId,
+  selectedModel = null,
   headless,
   timeoutSec,
   maxRetries = 2,
@@ -2081,10 +2146,10 @@ export function createTask({
         task_id, thread_id, resume_tab_url, title, prompt, dispatched_prompt, attachments_json,
         mention_nomsod, is_handoff_compact, assigned_account_id, controller_account_id,
         controller_email, controller_chat_url, wake_on_complete, can_auto_wake_controller,
-        tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id,
+        tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id, selected_model,
         headless, timeout_sec, runner_pid, chrome_pid, status, result_summary, result_source,
         artifact_paths_json, error, tab_url, last_event_id, created_at, started_at, updated_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, 'running', '', NULL, '[]', NULL, NULL, 0, ?, ?, ?, NULL)
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, 'running', '', NULL, '[]', NULL, NULL, 0, ?, ?, ?, NULL)
     `).run(
       taskId,
       threadId || null,
@@ -2104,6 +2169,7 @@ export function createTask({
       Math.max(0, Math.min(Number(maxRetries) || 0, 5)),
       notifyTelegram !== false ? 1 : 0,
       nomsodSessionId || null,
+      typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim().slice(0, 80) : null,
       headless === false ? 0 : 1,
       Number(timeoutSec) || 300,
       now,

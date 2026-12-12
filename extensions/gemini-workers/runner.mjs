@@ -379,6 +379,7 @@ try {
     timeoutSec: task.timeoutSec,
     mentionChip: taskMode === "chat" ? null : "Nomsod Mcp",
     tasksMode: taskMode !== "chat",
+    selectedModel: task.selectedModel || null,
     signal: ac.signal,
     isExternallyCompleted,
     onBrowserLaunched: (chromePid) => {
@@ -406,6 +407,14 @@ try {
   }
   const now = new Date().toISOString();
 
+  // Persist newly discovered models for this account even if quota page wasn't parsed
+  if (!res.usage && Array.isArray(res.availableModels) && res.availableModels.length > 0) {
+    recordAccountUsage(account.id, {
+      availableModels: res.availableModels,
+      currentModel: res.currentModel || null,
+    });
+  }
+
   appendWorkerHistory({
     ts: now,
     taskId,
@@ -415,6 +424,8 @@ try {
     accountId: account.id,
     accountEmail: account.email || null,
     mode: taskMode,
+    selectedModel: task.selectedModel || null,
+    currentModel: res.currentModel || null,
     browserBin: res.browserBin ? path.basename(res.browserBin) : null,
     isHeadlessShell: Boolean(res.isHeadlessShell),
     headless: Boolean(task.headless),

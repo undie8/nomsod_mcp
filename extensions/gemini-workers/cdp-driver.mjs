@@ -1256,6 +1256,109 @@ async function attachFilesToGemini(cdp, attachments, emit) {
   }
 }
 
+function buildFindModelMenuButtonJs() {
+  return `(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const direct = document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .input-area-switch button, button.input-area-switch');
+    if (direct && isVisible(direct)) {
+      return { found: true, currentModel: (direct.innerText || direct.textContent || "").replace(/\\s+/g, " ").trim() };
+    }
+    // Fallback: look for a visible menu button inside the bottom composer bar (e.g. "Neon", "Pro", "Flash", "Thinking", "Fast")
+    const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)});
+    const bar = composer ? (composer.closest('input-container, .input-area-container, form, .bottom-container') || composer.parentElement?.parentElement?.parentElement) : null;
+    if (bar) {
+      const btns = Array.from(bar.querySelectorAll('button, [role="button"]')).filter(isVisible);
+      for (const b of btns) {
+        const txt = (b.innerText || b.textContent || "").replace(/\\s+/g, " ").trim();
+        if (txt && txt.length >= 2 && txt.length <= 36 && !/^(ส่ง|send|งาน|tasks|แชท|chat|เครื่องมือ|tools|แนบ|upload)/i.test(txt)) {
+          if (b.getAttribute("aria-haspopup") || b.querySelector("mat-icon, svg")) {
+            return { found: true, currentModel: txt };
+          }
+        }
+      }
+    }
+    return { found: false, currentModel: null };
+  })()`;
+}
+
+async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
+  try {
+    const info = await cdp.evalJs(buildFindModelMenuButtonJs());
+    if (!info?.found) return { currentModel: null, availableModels: [] };
+
+    // Click model selector button to read the account's live available model list
+    await cdp.evalJs(`(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      let btn = document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .input-area-switch button, button.input-area-switch');
+      if (!btn || !isVisible(btn)) {
+        const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)});
+        const bar = composer ? (composer.closest('input-container, .input-area-container, form, .bottom-container') || composer.parentElement?.parentElement?.parentElement) : null;
+        if (bar) {
+          btn = Array.from(bar.querySelectorAll('button, [role="button"]')).find((b) => {
+            if (!isVisible(b)) return false;
+            const txt = (b.innerText || b.textContent || "").replace(/\\s+/g, " ").trim();
+            return txt && txt.length >= 2 && txt.length <= 36 && !/^(ส่ง|send|งาน|tasks|แชท|chat|เครื่องมือ|tools|แนบ|upload)/i.test(txt) && (b.getAttribute("aria-haspopup") || b.querySelector("mat-icon, svg"));
+          });
+        }
+      }
+      if (btn) btn.click();
+    })()`);
+    await sleep(450);
+
+    const menuRes = await cdp.evalJs(`(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const items = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container button.bard-mode-list-button, .cdk-overlay-container .mat-mdc-menu-item')).filter(isVisible);
+      const seen = new Set();
+      const models = [];
+      let selectedLabel = null;
+      const desired = ${JSON.stringify(String(desiredModel || "").trim().toLowerCase())};
+      for (const el of items) {
+        const lines = (el.innerText || el.textContent || "").split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+        if (!lines.length) continue;
+        const label = lines[0].slice(0, 60);
+        const description = lines.slice(1).join(" · ").slice(0, 120);
+        if (!label || seen.has(label.toLowerCase())) continue;
+        seen.add(label.toLowerCase());
+        models.push({ label, description });
+        if (desired && !selectedLabel && (label.toLowerCase() === desired || label.toLowerCase().includes(desired))) {
+          el.click();
+          selectedLabel = label;
+        }
+      }
+      return { models, selectedLabel };
+    })()`);
+
+    if (menuRes?.selectedLabel) {
+      emit?.("model", `Selected model "${menuRes.selectedLabel}"`);
+      await sleep(350);
+    } else {
+      // Close menu cleanly with Escape
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
+      await sleep(200);
+    }
+
+    return {
+      currentModel: menuRes?.selectedLabel || info.currentModel || null,
+      availableModels: Array.isArray(menuRes?.models) ? menuRes.models : [],
+    };
+  } catch {
+    return { currentModel: null, availableModels: [] };
+  }
+}
+
 export async function runGeminiWebWorker({
   profileDir,
   prompt,
@@ -1265,6 +1368,7 @@ export async function runGeminiWebWorker({
   timeoutSec = 300,
   mentionChip = "Nomsod Mcp",
   tasksMode = true,
+  selectedModel = null,
   autoApprovePermissions = process.env.NOMSOD_AUTO_APPROVE_MCP !== "0",
   signal,
   isExternallyCompleted,
@@ -1345,6 +1449,9 @@ export async function runGeminiWebWorker({
       }
     }
 
+    // 1.6 Discover this account's live available models & select requested model if specified
+    const modelInfo = await discoverAndOptionallySelectModel(browser.cdp, selectedModel, emit);
+
     // 1.8 Upload file/image attachments if provided
     if (Array.isArray(attachments) && attachments.length > 0) {
       await attachFilesToGemini(browser.cdp, attachments, emit);
@@ -1411,17 +1518,35 @@ export async function runGeminiWebWorker({
       }
       if (isExternallyCompleted?.()) {
         emit("reported", "Worker reported completion directly via worker_task_report");
+        // Wait briefly for Gemini Web to finish rendering its final response & any generated <img> in the DOM
+        const settleDeadline = Date.now() + 14_000;
+        while (Date.now() < settleDeadline) {
+          const cur = await browser.cdp.evalJs(buildReadStateJs()).catch(() => null);
+          if (cur?.url) lastTabUrl = cur.url;
+          if (cur && !cur.isGenerating) {
+            await sleep(900);
+            break;
+          }
+          await sleep(800);
+        }
         const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
         const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
+        const usage = usageRes?.ok ? usageRes.usage : null;
+        if (usage && modelInfo.availableModels.length) {
+          usage.availableModels = modelInfo.availableModels;
+          usage.currentModel = modelInfo.currentModel;
+        }
         return {
           outcome: "reported",
           tabUrl: lastTabUrl,
           browserBin: browser.browserBin || null,
           isHeadlessShell: Boolean(browser.isHeadlessShell),
           autoApprovedPermissions,
+          availableModels: modelInfo.availableModels,
+          currentModel: modelInfo.currentModel,
           images: Array.isArray(structured?.images) ? structured.images : [],
           chips: Array.isArray(structured?.chips) ? structured.chips : [],
-          usage: usageRes?.ok ? usageRes.usage : null,
+          usage,
         };
       }
 
@@ -1510,17 +1635,34 @@ export async function runGeminiWebWorker({
     }
 
     if (isExternallyCompleted?.()) {
+      const settleDeadline = Date.now() + 14_000;
+      while (Date.now() < settleDeadline) {
+        const cur = await browser.cdp.evalJs(buildReadStateJs()).catch(() => null);
+        if (cur?.url) lastTabUrl = cur.url;
+        if (cur && !cur.isGenerating) {
+          await sleep(900);
+          break;
+        }
+        await sleep(800);
+      }
       const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
       const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
+      const usage = usageRes?.ok ? usageRes.usage : null;
+      if (usage && modelInfo.availableModels.length) {
+        usage.availableModels = modelInfo.availableModels;
+        usage.currentModel = modelInfo.currentModel;
+      }
       return {
         outcome: "reported",
         tabUrl: lastTabUrl,
         browserBin: browser.browserBin || null,
         isHeadlessShell: Boolean(browser.isHeadlessShell),
         autoApprovedPermissions,
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
         images: Array.isArray(structured?.images) ? structured.images : [],
         chips: Array.isArray(structured?.chips) ? structured.chips : [],
-        usage: usageRes?.ok ? usageRes.usage : null,
+        usage,
       };
     }
 
@@ -1534,10 +1676,16 @@ export async function runGeminiWebWorker({
     const chips = Array.isArray(structured?.chips) ? structured.chips : [];
     const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
     const usage = usageRes?.ok ? usageRes.usage : null;
+    if (usage && modelInfo.availableModels.length) {
+      usage.availableModels = modelInfo.availableModels;
+      usage.currentModel = modelInfo.currentModel;
+    }
     const diagMeta = {
       browserBin: browser.browserBin || null,
       isHeadlessShell: Boolean(browser.isHeadlessShell),
       autoApprovedPermissions,
+      availableModels: modelInfo.availableModels,
+      currentModel: modelInfo.currentModel,
       images,
       chips,
     };

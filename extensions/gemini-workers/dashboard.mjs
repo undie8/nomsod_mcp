@@ -15,6 +15,7 @@ import {
   acquireAccountForThread,
   appendThreadMessage,
   buildThreadHandoffContext,
+  collectThreadHandoffAttachments,
   countRunningTasks,
   createTask,
   createThread,
@@ -129,6 +130,7 @@ async function dispatchToRemotePeer({
   dispatchedPrompt,
   handoffContext = "",
   mode = "work",
+  selectedModel = null,
   resumeTabUrl = null,
   nomsodSessionId = null,
   title = "",
@@ -160,6 +162,7 @@ async function dispatchToRemotePeer({
       dispatchedPrompt,
       handoffContext,
       mode,
+      selectedModel,
       resumeTabUrl,
       nomsodSessionId,
       title,
@@ -180,6 +183,7 @@ function startRemoteTaskPolling({ localTaskId, peerBaseUrl, peerNode, remoteTask
   remoteTaskMap.set(localTaskId, { peerBaseUrl, peerNode, remoteTaskId });
   let lastMirroredEventId = 0;
   let consecutiveErrors = 0;
+  let doneWhileChromeAliveTicks = 0;
   const startedAt = Date.now();
   const maxPollMs = 10 * 60_000;
 
@@ -217,6 +221,12 @@ function startRemoteTaskPolling({ localTaskId, peerBaseUrl, peerNode, remoteTask
         updateTask(localTaskId, {}, `[${peerNode}] ${data.latestEvent.message}`);
       }
       if (rt.status !== "running") {
+        // Wait for remote runner to finish capturing inline generated images after worker_task_report (chromePid becomes null)
+        if (rt.status === "done" && rt.chromePid && doneWhileChromeAliveTicks < 10) {
+          doneWhileChromeAliveTicks += 1;
+          setTimeout(tick, 1800);
+          return;
+        }
         remoteTaskMap.delete(localTaskId);
         // Mirror any inline generated images from peer's /api/uploads/ so local dashboard renders them offline
         const summaryText = String(rt.resultSummary || "");
@@ -814,6 +824,8 @@ const HTML = `<!doctype html>
                 </select>
                 <span class="brand-sub">ไอดี:</span>
                 <select id="chatAccountSelect"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
+                <span class="brand-sub">โมเดล:</span>
+                <select id="chatModelSelect" title="โมเดลของไอดีที่เลือก (ดึงจาก Gemini Web ของไอดีนั้นจริง)"><option value="">ค่าเริ่มต้นของไอดี</option></select>
                 <span class="brand-sub" id="stickyHint"></span>
               </div>
               <button class="btn primary" id="btnSendChat">
@@ -875,6 +887,8 @@ const HTML = `<!doctype html>
     let lastSidebarSig = "";
     let lastPoolSig = "";
     let lastSelectSig = "";
+    let lastModelSig = "";
+    let lastSyncedModeThreadId = null;
     let renderedThreadId = null;
     let renderedMsgSigs = new Map();
 
@@ -1107,6 +1121,46 @@ const HTML = `<!doctype html>
       return [m.seq, m.status, m.text?.length || 0, m.text?.slice(-40) || "", m.latestEvent || "", m.error || "", m.tabUrl || "", (m.artifactPaths || []).length].join("|");
     }
 
+    function renderModelSelect() {
+      const modelSel = document.getElementById("chatModelSelect");
+      if (!modelSel) return;
+      const workers = boardData?.accounts || [];
+      const accSelVal = document.getElementById("chatAccountSelect")?.value || "";
+      const targetAccId = activeThreadMeta?.activeAccountId || accSelVal || "";
+      const targetAcc = targetAccId ? workers.find(a => a.id === targetAccId) : null;
+
+      const modelList = [];
+      const seen = new Set();
+      const addModels = (arr) => {
+        for (const m of (Array.isArray(arr) ? arr : [])) {
+          const label = typeof m === "string" ? m : String(m?.label || "").trim();
+          if (!label || seen.has(label.toLowerCase())) continue;
+          seen.add(label.toLowerCase());
+          modelList.push({ label, description: typeof m === "object" ? String(m?.description || "") : "" });
+        }
+      };
+      if (targetAcc) {
+        addModels(targetAcc.usage?.availableModels);
+      } else {
+        for (const a of workers) addModels(a.usage?.availableModels);
+      }
+
+      const curHint = targetAcc?.usage?.currentModel ? " (" + targetAcc.usage.currentModel + ")" : "";
+      const sig = targetAccId + "|" + curHint + "|" + JSON.stringify(modelList.map(m => m.label));
+      if (sig === lastModelSig) return;
+      lastModelSig = sig;
+
+      const prevVal = modelSel.value;
+      modelSel.innerHTML =
+        '<option value="">ค่าเริ่มต้นของไอดี' + esc(curHint) + '</option>' +
+        modelList.map(m => '<option value="' + esc(m.label) + '">' + esc(m.label) + (m.description ? ' — ' + esc(m.description.slice(0, 42)) : '') + '</option>').join("");
+      if (prevVal && modelList.some(m => m.label === prevVal)) {
+        modelSel.value = prevVal;
+      } else {
+        modelSel.value = "";
+      }
+    }
+
     function renderChatHeaderAndControls() {
       const sel = document.getElementById("chatAccountSelect");
       const workers = boardData?.accounts || [];
@@ -1130,14 +1184,25 @@ const HTML = `<!doctype html>
       const btnSend = document.getElementById("btnSendChat");
 
       if (!activeThreadMeta) {
+        lastSyncedModeThreadId = null;
         titleEl.textContent = "แชทใหม่";
         badgesEl.innerHTML = "";
         linksEl.innerHTML = "";
         sel.disabled = false;
         hintEl.textContent = "ส่งครั้งแรกจะเลือกไอดีที่โควตาเหลือน้อยสุด";
         btnSend.disabled = isSending;
+        renderModelSelect();
         return;
       }
+
+      if (lastSyncedModeThreadId !== activeThreadMeta.threadId) {
+        lastSyncedModeThreadId = activeThreadMeta.threadId;
+        const modeSel = document.getElementById("chatModeSelect");
+        if (modeSel && activeThreadMeta.activeMode) {
+          modeSel.value = activeThreadMeta.activeMode === "chat" ? "chat" : "work";
+        }
+      }
+      renderModelSelect();
 
       titleEl.textContent = activeThreadMeta.title || "แชทใหม่";
       const activeAcc = (boardData?.accounts || []).find(a => a.id === activeThreadMeta.activeAccountId);
@@ -1690,6 +1755,7 @@ const HTML = `<!doctype html>
           ? undefined
           : (document.getElementById("chatAccountSelect").value || undefined);
         const mode = document.getElementById("chatModeSelect")?.value === "chat" ? "chat" : "work";
+        const selectedModel = document.getElementById("chatModelSelect")?.value || null;
 
         const res = await api("/api/threads/" + encodeURIComponent(tid) + "/send", {
           method: "POST",
@@ -1698,6 +1764,7 @@ const HTML = `<!doctype html>
             prompt: text || "กรุณาวิเคราะห์ไฟล์/รูปภาพที่แนบมา",
             accountId: preferredAccountId,
             mode,
+            selectedModel,
             attachments: pendingAttachments,
           }),
         });
@@ -1743,6 +1810,10 @@ const HTML = `<!doctype html>
     document.getElementById("btnRefresh").onclick = refresh;
     document.getElementById("btnCheckAll").onclick = () => checkQuota(null);
     document.getElementById("btnSendChat").onclick = sendChatMessage;
+    document.getElementById("chatAccountSelect").addEventListener("change", () => {
+      lastModelSig = "";
+      renderModelSelect();
+    });
 
     // Infinite scroll upward to load older messages
     document.getElementById("messagesList").addEventListener("scroll", (e) => {
@@ -1882,6 +1953,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const mode = body.mode === "chat" ? "chat" : "work";
+      const selectedModel = typeof body.selectedModel === "string" && body.selectedModel.trim() ? body.selectedModel.trim().slice(0, 80) : null;
       const task = createTask({
         title: String(body.title || prompt).slice(0, 80),
         prompt,
@@ -1890,6 +1962,7 @@ const server = http.createServer(async (req, res) => {
         attachments: attachmentPaths,
         mentionNomsod: mode !== "chat",
         nomsodSessionId: body.nomsodSessionId || null,
+        selectedModel,
         notifyTelegram: false,
         headless: account.headless,
       });
@@ -2350,12 +2423,19 @@ const server = http.createServer(async (req, res) => {
 
       const account = acquired ? acquired.account : remoteTarget.account;
       const prevAccountId = acquired ? acquired.prevAccountId : (thBeforeSend.activeAccountId || null);
-      const resumeTabUrl = acquired ? acquired.resumeTabUrl : null;
-      const resumedSameChat = acquired ? acquired.resumedSameChat : false;
+      const mode = body.mode === "chat" ? "chat" : "work";
+      const selectedModel = typeof body.selectedModel === "string" && body.selectedModel.trim() ? body.selectedModel.trim().slice(0, 80) : null;
+      const hasPrior = acquired ? acquired.hasPrior : (thBeforeSend.messageCount || 0) > 0;
+      const prevMode = hasPrior ? (thBeforeSend.activeMode || "work") : null;
       const switchedAccount = acquired
         ? acquired.switchedAccount
         : Boolean(prevAccountId && prevAccountId !== account.id);
-      const hasPrior = acquired ? acquired.hasPrior : (thBeforeSend.messageCount || 0) > 0;
+      const switchedMode = Boolean(hasPrior && prevMode && prevMode !== mode);
+      const rawCandidateTabUrl = acquired
+        ? acquired.resumeTabUrl
+        : (!switchedAccount ? (thBeforeSend.activeTabUrl || null) : null);
+      const resumeTabUrl = (switchedAccount || switchedMode) ? null : rawCandidateTabUrl;
+      const resumedSameChat = Boolean(resumeTabUrl);
 
       // Resolve validated local attachment paths (must live inside uploads dir)
       const uploadsDir = path.resolve(getUploadsDir());
@@ -2379,21 +2459,63 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Only inject handoff context when switching account OR starting a fresh Gemini tab on an existing room!
-      // On same-account sticky continuation (resumedSameChat === true), Gemini Web already has the full history.
+      // Only inject handoff context (and carry over recent images/files) when switching account, switching mode, OR starting a fresh Gemini tab!
+      // On same-account same-mode sticky continuation (resumedSameChat === true), Gemini Web already has the full history.
       let handoffContext = "";
-      if (switchedAccount) {
+      const needsHandoff = switchedAccount || switchedMode || (hasPrior && !resumedSameChat);
+      if (needsHandoff) {
         handoffContext = buildThreadHandoffContext(threadId);
-        updateThreadMeta(threadId, { activeAccountId: account.id, activeTabUrl: null });
+        // Carry over up to 3 recent uploaded/generated files & images from this room so the new chat/account sees them too
+        const priorNames = collectThreadHandoffAttachments(threadId, { maxFiles: 3 });
+        const existingSet = new Set(attachmentPaths.map((p) => path.basename(p)));
+        const carryPaths = [];
+        for (const fname of priorNames) {
+          if (existingSet.has(fname)) continue;
+          const abs = path.resolve(uploadsDir, fname);
+          if (!abs.startsWith(uploadsDir)) continue;
+          if (!fs.existsSync(abs)) {
+            for (const peerBase of PEERS) {
+              try {
+                const pr = await fetch(`${peerBase}/api/uploads/${encodeURIComponent(fname)}`, {
+                  headers: { "x-workers-token": SHARED_TOKEN },
+                  signal: AbortSignal.timeout(8_000),
+                });
+                if (pr.ok) {
+                  fs.writeFileSync(abs, Buffer.from(await pr.arrayBuffer()));
+                  break;
+                }
+              } catch {
+                // try next peer
+              }
+            }
+          }
+          if (fs.existsSync(abs)) {
+            existingSet.add(fname);
+            carryPaths.push(abs);
+          }
+        }
+        if (carryPaths.length > 0) {
+          attachmentPaths.unshift(...carryPaths);
+        }
+      }
+      if (switchedAccount) {
+        updateThreadMeta(threadId, { activeAccountId: account.id, activeTabUrl: null, activeMode: mode });
         appendThreadMessage(threadId, {
           role: "system",
-          text: `สลับไอดีอัตโนมัติ: ${prevAccountId} → ${account.id} (ไอดีเดิมไม่ว่าง/โควตาเต็ม) พร้อมส่งต่อบริบทล่าสุด`,
+          text: `สลับไอดีอัตโนมัติ: ${prevAccountId} → ${account.id} (ไอดีเดิมไม่ว่าง/โควตาเต็ม) พร้อมส่งต่อบริบทและไฟล์/รูปล่าสุด`,
+        });
+      } else if (switchedMode) {
+        updateThreadMeta(threadId, { activeAccountId: account.id, activeTabUrl: null, activeMode: mode });
+        appendThreadMessage(threadId, {
+          role: "system",
+          text: `สลับโหมด: ${prevMode === "chat" ? "แชท" : "งาน"} → ${mode === "chat" ? "แชท" : "งาน"} (เปิดแชทใหม่บน Gemini พร้อมส่งต่อบริบทและไฟล์/รูปล่าสุด)`,
         });
       } else if (hasPrior && !resumedSameChat) {
-        handoffContext = buildThreadHandoffContext(threadId);
-        updateThreadMeta(threadId, { activeAccountId: account.id });
+        updateThreadMeta(threadId, { activeAccountId: account.id, activeMode: mode });
       } else if (!prevAccountId) {
-        updateThreadMeta(threadId, { activeAccountId: account.id });
+        updateThreadMeta(threadId, { activeAccountId: account.id, activeMode: mode });
+      } else {
+        updateThreadMeta(threadId, { activeMode: mode });
       }
 
       const thMetaForSend = getThreadMeta(threadId);
@@ -2402,7 +2524,6 @@ const server = http.createServer(async (req, res) => {
         thMetaForSend?.linkedSessionId ||
         null;
 
-      const mode = body.mode === "chat" ? "chat" : "work";
       const task = createTask({
         title: prompt.slice(0, 80),
         prompt,
@@ -2412,6 +2533,7 @@ const server = http.createServer(async (req, res) => {
         attachments: attachmentPaths,
         mentionNomsod: mode !== "chat",
         nomsodSessionId: effectiveSessionId,
+        selectedModel,
         headless: account.headless,
       });
 
@@ -2444,7 +2566,8 @@ const server = http.createServer(async (req, res) => {
           prompt,
           handoffContext,
           mode,
-          resumeTabUrl: null,
+          selectedModel,
+          resumeTabUrl,
           nomsodSessionId: effectiveSessionId,
           title: prompt.slice(0, 80),
           attachmentPaths,
