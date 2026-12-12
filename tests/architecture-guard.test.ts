@@ -25,19 +25,26 @@ function toRel(absPath: string): string {
   return path.relative(SRC_ROOT, absPath).replace(/\\/g, "/");
 }
 
-function extractRelativeImports(source: string): string[] {
+function extractRelativeImportsFromAst(sf: ts.SourceFile): string[] {
   const specs: string[] = [];
-  // Match static ESM import/export-from and dynamic import() for relative paths
-  const patterns = [
-    /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["'](\.[^"']+)["']/g,
-    /\bimport\(\s*["'](\.[^"']+)["']\s*\)/g
-  ];
-  for (const re of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(source)) !== null) {
-      specs.push(m[1]);
+  const recordSpec = (node: ts.Expression | undefined) => {
+    if (node && ts.isStringLiteral(node) && node.text.startsWith(".")) {
+      specs.push(node.text);
     }
-  }
+  };
+  const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      recordSpec(node.moduleSpecifier);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length >= 1
+    ) {
+      recordSpec(node.arguments[0]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
   return specs;
 }
 
@@ -55,14 +62,22 @@ function resolveImportTarget(fromFile: string, spec: string): string | null {
 }
 
 describe("Architecture guardrails (AGENTS.md)", () => {
-  const allFiles = collectTsFiles(SRC_ROOT);
+  const parsedFiles = collectTsFiles(SRC_ROOT).map(file => {
+    const src = readFileSync(file, "utf8");
+    return {
+      file,
+      rel: toRel(file),
+      src,
+      sf: ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
+    };
+  });
 
   it("keeps every TypeScript source file in src/ at or below 1,000 lines", () => {
     const violations: string[] = [];
-    for (const file of allFiles) {
-      const lines = readFileSync(file, "utf8").split(/\r?\n/).length;
+    for (const { rel, src } of parsedFiles) {
+      const lines = src.split(/\r?\n/).length;
       if (lines > MAX_SOURCE_LINES) {
-        violations.push(`${toRel(file)}: ${lines} lines (max ${MAX_SOURCE_LINES})`);
+        violations.push(`${rel}: ${lines} lines (max ${MAX_SOURCE_LINES})`);
       }
     }
     expect(violations).toEqual([]);
@@ -70,16 +85,15 @@ describe("Architecture guardrails (AGENTS.md)", () => {
 
   it("contains zero circular imports across src/", () => {
     const graph = new Map<string, string[]>();
-    for (const file of allFiles) {
-      const src = readFileSync(file, "utf8");
+    for (const { file, rel, sf } of parsedFiles) {
       const targets: string[] = [];
-      for (const spec of extractRelativeImports(src)) {
+      for (const spec of extractRelativeImportsFromAst(sf)) {
         const resolved = resolveImportTarget(file, spec);
         if (resolved && resolved.startsWith(SRC_ROOT)) {
           targets.push(toRel(resolved));
         }
       }
-      graph.set(toRel(file), targets);
+      graph.set(rel, targets);
     }
 
     const visited = new Set<string>();
@@ -111,11 +125,9 @@ describe("Architecture guardrails (AGENTS.md)", () => {
 
   it("enforces strict layer boundaries (shared leaf, agent isolated, bootstrap top-level)", () => {
     const violations: string[] = [];
-    for (const file of allFiles) {
-      const rel = toRel(file);
+    for (const { file, rel, sf } of parsedFiles) {
       const layer = rel.split("/")[0];
-      const src = readFileSync(file, "utf8");
-      for (const spec of extractRelativeImports(src)) {
+      for (const spec of extractRelativeImportsFromAst(sf)) {
         const resolved = resolveImportTarget(file, spec);
         if (!resolved || !resolved.startsWith(SRC_ROOT)) continue;
         const targetRel = toRel(resolved);
@@ -137,10 +149,9 @@ describe("Architecture guardrails (AGENTS.md)", () => {
 
   it("forbids @ts-ignore, @ts-expect-error, and @ts-nocheck directives in src/", () => {
     const violations: string[] = [];
-    for (const file of allFiles) {
-      const src = readFileSync(file, "utf8");
+    for (const { rel, src } of parsedFiles) {
       if (/@ts-(?:ignore|expect-error|nocheck)\b/.test(src)) {
-        violations.push(toRel(file));
+        violations.push(rel);
       }
     }
     expect(violations).toEqual([]);
@@ -152,8 +163,7 @@ describe("Architecture guardrails (AGENTS.md)", () => {
       if (node.kind === ts.SyntaxKind.AnyKeyword) total += 1;
       ts.forEachChild(node, visit);
     };
-    for (const file of allFiles) {
-      const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    for (const { sf } of parsedFiles) {
       visit(sf);
     }
     expect(total).toBeLessThanOrEqual(MAX_EXPLICIT_ANY_COUNT);
@@ -161,13 +171,12 @@ describe("Architecture guardrails (AGENTS.md)", () => {
 
   it("forbids mid-file static import declarations across src/", () => {
     const violations: string[] = [];
-    for (const file of allFiles) {
-      const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    for (const { rel, sf } of parsedFiles) {
       let seenNonImport = false;
       for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt)) {
           if (seenNonImport) {
-            violations.push(toRel(file));
+            violations.push(rel);
             break;
           }
         } else {
@@ -178,17 +187,20 @@ describe("Architecture guardrails (AGENTS.md)", () => {
     expect(violations).toEqual([]);
   });
 
-  it("maintains strict version parity across VERSION, package.json, package-lock.json, and Cargo.toml", () => {
+  it("maintains strict version parity across VERSION, package.json, package-lock.json, Cargo.toml, and Cargo.lock", () => {
     const version = readFileSync(path.join(REPO_ROOT, "VERSION"), "utf8").trim();
     const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
     const lock = JSON.parse(readFileSync(path.join(REPO_ROOT, "package-lock.json"), "utf8"));
     const cargo = readFileSync(path.join(REPO_ROOT, "native", "nomsod-native", "Cargo.toml"), "utf8");
+    const cargoLock = readFileSync(path.join(REPO_ROOT, "native", "nomsod-native", "Cargo.lock"), "utf8");
     const cargoMatch = cargo.match(/^\s*version\s*=\s*"([^"]+)"/m);
+    const cargoLockMatch = cargoLock.match(/name\s*=\s*"nomsod-native"\r?\nversion\s*=\s*"([^"]+)"/);
 
     expect(version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.version).toBe(version);
     expect(lock.version).toBe(version);
     expect(lock.packages?.[""]?.version).toBe(version);
     expect(cargoMatch?.[1]).toBe(version);
+    expect(cargoLockMatch?.[1]).toBe(version);
   });
 });

@@ -177,6 +177,12 @@ function isRfc1918Ip(host: string): boolean {
   return second >= 16 && second <= 31;
 }
 
+function isIpv4MulticastOrReserved(host: string): boolean {
+  if (!net.isIPv4(host)) return false;
+  const first = Number(host.split(".")[0]);
+  return Number.isFinite(first) && first >= 224;
+}
+
 export function getBlockedLoopbackPorts(): Set<number> {
   return getBlockedNomsodInternalPorts();
 }
@@ -201,7 +207,8 @@ function assertSafeHostOrIp(rawHost: string, port: number): void {
     isIpv6UniqueLocal(host) ||
     isIpv6Multicast(host) ||
     isBlockedTransitionIpv6(host) ||
-    isTailscaleCgnatIp(host)
+    isTailscaleCgnatIp(host) ||
+    isIpv4MulticastOrReserved(host)
   ) {
     throw new Error(`Refusing to call blocked internal/metadata host for upstream MCP: ${host}`);
   }

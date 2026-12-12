@@ -84,15 +84,28 @@ function parseSupportRedeemReason(raw: unknown): "invalid" | "expired" | "revoke
   return "invalid";
 }
 
+const MAX_PEER_INVENTORY_ITEMS = 1_000;
+
+function hasStringDeviceId(item: unknown): item is { deviceId: string } {
+  return (
+    Boolean(item) &&
+    typeof item === "object" &&
+    typeof (item as { deviceId?: unknown }).deviceId === "string" &&
+    ((item as { deviceId: string }).deviceId.trim().length > 0)
+  );
+}
+
 function parsePeerDeviceInventoryPayload(raw: Record<string, unknown>): PeerDeviceInventoryPayload {
   return {
     ok: typeof raw.ok === "boolean" ? raw.ok : undefined,
     nodeName: typeof raw.nodeName === "string" ? raw.nodeName : undefined,
     localDeviceId: typeof raw.localDeviceId === "string" ? raw.localDeviceId : undefined,
     version: typeof raw.version === "string" ? raw.version : undefined,
-    liveDevices: Array.isArray(raw.liveDevices) ? (raw.liveDevices as SupportLiveDevice[]) : undefined,
+    liveDevices: Array.isArray(raw.liveDevices)
+      ? (raw.liveDevices.filter(hasStringDeviceId).slice(0, MAX_PEER_INVENTORY_ITEMS) as SupportLiveDevice[])
+      : undefined,
     knownDevices: Array.isArray(raw.knownDevices)
-      ? (raw.knownDevices as PeerDeviceInventoryPayload["knownDevices"])
+      ? (raw.knownDevices.filter(hasStringDeviceId).slice(0, MAX_PEER_INVENTORY_ITEMS) as PeerDeviceInventoryPayload["knownDevices"])
       : undefined
   };
 }

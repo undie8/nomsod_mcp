@@ -139,6 +139,7 @@ export class ClusterDashboard {
           delete headers.connection;
           delete headers.cookie;
           delete headers.authorization;
+          delete headers["proxy-authorization"];
           if (workersToken) headers["x-workers-token"] = workersToken;
           if (reqBody) headers["content-length"] = String(reqBody.length);
           const proxyReq = http.request(
@@ -153,6 +154,7 @@ export class ClusterDashboard {
               const resHeaders = { ...proxyRes.headers };
               delete resHeaders["set-cookie"];
               delete resHeaders["www-authenticate"];
+              delete resHeaders["proxy-authenticate"];
               res.writeHead(proxyRes.statusCode || 502, resHeaders);
               proxyRes.pipe(res);
               proxyRes.once("end", () => finish("ok"));

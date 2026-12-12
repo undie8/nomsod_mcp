@@ -179,7 +179,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
             : url.pathname === "/internal/support/sync"
               ? 4 * 1024 * 1024
               : url.pathname === "/internal/oauth/revocations"
-                ? 256 * 1024
+                ? 1024 * 1024
                 : 32 * 1024;
         const rawBody = req.method === "POST" ? await readRawBody(req, maxPostBytes) : undefined;
         const auth = verifyPeerAuthRequest(req, requestTarget, clusterId, clusterKey, rawBody);

@@ -117,13 +117,15 @@ async function broadcastOAuthRevocation(tokenKey: string, expiresAtMs: number): 
         "/internal/oauth/revocations",
         { revocations: { [tokenKey]: expiresAtMs } },
         5_000,
-        256 * 1024
+        1024 * 1024
       );
       if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
         const remoteRevocations = res.json.revocations;
         if (remoteRevocations) {
           await oauth.mergeRevokedTokens(remoteRevocations);
         }
+      } else if (res) {
+        console.warn(`[supervisor] oauth revocation push to ${peer} returned HTTP ${res.status}`);
       }
     })
   );
@@ -141,13 +143,15 @@ async function syncOAuthRevocationsFromPeers(): Promise<void> {
         "/internal/oauth/revocations",
         undefined,
         5_000,
-        256 * 1024
+        1024 * 1024
       );
       if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
         const remoteRevocations = res.json.revocations;
         if (remoteRevocations) {
           await oauth.mergeRevokedTokens(remoteRevocations);
         }
+      } else if (res) {
+        console.warn(`[supervisor] oauth revocation pull from ${peer} returned HTTP ${res.status}`);
       }
     })
   );
@@ -158,7 +162,10 @@ const oauthRevocationSync = createCoalescedSyncController<void>({
   emptyResult: () => undefined,
   intervalMs: 60_000,
   initialDelayMs: 4_000,
-  canRun: () => Boolean(clusterKey)
+  canRun: () => Boolean(clusterKey),
+  onBackgroundError: err => {
+    console.warn(`[supervisor] oauth revocation sync error: ${err instanceof Error ? err.message : String(err)}`);
+  }
 });
 
 const oauth = new OAuthService(publicBase, ownerKey, undefined, {
@@ -737,17 +744,27 @@ upstreamMcpStore.start();
 relayStore.start();
 clusterSecretsStore.start();
 const supportSyncIntervalMs = envOptionalInt("NOMSOD_SUPPORT_SYNC_MS") ?? 30_000;
-const supportSyncTimer = setInterval(() => {
-  void syncSupportSessionsWithPeers();
-}, Math.max(5_000, supportSyncIntervalMs));
-supportSyncTimer.unref();
-void syncSupportSessionsWithPeers();
+const supportSyncController = createCoalescedSyncController({
+  runOnce: () => syncSupportSessionsWithPeers(),
+  emptyResult: () => ({ peersReached: 0, applied: 0 }),
+  intervalMs: Math.max(5_000, supportSyncIntervalMs),
+  initialDelayMs: 0,
+  canRun: () => Boolean(clusterKey),
+  onBackgroundError: err => {
+    console.warn(`[supervisor] support session sync error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+});
+supportSyncController.start();
 const sshKeySyncIntervalMs = envOptionalInt("NOMSOD_SSH_KEY_SYNC_MS") ?? 300_000;
-const sshKeySyncTimer = setInterval(() => {
-  scheduleSshTargetKeySync(500);
-}, Math.max(30_000, sshKeySyncIntervalMs));
-sshKeySyncTimer.unref();
-scheduleSshTargetKeySync(25_000);
+const sshKeySyncController = createCoalescedSyncController<void>({
+  runOnce: async () => {
+    scheduleSshTargetKeySync(500);
+  },
+  emptyResult: () => undefined,
+  intervalMs: Math.max(30_000, sshKeySyncIntervalMs),
+  initialDelayMs: 25_000
+});
+sshKeySyncController.start();
 
 publicServer.keepAliveTimeout = 65_000;
 publicServer.headersTimeout = 70_000;
@@ -782,8 +799,6 @@ const shutdown = createCoalescedShutdownRunner(async () => {
       macHousekeeping.stop();
       clusterMonitor.stop();
       clearInterval(tunnelReadyTimer);
-      clearInterval(supportSyncTimer);
-      clearInterval(sshKeySyncTimer);
       sshTargetDispatcher.clearTimers();
       if (clusterCatchUpTimer) clearTimeout(clusterCatchUpTimer);
       macHousekeeping = { stop: () => {} };
@@ -798,7 +813,9 @@ const shutdown = createCoalescedShutdownRunner(async () => {
       { label: "upstreamMcpStore", stop: () => upstreamMcpStore.stop() },
       { label: "relayStore", stop: () => relayStore.stop() },
       { label: "clusterSecretsStore", stop: () => clusterSecretsStore.stop() },
-      { label: "oauthRevocationSync", stop: () => oauthRevocationSync.stop() }
+      { label: "oauthRevocationSync", stop: () => oauthRevocationSync.stop() },
+      { label: "supportSyncController", stop: () => supportSyncController.stop() },
+      { label: "sshKeySyncController", stop: () => sshKeySyncController.stop() }
     ],
     shutdownRuntime: () => runtimeManager.shutdown(),
     closeHub: () => hub.close()

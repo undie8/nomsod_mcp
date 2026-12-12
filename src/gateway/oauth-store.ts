@@ -246,10 +246,20 @@ export class OAuthStore {
   }
 
   async revokeTokenKey(tokenKey: string, expiresAtMs: number): Promise<void> {
-    if (!tokenKey) return;
+    if (
+      !tokenKey ||
+      tokenKey === "__proto__" ||
+      tokenKey === "constructor" ||
+      tokenKey === "prototype" ||
+      tokenKey.length > 160
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) return;
     this.ensureLoadedSync();
     if (!this.data.revokedClusterTokens) this.data.revokedClusterTokens = {};
-    this.data.revokedClusterTokens[tokenKey] = expiresAtMs;
+    this.data.revokedClusterTokens[tokenKey] = Math.min(expiresAtMs, now + MAX_REVOKED_TTL_MS);
     this.prune();
     await this.persist();
   }
