@@ -2363,7 +2363,10 @@ const controlServer = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/memories/get") {
       const memoryId = url.searchParams.get("memoryId") || "";
-      sendJson(res, 200, await memoryStore.getMemory({ memoryId }));
+      const includeHistoryParam = (url.searchParams.get("includeHistory") || "").toLowerCase();
+      const includeHistory = includeHistoryParam === "1" || includeHistoryParam === "true";
+      const revision = url.searchParams.get("revision") || undefined;
+      sendJson(res, 200, await memoryStore.getMemory({ memoryId, includeHistory, revision }));
       return;
     }
 
@@ -2383,7 +2386,9 @@ const controlServer = http.createServer(async (req, res) => {
           chatPlatform: typeof body.chatPlatform === "string" ? body.chatPlatform : undefined,
           sourceSessionId: typeof body.sourceSessionId === "string" ? body.sourceSessionId : undefined,
           lastVerifiedAtMs: typeof body.lastVerifiedAtMs === "number" ? body.lastVerifiedAtMs : undefined,
-          expiresAtMs: typeof body.expiresAtMs === "number" ? body.expiresAtMs : undefined
+          expiresAtMs: typeof body.expiresAtMs === "number" ? body.expiresAtMs : undefined,
+          bump: body.bump === "minor" || body.bump === "major" ? body.bump : undefined,
+          changeNote: typeof body.changeNote === "string" ? body.changeNote : undefined
         })
       );
       return;

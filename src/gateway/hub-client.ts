@@ -274,6 +274,8 @@ export class RemoteComputerHub implements ComputerHub {
 
   async getMemory(params: MemoryGetParams): Promise<MemoryGetResult> {
     const query = new URLSearchParams({ memoryId: params.memoryId });
+    if (params.includeHistory) query.set("includeHistory", "1");
+    if (params.revision) query.set("revision", params.revision);
     return this.call(`/memories/get?${query.toString()}`);
   }
 

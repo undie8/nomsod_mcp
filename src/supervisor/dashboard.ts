@@ -986,6 +986,7 @@ async function openMemoryModal(memoryId) {
       return;
     }
     const m = data.memory;
+    const rev = m.revision || "1.0";
     const copyBtn = el("button", "", "Copy");
     copyBtn.type = "button";
     copyBtn.addEventListener("click", () => { void copyText(m.content || "", "memory"); });
@@ -995,10 +996,53 @@ async function openMemoryModal(memoryId) {
       for (const t of m.tags) tg.appendChild(el("span", "tag", t));
       nodes.push(tg);
     }
+    if (m.changeNote) {
+      nodes.push(el("div", "mono-meta", "Change note: " + m.changeNote));
+    }
     nodes.push(el("pre", "sec-pre", m.content || ""));
+    const hist = Array.isArray(m.history) ? m.history : [];
+    if (hist.length > 0) {
+      const details = document.createElement("details");
+      details.style.marginTop = "14px";
+      const summary = document.createElement("summary");
+      summary.className = "mono-meta";
+      summary.style.cursor = "pointer";
+      summary.textContent = "Revision history (" + hist.length + " previous)";
+      details.appendChild(summary);
+      for (const h of hist) {
+        const revBox = document.createElement("details");
+        revBox.style.marginTop = "8px";
+        revBox.style.padding = "8px 10px";
+        revBox.style.border = "1px solid var(--border)";
+        revBox.style.borderRadius = "6px";
+        const revSum = document.createElement("summary");
+        revSum.className = "mono-meta";
+        revSum.style.cursor = "pointer";
+        revSum.textContent =
+          "v" + (h.revision || "1.0") +
+          " · " + fmtTime(h.updatedAtMs) +
+          " · " + (h.originNode || "node") +
+          (h.changeNote ? " · " + h.changeNote : "");
+        revBox.appendChild(revSum);
+        const revTop = el("div", "item-top");
+        revTop.style.marginTop = "8px";
+        revTop.appendChild(el("div", "item-title", h.title || m.title));
+        const revCopy = el("button", "", "Copy v" + (h.revision || "1.0"));
+        revCopy.type = "button";
+        revCopy.addEventListener("click", ev => {
+          ev.stopPropagation();
+          void copyText(h.content || "", "memory v" + (h.revision || "1.0"));
+        });
+        revTop.appendChild(revCopy);
+        revBox.appendChild(revTop);
+        revBox.appendChild(el("pre", "sec-pre", h.content || ""));
+        details.appendChild(revBox);
+      }
+      nodes.push(details);
+    }
     openModal(
       m.title,
-      m.category + " · " + m.memoryId + " · " + m.originNode + " · " + fmtTime(m.updatedAtMs),
+      "v" + rev + " · " + m.category + " · " + m.memoryId + " · " + m.originNode + " · " + fmtTime(m.updatedAtMs),
       [copyBtn],
       nodes
     );
@@ -2545,14 +2589,26 @@ function renderList() {
       const tw = el("div", "item-title-wrap");
       tw.appendChild(el("div", "item-title", m.title));
       top.appendChild(tw);
-      top.appendChild(el("span", "tag", m.category));
+      const right = el("div", "tags");
+      right.appendChild(el("span", "tag", "v" + (m.revision || "1.0")));
+      right.appendChild(el("span", "tag", m.category));
+      top.appendChild(right);
       row.appendChild(top);
 
       const desc = m.matchSnippet || m.preview || "";
       if (desc) row.appendChild(el("div", "item-desc", desc));
 
       const foot = el("div", "item-foot");
-      foot.appendChild(el("span", "mono-meta", m.originNode + " · " + fmtShortTime(m.updatedAtMs)));
+      foot.appendChild(
+        el(
+          "span",
+          "mono-meta",
+          m.originNode +
+            (m.historyCount ? " · " + m.historyCount + " rev" : "") +
+            " · " +
+            fmtShortTime(m.updatedAtMs)
+        )
+      );
       if (m.tags && m.tags.length) {
         const tg = el("div", "tags");
         for (const t of m.tags.slice(0, 5)) tg.appendChild(el("span", "tag", t));
@@ -2913,7 +2969,7 @@ export class ClusterDashboard {
         return true;
       }
       try {
-        const detail = await this.deps.memoryStore.getMemory({ memoryId });
+        const detail = await this.deps.memoryStore.getMemory({ memoryId, includeHistory: true });
         if (!detail.found) {
           sendJson(res, 404, { error: "not_found" });
           return true;

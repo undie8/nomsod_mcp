@@ -279,4 +279,102 @@ describe("Slice 3: ClusterMemoryStore CRUD, search, SHA guard, and peer sync", (
     const onAAfterDel = await storeA.getMemory({ memoryId: "thai-encoding-rule" });
     expect(onAAfterDel.found).toBe(false);
   });
+
+  it("tracks major.minor revisions, bounds history, excludes history from search, and supports on-demand revision lookup", async () => {
+    const root = await makeTempDir("nomsod-mem-rev-");
+    const store = new ClusterMemoryStore({
+      rootDir: root,
+      nodeName: "Undie",
+      maxRevisions: 5
+    });
+    await store.initialize();
+
+    // 1. Initial creation -> v1.0
+    const v10 = await store.saveMemory({
+      memoryId: "cluster-ports",
+      title: "Cluster Ports Reference",
+      category: "architecture",
+      tags: ["ports", "network"],
+      content: "Gateway runs on port 3219. Supervisor runs on port 3220. Legacy alphaTokenOnlyInV10 is retired."
+    });
+    expect(v10.revision).toBe("1.0");
+    expect(v10.previousRevision).toBeUndefined();
+    expect(v10.historyCount).toBe(0);
+
+    // 2. Small tweak -> auto-detects minor bump -> v1.1
+    const v11 = await store.saveMemory({
+      memoryId: "cluster-ports",
+      title: "Cluster Ports Reference",
+      category: "architecture",
+      tags: ["ports", "network"],
+      content: "Gateway runs on port 3219. Supervisor runs on port 3220. Legacy proxy is retired.",
+      changeNote: "Remove old alphaToken note"
+    });
+    expect(v11.revision).toBe("1.1");
+    expect(v11.previousRevision).toBe("1.0");
+    expect(v11.historyCount).toBe(1);
+
+    // 3. Search must NOT match text that only existed in old revision v1.0
+    const oldTermSearch = await store.searchMemories({ query: "alphaTokenOnlyInV10" });
+    expect(oldTermSearch.total).toBe(0);
+
+    // Search returns revision and historyCount metadata
+    const activeSearch = await store.searchMemories({ query: "3219" });
+    expect(activeSearch.total).toBe(1);
+    expect(activeSearch.memories[0].revision).toBe("1.1");
+    expect(activeSearch.memories[0].historyCount).toBe(1);
+
+    // 4. getMemory omits history by default, includes historyCount, and supports targeted revision lookup
+    const defaultGet = await store.getMemory({ memoryId: "cluster-ports" });
+    expect(defaultGet.found).toBe(true);
+    expect(defaultGet.memory?.revision).toBe("1.1");
+    expect(defaultGet.memory?.history).toBeUndefined();
+    expect(defaultGet.historyCount).toBe(1);
+
+    const targetedGet = await store.getMemory({ memoryId: "cluster-ports", revision: "1.0" });
+    expect(targetedGet.memory?.history).toBeUndefined();
+    expect(targetedGet.requestedRevision?.revision).toBe("1.0");
+    expect(targetedGet.requestedRevision?.content).toContain("alphaTokenOnlyInV10");
+
+    // 5. Metadata-only save (no content/title/category/tags change) does not bump or duplicate history
+    const sameSave = await store.saveMemory({
+      memoryId: "cluster-ports",
+      title: "Cluster Ports Reference",
+      category: "architecture",
+      tags: ["ports", "network"],
+      content: "Gateway runs on port 3219. Supervisor runs on port 3220. Legacy proxy is retired.",
+      lastVerifiedAtMs: Date.now()
+    });
+    expect(sameSave.revision).toBe("1.1");
+    expect(sameSave.historyCount).toBe(1);
+
+    // 6. Explicit major bump or large rewrite -> v2.0
+    const v20 = await store.saveMemory({
+      memoryId: "cluster-ports",
+      title: "Cluster Ports Reference",
+      category: "architecture",
+      tags: ["ports", "network"],
+      content: "Completely rewritten topology using Unix domain sockets and encrypted peer tunnels.",
+      changeNote: "Major rewrite for new transport"
+    });
+    expect(v20.revision).toBe("2.0");
+    expect(v20.previousRevision).toBe("1.1");
+    expect(v20.historyCount).toBe(2);
+
+    // 7. Rolling window cap (maxRevisions = 5): 6 more minor updates -> capped at 5
+    for (let i = 1; i <= 6; i++) {
+      await store.saveMemory({
+        memoryId: "cluster-ports",
+        title: "Cluster Ports Reference",
+        category: "architecture",
+        tags: ["ports", "network"],
+        content: `Completely rewritten topology using Unix domain sockets and encrypted peer tunnels. Note ${i}.`,
+        bump: "minor"
+      });
+    }
+    const fullGet = await store.getMemory({ memoryId: "cluster-ports", includeHistory: true });
+    expect(fullGet.memory?.revision).toBe("2.6");
+    expect(fullGet.historyCount).toBe(5);
+    expect(fullGet.memory?.history?.map(h => h.revision)).toEqual(["2.5", "2.4", "2.3", "2.2", "2.1"]);
+  });
 });

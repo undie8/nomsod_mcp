@@ -12,11 +12,13 @@ import type {
   MemoryManifest,
   MemoryManifestEntry,
   MemoryRecord,
+  MemoryRevisionEntry,
   MemorySaveParams,
   MemorySaveResult,
   MemorySearchParams,
   MemorySearchResult,
-  MemorySyncStatus
+  MemorySyncStatus,
+  MemoryVersionBump
 } from "../shared/memory-types.js";
 import {
   AsyncMutex,
@@ -62,6 +64,7 @@ export interface ClusterMemoryStoreOptions {
   maxTags?: number;
   maxFileBytes?: number;
   maxMemories?: number;
+  maxRevisions?: number;
   tombstoneRetentionDays?: number;
   reconcileIntervalMs?: number;
   notifyWaitMs?: number;
@@ -79,6 +82,68 @@ const MAX_SEARCH_CONTENT_TOTAL_CHARS = 32_000;
 const RECONCILE_CONCURRENCY = 16;
 const MEMORY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const CATEGORY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const REVISION_RE = /^(\d+)\.(\d+)$/;
+const MAX_CHANGE_NOTE_CHARS = 240;
+
+export function normalizeRevision(raw?: string): string {
+  if (typeof raw === "string") {
+    const m = REVISION_RE.exec(raw.trim());
+    if (m) {
+      return `${Number(m[1])}.${Number(m[2])}`;
+    }
+  }
+  return "1.0";
+}
+
+export function bumpRevision(current: string, bump: MemoryVersionBump): string {
+  const m = REVISION_RE.exec(normalizeRevision(current));
+  const major = m ? Number(m[1]) : 1;
+  const minor = m ? Number(m[2]) : 0;
+  return bump === "major" ? `${major + 1}.0` : `${major}.${minor + 1}`;
+}
+
+function tokenizeForDiff(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const tokens = text
+    .toLowerCase()
+    .split(/[\s.,;:!?()[\]{}<>"'`/\\|+=*-]+/)
+    .filter(Boolean);
+  for (const tok of tokens) {
+    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function detectMemoryBump(
+  prev: { title: string; category: string; content: string },
+  next: { title: string; category: string; content: string }
+): MemoryVersionBump {
+  if (prev.category !== next.category) return "major";
+  const prevText = `${prev.title}\n${prev.content}`;
+  const nextText = `${next.title}\n${next.content}`;
+  const a = tokenizeForDiff(prevText);
+  const b = tokenizeForDiff(nextText);
+  let totalA = 0;
+  let totalB = 0;
+  let overlap = 0;
+  for (const [tok, cnt] of a) {
+    totalA += cnt;
+    const bCnt = b.get(tok);
+    if (bCnt) overlap += Math.min(cnt, bCnt);
+  }
+  for (const cnt of b.values()) totalB += cnt;
+  if (totalA + totalB === 0) return "minor";
+  const diceDistance = 1 - (2 * overlap) / (totalA + totalB);
+  return diceDistance >= 0.35 ? "major" : "minor";
+}
+
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export interface MemoryQueryMatch {
   score: number;
@@ -150,6 +215,7 @@ export class ClusterMemoryStore {
   private readonly maxTags: number;
   private readonly maxFileBytes: number;
   private readonly maxMemories: number;
+  private readonly maxRevisions: number;
   private readonly tombstoneRetentionMs: number;
   private readonly reconcileIntervalMs: number;
   private readonly notifyWaitMs: number;
@@ -194,8 +260,9 @@ export class ClusterMemoryStore {
     this.maxContentChars = clampInt(options.maxContentChars, 16_000, 256, 65_536);
     this.maxTitleChars = clampInt(options.maxTitleChars, 160, 16, 512);
     this.maxTags = clampInt(options.maxTags, 20, 1, 50);
-    this.maxFileBytes = clampInt(options.maxFileBytes, 64 * 1024, 4 * 1024, 512 * 1024);
+    this.maxFileBytes = clampInt(options.maxFileBytes, 256 * 1024, 4 * 1024, 1024 * 1024);
     this.maxMemories = clampInt(options.maxMemories, 500, 10, 2_000);
+    this.maxRevisions = clampInt(options.maxRevisions, 10, 0, 50);
     this.tombstoneRetentionMs =
       clampInt(options.tombstoneRetentionDays, 90, 1, 3650) * 24 * 60 * 60 * 1000;
     this.reconcileIntervalMs = clampInt(options.reconcileIntervalMs, 5_000, 0, 300_000);
@@ -590,6 +657,36 @@ export class ClusterMemoryStore {
         parsed.expiresAtMs > 0
           ? Math.trunc(parsed.expiresAtMs)
           : undefined;
+      const revision = normalizeRevision(typeof parsed.revision === "string" ? parsed.revision : undefined);
+      const changeNote =
+        typeof parsed.changeNote === "string" && parsed.changeNote.trim()
+          ? clipTextSafe(parsed.changeNote.trim(), MAX_CHANGE_NOTE_CHARS)
+          : undefined;
+      const history: MemoryRevisionEntry[] | undefined = Array.isArray(parsed.history)
+        ? (parsed.history as unknown[])
+            .filter((h): h is Partial<MemoryRevisionEntry> => Boolean(h && typeof h === "object"))
+            .map(h => {
+              if (typeof h.title !== "string" || typeof h.content !== "string") return null;
+              const entryNote =
+                typeof h.changeNote === "string" && h.changeNote.trim()
+                  ? clipTextSafe(h.changeNote.trim(), MAX_CHANGE_NOTE_CHARS)
+                  : undefined;
+              return {
+                revision: normalizeRevision(typeof h.revision === "string" ? h.revision : undefined),
+                title: h.title,
+                category: normalizeCategory(typeof h.category === "string" ? h.category : "general"),
+                tags: Array.isArray(h.tags)
+                  ? h.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                  : [],
+                content: h.content,
+                updatedAtMs: typeof h.updatedAtMs === "number" && Number.isFinite(h.updatedAtMs) ? h.updatedAtMs : 0,
+                originNode: typeof h.originNode === "string" ? h.originNode : this.nodeName,
+                ...(entryNote ? { changeNote: entryNote } : {})
+              } satisfies MemoryRevisionEntry;
+            })
+            .filter((h): h is MemoryRevisionEntry => h !== null)
+            .slice(0, this.maxRevisions)
+        : undefined;
       return {
         version: 1,
         memoryId: validId,
@@ -602,6 +699,9 @@ export class ClusterMemoryStore {
         createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : 0,
         updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0,
         originNode: typeof parsed.originNode === "string" ? parsed.originNode : this.nodeName,
+        revision,
+        ...(changeNote ? { changeNote } : {}),
+        ...(history && history.length > 0 ? { history } : {}),
         ...(accountEmail ? { accountEmail } : {}),
         ...(chatPlatform ? { chatPlatform } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
@@ -733,6 +833,8 @@ export class ClusterMemoryStore {
         title: rec.title,
         category: rec.category,
         tags: rec.tags,
+        revision: normalizeRevision(rec.revision),
+        historyCount: rec.history?.length ?? 0,
         preview: clipTextSafe(rec.content.replace(/\s+/g, " ").trim(), 160),
         updatedAtMs: rec.updatedAtMs,
         originNode: rec.originNode,
@@ -773,6 +875,48 @@ export class ClusterMemoryStore {
     return result;
   }
 
+  private formatGetResult(
+    record: MemoryRecord,
+    sha256: string,
+    params: MemoryGetParams
+  ): MemoryGetResult {
+    const rev = normalizeRevision(record.revision);
+    const history = record.history ?? [];
+    const historyCount = history.length;
+    const includeHistory = Boolean(params.includeHistory);
+    let memoryView: MemoryRecord;
+    if (includeHistory) {
+      memoryView = { ...record, revision: rev, ...(historyCount > 0 ? { history } : {}) };
+    } else {
+      const { history: _omitted, ...rest } = record;
+      memoryView = { ...rest, revision: rev };
+    }
+    const result: MemoryGetResult = {
+      found: true,
+      memory: memoryView,
+      sha256,
+      historyCount
+    };
+    if (params.revision) {
+      const targetRev = normalizeRevision(params.revision);
+      if (targetRev === rev) {
+        result.requestedRevision = {
+          revision: rev,
+          title: record.title,
+          category: record.category,
+          tags: record.tags,
+          content: record.content,
+          updatedAtMs: record.updatedAtMs,
+          originNode: record.originNode,
+          ...(record.changeNote ? { changeNote: record.changeNote } : {})
+        };
+      } else {
+        result.requestedRevision = history.find(h => normalizeRevision(h.revision) === targetRev) ?? null;
+      }
+    }
+    return result;
+  }
+
   async getMemory(params: MemoryGetParams): Promise<MemoryGetResult> {
     const validId = validateMemoryId(params.memoryId);
     return this.mutex.runExclusive(async () => {
@@ -800,7 +944,7 @@ export class ClusterMemoryStore {
 
       const cached = this.recordCache.get(validId);
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-        return { found: true, memory: cached.record, sha256: cached.sha256 };
+        return this.formatGetResult(cached.record, cached.sha256, params);
       }
 
       const raw = await this.tryReadBounded(filePath, this.maxFileBytes);
@@ -825,7 +969,7 @@ export class ClusterMemoryStore {
         };
         await this.saveManifestLocked();
       }
-      return { found: true, memory: entry.record, sha256: entry.sha256 };
+      return this.formatGetResult(entry.record, entry.sha256, params);
     });
   }
 
@@ -953,25 +1097,82 @@ export class ClusterMemoryStore {
           ? Math.trunc(params.expiresAtMs)
           : existing?.record.expiresAtMs;
 
-      const record: MemoryRecord = {
+      const nextTags = params.tags !== undefined ? cleanTags : existing?.record.tags || [];
+      const rawChangeNote =
+        typeof params.changeNote === "string" && params.changeNote.trim()
+          ? clipTextSafe(params.changeNote.trim(), MAX_CHANGE_NOTE_CHARS, "changeNote", truncatedFields)
+          : undefined;
+
+      let revision = "1.0";
+      let previousRevision: string | undefined;
+      let history: MemoryRevisionEntry[] = [];
+
+      if (existing) {
+        const prev = existing.record;
+        const prevRev = normalizeRevision(prev.revision);
+        const contentChanged =
+          prev.title !== title ||
+          prev.category !== category ||
+          prev.content !== content ||
+          !sameStringArray(prev.tags, nextTags);
+        if (contentChanged) {
+          previousRevision = prevRev;
+          const bumpMode: MemoryVersionBump =
+            params.bump === "major" || params.bump === "minor"
+              ? params.bump
+              : detectMemoryBump(
+                  { title: prev.title, category: prev.category, content: prev.content },
+                  { title, category, content }
+                );
+          revision = bumpRevision(prevRev, bumpMode);
+          if (this.maxRevisions > 0) {
+            const snapshot: MemoryRevisionEntry = {
+              revision: prevRev,
+              title: prev.title,
+              category: prev.category,
+              tags: [...prev.tags],
+              content: prev.content,
+              updatedAtMs: prev.updatedAtMs,
+              originNode: prev.originNode,
+              ...(prev.changeNote ? { changeNote: prev.changeNote } : {})
+            };
+            history = [snapshot, ...(prev.history ?? [])].slice(0, this.maxRevisions);
+          }
+        } else {
+          revision = prevRev;
+          history = [...(prev.history ?? [])].slice(0, this.maxRevisions);
+        }
+      }
+
+      const buildRecord = (hist: MemoryRevisionEntry[]): MemoryRecord => ({
         version: 1,
         memoryId,
         title,
         category,
-        tags: params.tags !== undefined ? cleanTags : existing?.record.tags || [],
+        tags: nextTags,
         content,
         createdAtMs: existing?.record.createdAtMs || nowMs,
         updatedAtMs: nowMs,
         originNode: this.nodeName,
+        revision,
+        ...(rawChangeNote ? { changeNote: rawChangeNote } : {}),
+        ...(hist.length > 0 ? { history: hist } : {}),
         ...(accountEmail ? { accountEmail } : {}),
         ...(chatPlatform ? { chatPlatform } : {}),
         ...(sourceSessionId ? { sourceSessionId } : {}),
         ...(lastVerifiedAtMs !== undefined ? { lastVerifiedAtMs } : {}),
         ...(expiresAtMs !== undefined ? { expiresAtMs } : {})
-      };
+      });
 
-      const serialized = JSON.stringify(record, null, 2);
-      const bytes = Buffer.byteLength(serialized, "utf8");
+      let record = buildRecord(history);
+      let serialized = JSON.stringify(record, null, 2);
+      let bytes = Buffer.byteLength(serialized, "utf8");
+      while (bytes > this.maxFileBytes && history.length > 0) {
+        history = history.slice(0, -1);
+        record = buildRecord(history);
+        serialized = JSON.stringify(record, null, 2);
+        bytes = Buffer.byteLength(serialized, "utf8");
+      }
       if (bytes > this.maxFileBytes) {
         throw new Error(`Memory record exceeds maxFileBytes (${this.maxFileBytes}).`);
       }
@@ -1002,6 +1203,9 @@ export class ClusterMemoryStore {
         memoryId,
         title,
         category,
+        revision,
+        ...(previousRevision ? { previousRevision } : {}),
+        historyCount: history.length,
         updatedAtMs: nowMs,
         sha256: sha,
         ...(similarMemories ? { similarMemories } : {})

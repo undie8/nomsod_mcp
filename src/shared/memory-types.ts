@@ -1,3 +1,16 @@
+export type MemoryVersionBump = "minor" | "major";
+
+export interface MemoryRevisionEntry {
+  revision: string;
+  title: string;
+  category: string;
+  tags: string[];
+  content: string;
+  updatedAtMs: number;
+  originNode: string;
+  changeNote?: string;
+}
+
 export interface MemoryRecord {
   version: 1;
   memoryId: string;
@@ -13,6 +26,9 @@ export interface MemoryRecord {
   createdAtMs: number;
   updatedAtMs: number;
   originNode: string;
+  revision?: string;
+  changeNote?: string;
+  history?: MemoryRevisionEntry[];
 }
 
 export interface MemoryManifestEntry {
@@ -36,6 +52,8 @@ export interface MemoryListItem {
   title: string;
   category: string;
   tags: string[];
+  revision: string;
+  historyCount: number;
   accountEmail?: string;
   chatPlatform?: string;
   sourceSessionId?: string;
@@ -69,12 +87,16 @@ export interface MemorySearchResult {
 
 export interface MemoryGetParams {
   memoryId: string;
+  includeHistory?: boolean;
+  revision?: string;
 }
 
 export interface MemoryGetResult {
   found: boolean;
   memory: MemoryRecord | null;
   sha256?: string;
+  historyCount?: number;
+  requestedRevision?: MemoryRevisionEntry | null;
 }
 
 export interface MemorySaveParams {
@@ -89,6 +111,8 @@ export interface MemorySaveParams {
   expiresAtMs?: number;
   content: string;
   expectedSha256?: string;
+  bump?: MemoryVersionBump;
+  changeNote?: string;
 }
 
 export interface MemorySaveResult {
@@ -97,6 +121,9 @@ export interface MemorySaveResult {
   memoryId: string;
   title: string;
   category: string;
+  revision: string;
+  previousRevision?: string;
+  historyCount: number;
   updatedAtMs: number;
   sha256: string;
   truncatedFields: string[];

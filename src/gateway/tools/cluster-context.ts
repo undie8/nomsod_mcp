@@ -296,18 +296,27 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       {
         title: "Read a cluster-synced long-term memory",
         description:
-          "Read the full content and SHA-256 of a specific cluster-synced long-term memory by memoryId.",
+          "Read the full content, revision, and SHA-256 of a specific cluster-synced long-term memory by memoryId. Previous revision history is omitted by default to keep context lean; pass includeHistory=true or revision='1.0' to inspect older snapshots.",
         inputSchema: z.object({
-          memoryId: z.string().min(1).max(96)
+          memoryId: z.string().min(1).max(96),
+          includeHistory: z
+            .boolean()
+            .optional()
+            .describe("Set true to include saved previous revisions (up to 10) for reference or rollback."),
+          revision: z
+            .string()
+            .regex(/^\d+\.\d+$/)
+            .optional()
+            .describe("Optional specific revision string (e.g. '1.0', '1.1') to retrieve as requestedRevision without loading full history.")
         })
       },
       readOnlyAnnotations
     ),
-    async ({ memoryId }) => {
+    async ({ memoryId, includeHistory, revision }) => {
       if (!hub.getMemory) {
         throw new Error("Long-term memory service is not available on this gateway.");
       }
-      return textResult(await hub.getMemory({ memoryId }));
+      return textResult(await hub.getMemory({ memoryId, includeHistory, revision }));
     }
   );
 
@@ -317,7 +326,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       {
         title: "Save or update a cluster-synced long-term memory",
         description:
-          "Create or update an enduring long-term memory (facts, environment notes, lessons learned, preferences) and sync immediately across Nomsod nodes. Never store passwords, tokens, API keys, or secrets.",
+          "Create or update an enduring long-term memory (facts, environment notes, lessons learned, preferences) and sync immediately across Nomsod nodes. Updates automatically snapshot the previous revision (bounded to 10) and bump the major.minor revision. Never store passwords, tokens, API keys, or secrets.",
         inputSchema: z.object({
           memoryId: z.string().min(1).max(96).optional(),
           title: z.string().min(1).max(160),
@@ -329,7 +338,9 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           chatPlatform: z.string().min(1).max(64).optional().describe("Chat platform where this memory was recorded."),
           sourceSessionId: z.string().min(1).max(96).optional().describe("Optional originating sessionId."),
           lastVerifiedAtMs: z.number().int().positive().optional().describe("Optional timestamp (epoch ms) when this fact was last verified."),
-          expiresAtMs: z.number().int().positive().optional().describe("Optional expiry timestamp (epoch ms) for time-bound facts.")
+          expiresAtMs: z.number().int().positive().optional().describe("Optional expiry timestamp (epoch ms) for time-bound facts."),
+          bump: z.enum(["minor", "major"]).optional().describe("Optional version bump on update ('minor': 1.0 -> 1.1, 'major': 1.x -> 2.0). Auto-detected from change ratio when omitted."),
+          changeNote: z.string().min(1).max(240).optional().describe("Optional brief note describing what changed in this revision.")
         })
       },
       writeAnnotations
