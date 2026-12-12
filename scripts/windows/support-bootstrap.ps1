@@ -393,9 +393,42 @@ function Build-SupportLauncherExe(
     throw "Built-in .NET Framework csc.exe not found."
   }
 
-  $launcherCs = Join-Path $TmpDir "NomsodSupportLauncher.cs"
   $launcherExe = Join-Path $WorkDir "NomsodSupportLauncher.exe"
+  $configPath = Join-Path $WorkDir "launcher-config.json"
+  $cfgObj = [ordered]@{
+    nodeExe = $NodeExe
+    wsUrl = $TargetWsUrl
+    taskName = $TargetTaskName
+    sessionType = $TargetSessionType
+    workDir = $WorkDir
+    tmpDir = $TmpDir
+    profilesDir = $ProfilesDir
+  }
+  [IO.File]::WriteAllText($configPath, ($cfgObj | ConvertTo-Json -Compress), $utf8NoBom)
 
+  $trayCs = Join-Path $AppDir "scripts\windows\NomsodSupportTray.cs"
+  $iconFile = Join-Path $AppDir "assets\nomsod-mcp-transparent.ico"
+  if (Test-Path -LiteralPath $trayCs) {
+    $cscArgs = @(
+      "/nologo",
+      "/target:winexe",
+      "/optimize+",
+      "/reference:System.dll",
+      "/reference:System.Core.dll",
+      "/reference:System.Drawing.dll",
+      "/reference:System.Windows.Forms.dll"
+    )
+    if (Test-Path -LiteralPath $iconFile) {
+      $cscArgs += ("/win32icon:" + $iconFile)
+    }
+    $cscArgs += @("/out:" + $launcherExe, $trayCs)
+    & $csc @cscArgs 1>$null 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $launcherExe)) {
+      return $launcherExe
+    }
+  }
+
+  $launcherCs = Join-Path $TmpDir "NomsodSupportLauncher.cs"
   $csLines = @(
     'using System;',
     'using System.Diagnostics;',
@@ -591,29 +624,40 @@ try {
   }
 
   Write-SupportStatus "[5/5] Starting Nomsod Support background agent..."
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $nodeExe
-  $psi.Arguments = '"' + $entryJs + '"'
-  $psi.WorkingDirectory = $appDir
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+  if ($isPersistent -and $launcherExe -and (Test-Path -LiteralPath $launcherExe)) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $launcherExe
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    if ($RedeemToken) {
+      $psi.EnvironmentVariables["NOMSOD_SUPPORT_REDEEM_TOKEN"] = $RedeemToken
+    }
+    $startedProc = [System.Diagnostics.Process]::Start($psi)
+  } else {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $nodeExe
+    $psi.Arguments = '"' + $entryJs + '"'
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
 
-  $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_SUPPORT"] = "true"
-  $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_TMP_DIR"] = $tmpDir
-  $psi.EnvironmentVariables["NOMSOD_BROWSER_PROFILES_DIR"] = $profilesDir
-  $psi.EnvironmentVariables["NOMSOD_SUPPORT_WORK_DIR"] = $workDir
-  $psi.EnvironmentVariables["NOMSOD_SUPPORT_WS_URL"] = $WsUrl
-  if ($RedeemToken) {
-    $psi.EnvironmentVariables["NOMSOD_SUPPORT_REDEEM_TOKEN"] = $RedeemToken
-  }
-  $psi.EnvironmentVariables["NOMSOD_SUPPORT_PERSISTENT"] = if ($isPersistent) { "true" } else { "false" }
-  if ($isPersistent -and $TaskName) {
-    $psi.EnvironmentVariables["NOMSOD_SUPPORT_TASK_NAME"] = $TaskName
-  }
-  $psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = $sessionType
+    $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_SUPPORT"] = "true"
+    $psi.EnvironmentVariables["NOMSOD_EPHEMERAL_TMP_DIR"] = $tmpDir
+    $psi.EnvironmentVariables["NOMSOD_BROWSER_PROFILES_DIR"] = $profilesDir
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_WORK_DIR"] = $workDir
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_WS_URL"] = $WsUrl
+    if ($RedeemToken) {
+      $psi.EnvironmentVariables["NOMSOD_SUPPORT_REDEEM_TOKEN"] = $RedeemToken
+    }
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_PERSISTENT"] = if ($isPersistent) { "true" } else { "false" }
+    if ($isPersistent -and $TaskName) {
+      $psi.EnvironmentVariables["NOMSOD_SUPPORT_TASK_NAME"] = $TaskName
+    }
+    $psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = $sessionType
 
-  $startedProc = [System.Diagnostics.Process]::Start($psi)
+    $startedProc = [System.Diagnostics.Process]::Start($psi)
+  }
   if (-not $startedProc) {
     throw "Failed to launch Nomsod Support agent process."
   }

@@ -110,6 +110,13 @@ Copy-Item (Join-Path $Root "scripts\windows\NomsodDesktopWin.cs") (Join-Path $su
 if (Test-Path (Join-Path $Root "scripts\windows\NomsodMcpBackground.cs")) {
   Copy-Item (Join-Path $Root "scripts\windows\NomsodMcpBackground.cs") (Join-Path $supportWindowsStage "scripts\windows\NomsodMcpBackground.cs") -Force
 }
+if (Test-Path (Join-Path $Root "scripts\windows\NomsodSupportTray.cs")) {
+  Copy-Item (Join-Path $Root "scripts\windows\NomsodSupportTray.cs") (Join-Path $supportWindowsStage "scripts\windows\NomsodSupportTray.cs") -Force
+}
+if (Test-Path (Join-Path $Root "assets\nomsod-mcp-transparent.ico")) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $supportWindowsStage "assets") | Out-Null
+  Copy-Item (Join-Path $Root "assets\nomsod-mcp-transparent.ico") (Join-Path $supportWindowsStage "assets\nomsod-mcp-transparent.ico") -Force
+}
 
 $windowsArchive = Join-Path $releaseDir ("nomsod-mcp-windows-" + $version + ".zip")
 $macArchive = Join-Path $releaseDir ("nomsod-mcp-macos-" + $version + ".tar.gz")

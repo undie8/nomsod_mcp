@@ -1,0 +1,648 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace NomsodSupportLauncher
+{
+    internal sealed class LauncherConfig
+    {
+        public string NodeExe = "";
+        public string WsUrl = "wss://mcp.nomsod.net/agent";
+        public string TaskName = "";
+        public string SessionType = "interactive";
+        public string WorkDir = "";
+        public string TmpDir = "";
+        public string ProfilesDir = "";
+    }
+
+    internal static class JsonMini
+    {
+        public static string GetString(string json, string key, string fallback)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return fallback;
+            var pattern = "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"";
+            var m = Regex.Match(json, pattern);
+            if (!m.Success) return fallback;
+            try
+            {
+                return Regex.Unescape(m.Groups[1].Value);
+            }
+            catch
+            {
+                return m.Groups[1].Value;
+            }
+        }
+    }
+
+    internal sealed class SupportSupervisor
+    {
+        public const int ApplyUpdateExitCode = 75;
+
+        private readonly LauncherConfig cfg;
+        private readonly object procLock = new object();
+        private Process childProcess;
+        private volatile bool stopRequested = false;
+        private volatile bool restartRequested = false;
+        private string initialRedeemToken;
+        private Thread workerThread;
+
+        public event Action StatusChanged;
+        public event Action SupervisorExited;
+
+        public string CurrentState { get; private set; }
+        public string CurrentVersion { get; private set; }
+        public string CurrentLabel { get; private set; }
+
+        public SupportSupervisor(LauncherConfig config, string redeemToken)
+        {
+            cfg = config;
+            initialRedeemToken = redeemToken;
+            CurrentState = "Starting...";
+            CurrentVersion = ReadAppVersion();
+            CurrentLabel = Environment.MachineName;
+        }
+
+        public void Start()
+        {
+            workerThread = new Thread(RunLoop);
+            workerThread.IsBackground = true;
+            workerThread.Start();
+        }
+
+        public void RequestRestart()
+        {
+            restartRequested = true;
+            KillChild();
+        }
+
+        public void RequestStop()
+        {
+            stopRequested = true;
+            KillChild();
+        }
+
+        public string ReadAppVersion()
+        {
+            try
+            {
+                var verPath = Path.Combine(Path.Combine(cfg.WorkDir, "app"), "VERSION");
+                if (File.Exists(verPath))
+                {
+                    var v = File.ReadAllText(verPath, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+            }
+            catch { }
+            return "unknown";
+        }
+
+        public void RefreshStatusFromDisk()
+        {
+            CurrentVersion = ReadAppVersion();
+            try
+            {
+                var statusPath = Path.Combine(cfg.TmpDir, "status.json");
+                if (File.Exists(statusPath))
+                {
+                    var text = File.ReadAllText(statusPath, Encoding.UTF8);
+                    var st = JsonMini.GetString(text, "state", "");
+                    var lbl = JsonMini.GetString(text, "label", "");
+                    if (!string.IsNullOrEmpty(st)) CurrentState = st;
+                    if (!string.IsNullOrEmpty(lbl)) CurrentLabel = lbl;
+                }
+            }
+            catch { }
+        }
+
+        private void NotifyStatus()
+        {
+            var handler = StatusChanged;
+            if (handler != null)
+            {
+                try { handler(); } catch { }
+            }
+        }
+
+        private void KillChild()
+        {
+            Process p = null;
+            lock (procLock)
+            {
+                p = childProcess;
+            }
+            if (p != null)
+            {
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private bool ApplyPendingUpdate(out string appliedPrevDir, out string appliedZipPath)
+        {
+            appliedPrevDir = null;
+            appliedZipPath = null;
+            var markerPath = Path.Combine(cfg.TmpDir, "pending-update.json");
+            if (!File.Exists(markerPath)) return false;
+
+            string stageDir = "";
+            string zipPath = "";
+            try
+            {
+                var text = File.ReadAllText(markerPath, Encoding.UTF8);
+                stageDir = JsonMini.GetString(text, "stageDir", "");
+                zipPath = JsonMini.GetString(text, "zipPath", "");
+            }
+            catch
+            {
+                return false;
+            }
+
+            try { File.Delete(markerPath); } catch { }
+
+            if (string.IsNullOrEmpty(stageDir) || !Directory.Exists(stageDir)) return false;
+
+            var appDir = Path.Combine(cfg.WorkDir, "app");
+            var prevDir = Path.Combine(cfg.WorkDir, "app.prev");
+
+            Thread.Sleep(400);
+            try
+            {
+                if (Directory.Exists(prevDir))
+                {
+                    try { Directory.Delete(prevDir, true); } catch { }
+                }
+
+                var moved = false;
+                for (int i = 0; i < 12; i++)
+                {
+                    try
+                    {
+                        if (Directory.Exists(appDir))
+                        {
+                            Directory.Move(appDir, prevDir);
+                        }
+                        moved = true;
+                        break;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(350);
+                    }
+                }
+
+                if (!moved) return false;
+
+                Directory.Move(stageDir, appDir);
+                appliedPrevDir = prevDir;
+                appliedZipPath = zipPath;
+                CurrentVersion = ReadAppVersion();
+                return true;
+            }
+            catch
+            {
+                try
+                {
+                    if (Directory.Exists(prevDir) && !Directory.Exists(appDir))
+                    {
+                        Directory.Move(prevDir, appDir);
+                    }
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        private void RollbackUpdate(string prevDir)
+        {
+            if (string.IsNullOrEmpty(prevDir) || !Directory.Exists(prevDir)) return;
+            var appDir = Path.Combine(cfg.WorkDir, "app");
+            try
+            {
+                if (Directory.Exists(appDir))
+                {
+                    try { Directory.Delete(appDir, true); } catch { }
+                }
+                if (!Directory.Exists(appDir))
+                {
+                    Directory.Move(prevDir, appDir);
+                }
+            }
+            catch { }
+        }
+
+        private string ResolveNodeExe()
+        {
+            if (!string.IsNullOrEmpty(cfg.NodeExe) && File.Exists(cfg.NodeExe))
+            {
+                return cfg.NodeExe;
+            }
+            var localNode = Path.Combine(Path.Combine(cfg.WorkDir, "node"), "node.exe");
+            if (File.Exists(localNode)) return localNode;
+            var pfNode = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs\\node.exe");
+            if (File.Exists(pfNode)) return pfNode;
+            return "node.exe";
+        }
+
+        private void RunLoop()
+        {
+            int backoffMs = 2000;
+            string pendingPrevDir = null;
+            string pendingZipPath = null;
+
+            while (!stopRequested)
+            {
+                var appDir = Path.Combine(cfg.WorkDir, "app");
+                var entryJs = Path.Combine(Path.Combine(Path.Combine(appDir, "dist"), "agent"), "support-main.js");
+                if (!File.Exists(entryJs))
+                {
+                    if (!string.IsNullOrEmpty(pendingPrevDir) && Directory.Exists(pendingPrevDir))
+                    {
+                        RollbackUpdate(pendingPrevDir);
+                        pendingPrevDir = null;
+                    }
+                    else
+                    {
+                        CurrentState = "Missing agent entry";
+                        NotifyStatus();
+                        Thread.Sleep(5000);
+                        continue;
+                    }
+                }
+
+                var nodeExe = ResolveNodeExe();
+                var psi = new ProcessStartInfo
+                {
+                    FileName = nodeExe,
+                    Arguments = "\"" + entryJs + "\"",
+                    WorkingDirectory = cfg.WorkDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+
+                psi.EnvironmentVariables["NOMSOD_EPHEMERAL_SUPPORT"] = "true";
+                psi.EnvironmentVariables["NOMSOD_EPHEMERAL_TMP_DIR"] = cfg.TmpDir;
+                psi.EnvironmentVariables["NOMSOD_BROWSER_PROFILES_DIR"] = cfg.ProfilesDir;
+                psi.EnvironmentVariables["NOMSOD_SUPPORT_WORK_DIR"] = cfg.WorkDir;
+                psi.EnvironmentVariables["NOMSOD_SUPPORT_WS_URL"] = cfg.WsUrl;
+                psi.EnvironmentVariables["NOMSOD_SUPPORT_PERSISTENT"] = "true";
+                psi.EnvironmentVariables["NOMSOD_SUPPORT_SUPERVISED"] = "1";
+                if (!string.IsNullOrEmpty(cfg.TaskName))
+                {
+                    psi.EnvironmentVariables["NOMSOD_SUPPORT_TASK_NAME"] = cfg.TaskName;
+                }
+                if (!string.IsNullOrEmpty(cfg.SessionType))
+                {
+                    psi.EnvironmentVariables["NOMSOD_SUPPORT_SESSION_TYPE"] = cfg.SessionType;
+                }
+                if (!string.IsNullOrEmpty(initialRedeemToken))
+                {
+                    psi.EnvironmentVariables["NOMSOD_SUPPORT_REDEEM_TOKEN"] = initialRedeemToken;
+                    initialRedeemToken = null;
+                }
+
+                restartRequested = false;
+                var startedAt = DateTime.UtcNow;
+                int exitCode = 1;
+
+                try
+                {
+                    using (var p = Process.Start(psi))
+                    {
+                        if (p == null)
+                        {
+                            Thread.Sleep(backoffMs);
+                            backoffMs = Math.Min(backoffMs * 2, 30000);
+                            continue;
+                        }
+                        lock (procLock) { childProcess = p; }
+                        CurrentVersion = ReadAppVersion();
+                        NotifyStatus();
+                        p.WaitForExit();
+                        exitCode = p.ExitCode;
+                        lock (procLock)
+                        {
+                            if (childProcess == p) childProcess = null;
+                        }
+                    }
+                }
+                catch
+                {
+                    exitCode = 70;
+                }
+
+                if (stopRequested) break;
+
+                var uptimeSec = (DateTime.UtcNow - startedAt).TotalSeconds;
+                if (uptimeSec >= 10)
+                {
+                    backoffMs = 2000;
+                    if (!string.IsNullOrEmpty(pendingPrevDir))
+                    {
+                        try { if (Directory.Exists(pendingPrevDir)) Directory.Delete(pendingPrevDir, true); } catch { }
+                        pendingPrevDir = null;
+                    }
+                    if (!string.IsNullOrEmpty(pendingZipPath))
+                    {
+                        try { if (File.Exists(pendingZipPath)) File.Delete(pendingZipPath); } catch { }
+                        pendingZipPath = null;
+                    }
+                }
+
+                if (exitCode == ApplyUpdateExitCode)
+                {
+                    CurrentState = "Updating...";
+                    NotifyStatus();
+                    string prevDir;
+                    string zipPath;
+                    if (ApplyPendingUpdate(out prevDir, out zipPath))
+                    {
+                        pendingPrevDir = prevDir;
+                        pendingZipPath = zipPath;
+                    }
+                    backoffMs = 2000;
+                    continue;
+                }
+
+                if (restartRequested)
+                {
+                    CurrentState = "Restarting...";
+                    NotifyStatus();
+                    backoffMs = 2000;
+                    Thread.Sleep(300);
+                    continue;
+                }
+
+                // If session was revoked/self-destructed (state.json deleted and exitCode == 0), stop cleanly
+                var stateFile = Path.Combine(cfg.WorkDir, "state.json");
+                if (exitCode == 0 && !File.Exists(stateFile))
+                {
+                    break;
+                }
+
+                // If a freshly applied update crashed immediately, roll back to app.prev
+                if (uptimeSec < 8 && !string.IsNullOrEmpty(pendingPrevDir) && Directory.Exists(pendingPrevDir))
+                {
+                    RollbackUpdate(pendingPrevDir);
+                    pendingPrevDir = null;
+                    CurrentState = "Rolled back update";
+                    NotifyStatus();
+                    Thread.Sleep(1500);
+                    continue;
+                }
+
+                CurrentState = "Reconnecting...";
+                NotifyStatus();
+                Thread.Sleep(backoffMs);
+                backoffMs = Math.Min(backoffMs * 2, 30000);
+            }
+
+            var exited = SupervisorExited;
+            if (exited != null)
+            {
+                try { exited(); } catch { }
+            }
+        }
+    }
+
+    internal sealed class SupportTrayContext : ApplicationContext
+    {
+        private readonly LauncherConfig cfg;
+        private readonly SupportSupervisor supervisor;
+        private readonly NotifyIcon tray;
+        private readonly System.Windows.Forms.Timer timer;
+        private readonly ToolStripMenuItem headerItem;
+        private readonly ToolStripMenuItem statusItem;
+
+        public SupportTrayContext(LauncherConfig config, SupportSupervisor sup)
+        {
+            cfg = config;
+            supervisor = sup;
+
+            Icon appIcon = SystemIcons.Application;
+            try
+            {
+                var extracted = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (extracted != null) appIcon = extracted;
+            }
+            catch { }
+
+            tray = new NotifyIcon();
+            tray.Icon = appIcon;
+            tray.Text = "Nomsod MCP Support";
+            tray.Visible = true;
+
+            var menu = new ContextMenuStrip();
+            menu.Font = new Font("Segoe UI", 9.5f);
+            menu.Opening += delegate { UpdateUi(); };
+
+            headerItem = new ToolStripMenuItem("Nomsod MCP Support v" + supervisor.CurrentVersion);
+            headerItem.Enabled = false;
+            headerItem.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            menu.Items.Add(headerItem);
+
+            statusItem = new ToolStripMenuItem("Status: Starting...");
+            statusItem.Enabled = false;
+            menu.Items.Add(statusItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var restartItem = new ToolStripMenuItem("Restart Support Agent");
+            restartItem.Click += delegate
+            {
+                supervisor.RequestRestart();
+                tray.ShowBalloonTip(1500, "Nomsod MCP Support", "Restarting support agent...", ToolTipIcon.Info);
+            };
+            menu.Items.Add(restartItem);
+
+            var openDirItem = new ToolStripMenuItem("Open Support Folder");
+            openDirItem.Click += delegate
+            {
+                try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + cfg.WorkDir + "\"") { UseShellExecute = true }); } catch { }
+            };
+            menu.Items.Add(openDirItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var exitItem = new ToolStripMenuItem("Exit Support Agent");
+            exitItem.Click += delegate
+            {
+                var res = MessageBox.Show(
+                    "Stop Nomsod MCP Support agent on this computer?\n\nYou can restart it anytime by rebooting or running the scheduled task.",
+                    "Nomsod MCP Support",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (res == DialogResult.Yes)
+                {
+                    supervisor.RequestStop();
+                    CleanupAndExit();
+                }
+            };
+            menu.Items.Add(exitItem);
+
+            tray.ContextMenuStrip = menu;
+
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 3000;
+            timer.Tick += delegate { UpdateUi(); };
+            timer.Start();
+
+            supervisor.SupervisorExited += delegate
+            {
+                try
+                {
+                    if (menu.IsHandleCreated)
+                    {
+                        menu.BeginInvoke((MethodInvoker)delegate { CleanupAndExit(); });
+                    }
+                    else
+                    {
+                        CleanupAndExit();
+                    }
+                }
+                catch
+                {
+                    CleanupAndExit();
+                }
+            };
+
+            UpdateUi();
+            supervisor.Start();
+        }
+
+        private void UpdateUi()
+        {
+            supervisor.RefreshStatusFromDisk();
+            var ver = supervisor.CurrentVersion;
+            var st = supervisor.CurrentState;
+            headerItem.Text = "Nomsod MCP Support v" + ver;
+            statusItem.Text = "Status: " + st;
+            var tip = "Nomsod Support v" + ver + " (" + st + ")";
+            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            try { tray.Text = tip; } catch { }
+        }
+
+        private void CleanupAndExit()
+        {
+            try { timer.Stop(); } catch { }
+            try { tray.Visible = false; tray.Dispose(); } catch { }
+            ExitThread();
+        }
+    }
+
+    internal static class Program
+    {
+        private static LauncherConfig LoadConfig()
+        {
+            var exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+            var cfg = new LauncherConfig
+            {
+                WorkDir = exeDir,
+                TmpDir = Path.Combine(exeDir, "tmp"),
+                ProfilesDir = Path.Combine(exeDir, "browser-profiles")
+            };
+
+            var configPath = Path.Combine(exeDir, "launcher-config.json");
+            if (File.Exists(configPath))
+            {
+                try
+                {
+                    var text = File.ReadAllText(configPath, Encoding.UTF8);
+                    cfg.NodeExe = JsonMini.GetString(text, "nodeExe", cfg.NodeExe);
+                    cfg.WsUrl = JsonMini.GetString(text, "wsUrl", cfg.WsUrl);
+                    cfg.TaskName = JsonMini.GetString(text, "taskName", cfg.TaskName);
+                    cfg.SessionType = JsonMini.GetString(text, "sessionType", cfg.SessionType);
+                    cfg.WorkDir = JsonMini.GetString(text, "workDir", cfg.WorkDir);
+                    cfg.TmpDir = JsonMini.GetString(text, "tmpDir", Path.Combine(cfg.WorkDir, "tmp"));
+                    cfg.ProfilesDir = JsonMini.GetString(text, "profilesDir", Path.Combine(cfg.WorkDir, "browser-profiles"));
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrEmpty(cfg.WsUrl) || cfg.WsUrl == "wss://mcp.nomsod.net/agent")
+            {
+                var statePath = Path.Combine(cfg.WorkDir, "state.json");
+                if (File.Exists(statePath))
+                {
+                    try
+                    {
+                        var st = File.ReadAllText(statePath, Encoding.UTF8);
+                        cfg.WsUrl = JsonMini.GetString(st, "wsUrl", cfg.WsUrl);
+                        if (string.IsNullOrEmpty(cfg.TaskName))
+                        {
+                            cfg.TaskName = JsonMini.GetString(st, "taskName", cfg.TaskName);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            try { Directory.CreateDirectory(cfg.TmpDir); } catch { }
+            try { Directory.CreateDirectory(cfg.ProfilesDir); } catch { }
+            return cfg;
+        }
+
+        private static string ComputeMutexName(string workDir)
+        {
+            using (var sha = SHA256.Create())
+            {
+                var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes((workDir ?? "").ToLowerInvariant()));
+                var sb = new StringBuilder();
+                for (int i = 0; i < 8; i++) sb.Append(bytes[i].ToString("x2"));
+                return "Local\\NomsodSupportLauncher_" + sb.ToString();
+            }
+        }
+
+        [STAThread]
+        private static int Main()
+        {
+            var cfg = LoadConfig();
+            bool createdNew;
+            using (var mutex = new Mutex(true, ComputeMutexName(cfg.WorkDir), out createdNew))
+            {
+                if (!createdNew)
+                {
+                    return 0;
+                }
+
+                var redeemToken = Environment.GetEnvironmentVariable("NOMSOD_SUPPORT_REDEEM_TOKEN");
+                if (!string.IsNullOrEmpty(redeemToken))
+                {
+                    Environment.SetEnvironmentVariable("NOMSOD_SUPPORT_REDEEM_TOKEN", null);
+                }
+
+                var supervisor = new SupportSupervisor(cfg, redeemToken);
+                var showTray = Environment.UserInteractive && !string.Equals(cfg.SessionType, "service_session0", StringComparison.OrdinalIgnoreCase);
+
+                if (showTray)
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.Run(new SupportTrayContext(cfg, supervisor));
+                }
+                else
+                {
+                    var done = new ManualResetEvent(false);
+                    supervisor.SupervisorExited += delegate { done.Set(); };
+                    supervisor.Start();
+                    done.WaitOne();
+                }
+
+                return 0;
+            }
+        }
+    }
+}

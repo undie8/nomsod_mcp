@@ -4,6 +4,7 @@ import dns from "node:dns";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 import { getNomsodVersion } from "../shared/version.js";
@@ -94,10 +95,14 @@ type SupportGatewayMessage =
 let redeemToken: string | undefined = (process.env.NOMSOD_SUPPORT_REDEEM_TOKEN || "").trim() || undefined;
 delete process.env.NOMSOD_SUPPORT_REDEEM_TOKEN;
 
-const appRoot = process.cwd();
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(scriptDir, "..", "..");
 const version = getNomsodVersion(appRoot);
 const workDir = path.resolve((process.env.NOMSOD_SUPPORT_WORK_DIR || appRoot).trim());
 const stateFilePath = path.join(workDir, "state.json");
+const statusFilePath = path.join(workDir, "tmp", "status.json");
+const isSupervised = process.env.NOMSOD_SUPPORT_SUPERVISED === "1";
+const APPLY_UPDATE_EXIT_CODE = 75;
 const heartbeatMs = 15_000;
 const staleMs = 45_000;
 const INITIAL_RECONNECT_MS = 1_000;
@@ -169,6 +174,21 @@ function deriveUpdateOrigin(wsEndpoint: string): string | null {
 
 function psSingleQuote(value: string): string {
   return value.replace(/'/g, "''");
+}
+
+function writeSupportStatus(state: string): void {
+  if (!persistent) return;
+  const payload = JSON.stringify({
+    state,
+    version,
+    sessionId: sessionId || "",
+    label: os.hostname(),
+    updatedAtMs: Date.now()
+  });
+  void fs
+    .mkdir(path.dirname(statusFilePath), { recursive: true })
+    .then(() => fs.writeFile(statusFilePath, payload, "utf8"))
+    .catch(() => {});
 }
 
 async function checkAndApplySupportUpdate(): Promise<void> {
@@ -313,6 +333,36 @@ async function checkAndApplySupportUpdate(): Promise<void> {
     const launcherPath = path.join(workDir, "NomsodSupportLauncher.exe");
     const swapScriptPath = path.join(tmpDir, "apply-update.ps1");
 
+    // Re-check before committing swap to avoid racing with selfDestruct or in-flight RPCs
+    if (
+      stopping ||
+      selfDestructStarted ||
+      activeRequests > 0 ||
+      jobManager.listJobs().some(j => j.status === "running")
+    ) {
+      return;
+    }
+
+    // Fast-path when supervised by NomsodSupportLauncher.exe (Tray + Supervisor):
+    // Hand off the staged directory and exit with APPLY_UPDATE_EXIT_CODE (75) so the
+    // supervisor swaps app/ atomically and relaunches node.exe without touching Task Scheduler.
+    if (isSupervised) {
+      const markerPath = path.join(tmpDir, "pending-update.json");
+      await fs.writeFile(
+        markerPath,
+        JSON.stringify({ version: nextVer, stageDir, zipPath }),
+        "utf8"
+      );
+      writeSupportStatus(`Updating to v${nextVer}...`);
+      console.log(`[support-agent] handing off update v${nextVer} to supervisor...`);
+      await shutdownGracefully();
+      process.exit(APPLY_UPDATE_EXIT_CODE);
+    }
+
+    // Legacy unsupervised path (e.g. upgrading older Support Mode installs):
+    // Swap app/, upgrade NomsodSupportLauncher.exe to the Tray+Supervisor version if available,
+    // NEVER call Stop-ScheduledTask from inside the task tree, and verify the new process starts.
+    const nodeExePath = process.execPath;
     const swapScript = [
       "$ErrorActionPreference = 'Stop'",
       `$WorkDir = '${psSingleQuote(workDir)}'`,
@@ -324,6 +374,9 @@ async function checkAndApplySupportUpdate(): Promise<void> {
       `$ZipPath = '${psSingleQuote(zipPath)}'`,
       `$TaskName = '${psSingleQuote(taskName || "")}'`,
       `$LauncherPath = '${psSingleQuote(launcherPath)}'`,
+      `$NodeExe = '${psSingleQuote(nodeExePath)}'`,
+      `$WsUrl = '${psSingleQuote(wsUrl)}'`,
+      `$SessionType = '${psSingleQuote(sessionType)}'`,
       "$deadline = (Get-Date).AddSeconds(25)",
       "while ((Get-Date) -lt $deadline) {",
       "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }",
@@ -359,34 +412,53 @@ async function checkAndApplySupportUpdate(): Promise<void> {
       "    Move-Item -LiteralPath $PrevDir -Destination $AppDir -Force -ErrorAction SilentlyContinue",
       "  }",
       "}",
-      "$restarted = $false",
+      "# Upgrade NomsodSupportLauncher.exe to the Tray+Supervisor version if bundled",
+      "$trayCs = Join-Path $AppDir 'scripts\\windows\\NomsodSupportTray.cs'",
+      "$iconFile = Join-Path $AppDir 'assets\\nomsod-mcp-transparent.ico'",
+      "if (Test-Path -LiteralPath $trayCs) {",
+      "  try {",
+      "    $cfgObj = [ordered]@{ nodeExe = $NodeExe; wsUrl = $WsUrl; taskName = $TaskName; sessionType = $SessionType; workDir = $WorkDir; tmpDir = (Join-Path $WorkDir 'tmp'); profilesDir = (Join-Path $WorkDir 'browser-profiles') }",
+      "    $cfgJson = $cfgObj | ConvertTo-Json -Compress",
+      "    [IO.File]::WriteAllText((Join-Path $WorkDir 'launcher-config.json'), $cfgJson, (New-Object System.Text.UTF8Encoding($false)))",
+      "    $csc = @(\"$env:WINDIR\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe\", \"$env:WINDIR\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe\") | Where-Object { Test-Path $_ } | Select-Object -First 1",
+      "    if ($csc) {",
+      "      $tmpExe = $LauncherPath + '.next.exe'",
+      "      $cscArgs = @('/nologo', '/target:winexe', '/optimize+', '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll')",
+      "      if (Test-Path -LiteralPath $iconFile) { $cscArgs += ('/win32icon:' + $iconFile) }",
+      "      $cscArgs += @('/out:' + $tmpExe, $trayCs)",
+      "      & $csc @cscArgs 1>$null 2>$null",
+      "      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {",
+      "        for ($k = 0; $k -lt 8; $k++) {",
+      "          try { Move-Item -LiteralPath $tmpExe -Destination $LauncherPath -Force; break } catch { Start-Sleep -Milliseconds 350 }",
+      "        }",
+      "        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue",
+      "      }",
+      "    }",
+      "  } catch {}",
+      "}",
       "if ($TaskName) {",
       "  try {",
       "    $curSt = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State.ToString()",
-      "    if ($curSt -eq 'Running') {",
-      "      Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue",
-      "      Start-Sleep -Milliseconds 500",
+      "    if ($curSt -ne 'Running') {",
+      "      Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue",
       "    }",
-      "    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop",
-      "    $restarted = $true",
       "  } catch {}",
       "}",
-      "if (-not $restarted -and (Test-Path -LiteralPath $LauncherPath)) {",
-      "  Start-Process -FilePath $LauncherPath -WorkingDirectory $WorkDir -WindowStyle Hidden",
+      "Start-Sleep -Seconds 3",
+      "$alive = $false",
+      "try {",
+      "  $procs = Get-CimInstance Win32_Process -Filter \"Name='NomsodSupportLauncher.exe' OR Name='node.exe'\" -ErrorAction SilentlyContinue",
+      "  foreach ($pr in $procs) {",
+      "    if ($pr.CommandLine -and $pr.CommandLine.IndexOf($WorkDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $alive = $true; break }",
+      "  }",
+      "} catch {}",
+      "if (-not $alive -and (Test-Path -LiteralPath $LauncherPath)) {",
+      "  Start-Process -FilePath $LauncherPath -WorkingDirectory $WorkDir",
       "}",
       "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue"
     ].join("\r\n");
 
-    // Re-check before committing swap to avoid racing with selfDestruct or in-flight RPCs
-    if (
-      stopping ||
-      selfDestructStarted ||
-      activeRequests > 0 ||
-      jobManager.listJobs().some(j => j.status === "running")
-    ) {
-      return;
-    }
-
+    writeSupportStatus(`Updating to v${nextVer}...`);
     await fs.writeFile(swapScriptPath, swapScript, "utf8");
     console.log(`[support-agent] applying update v${nextVer} and restarting...`);
 
@@ -941,6 +1013,7 @@ function connect(): void {
       if (typeof ready.deviceId === "string" && ready.deviceId.trim() && !sessionId) {
         sessionId = ready.deviceId.trim();
       }
+      writeSupportStatus("Online");
       console.log(
         `[support-agent] connected and ready: ${wsUrl} (session=${sessionId || "unknown"}, mode=${persistent ? "persistent" : "ephemeral"})`
       );
@@ -1008,6 +1081,7 @@ function connect(): void {
     }
 
     if (!stopping && !selfDestructStarted) {
+      writeSupportStatus("Reconnecting...");
       scheduleReconnect();
     }
   });
