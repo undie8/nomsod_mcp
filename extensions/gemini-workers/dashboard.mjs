@@ -795,9 +795,9 @@ const HTML = `<!doctype html>
       font-size: 12px; white-space: pre-wrap; max-height: 180px; overflow: auto;
     }
     .toast {
-      position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+      position: fixed; right: 16px; top: 52px;
       background: var(--inv-bg); color: var(--inv-fg); padding: 7px 12px; border-radius: 8px;
-      font-size: 12px; display: none; z-index: 60;
+      font-size: 12px; display: none; z-index: 60; pointer-events: none;
     }
     a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
     a:hover { opacity: .8; }
@@ -956,8 +956,11 @@ const HTML = `<!doctype html>
     let renderedMsgSigs = new Map();
 
     function showToast(msg) {
+      const text = String(msg || "");
+      // Silence routine status toasts so they never clutter/block the chat UI; only surface errors/warnings
+      if (!/^(Error:|.*ไม่สำเร็จ|รอให้)/.test(text)) return;
       const el = document.getElementById("toast");
-      el.textContent = msg;
+      el.textContent = text;
       el.style.display = "block";
       clearTimeout(el._t);
       el._t = setTimeout(() => { el.style.display = "none"; }, 3500);
