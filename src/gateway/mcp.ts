@@ -247,7 +247,14 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
 
   return createMcpHandler(() => {
     const server = new McpServer(
-      { name: "nomsod-mcp", version },
+      {
+        name: options?.serverName ?? "nomsod-mcp",
+        version,
+        ...(options?.serverTitle ? { title: options.serverTitle } : {}),
+        ...(options?.serverDescription ? { description: options.serverDescription } : {}),
+        ...(options?.serverWebsiteUrl ? { websiteUrl: options.serverWebsiteUrl } : {}),
+        ...(options?.serverIcons?.length ? { icons: options.serverIcons } : {})
+      },
       {
         capabilities: { tools: {} },
         maxToolInputElements: 10_000,

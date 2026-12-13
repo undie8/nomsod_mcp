@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
-import { URL } from "node:url";
+import { URL, fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import { MiniEnrollBootstrapResultSchema } from "../shared/mini-contracts.js";
@@ -57,6 +58,30 @@ import { sha256Hex } from "./tenant-registry-store.js";
 import { mintCspNonces, sendStrictMiniHtml } from "./ui-shared.js";
 
 export { isDisabledMiniRoute };
+
+const MINI_ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "assets");
+const miniIconCache = new Map<string, Buffer | null>();
+
+function readMiniIconAsset(filename: string): Buffer | null {
+  if (miniIconCache.has(filename)) {
+    return miniIconCache.get(filename) ?? null;
+  }
+  const candidates = [
+    path.join(MINI_ASSETS_DIR, filename),
+    path.resolve(process.cwd(), "assets", filename)
+  ];
+  for (const candidate of candidates) {
+    try {
+      const buf = fs.readFileSync(candidate);
+      miniIconCache.set(filename, buf);
+      return buf;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  miniIconCache.set(filename, null);
+  return null;
+}
 
 const PRE_AUTH_WS_CAP = 64;
 const MAX_HELLO_BYTES = 65_536;
@@ -397,6 +422,25 @@ export class MiniServer {
         version: this.context.serverVersion,
         stats: this.context.hub.getStats()
       });
+      return;
+    }
+
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      (pathname === "/favicon.ico" || pathname === "/favicon.png" || pathname === "/apple-touch-icon.png")
+    ) {
+      const isIco = pathname === "/favicon.ico";
+      const iconBuf = readMiniIconAsset(isIco ? "nomsod-mini-icon.ico" : "nomsod-mini-icon.png");
+      if (iconBuf) {
+        res.statusCode = 200;
+        res.setHeader("content-type", isIco ? "image/x-icon" : "image/png");
+        res.setHeader("content-length", String(iconBuf.byteLength));
+        res.setHeader("cache-control", "public, max-age=86400");
+        res.end(req.method === "HEAD" ? undefined : iconBuf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
       return;
     }
 

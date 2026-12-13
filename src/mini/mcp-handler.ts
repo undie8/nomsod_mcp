@@ -85,7 +85,18 @@ export function createMiniMcpHandler(): (
 
     const scopedHub = buildMiniScopedHub(ctx, auth);
     const mcpHandler = createNomsodMcpHandler(scopedHub, {
-      approvalMode: "auto"
+      approvalMode: "auto",
+      serverName: "nomsod-mini",
+      serverTitle: "Nomsod Mini",
+      serverDescription: "Nomsod Mini personal remote computer gateway",
+      serverWebsiteUrl: ctx.miniPublicUrl,
+      serverIcons: [
+        {
+          src: `${ctx.miniPublicUrl}/favicon.png`,
+          mimeType: "image/png",
+          sizes: ["256x256"]
+        }
+      ]
     });
     const nodeHandler = toNodeHandler(mcpHandler);
 

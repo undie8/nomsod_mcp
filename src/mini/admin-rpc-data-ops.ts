@@ -689,9 +689,16 @@ export async function dispatchMiniAdminRpcDataOp(
             })
           );
         } else {
-          const frame = JSON.stringify({ type: "rpc", rpcId, method, params: rawArgs, timeoutMs });
-          ctx.hub.sendToDevice(clusterId, innerDeviceId, method, frame);
-          output = { dispatched: true, rpcId, wireDeviceId, method, timeoutMs };
+          output = await runWithAbortAndTimeout(controller, timeoutMs, () =>
+            ctx.hub.invokeDevice({
+              clusterId,
+              innerDeviceId,
+              method,
+              params: rawArgs,
+              timeoutMs,
+              callerUserId: owner.userId
+            })
+          );
         }
         await appendAudit(d, {
           outcome: "ok",

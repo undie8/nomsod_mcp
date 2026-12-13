@@ -13,6 +13,8 @@ COPY scripts/mini ./scripts/mini
 COPY scripts/windows/NomsodMiniControl.cs ./scripts/windows/NomsodMiniControl.cs
 COPY scripts/macos/NomsodMiniMenuBar.swift ./scripts/macos/NomsodMiniMenuBar.swift
 COPY assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
+COPY assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
+COPY assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
 
 RUN npm run build \
  && npm run mini:build-agent \
@@ -35,6 +37,8 @@ COPY --from=builder --chown=10001:10001 /build/scripts/mini/kksm2-cli.mjs ./scri
 COPY --from=builder --chown=10001:10001 /build/scripts/windows/NomsodMiniControl.cs ./scripts/windows/NomsodMiniControl.cs
 COPY --from=builder --chown=10001:10001 /build/scripts/macos/NomsodMiniMenuBar.swift ./scripts/macos/NomsodMiniMenuBar.swift
 COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
+COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
+COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
 
 ENV NODE_ENV=production \
     NOMSOD_MINI_DATA_DIR=/data \

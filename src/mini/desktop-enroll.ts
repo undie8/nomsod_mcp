@@ -276,6 +276,9 @@ function renderStatusHtml(title: string, heading: string, message: string, style
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>${escapeHtml(title)}</title>
 <style nonce="${escapeHtml(styleNonce)}">${APPROVE_STYLES}</style>
 </head>
@@ -524,6 +527,9 @@ export class MiniDesktopEnrollService {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>Connect Computer — Nomsod Mini</title>
 <style nonce="${escapeHtml(styleNonce)}">${APPROVE_STYLES}</style>
 </head>

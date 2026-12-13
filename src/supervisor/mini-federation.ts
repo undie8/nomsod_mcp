@@ -816,6 +816,48 @@ export class MiniFederationService {
   ): Promise<{ ticketId: string; downloadPath: string; filename: string; expiresAtMs: number }> {
     return this.callOp("mini.admin.create_export_ticket", actorEmail, { ...input });
   }
+
+  /**
+   * Returns federated Mini devices from the cached snapshot (refreshing via
+   * `getLauncherStatus` with bounded timeout and negative caching so an offline
+   * Mini server never stalls Main's `/devices` endpoint).
+   */
+  async listFederatedDevices(
+    actorEmail: string,
+    opts?: { force?: boolean; timeoutMs?: number }
+  ): Promise<readonly MiniFederatedDevice[]> {
+    await this.getLauncherStatus(actorEmail, opts);
+    return this.snapshot?.devices ?? [];
+  }
+
+  /**
+   * Forwards an agent RPC call for a federated `mini_<12hex>:<innerDeviceId>`
+   * device to the Mini server's signed `/admin-rpc` (`mini.invoke`) endpoint.
+   */
+  async invokeDevice(
+    actorEmail: string,
+    input: { wireDeviceId: string; method: string; params?: unknown; timeoutMs?: number }
+  ): Promise<unknown> {
+    const rpcTimeoutMs = input.timeoutMs !== undefined ? Math.max(1_000, Math.trunc(input.timeoutMs)) : 30_000;
+    const httpTimeoutMs = Math.min(90_000, rpcTimeoutMs + 5_000);
+    const res = await this.callOp<{
+      wireDeviceId: string;
+      method: string;
+      timeoutMs: number;
+      output: unknown;
+    }>(
+      "mini.invoke",
+      actorEmail,
+      {
+        wireDeviceId: input.wireDeviceId,
+        method: input.method,
+        args: input.params && typeof input.params === "object" && !Array.isArray(input.params) ? input.params : {},
+        timeoutMs: rpcTimeoutMs
+      },
+      httpTimeoutMs
+    );
+    return res.output;
+  }
 }
 
 /**

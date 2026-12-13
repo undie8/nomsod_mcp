@@ -448,6 +448,17 @@ const enrollment = new EnrollmentService(
   nodeName,
   resolveAuthenticatedPeers
 );
+const miniFederation = createMiniFederationFromEnv(process.env) ?? undefined;
+const miniFederationActorEmail = (
+  process.env.NOMSOD_MINI_ADMIN_ACTOR_EMAIL ||
+  process.env.NOMSOD_OWNER_EMAILS ||
+  process.env.NOMSOD_MINI_ADMIN_EMAILS ||
+  ""
+)
+  .split(",")
+  .map(email => email.trim())
+  .find(Boolean);
+
 const dashboard = new ClusterDashboard({
   oauth,
   nodeName,
@@ -613,7 +624,7 @@ const dashboard = new ClusterDashboard({
   upstreamMcpStore,
   relayStore,
   clusterSecretsStore,
-  miniFederation: createMiniFederationFromEnv(process.env) ?? undefined,
+  miniFederation,
   adminMiniPublicUrl: process.env.NOMSOD_MINI_ADMIN_URL?.trim() || undefined
 });
 const runtimeManager = new RuntimeManager(
@@ -679,7 +690,9 @@ const controlServer = createControlHttpServer({
   syncSshTargetKeys,
   syncSupportSessionsWithPeers,
   renameSupportSessionAcrossCluster,
-  endSupportSessionAcrossCluster
+  endSupportSessionAcrossCluster,
+  miniFederation,
+  miniFederationActorEmail
 });
 
 function exitOnServerError(name: string) {

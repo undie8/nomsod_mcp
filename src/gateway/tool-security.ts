@@ -5,12 +5,24 @@ import type { ComputerHub } from "./hub-client.js";
 
 export type ToolApprovalMode = "auto" | "balanced" | "strict";
 
+export interface NomsodMcpServerIcon {
+  src: string;
+  mimeType?: string;
+  sizes?: string[];
+  theme?: "light" | "dark";
+}
+
 export interface NomsodMcpHandlerOptions {
   autoApproveTools?: boolean;
   approvalMode?: ToolApprovalMode;
   auditLogger?: ToolAuditLogger;
   checkpointNudgeThreshold?: number;
   checkpointNudgeIdleResetMs?: number;
+  serverName?: string;
+  serverTitle?: string;
+  serverDescription?: string;
+  serverWebsiteUrl?: string;
+  serverIcons?: NomsodMcpServerIcon[];
 }
 
 const oauthSecuritySchemes = [

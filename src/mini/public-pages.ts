@@ -263,6 +263,9 @@ function renderPublicLayout(opts: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>${escapeHtml(opts.title)}</title>
 <style nonce="${escapeHtml(opts.styleNonce)}">
 ${PUBLIC_PAGE_STYLES}

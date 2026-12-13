@@ -10,6 +10,7 @@ import {
   isDeviceOnline,
   mapWithConcurrency,
   parseIncludeQueryParam,
+  parseMiniDeviceId,
   selectFanoutDevices
 } from "../shared/device-visibility.js";
 import type { SshTargetSaveParams } from "../shared/ssh-target-types.js";
@@ -21,6 +22,7 @@ import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { mapControlErrorStatus, safeEqualString } from "./cluster-sync-utils.js";
 import type { EnrollmentPlatform, EnrollmentService } from "./enrollment.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
+import type { MiniFederationService } from "./mini-federation.js";
 import type { CoordinationStore } from "./coordination-store.js";
 import type { PeerListener } from "./peer-listener.js";
 import type { ClusterProfileStore } from "./profile-store.js";
@@ -86,6 +88,8 @@ export interface ControlHttpServerDeps {
   syncSupportSessionsWithPeers: () => Promise<unknown>;
   renameSupportSessionAcrossCluster: (id: string, label: string) => Promise<{ ok: boolean }>;
   endSupportSessionAcrossCluster: (id: string, reason?: string) => Promise<{ ok: boolean }>;
+  miniFederation?: MiniFederationService;
+  miniFederationActorEmail?: string;
 }
 
 export function createControlHttpServer(deps: ControlHttpServerDeps): http.Server {
@@ -121,7 +125,9 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
     syncSshTargetKeys,
     syncSupportSessionsWithPeers,
     renameSupportSessionAcrossCluster,
-    endSupportSessionAcrossCluster
+    endSupportSessionAcrossCluster,
+    miniFederation,
+    miniFederationActorEmail
   } = deps;
 
   return http.createServer(async (req, res) => {
@@ -164,6 +170,39 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
           if (!localIds.has(sshDev.deviceId)) {
             localIds.add(sshDev.deviceId);
             merged.push(sshDev as unknown as SupportLiveDevice);
+          }
+        }
+        if (miniFederation && miniFederationActorEmail) {
+          try {
+            const miniDevices = await miniFederation.listFederatedDevices(miniFederationActorEmail);
+            for (const md of miniDevices) {
+              if (!localIds.has(md.deviceId)) {
+                localIds.add(md.deviceId);
+                merged.push({
+                  deviceId: md.deviceId,
+                  hostname: md.displayName,
+                  displayName: md.displayName,
+                  platform: md.platform,
+                  arch: md.arch || "unknown",
+                  version: md.version,
+                  capabilities: [],
+                  connected: md.online,
+                  online: md.online,
+                  connectedAt: md.lastSeenAt,
+                  lastSeenAt: md.lastSeenAt,
+                  isMiniNode: true,
+                  deviceKind: "mini",
+                  clusterId: md.clusterId,
+                  miniClusterId: md.miniClusterId,
+                  miniClusterSlug: md.miniClusterSlug,
+                  ownerUserId: md.ownerUserId,
+                  accessMode: md.accessMode,
+                  clusterStatus: md.clusterStatus
+                } as unknown as SupportLiveDevice);
+              }
+            }
+          } catch {
+            // Best-effort: offline Mini federation must never fail Main's /devices endpoint.
           }
         }
         const devices = parsedInclude.explicit
@@ -223,11 +262,23 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
         const targetDeviceId = String(body.deviceId || "");
         const method = String(body.method || body.action || "");
         const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
+        const parsedMini = parseMiniDeviceId(targetDeviceId);
         const result = targetDeviceId.startsWith("ssh_")
           ? await dispatchSshTargetRequest(targetDeviceId, method, body.params, timeoutMs)
-          : targetDeviceId.startsWith("support_") && !hub.hasDevice(targetDeviceId)
-            ? await forwardSupportRequestToPeers(targetDeviceId, method, body.params, timeoutMs)
-            : await hub.request(targetDeviceId, method, body.params, timeoutMs);
+          : parsedMini && !parsedMini.isNestedExternal
+            ? miniFederation && miniFederationActorEmail
+              ? await miniFederation.invokeDevice(miniFederationActorEmail, {
+                  wireDeviceId: targetDeviceId,
+                  method,
+                  params: body.params,
+                  timeoutMs
+                })
+              : (() => {
+                  throw new Error("Mini federation is not configured on this Main hub");
+                })()
+            : targetDeviceId.startsWith("support_") && !hub.hasDevice(targetDeviceId)
+              ? await forwardSupportRequestToPeers(targetDeviceId, method, body.params, timeoutMs)
+              : await hub.request(targetDeviceId, method, body.params, timeoutMs);
         sendJson(res, 200, { result });
         return;
       }
