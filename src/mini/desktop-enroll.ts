@@ -775,6 +775,7 @@ export class MiniDesktopEnrollService {
         clusterSlug: redeemed.cluster.slug,
         clusterName: redeemed.cluster.displayName,
         innerDeviceId: redeemed.device.innerDeviceId,
+        displayName: redeemed.device.displayName,
         wireDeviceId: redeemed.wireDeviceId,
         deviceToken: redeemed.deviceToken,
         gatewayUrl: this.wsUrl.replace(/^ws:/, "wss:"),

@@ -458,6 +458,11 @@ const miniFederationActorEmail = (
   .split(",")
   .map(email => email.trim())
   .find(Boolean);
+if (miniFederation && !miniFederationActorEmail) {
+  console.warn(
+    "[supervisor] Mini federation is configured but no actor email (NOMSOD_MINI_ADMIN_ACTOR_EMAIL / NOMSOD_OWNER_EMAILS) is set; federated Mini devices will not be listed."
+  );
+}
 
 const dashboard = new ClusterDashboard({
   oauth,

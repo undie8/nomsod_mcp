@@ -345,15 +345,7 @@ namespace NomsodMiniControl
                 bool running = _agentProc != null && !_agentProc.HasExited;
                 if (_isEnrolled)
                 {
-                    if (running)
-                    {
-                        if (!_agentOnline && (DateTime.UtcNow - _agentStartedUtc).TotalSeconds >= 4.0)
-                        {
-                            _agentOnline = true;
-                            _backoffSeconds = 3;
-                        }
-                    }
-                    else
+                    if (!running)
                     {
                         _agentOnline = false;
                         if (!_agentStopRequested && DateTime.UtcNow >= _nextRestartUtc)
@@ -672,6 +664,7 @@ namespace NomsodMiniControl
             if (res != DialogResult.Yes) return;
 
             CancelPendingSignIn();
+            RevokeCurrentDeviceBestEffort();
             StopAgent();
 
             try { if (File.Exists(_identityPath)) File.Delete(_identityPath); } catch { }
@@ -691,6 +684,33 @@ namespace NomsodMiniControl
             ReloadStateFromDisk();
             RefreshUi();
             ShowBalloon("Nomsod Mini", "Signed out and disconnected. Click Sign in with Google to reconnect.", ToolTipIcon.Info);
+        }
+
+        private void RevokeCurrentDeviceBestEffort()
+        {
+            try
+            {
+                if (!File.Exists(_identityPath)) return;
+                string rawId = File.ReadAllText(_identityPath, Encoding.UTF8);
+                Dictionary<string, object> idObj = _json.Deserialize<Dictionary<string, object>>(rawId);
+                string tok = idObj != null ? GetDictString(idObj, "deviceToken") : "";
+                if (string.IsNullOrWhiteSpace(tok)) return;
+                string endpoint = _miniBaseUrl + "/agent/self-revoke";
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(endpoint);
+                req.Method = "POST";
+                req.Headers["Authorization"] = "Bearer " + tok;
+                req.ContentLength = 0;
+                req.Timeout = 4000;
+                req.ReadWriteTimeout = 4000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    // Best-effort revocation acknowledged.
+                }
+            }
+            catch
+            {
+                // Non-fatal: still clear local credentials even if offline.
+            }
         }
 
         private void RestartAgent()
@@ -851,7 +871,7 @@ namespace NomsodMiniControl
         {
             AppendLog(line);
             string low = line.ToLowerInvariant();
-            if (low.Contains("welcome") || low.Contains("connected to") || low.Contains("authenticated") || low.Contains("agent online"))
+            if (low.Contains("welcome") || low.Contains("connected to") || low.Contains("authenticated") || low.Contains("agent online") || low.Contains("registered"))
             {
                 lock (_agentLock)
                 {
@@ -860,7 +880,7 @@ namespace NomsodMiniControl
                 }
                 BeginUiAction(RefreshUi);
             }
-            else if (low.Contains("disconnected") || low.Contains("connection closed") || low.Contains("reconnecting"))
+            else if (low.Contains("disconnected") || low.Contains("connection closed") || low.Contains("reconnecting") || low.Contains("auth_failed") || low.Contains("unauthorized"))
             {
                 lock (_agentLock)
                 {
@@ -1216,7 +1236,8 @@ namespace NomsodMiniControl
             if (string.IsNullOrWhiteSpace(mcpUrl)) mcpUrl = baseUrl + "/c/" + clusterId + "/mcp";
             string portalUrl = GetDictString(result, "portalUrl");
             if (string.IsNullOrWhiteSpace(portalUrl)) portalUrl = baseUrl + "/portal/c/" + clusterId;
-            string displayName = fallbackName;
+            string displayName = GetDictString(result, "displayName");
+            if (string.IsNullOrWhiteSpace(displayName)) displayName = fallbackName;
 
             Dictionary<string, object> identity = new Dictionary<string, object>();
             identity["deviceId"] = innerDeviceId;

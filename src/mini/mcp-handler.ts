@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { ComputerHub } from "../gateway/hub-client.js";
@@ -24,6 +25,7 @@ function buildMiniScopedHub(
 ): ComputerHub {
   const clusterId = auth.cluster.clusterId;
   const callerUserId = auth.user.userId;
+  const tokenId = auth.token.tokenId;
 
   return {
     listDevices() {
@@ -58,7 +60,8 @@ function buildMiniScopedHub(
         method,
         params,
         timeoutMs,
-        callerUserId
+        callerUserId,
+        tokenId
       });
     }
   };
@@ -100,12 +103,47 @@ export function createMiniMcpHandler(): (
     });
     const nodeHandler = toNodeHandler(mcpHandler);
 
-    await runWithMcpRequestContext(
-      {
-        accountEmail: auth.user.email,
-        toolsets: activeToolsets
-      },
-      () => nodeHandler(req, res)
-    );
+    let sseStreamId: string | null = null;
+    if (req.method === "GET") {
+      const streamId = `sse_${randomUUID()}`;
+      sseStreamId = streamId;
+      const controller = new AbortController();
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          if (!res.writableEnded && !res.destroyed) {
+            try {
+              res.end();
+            } catch {
+              res.destroy();
+            }
+          }
+        },
+        { once: true }
+      );
+      ctx.hub.registerSseStream({
+        streamId,
+        userId: auth.user.userId,
+        clusterId: auth.cluster.clusterId,
+        controller
+      });
+      res.once("close", () => {
+        ctx.hub.unregisterSseStream(streamId);
+      });
+    }
+
+    try {
+      await runWithMcpRequestContext(
+        {
+          accountEmail: auth.user.email,
+          toolsets: activeToolsets
+        },
+        () => nodeHandler(req, res)
+      );
+    } finally {
+      if (sseStreamId) {
+        ctx.hub.unregisterSseStream(sseStreamId);
+      }
+    }
   };
 }

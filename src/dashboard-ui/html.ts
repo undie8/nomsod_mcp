@@ -236,6 +236,8 @@ export function renderLoginPage(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>${escapeHtml(title)}</title>
 <style${styleAttr}>
   :root {
@@ -305,6 +307,8 @@ export function renderDashboardPage(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="/favicon.png" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>${escapeHtml(title)}</title>
 <style${styleAttr}>
 ${DASHBOARD_STYLES}

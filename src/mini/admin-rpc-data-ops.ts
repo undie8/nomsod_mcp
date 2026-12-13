@@ -671,12 +671,14 @@ export async function dispatchMiniAdminRpcDataOp(
       }
       const timeoutMs = clampInvokeTimeout(optNumParam(params, "timeoutMs"));
       const wireDeviceId = formatMiniDeviceId(clusterId, innerDeviceId);
-      const rpcId = `rpc_${randomBytes(12).toString("base64url")}`;
-      const controller = new AbortController();
-      ctx.hub.registerPendingRpc({ rpcId, clusterId, innerDeviceId, controller });
+      const rpcId = d.invokeDevice ? `rpc_${randomBytes(12).toString("base64url")}` : null;
+      const controller = d.invokeDevice ? new AbortController() : null;
+      if (rpcId && controller) {
+        ctx.hub.registerPendingRpc({ rpcId, clusterId, innerDeviceId, controller });
+      }
       try {
         let output: unknown;
-        if (d.invokeDevice) {
+        if (d.invokeDevice && controller) {
           output = await runWithAbortAndTimeout(controller, timeoutMs, () =>
             d.invokeDevice!({
               clusterId,
@@ -689,16 +691,14 @@ export async function dispatchMiniAdminRpcDataOp(
             })
           );
         } else {
-          output = await runWithAbortAndTimeout(controller, timeoutMs, () =>
-            ctx.hub.invokeDevice({
-              clusterId,
-              innerDeviceId,
-              method,
-              params: rawArgs,
-              timeoutMs,
-              callerUserId: owner.userId
-            })
-          );
+          output = await ctx.hub.invokeDevice({
+            clusterId,
+            innerDeviceId,
+            method,
+            params: rawArgs,
+            timeoutMs,
+            callerUserId: owner.userId
+          });
         }
         await appendAudit(d, {
           outcome: "ok",
@@ -711,7 +711,8 @@ export async function dispatchMiniAdminRpcDataOp(
         return okResult({ wireDeviceId, method, timeoutMs, output });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "invoke_failed";
-        const isTimeout = msg === "rpc_timeout";
+        const errCode = typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined;
+        const isTimeout = errCode === "rpc_timeout" || msg === "rpc_timeout";
         await appendAudit(d, {
           outcome: "error",
           targetOwnerId: owner.userId,
@@ -726,7 +727,9 @@ export async function dispatchMiniAdminRpcDataOp(
         }
         throw err;
       } finally {
-        ctx.hub.unregisterPendingRpc(rpcId);
+        if (rpcId) {
+          ctx.hub.unregisterPendingRpc(rpcId);
+        }
       }
     }
 

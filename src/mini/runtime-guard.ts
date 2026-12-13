@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 
 export const FORBIDDEN_WORKERS_ENV_PREFIXES = ["NOMSOD_WORKERS_"] as const;
 export const FORBIDDEN_WORKERS_ENV_EXACT = [
@@ -126,6 +126,11 @@ export function installMiniSpawnGuard(): { patchedMethods: string[] } {
     }
   } catch {
     // Ignore locked-down worker_threads exports.
+  }
+  try {
+    syncBuiltinESMExports();
+  } catch {
+    // Ignore if runtime does not support syncing builtin ESM exports.
   }
   return { patchedMethods };
 }

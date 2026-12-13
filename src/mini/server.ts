@@ -12,7 +12,8 @@ import {
   MINI_CLUSTER_ID_HEX_RE,
   MINI_WS_CLOSE_CODES,
   MINI_WS_MAX_PAYLOAD_BYTES,
-  computeEffectiveClusterStatus
+  computeEffectiveClusterStatus,
+  type MiniActorId
 } from "../shared/mini-types.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { MiniAuditHub } from "./audit-log.js";
@@ -200,10 +201,12 @@ export class MiniServer {
   private readonly aliveSockets = new WeakSet<WebSocket>();
   private readonly mcpSessions = new Map<string, PinnedMcpSession>();
   private readonly enrollIpLimiter = new FixedWindowRateLimiter(30);
+  private readonly oauthRegisterIpLimiter = new FixedWindowRateLimiter(15);
   private readonly wsIpLimiter = new FixedWindowRateLimiter(60);
   private readonly wsTokenLimiter = new FixedWindowRateLimiter(30);
   private readonly desktopEnroll: MiniDesktopEnrollService;
   private pingTimer: NodeJS.Timeout | undefined;
+  private maintenanceTimer: NodeJS.Timeout | undefined;
   private closed = false;
 
   private constructor(options: MiniServerOptions, context: MiniServerContext) {
@@ -227,7 +230,10 @@ export class MiniServer {
       maxPayload: MINI_WS_MAX_PAYLOAD_BYTES
     });
     this.httpServer = http.createServer((req, res) => {
-      void this.handleHttp(req, res).catch(() => {
+      void this.handleHttp(req, res).catch(err => {
+        const rawPath = (req.url ?? "/").split("?")[0] ?? "/";
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[nomsod-mini] unhandled HTTP error on ${req.method ?? "UNKNOWN"} ${rawPath}: ${msg}`);
         if (!res.headersSent) {
           sendJson(res, 500, { error: "internal_error" });
         } else if (!res.destroyed) {
@@ -235,6 +241,9 @@ export class MiniServer {
         }
       });
     });
+    this.httpServer.keepAliveTimeout = 65_000;
+    this.httpServer.headersTimeout = 66_000;
+    this.httpServer.requestTimeout = 300_000;
     this.httpServer.on("upgrade", (req, socket, head) => {
       this.handleUpgrade(req, socket, head);
     });
@@ -337,6 +346,11 @@ export class MiniServer {
       this.pingTimer = setInterval(() => this.sweepDeadSockets(), pingMs);
       this.pingTimer.unref();
     }
+    this.maintenanceTimer = setInterval(() => {
+      void this.context.tenantManager.evictIdle().catch(() => undefined);
+      void this.context.registry.sweepExpiredRebinds().catch(() => undefined);
+    }, 60_000);
+    this.maintenanceTimer.unref();
     const addr = this.httpServer.address() as AddressInfo;
     return { host: addr.address, port: addr.port };
   }
@@ -348,6 +362,11 @@ export class MiniServer {
       clearInterval(this.pingTimer);
       this.pingTimer = undefined;
     }
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = undefined;
+    }
+    this.context.hub.closeAll("server_shutting_down");
     for (const ws of this.preAuthSockets) {
       try {
         ws.close(1001, "server_shutting_down");
@@ -356,8 +375,21 @@ export class MiniServer {
       }
     }
     this.preAuthSockets.clear();
+    for (const ws of this.wss.clients) {
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore teardown socket error.
+      }
+    }
     await new Promise<void>(resolve => this.wss.close(() => resolve()));
+    this.httpServer.closeIdleConnections?.();
+    const forceCloseTimer = setTimeout(() => {
+      this.httpServer.closeAllConnections?.();
+    }, 1_500);
+    forceCloseTimer.unref();
     await new Promise<void>(resolve => this.httpServer.close(() => resolve()));
+    clearTimeout(forceCloseTimer);
     await this.context.tenantManager.closeAll();
     await this.context.oauthStore.flush();
     await this.context.registry.close();
@@ -582,11 +614,19 @@ export class MiniServer {
     }
 
     if (req.method === "POST" && pathname === "/oauth/register") {
+      if (!this.oauthRegisterIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.context.oauth.handleRegister(req, res);
       return;
     }
     if (req.method === "GET" && pathname === "/oauth/authorize") {
       this.context.oauth.startOAuthAuthorize(req, res, url);
+      return;
+    }
+    if (req.method === "POST" && pathname === "/oauth/consent") {
+      await this.context.oauth.handleConsentDecision(req, res);
       return;
     }
     if (req.method === "GET" && pathname === "/oauth/google/callback") {
@@ -595,6 +635,11 @@ export class MiniServer {
     }
     if (req.method === "POST" && pathname === "/oauth/token") {
       await this.context.oauth.handleToken(req, res, url);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/agent/self-revoke") {
+      await this.handleAgentSelfRevoke(req, res);
       return;
     }
 
@@ -648,6 +693,50 @@ export class MiniServer {
     }
 
     sendJson(res, 404, { error: "not_found" });
+  }
+
+  private async handleAgentSelfRevoke(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const authHeader = req.headers.authorization;
+    const rawAuth = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+    const match = typeof rawAuth === "string" ? /^Bearer\s+(\S+)$/i.exec(rawAuth.trim()) : null;
+    const token = match?.[1] ?? "";
+    if (!token || !token.startsWith("nmd_")) {
+      sendJson(res, 401, { error: "invalid_device_token" });
+      return;
+    }
+    const device = this.context.registry.findDeviceByToken(token);
+    if (!device) {
+      sendJson(res, 401, { error: "unknown_device_token" });
+      return;
+    }
+    if (device.status === "revoked") {
+      sendJson(res, 200, { ok: true, alreadyRevoked: true, innerDeviceId: device.innerDeviceId });
+      return;
+    }
+    try {
+      const cluster = this.context.registry.findClusterById(device.clusterId);
+      if (!cluster) {
+        sendJson(res, 404, { error: "cluster_not_found" });
+        return;
+      }
+      await this.context.registry.revokeDevice({
+        userId: cluster.ownerUserId,
+        clusterId: device.clusterId,
+        innerDeviceId: device.innerDeviceId,
+        actorId: cluster.ownerUserId as MiniActorId
+      });
+      await this.context.audit.authEvents.append({
+        event: "device_self_revoked",
+        outcome: "ok",
+        clusterId: device.clusterId,
+        innerDeviceId: device.innerDeviceId
+      });
+      sendJson(res, 200, { ok: true, revoked: true, innerDeviceId: device.innerDeviceId });
+    } catch (err) {
+      const status = err instanceof MiniRegistryError ? err.httpStatus : 500;
+      const code = err instanceof MiniRegistryError ? err.code : "self_revoke_failed";
+      sendJson(res, status, { error: code });
+    }
   }
 
   private async handleEnrollBootstrap(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -941,6 +1030,9 @@ export class MiniServer {
   }
 
   private attachPreAuthSocket(ws: WebSocket, headerToken?: string): void {
+    ws.on("error", () => {
+      // Prevent uncaught socket errors from crashing the server process.
+    });
     this.preAuthSockets.add(ws);
     const timeoutMs = this.options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
     const helloTimer = setTimeout(() => {
@@ -989,49 +1081,47 @@ export class MiniServer {
         return;
       }
 
-      let leaseRelease: (() => void) | undefined;
-      let released = false;
-      const regResult = this.context.hub.registerDeviceSocket({
-        clusterId: device.clusterId,
-        innerDeviceId: device.innerDeviceId,
-        socket: ws,
-        agentVersion: parsed.data.agentVersion,
-        protocolVersion: parsed.data.protocolVersion,
-        onRelease: () => {
-          released = true;
-          leaseRelease?.();
-          leaseRelease = undefined;
-        }
-      });
-      if (!regResult.ok) return;
-
-      this.aliveSockets.add(ws);
-      ws.on("pong", () => {
-        this.aliveSockets.add(ws);
-        this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
-      });
-      ws.on("message", frame => {
-        this.aliveSockets.add(ws);
-        this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
-        this.context.hub.handleDeviceMessage(
-          device.clusterId,
-          device.innerDeviceId,
-          rawDataToString(frame)
-        );
-      });
-      ws.once("close", () => {
-        this.context.hub.unregisterDeviceSocket(regResult.wireDeviceId, ws);
-      });
-
-      this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
       void this.context.tenantManager
         .acquire(device.clusterId)
         .then(lease => {
-          if (released || ws.readyState !== 1) {
+          if (this.closed || ws.readyState !== 1) {
             lease.release();
             return;
           }
-          leaseRelease = lease.release;
+          const regResult = this.context.hub.registerDeviceSocket({
+            clusterId: device.clusterId,
+            innerDeviceId: device.innerDeviceId,
+            socket: ws,
+            agentVersion: parsed.data.agentVersion,
+            protocolVersion: parsed.data.protocolVersion,
+            onRelease: () => {
+              lease.release();
+            }
+          });
+          if (!regResult.ok) {
+            lease.release();
+            return;
+          }
+
+          this.aliveSockets.add(ws);
+          ws.on("pong", () => {
+            this.aliveSockets.add(ws);
+            this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
+          });
+          ws.on("message", frame => {
+            this.aliveSockets.add(ws);
+            this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
+            this.context.hub.handleDeviceMessage(
+              device.clusterId,
+              device.innerDeviceId,
+              rawDataToString(frame)
+            );
+          });
+          ws.once("close", () => {
+            this.context.hub.unregisterDeviceSocket(regResult.wireDeviceId, ws);
+          });
+
+          this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
           ws.send(
             JSON.stringify({
               type: "welcome",
@@ -1045,8 +1135,9 @@ export class MiniServer {
           );
         })
         .catch(() => {
-          this.context.hub.unregisterDeviceSocket(regResult.wireDeviceId, ws);
-          ws.close(1011, "tenant_load_failed");
+          if (ws.readyState === 1) {
+            ws.close(1011, "tenant_load_failed");
+          }
         });
     });
   }

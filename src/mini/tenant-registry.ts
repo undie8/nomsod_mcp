@@ -45,6 +45,7 @@ import {
   REGISTRY_LOCK_FILENAME,
   REGISTRY_PREV_FILENAME,
   acquireLockfile,
+  releaseLockfile,
   cleanupOrphanRegistryTemps,
   cloneSnapshot,
   generateUniqueId,
@@ -136,7 +137,7 @@ export class TenantRegistry {
       }
       return instance;
     } catch (err) {
-      await fs.unlink(lockPath).catch(() => undefined);
+      await releaseLockfile(lockPath);
       throw err;
     }
   }
@@ -819,7 +820,7 @@ export class TenantRegistry {
       this.presenceTimer = undefined;
     }
     await this.flushPresence();
-    await fs.unlink(this.lockPath).catch(() => undefined);
+    await releaseLockfile(this.lockPath);
   }
 
   private schedulePresenceFlush(): void {

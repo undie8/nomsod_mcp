@@ -20,6 +20,8 @@ export interface MiniSocketLike {
 }
 
 const WS_OPEN_READY_STATE = 1;
+const DEFAULT_MAX_PENDING_RPCS_PER_DEVICE = 32;
+const DEFAULT_MAX_PENDING_RPCS_GLOBAL = 512;
 
 export interface ConnectedMiniDevice {
   wireDeviceId: string;
@@ -54,6 +56,8 @@ export interface RegisteredPendingRpc {
 export interface TenantHubOptions {
   maxSockets?: number;
   maxBufferedBytes?: number;
+  maxPendingRpcsPerDevice?: number;
+  maxPendingRpcsGlobal?: number;
   minAgentVersion?: string;
   recommendedAgentVersion?: string;
   now?: () => number;
@@ -89,6 +93,8 @@ export class MiniHubError extends Error {
 export class TenantHub {
   private readonly maxSockets: number;
   private readonly maxBufferedBytes: number;
+  private readonly maxPendingRpcsPerDevice: number;
+  private readonly maxPendingRpcsGlobal: number;
   private readonly minAgentVersion?: string;
   private readonly recommendedAgentVersion?: string;
   private readonly now: () => number;
@@ -110,6 +116,8 @@ export class TenantHub {
   constructor(options: TenantHubOptions = {}) {
     this.maxSockets = options.maxSockets ?? MINI_DEFAULT_MAX_SOCKETS;
     this.maxBufferedBytes = options.maxBufferedBytes ?? MINI_WS_MAX_BUFFERED_BYTES;
+    this.maxPendingRpcsPerDevice = options.maxPendingRpcsPerDevice ?? DEFAULT_MAX_PENDING_RPCS_PER_DEVICE;
+    this.maxPendingRpcsGlobal = options.maxPendingRpcsGlobal ?? DEFAULT_MAX_PENDING_RPCS_GLOBAL;
     this.minAgentVersion = options.minAgentVersion;
     this.recommendedAgentVersion = options.recommendedAgentVersion;
     this.now = options.now ?? (() => Date.now());
@@ -150,6 +158,7 @@ export class TenantHub {
     if (existing && existing.socket !== socket) {
       this.removeDeviceEntry(wireDeviceId, existing);
       safeCloseSocket(existing.socket, 4000, "replaced_by_new_connection");
+      this.abortDeviceRpcs(existing.clusterId, existing.innerDeviceId, "replaced_by_new_connection");
     }
 
     const outdated =
@@ -182,6 +191,7 @@ export class TenantHub {
     if (!existing) return false;
     if (socket && existing.socket !== socket) return false;
     this.removeDeviceEntry(wireDeviceId, existing);
+    this.abortDeviceRpcs(existing.clusterId, existing.innerDeviceId, "device_disconnected");
     return true;
   }
 
@@ -290,16 +300,40 @@ export class TenantHub {
     timeoutMs?: number;
     callerUserId?: string;
     tokenId?: string;
+    signal?: AbortSignal;
   }): Promise<unknown> {
-    const { clusterId, innerDeviceId, method, callerUserId, tokenId } = params;
+    const { clusterId, innerDeviceId, method, callerUserId, tokenId, signal } = params;
+    if (signal?.aborted) {
+      const reason = signal.reason instanceof Error ? signal.reason.message : "rpc_aborted";
+      return Promise.reject(new MiniHubError("rpc_aborted", `Device RPC "${method}" aborted: ${reason}`));
+    }
+    if (this.pendingRpcs.size >= this.maxPendingRpcsGlobal) {
+      return Promise.reject(new MiniHubError("rpc_capacity_exceeded", "Server pending RPC capacity exceeded"));
+    }
+    let devicePending = 0;
+    for (const rpc of this.pendingRpcs.values()) {
+      if (rpc.clusterId === clusterId && rpc.innerDeviceId === innerDeviceId) {
+        devicePending += 1;
+        if (devicePending >= this.maxPendingRpcsPerDevice) {
+          return Promise.reject(
+            new MiniHubError("rpc_capacity_exceeded", `Device ${innerDeviceId} pending RPC capacity exceeded`)
+          );
+        }
+      }
+    }
     const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 120_000, 1_000), 330_000);
     const requestId = randomUUID();
     const controller = new AbortController();
 
     return new Promise<unknown>((resolve, reject) => {
       let settled = false;
+      const onCallerAbort = () => {
+        const reason = signal?.reason instanceof Error ? signal.reason.message : "caller_aborted";
+        safeAbort(controller, reason);
+      };
       const cleanup = () => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onCallerAbort);
         this.rpcWaiters.delete(requestId);
         this.unregisterPendingRpc(requestId);
       };
@@ -332,6 +366,9 @@ export class TenantHub {
         },
         { once: true }
       );
+      if (signal) {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
 
       this.rpcWaiters.set(requestId, {
         clusterId,
@@ -494,6 +531,23 @@ export class TenantHub {
       sseStreams: this.sseStreams.size,
       pendingRpcs: this.pendingRpcs.size
     };
+  }
+
+  closeAll(reason = "server_shutting_down"): void {
+    for (const [wireId, entry] of Array.from(this.devicesByWireId.entries())) {
+      this.removeDeviceEntry(wireId, entry);
+      safeCloseSocket(entry.socket, 1001, reason);
+    }
+    for (const [streamId, stream] of Array.from(this.sseStreams.entries())) {
+      this.sseStreams.delete(streamId);
+      safeAbort(stream.controller, reason);
+      stream.onRelease?.();
+    }
+    for (const [rpcId, rpc] of Array.from(this.pendingRpcs.entries())) {
+      this.pendingRpcs.delete(rpcId);
+      safeAbort(rpc.controller, reason);
+      rpc.onRelease?.();
+    }
   }
 
   private removeDeviceEntry(wireDeviceId: string, entry: ConnectedMiniDevice): void {

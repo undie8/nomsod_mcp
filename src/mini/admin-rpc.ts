@@ -122,7 +122,16 @@ function mapDomainError(err: unknown): { status: number; code: string; message: 
     return { status: err.httpStatus, code: err.code, message: err.message };
   }
   if (err instanceof MiniHubError) {
-    const status = err.code === "agent_method_denied" ? 403 : err.code === "device_offline" ? 503 : 502;
+    const status =
+      err.code === "agent_method_denied"
+        ? 403
+        : err.code === "device_offline"
+          ? 503
+          : err.code === "rpc_timeout"
+            ? 504
+            : err.code === "rpc_capacity_exceeded"
+              ? 429
+              : 502;
     return { status, code: err.code, message: err.message };
   }
   return { status: 500, code: "internal_error", message: "Internal admin RPC error" };

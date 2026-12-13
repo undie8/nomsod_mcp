@@ -164,9 +164,9 @@ export interface MiniFederationOptions {
   now?: () => number;
 }
 
-function clampTimeoutMs(raw: number | undefined, fallback: number): number {
+function clampTimeoutMs(raw: number | undefined, fallback: number, maxMs = MINI_ADMIN_RPC_MAX_TIMEOUT_MS): number {
   const value = typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
-  return Math.min(MINI_ADMIN_RPC_MAX_TIMEOUT_MS, Math.max(MIN_RPC_TIMEOUT_MS, Math.trunc(value)));
+  return Math.min(maxMs, Math.max(MIN_RPC_TIMEOUT_MS, Math.trunc(value)));
 }
 
 function performHttpRequest(params: {
@@ -342,6 +342,9 @@ export class MiniFederationService {
 
   invalidateCache(): void {
     this.negativeCacheUntilMs = 0;
+    if (this.snapshot) {
+      this.snapshot = { ...this.snapshot, updatedAtMs: 0 };
+    }
   }
 
   async callOp<T>(
@@ -380,7 +383,7 @@ export class MiniFederationService {
       method: "POST",
       headers,
       body: rawBody,
-      timeoutMs: clampTimeoutMs(timeoutMs, this.defaultTimeoutMs),
+      timeoutMs: clampTimeoutMs(timeoutMs, this.defaultTimeoutMs, Math.max(MINI_ADMIN_RPC_MAX_TIMEOUT_MS, 95_000)),
       maxBodyBytes: this.maxBodyBytes
     });
 

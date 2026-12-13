@@ -22,7 +22,7 @@ import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
 import { mapControlErrorStatus, safeEqualString } from "./cluster-sync-utils.js";
 import type { EnrollmentPlatform, EnrollmentService } from "./enrollment.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
-import type { MiniFederationService } from "./mini-federation.js";
+import { MiniFederationError, type MiniFederationService } from "./mini-federation.js";
 import type { CoordinationStore } from "./coordination-store.js";
 import type { PeerListener } from "./peer-listener.js";
 import type { ClusterProfileStore } from "./profile-store.js";
@@ -172,7 +172,7 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
             merged.push(sshDev as unknown as SupportLiveDevice);
           }
         }
-        if (miniFederation && miniFederationActorEmail) {
+        if (miniFederation && miniFederationActorEmail && (!parsedInclude.explicit || parsedInclude.categories.has("mini"))) {
           try {
             const miniDevices = await miniFederation.listFederatedDevices(miniFederationActorEmail);
             for (const md of miniDevices) {
@@ -808,6 +808,10 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
 
       sendJson(res, 404, { error: "not_found" });
     } catch (error) {
+      if (error instanceof MiniFederationError) {
+        sendJson(res, error.status, { error: error.code, message: error.message });
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       sendJson(res, mapControlErrorStatus(error), { error: message });
     }

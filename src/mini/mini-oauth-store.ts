@@ -19,6 +19,31 @@ export const PORTAL_SESSION_ABS_MS = 7 * 24 * 60 * 60_000;
 export const ADMIN_SESSION_IDLE_MS = 8 * 60 * 60_000;
 export const ADMIN_SESSION_ABS_MS = 24 * 60 * 60_000;
 export const OIDC_STATE_TTL_MS = 10 * 60_000;
+export const OAUTH_CONSENT_TTL_MS = 5 * 60_000;
+const MAX_PENDING_CONSENTS = 512;
+
+export interface PendingOAuthConsent {
+  consentId: string;
+  browserBindHash: string;
+  csrfHash: string;
+  clientId: string;
+  clientName: string;
+  redirectUri: string;
+  clientState: string;
+  codeChallenge: string;
+  resource: string;
+  scope: string;
+  userId: string;
+  userEmail: string;
+  googleSub: string;
+  boundClusterId: string;
+  clusterDisplayName: string;
+  userTokenVersion: number;
+  clusterTokenVersion: number;
+  membershipTokenVersion: number;
+  issuedAtSeq: number;
+  expiresAtMs: number;
+}
 
 const MiniOAuthClientSchema = z
   .object({
@@ -208,6 +233,7 @@ export class MiniOAuthStore {
   private readonly now: () => number;
   private readonly mutex = new AsyncFifoMutex();
   private readonly oidcStates = new Map<string, PendingOidcState>();
+  private readonly pendingConsents = new Map<string, PendingOAuthConsent>();
   private state: MiniOAuthPersistedState;
   private persistChain: Promise<void> = Promise.resolve();
 
@@ -238,6 +264,62 @@ export class MiniOAuthStore {
   getClient(clientId: string): MiniOAuthClientRecord | null {
     const found = this.state.clients.find(c => c.clientId === clientId);
     return found ? structuredClone(found) : null;
+  }
+
+  touchClientUsed(clientId: string): void {
+    const found = this.state.clients.find(c => c.clientId === clientId);
+    if (found) {
+      found.lastUsedAtMs = this.now();
+    }
+  }
+
+  issuePendingConsent(
+    input: Omit<PendingOAuthConsent, "consentId" | "browserBindHash" | "csrfHash" | "expiresAtMs">
+  ): { consentId: string; browserBind: string; csrf: string } {
+    const nowMs = this.now();
+    for (const [k, v] of this.pendingConsents.entries()) {
+      if (nowMs > v.expiresAtMs) this.pendingConsents.delete(k);
+    }
+    if (this.pendingConsents.size >= MAX_PENDING_CONSENTS) {
+      const oldest = this.pendingConsents.keys().next().value;
+      if (oldest) this.pendingConsents.delete(oldest);
+    }
+    const consentId = randomBytes(24).toString("base64url");
+    const browserBind = randomBytes(32).toString("base64url");
+    const csrf = randomBytes(24).toString("base64url");
+    this.pendingConsents.set(consentId, {
+      ...input,
+      consentId,
+      browserBindHash: sha256Hex(browserBind),
+      csrfHash: sha256Hex(csrf),
+      expiresAtMs: nowMs + OAUTH_CONSENT_TTL_MS
+    });
+    return { consentId, browserBind, csrf };
+  }
+
+  peekPendingConsent(consentId: string, browserBind: string): PendingOAuthConsent | null {
+    if (!consentId || !browserBind) return null;
+    const record = this.pendingConsents.get(consentId);
+    if (!record) return null;
+    if (this.now() > record.expiresAtMs) {
+      this.pendingConsents.delete(consentId);
+      return null;
+    }
+    if (!constantTimeStringEqual(record.browserBindHash, sha256Hex(browserBind))) {
+      return null;
+    }
+    return structuredClone(record);
+  }
+
+  consumePendingConsent(consentId: string, browserBind: string, csrf: string): PendingOAuthConsent | null {
+    if (!consentId || !browserBind || !csrf) return null;
+    const record = this.pendingConsents.get(consentId);
+    if (!record) return null;
+    this.pendingConsents.delete(consentId);
+    if (this.now() > record.expiresAtMs) return null;
+    if (!constantTimeStringEqual(record.browserBindHash, sha256Hex(browserBind))) return null;
+    if (!constantTimeStringEqual(record.csrfHash, sha256Hex(csrf))) return null;
+    return record;
   }
 
   async registerClient(params: {

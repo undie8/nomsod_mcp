@@ -145,7 +145,12 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            if let img = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "Nomsod Mini") {
+            let iconUrl = installDir.appendingPathComponent("mini-icon.png")
+            if let customImg = NSImage(contentsOf: iconUrl) {
+                customImg.size = NSSize(width: 18, height: 18)
+                customImg.isTemplate = false
+                btn.image = customImg
+            } else if let img = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "Nomsod Mini") {
                 img.isTemplate = true
                 btn.image = img
             } else {
@@ -376,6 +381,7 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
         if alert.runModal() != .alertFirstButtonReturn { return }
 
         cancelPendingSignIn()
+        revokeCurrentDeviceBestEffort()
         let uid = getuid()
         _ = Self.runCommand("/bin/launchctl", ["bootout", "gui/\(uid)/\(Self.agentLabel)"])
         try? FileManager.default.removeItem(at: identityPath)
@@ -387,6 +393,23 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
         agentRunning = false
         reloadStateFromDisk()
         refreshMenu()
+    }
+
+    private func revokeCurrentDeviceBestEffort() {
+        guard let idData = try? Data(contentsOf: identityPath),
+              let obj = try? JSONSerialization.jsonObject(with: idData) as? [String: Any],
+              let tok = obj["deviceToken"] as? String, !tok.isEmpty,
+              let url = URL(string: "\(miniBaseUrl)/agent/self-revoke") else {
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 4)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { _, _, _ in
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 4.5)
     }
 
     @objc private func handleRestartAgent() {
@@ -677,11 +700,13 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
         let gatewayUrl = clean(payload["gatewayUrl"] as? String ?? "")
         let clusterId = payload["clusterId"] as? String ?? ""
         let base = ((payload["miniBaseUrl"] as? String) ?? miniBaseUrl).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let serverDisplayName = (payload["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedDisplayName = serverDisplayName.isEmpty ? fallbackName : serverDisplayName
 
         let identityObj: [String: Any] = [
             "deviceId": innerDeviceId,
             "deviceToken": deviceToken,
-            "displayName": fallbackName
+            "displayName": resolvedDisplayName
         ]
         let idData = try JSONSerialization.data(withJSONObject: identityObj, options: [.prettyPrinted])
         try idData.write(to: identityPath, options: .atomic)
@@ -691,7 +716,7 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
             "NOMSOD_MINI_MODE=1",
             "NOMSOD_GATEWAY_WS=\(gatewayUrl)",
             "NOMSOD_IDENTITY_PATH=\(clean(identityPath.path))",
-            "NOMSOD_DEVICE_NAME=\(clean(fallbackName))",
+            "NOMSOD_DEVICE_NAME=\(clean(resolvedDisplayName))",
             "NOMSOD_AGENT_INSTALL_ROLE=agent",
             "NOMSOD_SSH_MESH_ENABLED=0",
             "NOMSOD_ALLOW_AUTOLOGON=0",
@@ -706,7 +731,7 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
             clusterSlug: payload["clusterSlug"] as? String,
             clusterName: payload["clusterName"] as? String,
             innerDeviceId: innerDeviceId,
-            displayName: fallbackName,
+            displayName: resolvedDisplayName,
             userEmail: payload["userEmail"] as? String,
             mcpUrl: (payload["mcpUrl"] as? String) ?? "\(base)/c/\(clusterId)/mcp",
             portalUrl: (payload["portalUrl"] as? String) ?? "\(base)/portal/c/\(clusterId)",

@@ -8,7 +8,8 @@ export const AUDIT_GENESIS_HASH = "0".repeat(64);
 const MAX_LINE_VALUE_DEPTH = 6;
 const MAX_STRING_LENGTH = 2_048;
 
-const SECRET_TOKEN_RE = /\b(?:nme|nmd|nma|nmr|nmc|nms|nmx)_[A-Za-z0-9_-]{8,}\b/g;
+const SECRET_TOKEN_RE = /\b(?:nme|nmd|nma|nmr|nmc|nms|nmx|nmdc|nmcs)_[A-Za-z0-9_-]{8,}\b/g;
+const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const HOST_COOKIE_RE = /(__Host-nomsod_(?:mini|admin)_[a-z0-9_]+=)[^;\s,]+/gi;
 const SENSITIVE_KEY_RE =
@@ -52,6 +53,7 @@ export interface MiniAuditRecord {
 export function redactMiniSecrets(input: string, extraSecrets?: Iterable<string>): string {
   let out = input
     .replace(SECRET_TOKEN_RE, "[REDACTED_TOKEN]")
+    .replace(JWT_TOKEN_RE, "[REDACTED_JWT]")
     .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
     .replace(HOST_COOKIE_RE, "$1[REDACTED]");
 

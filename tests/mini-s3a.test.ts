@@ -1047,10 +1047,41 @@ describe("MiniServer dual-origin isolation, invite-only OAuth, MCP binding, and 
       path: `/oauth/google/callback?code=g4&state=${encodeURIComponent(aOk.state)}`,
       headers: { cookie: `${MINI_BIND_COOKIE}=${aOk.bind}` }
     });
-    expect(rOk.status).toBe(302);
-    const code = new URL(rOk.headers.location!).searchParams.get("code")!;
-    expect(code.startsWith("nmc_")).toBe(true);
+    expect(rOk.status).toBe(200);
     expect(server.context.registry.findUserById(user.userId)?.status).toBe("active");
+
+    // Approve the interactive OAuth consent screen.
+    const consentId = /name="consent_id"\s+value="([^"]+)"/.exec(rOk.body)?.[1] ?? "";
+    const consentCsrf = /name="csrf"\s+value="([^"]+)"/.exec(rOk.body)?.[1] ?? "";
+    const setCookies = Array.isArray(rOk.headers["set-cookie"])
+      ? rOk.headers["set-cookie"]
+      : rOk.headers["set-cookie"]
+        ? [rOk.headers["set-cookie"]]
+        : [];
+    const consentCookie = setCookies.find(c => c.startsWith("__Host-nomsod_mini_consent="))?.split(";")[0] ?? "";
+    expect(consentId.length).toBeGreaterThan(10);
+    expect(consentCsrf.length).toBeGreaterThan(10);
+    expect(consentCookie).toContain("__Host-nomsod_mini_consent=");
+
+    const rConsent = await rawRequest({
+      port,
+      hostHeader: MINI_HOST,
+      method: "POST",
+      path: "/oauth/consent",
+      headers: {
+        cookie: consentCookie,
+        origin: `https://${MINI_HOST}`,
+        "content-type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams({
+        consent_id: consentId,
+        csrf: consentCsrf,
+        decision: "approve"
+      }).toString()
+    });
+    expect(rConsent.status).toBe(302);
+    const code = new URL(rConsent.headers.location!).searchParams.get("code")!;
+    expect(code.startsWith("nmc_")).toBe(true);
 
     // Drifted google_sub rejected.
     const aDrift = await startAuth(c1Resource, verifier);

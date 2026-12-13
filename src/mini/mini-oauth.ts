@@ -26,6 +26,7 @@ import {
 import {
   ADMIN_SESSION_ABS_MS,
   MiniOAuthStore,
+  OAUTH_CONSENT_TTL_MS,
   OIDC_STATE_TTL_MS,
   PORTAL_SESSION_ABS_MS,
   computePkceS256,
@@ -51,7 +52,72 @@ export {
 export const PORTAL_SESSION_COOKIE = "__Host-nomsod_mini_portal";
 export const ADMIN_SESSION_COOKIE = "__Host-nomsod_mini_admin";
 export const MINI_BIND_COOKIE = "__Host-nomsod_mini_bind";
+export const MINI_CONSENT_COOKIE = "__Host-nomsod_mini_consent";
 export const ADMIN_BIND_COOKIE = "__Host-nomsod_admin_bind";
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderOAuthConsentHtml(params: {
+  consentId: string;
+  csrf: string;
+  clientName: string;
+  redirectOrigin: string;
+  userEmail: string;
+  clusterDisplayName: string;
+  clusterId: string;
+  scope: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Authorize MCP Access — Nomsod Mini</title>
+<link rel="icon" type="image/png" href="/favicon.png" />
+<style>
+  body { margin:0; font-family: system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f1115; color:#eef2f7; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; }
+  .card { width:100%; max-width:440px; background:#171a21; border:1px solid #2a303c; border-radius:14px; padding:26px; box-shadow:0 18px 40px rgba(0,0,0,.45); }
+  .eyebrow { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#f472b6; font-weight:600; margin-bottom:6px; }
+  h1 { margin:0 0 8px; font-size:20px; }
+  p { margin:0 0 16px; color:#9aa4b2; font-size:14px; line-height:1.5; }
+  .box { background:#101318; border:1px solid #262c38; border-radius:10px; padding:12px 14px; margin-bottom:12px; font-size:13px; }
+  .label { color:#8b95a5; font-size:11px; text-transform:uppercase; letter-spacing:.05em; margin-bottom:3px; }
+  .val { color:#eef2f7; word-break:break-all; font-weight:500; }
+  .actions { display:flex; gap:10px; margin-top:18px; }
+  button { flex:1; border:0; border-radius:9px; padding:11px 14px; font-size:14px; font-weight:600; cursor:pointer; }
+  .deny { background:#232833; color:#d5dce6; }
+  .allow { background:#ec4899; color:#fff; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="eyebrow">Nomsod Mini · OAuth Consent</div>
+    <h1>Allow MCP client access?</h1>
+    <p>Confirm that you want to grant this client access to your Nomsod Mini workspace.</p>
+    <div class="box"><div class="label">Application</div><div class="val">${escapeHtml(params.clientName)}</div></div>
+    <div class="box"><div class="label">Redirect Target</div><div class="val">${escapeHtml(params.redirectOrigin)}</div></div>
+    <div class="box"><div class="label">Account</div><div class="val">${escapeHtml(params.userEmail)}</div></div>
+    <div class="box"><div class="label">Workspace</div><div class="val">${escapeHtml(params.clusterDisplayName)} (${escapeHtml(params.clusterId)})</div></div>
+    <div class="box"><div class="label">Scope</div><div class="val">${escapeHtml(params.scope)}</div></div>
+    <form method="POST" action="/oauth/consent">
+      <input type="hidden" name="consent_id" value="${escapeHtml(params.consentId)}" />
+      <input type="hidden" name="csrf" value="${escapeHtml(params.csrf)}" />
+      <div class="actions">
+        <button type="submit" name="decision" value="deny" class="deny">Cancel</button>
+        <button type="submit" name="decision" value="approve" class="allow">Allow Access</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>`;
+}
 
 const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
@@ -204,6 +270,7 @@ export class MiniOAuthService {
       sendJson(res, 400, { error: "invalid_request", reason: "unknown_client_or_redirect" });
       return;
     }
+    this.store.touchClientUsed(client.clientId);
     if (responseType !== "code" || codeChallengeMethod !== "S256" || codeChallenge.length < 43) {
       sendJson(res, 400, { error: "invalid_request", reason: "pkce_s256_required" });
       return;
@@ -493,34 +560,151 @@ export class MiniOAuthService {
       return;
     }
 
-    const authCode = await this.store.issueAuthCode({
+    const client = this.store.getClient(mcpReq.clientId);
+    if (!client || !client.redirectUris.includes(mcpReq.redirectUri)) {
+      sendJson(res, 400, { error: "invalid_client" }, { "set-cookie": clearBind });
+      return;
+    }
+    this.store.touchClientUsed(client.clientId);
+
+    const consent = this.store.issuePendingConsent({
       clientId: mcpReq.clientId,
+      clientName: client.clientName,
       redirectUri: mcpReq.redirectUri,
+      clientState: mcpReq.clientState,
       codeChallenge: mcpReq.codeChallenge,
-      codeChallengeMethod: "S256",
-      userId: liveUser.userId,
-      googleSub: liveUser.googleSub,
-      boundClusterId: cluster.clusterId,
       resource: mcpReq.resource,
       scope: mcpReq.scope,
+      userId: liveUser.userId,
+      userEmail: liveUser.email,
+      googleSub: liveUser.googleSub,
+      boundClusterId: cluster.clusterId,
+      clusterDisplayName: cluster.displayName,
       userTokenVersion: liveUser.userTokenVersion,
       clusterTokenVersion: cluster.clusterTokenVersion,
       membershipTokenVersion: membership.membershipTokenVersion,
       issuedAtSeq: snap.revocationSeq
     });
+    const consentCookie = buildHostCookie(
+      MINI_CONSENT_COOKIE,
+      consent.browserBind,
+      Math.floor(OAUTH_CONSENT_TTL_MS / 1000)
+    );
+    const redirectOrigin = new URL(mcpReq.redirectUri).origin;
+    const html = renderOAuthConsentHtml({
+      consentId: consent.consentId,
+      csrf: consent.csrf,
+      clientName: client.clientName,
+      redirectOrigin,
+      userEmail: liveUser.email,
+      clusterDisplayName: cluster.displayName,
+      clusterId: cluster.clusterId,
+      scope: mcpReq.scope
+    });
+    applyMiniSecurityHeaders(res);
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.setHeader("set-cookie", [clearBind, consentCookie]);
+    res.statusCode = 200;
+    res.end(html);
+  }
+
+  async handleConsentDecision(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const clearConsent = buildHostCookie(MINI_CONSENT_COOKIE, "", 0);
+    const originHeader = req.headers.origin;
+    const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+    if (!origin || origin !== this.miniOrigin) {
+      sendJson(res, 403, { error: "invalid_origin" }, { "set-cookie": clearConsent });
+      return;
+    }
+    const cookieRes = parseStrictSingleCookie(req, MINI_CONSENT_COOKIE);
+    if (!cookieRes.ok || !cookieRes.value) {
+      sendJson(res, 403, { error: cookieRes.ok ? "missing_consent_cookie" : "duplicate_cookie" }, { "set-cookie": clearConsent });
+      return;
+    }
+    let raw: string;
+    try {
+      raw = await readBoundedText(req, MAX_OAUTH_BODY_BYTES);
+    } catch {
+      sendJson(res, 413, { error: "payload_too_large" }, { "set-cookie": clearConsent });
+      return;
+    }
+    const form = new URLSearchParams(raw);
+    const consentId = form.get("consent_id") ?? "";
+    const csrf = form.get("csrf") ?? "";
+    const decision = form.get("decision") ?? "";
+    const pending = this.store.consumePendingConsent(consentId, cookieRes.value, csrf);
+    if (!pending) {
+      sendJson(res, 403, { error: "invalid_consent_state" }, { "set-cookie": clearConsent });
+      return;
+    }
+
+    const dest = new URL(pending.redirectUri);
+    if (decision !== "approve") {
+      await this.audit.authEvents.append({
+        event: "oauth_consent_denied",
+        outcome: "denied",
+        actorId: pending.userId as `usr_${string}`,
+        targetUserId: pending.userId,
+        clusterId: pending.boundClusterId
+      });
+      dest.searchParams.set("error", "access_denied");
+      if (pending.clientState) dest.searchParams.set("state", pending.clientState);
+      applyMiniSecurityHeaders(res);
+      res.writeHead(302, { location: dest.toString(), "set-cookie": clearConsent });
+      res.end();
+      return;
+    }
+
+    const nowMs = this.now();
+    const snap = this.registry.getSnapshot();
+    const check = verifyLiveCredential(
+      snap,
+      pending.boundClusterId,
+      {
+        tokenId: "oauth_consent",
+        userId: pending.userId,
+        googleSub: pending.googleSub,
+        issuedAtSeq: pending.issuedAtSeq,
+        userTokenVersion: pending.userTokenVersion,
+        boundClusterId: pending.boundClusterId,
+        clusterTokenVersion: pending.clusterTokenVersion,
+        membershipTokenVersion: pending.membershipTokenVersion
+      },
+      nowMs
+    );
+    if (!check.ok) {
+      sendJson(res, check.httpStatus, { error: check.code }, { "set-cookie": clearConsent });
+      return;
+    }
+
+    this.store.touchClientUsed(pending.clientId);
+    const authCode = await this.store.issueAuthCode({
+      clientId: pending.clientId,
+      redirectUri: pending.redirectUri,
+      codeChallenge: pending.codeChallenge,
+      codeChallengeMethod: "S256",
+      userId: pending.userId,
+      googleSub: pending.googleSub,
+      boundClusterId: pending.boundClusterId,
+      resource: pending.resource,
+      scope: pending.scope,
+      userTokenVersion: pending.userTokenVersion,
+      clusterTokenVersion: pending.clusterTokenVersion,
+      membershipTokenVersion: pending.membershipTokenVersion,
+      issuedAtSeq: pending.issuedAtSeq
+    });
 
     await this.audit.authEvents.append({
       event: "oauth_code_issued",
       outcome: "ok",
-      actorId: liveUser.userId as `usr_${string}`,
-      targetUserId: liveUser.userId,
-      clusterId: cluster.clusterId
+      actorId: pending.userId as `usr_${string}`,
+      targetUserId: pending.userId,
+      clusterId: pending.boundClusterId
     });
-    const dest = new URL(mcpReq.redirectUri);
     dest.searchParams.set("code", authCode);
-    if (mcpReq.clientState) dest.searchParams.set("state", mcpReq.clientState);
+    if (pending.clientState) dest.searchParams.set("state", pending.clientState);
     applyMiniSecurityHeaders(res);
-    res.writeHead(302, { location: dest.toString(), "set-cookie": clearBind });
+    res.writeHead(302, { location: dest.toString(), "set-cookie": clearConsent });
     res.end();
   }
 
@@ -553,6 +737,7 @@ export class MiniOAuthService {
         if (!client || !verifyClientSecret(req, params, client)) {
           return { ok: false, code: "invalid_client", httpStatus: 401 };
         }
+        this.store.touchClientUsed(client.clientId);
         if (record.redirectUri !== redirectUri) {
           return { ok: false, code: "invalid_grant", httpStatus: 400 };
         }
@@ -618,6 +803,7 @@ export class MiniOAuthService {
         if (!client || !verifyClientSecret(req, params, client)) {
           return { ok: false, code: "invalid_client", httpStatus: 401 };
         }
+        this.store.touchClientUsed(client.clientId);
         if (requestedResource !== null && requestedResource !== record.resource) {
           return { ok: false, code: "invalid_target", httpStatus: 400 };
         }

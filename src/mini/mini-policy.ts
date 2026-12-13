@@ -29,10 +29,29 @@ const CEILING_SET = new Set<string>(MINI_OWNER_TOOLSET_CEILING);
 export const MINI_DENIED_AGENT_METHODS = [
   "windows.autologon",
   "agent.reload_runtime",
-  "agent.rollback_runtime"
+  "agent.rollback_runtime",
+  "ssh_target.exec_rpc",
+  "upstream_mcp.call_tool",
+  "upstream_mcp.list_tools",
+  "upstream_mcp.describe_tool",
+  "upstream_mcp.close"
 ] as const;
 
 const DENIED_AGENT_METHOD_SET = new Set<string>(MINI_DENIED_AGENT_METHODS);
+
+const ALLOWED_MINI_AGENT_METHOD_PREFIXES = new Set<string>([
+  "fs",
+  "filesystem",
+  "shell",
+  "commands",
+  "system",
+  "desktop",
+  "cua",
+  "browser",
+  "project"
+]);
+
+const VALID_AGENT_METHOD_RE = /^([a-z][a-z0-9_]*)\.[a-z][a-z0-9_]*$/;
 
 export const MINI_DENIED_GATEWAY_TOOLS = [
   "reload_runtime",
@@ -128,7 +147,11 @@ export function intersectMiniToolsets(
 export function isAllowedMiniAgentMethod(method: string): boolean {
   const trimmed = method.trim();
   if (!trimmed) return false;
-  return !DENIED_AGENT_METHOD_SET.has(trimmed);
+  if (DENIED_AGENT_METHOD_SET.has(trimmed)) return false;
+  if (trimmed === "ping") return true;
+  const match = VALID_AGENT_METHOD_RE.exec(trimmed);
+  if (!match || !match[1]) return false;
+  return ALLOWED_MINI_AGENT_METHOD_PREFIXES.has(match[1]);
 }
 
 export function isAllowedMiniGatewayTool(toolName: string): boolean {

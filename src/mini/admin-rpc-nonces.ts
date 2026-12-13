@@ -113,10 +113,16 @@ export class AdminRpcNonceStore {
     }
     const payload: PersistedNonceFile = { schemaVersion: 1, entries: obj };
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
-    await fs.writeFile(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: 0o600 });
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
+      handle = await fs.open(tmpPath, "w", 0o600);
+      await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
       await fs.rename(tmpPath, this.filePath);
     } catch (err) {
+      await handle?.close().catch(() => undefined);
       await fs.unlink(tmpPath).catch(() => undefined);
       throw err;
     }

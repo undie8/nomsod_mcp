@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import type { Duplex } from "node:stream";
 import type { RawData } from "ws";
 import { z } from "zod";
@@ -131,6 +132,29 @@ export function rawDataToString(data: RawData): string {
   return Buffer.from(data).toString("utf8");
 }
 
+function isTrustedProxyIp(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const ip = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
+  if (ip === "::1" || ip === "127.0.0.1" || ip.startsWith("127.")) return true;
+  if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+  if (ip.startsWith("172.")) {
+    const second = Number.parseInt(ip.split(".")[1] ?? "", 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 export function getClientIp(req: IncomingMessage): string {
-  return req.socket.remoteAddress ?? "unknown";
+  const remote = req.socket.remoteAddress ?? "unknown";
+  if (isTrustedProxyIp(remote)) {
+    const cfHeader = req.headers["cf-connecting-ip"];
+    const candidate = Array.isArray(cfHeader) ? cfHeader[0] : cfHeader;
+    if (typeof candidate === "string") {
+      const trimmed = candidate.trim();
+      if (isIP(trimmed) !== 0) {
+        return trimmed;
+      }
+    }
+  }
+  return remote;
 }

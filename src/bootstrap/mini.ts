@@ -112,7 +112,15 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[nomsod-mini] received ${signal}; shutting down`);
-    void server.close().finally(() => process.exit(0));
+    const hardExitTimer = setTimeout(() => {
+      console.error("[nomsod-mini] shutdown exceeded 8s grace window; forcing exit");
+      process.exit(1);
+    }, 8_000);
+    hardExitTimer.unref();
+    void server.close().finally(() => {
+      clearTimeout(hardExitTimer);
+      process.exit(0);
+    });
   };
   process.once("SIGINT", () => shutdown("SIGINT"));
   process.once("SIGTERM", () => shutdown("SIGTERM"));
