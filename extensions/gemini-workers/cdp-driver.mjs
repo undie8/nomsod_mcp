@@ -443,6 +443,7 @@ class SimpleCdpClient {
       ws.once("open", () => {
         clearTimeout(timer);
         this.ws = ws;
+        ws.on("error", () => {});
         resolve();
       });
       ws.once("error", (err) => {
@@ -571,6 +572,110 @@ function normalizeProfileLockKey(profileDir) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function waitPidsGone(pids, timeoutMs = 2500) {
+  const list = [...pids].filter((p) => Number.isInteger(p) && p > 0);
+  const deadline = Date.now() + timeoutMs;
+  while (list.some(isPidAlive) && Date.now() < deadline) {
+    await sleep(100);
+  }
+}
+
+async function waitCookiesUnlocked(profileDir, timeoutMs = 3000) {
+  if (process.platform !== "win32") return true;
+  const candidates = [
+    path.join(profileDir, "Default", "Network", "Cookies"),
+    path.join(profileDir, "Default", "Cookies"),
+  ];
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let locked = false;
+    for (const p of candidates) {
+      let fd = null;
+      try {
+        fd = fs.openSync(p, "r");
+      } catch (err) {
+        if (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES") {
+          locked = true;
+        }
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+    }
+    if (!locked) return true;
+    await sleep(150);
+  }
+  return false;
+}
+
+async function acquireCrossProcessProfileLock(profileDir, timeoutMs = 35_000) {
+  const resolved = path.resolve(String(profileDir || "")).replace(/[\\/]+$/, "");
+  const parentDir = path.dirname(resolved);
+  const lockDir = path.join(parentDir, "." + path.basename(resolved) + ".launch.lock");
+  const ownerFile = path.join(lockDir, "owner.json");
+  try {
+    fs.mkdirSync(parentDir, { recursive: true });
+  } catch {
+    return () => {};
+  }
+  const token = process.pid + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockDir);
+      fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), "utf8");
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        return () => {};
+      }
+      let stale = false;
+      try {
+        const raw = JSON.parse(fs.readFileSync(ownerFile, "utf8"));
+        const ageMs = Date.now() - Number(raw?.createdAt || 0);
+        if (ageMs > 45_000 || (Number.isInteger(raw?.pid) && !isPidAlive(raw.pid))) {
+          stale = true;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(lockDir);
+          if (Date.now() - st.mtimeMs > 45_000) stale = true;
+        } catch {
+          stale = true;
+        }
+      }
+      if (stale) {
+        try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+        continue;
+      }
+      await sleep(120);
+    }
+  }
+  if (!acquired) return () => {};
+  return () => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(ownerFile, "utf8"));
+      if (raw?.token && raw.token !== token) return;
+    } catch {
+      // ignore if owner file already removed
+    }
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+  };
+}
+
 async function withProfileLaunchLock(profileDir, fn) {
   const key = normalizeProfileLockKey(profileDir);
   const prev = profileLaunchLocks.get(key) || Promise.resolve();
@@ -581,9 +686,11 @@ async function withProfileLaunchLock(profileDir, fn) {
   const tail = prev.catch(() => {}).then(() => gate);
   profileLaunchLocks.set(key, tail);
   await prev.catch(() => {});
+  const releaseFileLock = await acquireCrossProcessProfileLock(profileDir);
   try {
     return await fn();
   } finally {
+    releaseFileLock();
     release();
     if (profileLaunchLocks.get(key) === tail) {
       profileLaunchLocks.delete(key);
@@ -604,10 +711,13 @@ export function killOrphanHeadlessForProfile(profileDir) {
         "  $cmd = $_.CommandLine",
         "  if (-not $cmd) { return $false }",
         "  $isShell = ($_.Name -ieq 'chrome-headless-shell.exe')",
-        "  $isHeadlessRoot = (-not $isShell) -and ($cmd -match '(?i)(?:^|\\s)--headless(?:=|\\s|$)') -and ($cmd -notmatch '(?i)(?:^|\\s)--type=')",
+        "  $isHeadlessRoot = (-not $isShell) -and ($cmd -match '(?i)(?:^|\\s)\\x22?--headless(?:=|\\s|\\x22|$)') -and ($cmd -notmatch '(?i)(?:^|\\s)--type=')",
         "  if (-not $isShell -and -not $isHeadlessRoot) { return $false }",
-        "  if ($cmd -match '(?i)--user-data-dir=(?:\"([^\"]+)\"|(\\S+))') {",
-        "    $dir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }",
+        "  $dir = $null",
+        "  if ($cmd -match '(?i)\\x22--user-data-dir=([^\\x22]+)\\x22') { $dir = $Matches[1] }",
+        "  elseif ($cmd -match '(?i)--user-data-dir=\\x22([^\\x22]+)\\x22') { $dir = $Matches[1] }",
+        "  elseif ($cmd -match '(?i)--user-data-dir=(\\S+)') { $dir = $Matches[1] }",
+        "  if ($dir) {",
         "    try { return [IO.Path]::GetFullPath($dir).TrimEnd('\\').ToLowerInvariant() -eq $target } catch { return $false }",
         "  }",
         "  return $false",
@@ -634,6 +744,7 @@ export function killOrphanHeadlessForProfile(profileDir) {
         encoding: "utf8",
         timeout: 4000,
       });
+      const needle = "--user-data-dir=" + targetKey.toLowerCase();
       for (const line of String(out || "").split(/\r?\n/)) {
         const m = line.match(/^\s*(\d+)\s+(.+)$/);
         if (!m) continue;
@@ -642,12 +753,22 @@ export function killOrphanHeadlessForProfile(profileDir) {
         if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
         const isShell = cmd.includes("chrome-headless-shell");
         const isHeadlessRoot =
-          !isShell && /(?:^|\s)--headless(?:=|\s|$)/.test(cmd) && !/(?:^|\s)--type=/.test(cmd);
+          !isShell && /(?:^|\s)["']?--headless(?:=|\s|["']|$)/.test(cmd) && !/(?:^|\s)--type=/.test(cmd);
         if (!isShell && !isHeadlessRoot) continue;
-        const dm = cmd.match(/--user-data-dir=(?:"([^"]+)"|'([^']+)'|(\S+))/);
-        const rawDir = dm?.[1] || dm?.[2] || dm?.[3];
-        if (rawDir && normalizeProfileLockKey(rawDir) === targetKey) {
-          pids.add(pid);
+        const pos = cmd.toLowerCase().indexOf(needle);
+        if (pos !== -1) {
+          const endCh = cmd[pos + needle.length];
+          const afterSlash = cmd[pos + needle.length + 1];
+          const isBoundary =
+            endCh === undefined ||
+            endCh === " " ||
+            endCh === "\t" ||
+            endCh === '"' ||
+            endCh === "'" ||
+            (endCh === "/" && (afterSlash === undefined || afterSlash === " " || afterSlash === "\t" || afterSlash === '"' || afterSlash === "'"));
+          if (isBoundary) {
+            pids.add(pid);
+          }
         }
       }
     }
@@ -660,18 +781,99 @@ export function killOrphanHeadlessForProfile(profileDir) {
   return pids.size;
 }
 
+async function requestGracefulBrowserClose(port, timeoutMs = 1500) {
+  let browserCdp = null;
+  try {
+    const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, Math.min(timeoutMs, 1000));
+    if (!ver?.webSocketDebuggerUrl) return false;
+    browserCdp = new SimpleCdpClient(ver.webSocketDebuggerUrl);
+    await browserCdp.connect(Math.min(timeoutMs, 1000));
+    await browserCdp.send("Browser.close", {}, Math.min(timeoutMs, 1200)).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      browserCdp?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function releaseSharedDaemonIfEmpty(profileDir, port, pid, child = null, closedTargetId = null) {
+  await withProfileLaunchLock(profileDir, async () => {
+    const cur = readDaemonState(profileDir);
+    if (cur && cur.port !== port) return;
+    let endpointReachable = false;
+    const waitCloseDeadline = Date.now() + 1500;
+    while (true) {
+      try {
+        const remaining = await fetchJson("http://127.0.0.1:" + port + "/json/list", 1500);
+        endpointReachable = true;
+        const pages = Array.isArray(remaining) ? remaining.filter((t) => t.type === "page") : [];
+        // /json/close returns asynchronously ("Target is closing") while heavy SPAs finish unloading;
+        // exclude closedTargetId so our own closing tab never masks an empty daemon.
+        const otherPages = closedTargetId ? pages.filter((t) => t.id !== closedTargetId) : pages;
+        if (otherPages.length > 0) {
+          return;
+        }
+        const closingStillListed = Boolean(closedTargetId && pages.some((t) => t.id === closedTargetId));
+        if (!closingStillListed || Date.now() >= waitCloseDeadline) {
+          break;
+        }
+        await sleep(100);
+      } catch {
+        endpointReachable = false;
+        // Browser already exited or endpoint is wedged; verify PID exits before deleting daemon state.
+        break;
+      }
+    }
+    const targetPid = pid || cur?.pid || null;
+    if (endpointReachable) {
+      // Request clean shutdown so Cookies SQLite WAL flushes before forced termination fallback.
+      await requestGracefulBrowserClose(port, 1500);
+    }
+    const isStillRunning = () => (child ? child.exitCode === null : Boolean(targetPid && isPidAlive(targetPid)));
+    for (let i = 0; i < 15 && isStillRunning(); i++) {
+      await sleep(100);
+    }
+    if (isStillRunning() && targetPid) {
+      killPidTree(targetPid);
+    }
+    if (targetPid) {
+      await waitPidsGone([targetPid], 2500);
+    }
+    await waitCookiesUnlocked(profileDir, 2500);
+    clearDaemonState(profileDir, port);
+  });
+}
+
 export async function stopSharedHeadlessDaemon(profileDir) {
   const st = readDaemonState(profileDir);
   let killed = false;
   try {
-    if (st?.pid) {
+    if (st?.port) {
+      await requestGracefulBrowserClose(st.port, 1200);
+      if (st?.pid) {
+        await waitPidsGone([st.pid], 800);
+      }
+    }
+    if (st?.pid && isPidAlive(st.pid)) {
       killPidTree(st.pid);
+      killed = true;
+    } else if (st?.pid) {
       killed = true;
     }
     if (killOrphanHeadlessForProfile(profileDir) > 0) {
       killed = true;
     }
-    if (killed) await sleep(500);
+    if (st?.pid) {
+      await waitPidsGone([st.pid], 2500);
+    }
+    if (killed) {
+      await waitCookiesUnlocked(profileDir, 3000);
+    }
   } catch {
     // ignore
   } finally {
@@ -739,37 +941,49 @@ async function tryAttachNewTab(profileDir, url, { preferFullChrome = false } = {
   }
   if (!alive) {
     // Terminate the unresponsive daemon instead of clearing its PID file and leaking a Cookies DB lock.
-    if (st.pid) killPidTree(st.pid);
+    if (st.pid) {
+      killPidTree(st.pid);
+      await waitPidsGone([st.pid], 2500);
+    }
+    await waitCookiesUnlocked(profileDir, 2500);
     clearDaemonState(profileDir, st.port);
-    await sleep(400);
     return null;
   }
 
   const target = await openTabOnPort(st.port, url);
-  if (!target) return null;
+  if (!target) {
+    if (st.pid) {
+      killPidTree(st.pid);
+      await waitPidsGone([st.pid], 2500);
+    }
+    await waitCookiesUnlocked(profileDir, 2500);
+    clearDaemonState(profileDir, st.port);
+    return null;
+  }
 
   const cdp = new SimpleCdpClient(target.webSocketDebuggerUrl);
-  await cdp.connect();
-  await cdp.send("Page.enable").catch(() => {});
-  await cdp.send("DOM.enable").catch(() => {});
-  await cdp.send("Runtime.enable").catch(() => {});
+  try {
+    await cdp.connect();
+    await cdp.send("Page.enable").catch(() => {});
+    await cdp.send("DOM.enable").catch(() => {});
+    await cdp.send("Runtime.enable").catch(() => {});
+  } catch (err) {
+    cdp.close();
+    await closeTabOnPort(st.port, target.id).catch(() => {});
+    throw err;
+  }
 
+  let closed = false;
   const close = async () => {
+    if (closed) return;
+    closed = true;
     try {
       await closeTabOnPort(st.port, target.id);
     } catch {
       // ignore
     }
     cdp.close();
-    try {
-      const remaining = await fetchJson(`http://127.0.0.1:${st.port}/json/list`, 1500);
-      const pages = Array.isArray(remaining) ? remaining.filter((t) => t.type === "page") : [];
-      if (pages.length === 0) {
-        clearDaemonState(profileDir, st.port);
-      }
-    } catch {
-      clearDaemonState(profileDir, st.port);
-    }
+    await releaseSharedDaemonIfEmpty(profileDir, st.port, st.pid || null, null, target.id);
   };
 
   return {
@@ -818,7 +1032,7 @@ export async function launchProfileBrowser({
     if (attached) return attached;
     // Sweep any orphaned headless instance still holding this profile's Cookies DB before spawning a new one.
     if (killOrphanHeadlessForProfile(profileDir) > 0) {
-      await sleep(600);
+      await waitCookiesUnlocked(profileDir, 3000);
     }
   }
 
@@ -911,12 +1125,24 @@ export async function launchProfileBrowser({
     }
 
     const cdp = new SimpleCdpClient(pageTarget.webSocketDebuggerUrl);
-    await cdp.connect();
-    await cdp.send("Page.enable").catch(() => {});
-    await cdp.send("DOM.enable").catch(() => {});
-    await cdp.send("Runtime.enable").catch(() => {});
+    try {
+      await cdp.connect();
+      await cdp.send("Page.enable").catch(() => {});
+      await cdp.send("DOM.enable").catch(() => {});
+      await cdp.send("Runtime.enable").catch(() => {});
+    } catch (err) {
+      cdp.close();
+      killPidTree(child.pid);
+      await waitPidsGone([child.pid], 2500);
+      await waitCookiesUnlocked(profileDir, 2000);
+      if (headless) clearDaemonState(profileDir, port);
+      throw err;
+    }
 
+    let closed = false;
     const close = async () => {
+      if (closed) return;
+      closed = true;
       if (headless && pageTarget.id) {
         try {
           await closeTabOnPort(port, pageTarget.id);
@@ -924,33 +1150,21 @@ export async function launchProfileBrowser({
           // ignore
         }
         cdp.close();
-        try {
-          const remaining = await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500);
-          const pages = Array.isArray(remaining) ? remaining.filter((t) => t.type === "page") : [];
-          if (pages.length > 0) {
-            // Other concurrent tabs are still running in this shared headless Chrome!
-            return;
-          }
-        } catch {
-          // Browser already exited cleanly after last tab closed
-          clearDaemonState(profileDir, port);
-          return;
-        }
-        clearDaemonState(profileDir, port);
-      } else {
-        try {
-          await cdp.send("Browser.close", {}, 3000).catch(() => {});
-        } catch {
-          // ignore
-        }
-        cdp.close();
+        await releaseSharedDaemonIfEmpty(profileDir, port, child.pid, child, pageTarget.id);
+        return;
       }
+      try {
+        await cdp.send("Browser.close", {}, 3000).catch(() => {});
+      } catch {
+        // ignore
+      }
+      cdp.close();
       for (let i = 0; i < 10 && child.exitCode === null; i++) {
         await sleep(150);
       }
       if (child.exitCode === null) {
         killPidTree(child.pid);
-        await sleep(250);
+        await waitPidsGone([child.pid], 2500);
       }
     };
 
@@ -977,7 +1191,7 @@ export async function launchProfileBrowser({
       if (attached) return attached;
       if (err?.exitCode === 21) {
         if (killOrphanHeadlessForProfile(profileDir) > 0) {
-          await sleep(600);
+          await waitCookiesUnlocked(profileDir, 3000);
         } else {
           await sleep(800);
         }

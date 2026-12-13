@@ -4509,9 +4509,13 @@ async function autoRefreshStaleQuotas() {
       const isStale = !Number.isFinite(checkedAtMs) || Date.now() - checkedAtMs >= QUOTA_STALE_MS;
       if (!isStale && !resetPassed) continue;
 
+      const latest = getAccount(acc.id);
+      if (!latest || latest.status === "busy" || latest.status === "needs_auth") continue;
+      if (listRunningAccountsForProfileDir(latest.profileDir).length > 0) continue;
+      const profileKey = canonicalProfileDir(latest.profileDir);
+      if (profileKey && activeProfileChecks.has(profileKey)) continue;
+      if (profileKey) activeProfileChecks.set(profileKey, latest.id);
       try {
-        const latest = getAccount(acc.id);
-        if (!latest || latest.status === "busy" || latest.status === "needs_auth") continue;
         const r = await checkGeminiUsage({
           profileDir: latest.profileDir,
           headless: latest.headless,
@@ -4526,6 +4530,10 @@ async function autoRefreshStaleQuotas() {
         checkedAny = true;
       } catch {
         // ignore transient headless check failures during background poll
+      } finally {
+        if (profileKey && activeProfileChecks.get(profileKey) === latest.id) {
+          activeProfileChecks.delete(profileKey);
+        }
       }
     }
     if (checkedAny) {
