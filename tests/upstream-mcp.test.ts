@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import { URL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toNodeHandler } from "@modelcontextprotocol/node";
-import { UpstreamMcpManager } from "../src/agent/upstream-mcp-client.js";
+import { UpstreamMcpManager, computeStdioScriptFingerprint } from "../src/agent/upstream-mcp-client.js";
 import { createNomsodMcpHandler } from "../src/gateway/mcp.js";
 import {
   ClusterUpstreamMcpStore,
@@ -698,5 +698,136 @@ rl.on("line", line => {
     } finally {
       await mcpHandler.close();
     }
+  });
+
+  it("restarts stdio upstream MCP when entrypoint or sibling script changes, defers restart during in-flight calls, and clears backoff on edit", async () => {
+    const dir = await makeTempDir("nomsod-umcp-mtime-");
+    const helperFile = path.join(dir, "helper.mjs");
+    const entryFile = path.join(dir, "server.mjs");
+    const stateJsonFile = path.join(dir, "runtime-state.json");
+    const nodeModulesDir = path.join(dir, "node_modules", "pkg");
+    const nodeModulesFile = path.join(nodeModulesDir, "index.mjs");
+    await fs.mkdir(nodeModulesDir, { recursive: true });
+    await fs.writeFile(nodeModulesFile, "export const x = 1;\n", "utf8");
+    await fs.writeFile(stateJsonFile, JSON.stringify({ count: 1 }), "utf8");
+
+    const buildServerSource = (entryVersion: string) => `
+import readline from "node:readline";
+import { HELPER_VERSION } from "./helper.mjs";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const delayMs = Number(msg.params?.arguments?.delayMs || 0);
+    const send = () => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ pid: process.pid, entry: "${entryVersion}", helper: HELPER_VERSION }) }] }
+      }) + "\\n");
+    };
+    if (delayMs > 0) setTimeout(send, delayMs);
+    else send();
+  }
+});
+`;
+
+    await fs.writeFile(helperFile, "export const HELPER_VERSION = \"h1\";\n", "utf8");
+    await fs.writeFile(entryFile, buildServerSource("e1"), "utf8");
+
+    const bumpFile = async (filePath: string, content: string, offsetSec: number) => {
+      await fs.writeFile(filePath, content, "utf8");
+      const target = new Date(Date.now() + offsetSec * 1_000);
+      await fs.utimes(filePath, target, target);
+    };
+
+    // Bare commands, flags, URLs, non-script data files, and node_modules are ignored
+    expect(
+      computeStdioScriptFingerprint({
+        id: "bare",
+        command: "chrome-devtools-mcp",
+        args: ["--headless", "https://example.com/server.mjs", stateJsonFile, nodeModulesFile]
+      })
+    ).toBe("");
+
+    const spec = {
+      id: "mtime-test",
+      command: process.execPath,
+      args: [entryFile]
+    };
+    const fpBeforeStateWrite = computeStdioScriptFingerprint(spec);
+    expect(fpBeforeStateWrite).not.toBe("");
+    await bumpFile(stateJsonFile, JSON.stringify({ count: 2 }), 5);
+    expect(computeStdioScriptFingerprint(spec)).toBe(fpBeforeStateWrite);
+
+    let fakeNow = 1_000_000;
+    const manager = new UpstreamMcpManager({
+      backoffBaseMs: 30_000,
+      backoffMaxMs: 60_000,
+      now: () => fakeNow
+    });
+    managers.push(manager);
+
+    const callInfo = async (delayMs = 0): Promise<{ pid: number; entry: string; helper: string }> => {
+      const res = (await manager.callTool(spec, "info", { delayMs })) as {
+        content: Array<{ text: string }>;
+      };
+      return JSON.parse(res.content[0].text) as { pid: number; entry: string; helper: string };
+    };
+
+    // 1) Reuses the same process when no watched script changed
+    const first = await callInfo();
+    const second = await callInfo();
+    expect(first).toEqual({ pid: second.pid, entry: "e1", helper: "h1" });
+
+    // 2) Restarts automatically when the entrypoint script changes
+    await bumpFile(entryFile, buildServerSource("e2"), 10);
+    const afterEntryEdit = await callInfo();
+    expect(afterEntryEdit.pid).not.toBe(first.pid);
+    expect(afterEntryEdit.entry).toBe("e2");
+    expect(afterEntryEdit.helper).toBe("h1");
+
+    // 3) Restarts automatically when a sibling ESM module changes
+    await bumpFile(helperFile, "export const HELPER_VERSION = \"h2\";\n", 20);
+    const afterSiblingEdit = await callInfo();
+    expect(afterSiblingEdit.pid).not.toBe(afterEntryEdit.pid);
+    expect(afterSiblingEdit.entry).toBe("e2");
+    expect(afterSiblingEdit.helper).toBe("h2");
+
+    // 4) Does not interrupt an in-flight RPC call; restarts once idle on the next call
+    const slowPromise = callInfo(400);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    await bumpFile(entryFile, buildServerSource("e3"), 30);
+    const concurrentDuringSlow = await callInfo();
+    const slowResult = await slowPromise;
+    expect(slowResult.pid).toBe(afterSiblingEdit.pid);
+    expect(slowResult.entry).toBe("e2");
+    expect(concurrentDuringSlow.pid).toBe(afterSiblingEdit.pid);
+
+    const afterIdle = await callInfo();
+    expect(afterIdle.pid).not.toBe(afterSiblingEdit.pid);
+    expect(afterIdle.entry).toBe("e3");
+    expect(afterIdle.helper).toBe("h2");
+
+    // 5) Clears crash backoff immediately when the failing script is edited
+    const crashSpec = {
+      id: "mtime-crash-test",
+      command: process.execPath,
+      args: [path.join(dir, "crash-server.mjs")]
+    };
+    await bumpFile(crashSpec.args[0], "process.stderr.write('boom'); process.exit(1);\n", 40);
+    await expect(manager.callTool(crashSpec, "info", {})).rejects.toThrow();
+    await expect(manager.callTool(crashSpec, "info", {})).rejects.toThrow();
+    await expect(manager.callTool(crashSpec, "info", {})).rejects.toThrow(/crash backoff/i);
+
+    await bumpFile(crashSpec.args[0], buildServerSource("recovered"), 50);
+    const recoveredRes = (await manager.callTool(crashSpec, "info", {})) as {
+      content: Array<{ text: string }>;
+    };
+    const recovered = JSON.parse(recoveredRes.content[0].text) as { entry: string; helper: string };
+    expect(recovered.entry).toBe("recovered");
+    expect(recovered.helper).toBe("h2");
   });
 });

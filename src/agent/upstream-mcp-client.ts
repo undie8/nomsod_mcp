@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -27,6 +27,7 @@ interface PendingRpc {
 interface ActiveStdioSession {
   id: string;
   specHash: string;
+  scriptFingerprint: string;
   child: ChildProcessWithoutNullStreams;
   nextRpcId: number;
   pending: Map<number, PendingRpc>;
@@ -46,8 +47,29 @@ const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const MAX_CALL_TIMEOUT_MS = 180_000;
 const DEFAULT_BACKOFF_BASE_MS = 2_000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
+const MAX_SIBLING_FILES_PER_DIR = 64;
+const SCRIPT_ENTRY_EXTENSIONS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".py",
+  ".sh",
+  ".ps1",
+  ".rb"
+]);
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 interface CrashBackoffState {
+  failures: number;
+  nextRetryAtMs: number;
+  lastError: string;
+  scriptFingerprint?: string;
+}
+
+export interface PublicCrashBackoffState {
   failures: number;
   nextRetryAtMs: number;
   lastError: string;
@@ -63,6 +85,140 @@ function hashSpec(spec: StdioMcpSpec): string {
   return createHash("sha256")
     .update(JSON.stringify({ command: spec.command, args: spec.args || [], env: spec.env || {} }))
     .digest("hex");
+}
+
+function normalizePathKey(p: string): string {
+  const cleaned = path.resolve(p).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? cleaned.toLowerCase() : cleaned;
+}
+
+function hasNodeModulesSegment(p: string): boolean {
+  return p.split(/[\\/]+/).some(segment => segment.toLowerCase() === "node_modules");
+}
+
+function isUnsafeBroadDir(dir: string): boolean {
+  const resolved = path.resolve(dir);
+  if (path.dirname(resolved) === resolved) return true;
+  const key = normalizePathKey(resolved);
+  const broadDirs = [
+    os.homedir(),
+    os.tmpdir(),
+    process.env.WINDIR,
+    process.env.SystemRoot,
+    process.env.ProgramFiles,
+    process.env["ProgramFiles(x86)"],
+    process.env.LOCALAPPDATA,
+    process.env.APPDATA,
+    "/usr",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/local",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp"
+  ];
+  return broadDirs.some(candidate => Boolean(candidate) && normalizePathKey(candidate!) === key);
+}
+
+function isWatchedSiblingFilename(name: string): boolean {
+  if (!name || name.startsWith(".")) return false;
+  const lower = name.toLowerCase();
+  return lower === "package.json" || SCRIPT_ENTRY_EXTENSIONS.has(path.extname(lower));
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint from the mtime and size of local
+ * script/executable files referenced by a stdio MCP spec, plus up to 64 immediate
+ * sibling source files (and package.json) beside script entrypoints.
+ * Returns "" when no local candidate file can be stat'd (e.g. bare PATH binaries).
+ */
+export function computeStdioScriptFingerprint(spec: StdioMcpSpec): string {
+  const entries = new Map<string, string>();
+  const scannedDirs = new Set<string>();
+
+  const recordFile = (filePath: string): string | undefined => {
+    const resolved = path.resolve(filePath);
+    if (hasNodeModulesSegment(resolved)) return undefined;
+    const key = normalizePathKey(resolved);
+    if (entries.has(key)) return resolved;
+    try {
+      const st = statSync(resolved);
+      if (!st.isFile()) return undefined;
+      entries.set(key, `${resolved}:${st.mtimeMs}:${st.size}`);
+      return resolved;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const scanSiblingScripts = (entryFile: string): void => {
+    if (!SCRIPT_ENTRY_EXTENSIONS.has(path.extname(entryFile).toLowerCase())) return;
+    const parentDir = path.dirname(entryFile);
+    if (hasNodeModulesSegment(parentDir) || isUnsafeBroadDir(parentDir)) return;
+    const dirKey = normalizePathKey(parentDir);
+    if (scannedDirs.has(dirKey)) return;
+    scannedDirs.add(dirKey);
+    try {
+      const dirents = readdirSync(parentDir, { withFileTypes: true }).sort((a, b) =>
+        compareAscii(a.name, b.name)
+      );
+      let siblingCount = 0;
+      for (const dirent of dirents) {
+        if (!dirent.isFile() && !dirent.isSymbolicLink()) continue;
+        if (!isWatchedSiblingFilename(dirent.name)) continue;
+        const siblingPath = path.join(parentDir, dirent.name);
+        if (entries.has(normalizePathKey(siblingPath))) continue;
+        recordFile(siblingPath);
+        siblingCount += 1;
+        if (siblingCount >= MAX_SIBLING_FILES_PER_DIR) break;
+      }
+    } catch {
+      // Ignore unreadable parent directories
+    }
+  };
+
+  const command = spec.command?.trim() || "";
+  if (command && /[\\/]/.test(command) && !/[\r\n\0]/.test(command)) {
+    const resolvedCmd = recordFile(command);
+    if (resolvedCmd) scanSiblingScripts(resolvedCmd);
+  }
+
+  for (const rawArg of spec.args || []) {
+    const arg = rawArg.trim();
+    if (!arg || arg.startsWith("-") || URL_SCHEME_RE.test(arg) || /[\r\n\0]/.test(arg)) continue;
+    const ext = path.extname(arg).toLowerCase();
+    if (!SCRIPT_ENTRY_EXTENSIONS.has(ext) && ext !== ".cmd" && ext !== ".bat") continue;
+    const resolvedArg = recordFile(arg);
+    if (resolvedArg) scanSiblingScripts(resolvedArg);
+  }
+
+  if (entries.size === 0) return "";
+  const hash = createHash("sha256");
+  for (const key of Array.from(entries.keys()).sort(compareAscii)) {
+    hash.update(entries.get(key)!);
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function canReuseSession(
+  session: ActiveStdioSession,
+  specHash: string,
+  scriptFingerprint: string
+): boolean {
+  if (session.closed || session.specHash !== specHash) return false;
+  return session.scriptFingerprint === scriptFingerprint || session.pending.size > 0;
 }
 
 function clampIdleMs(raw?: number): number {
@@ -218,7 +374,12 @@ export class UpstreamMcpManager {
     this.reaperTimer.unref();
   }
 
-  private recordCrash(id: string, reason: string, immediateDelay: boolean): void {
+  private recordCrash(
+    id: string,
+    reason: string,
+    immediateDelay: boolean,
+    scriptFingerprint?: string
+  ): void {
     const prev = this.crashBackoff.get(id);
     const failures = (prev?.failures ?? 0) + 1;
     // First unexpected crash after a healthy run recovers immediately on the next call;
@@ -231,7 +392,8 @@ export class UpstreamMcpManager {
     this.crashBackoff.set(id, {
       failures,
       nextRetryAtMs: delayMs > 0 ? this.now() + delayMs : 0,
-      lastError: reason.slice(0, 300)
+      lastError: reason.slice(0, 300),
+      ...(scriptFingerprint !== undefined ? { scriptFingerprint } : {})
     });
   }
 
@@ -239,9 +401,14 @@ export class UpstreamMcpManager {
     this.crashBackoff.delete(id);
   }
 
-  getBackoffState(id: string): CrashBackoffState | undefined {
+  getBackoffState(id: string): PublicCrashBackoffState | undefined {
     const state = this.crashBackoff.get(id);
-    return state ? { ...state } : undefined;
+    if (!state) return undefined;
+    return {
+      failures: state.failures,
+      nextRetryAtMs: state.nextRetryAtMs,
+      lastError: state.lastError
+    };
   }
 
   private reapIdle(): void {
@@ -255,7 +422,12 @@ export class UpstreamMcpManager {
   }
 
   closeSession(id: string, reason = "closed"): boolean {
-    if (reason === "closed" || reason === "config changed" || reason === "shutdown") {
+    if (
+      reason === "closed" ||
+      reason === "config changed" ||
+      reason === "script changed" ||
+      reason === "shutdown"
+    ) {
       this.clearCrashBackoff(id);
     }
     const session = this.sessions.get(id);
@@ -370,12 +542,13 @@ export class UpstreamMcpManager {
       throw new Error(`Upstream MCP manager is shut down (cannot start "${spec.id}")`);
     }
     const specHash = hashSpec(spec);
+    const scriptFingerprint = computeStdioScriptFingerprint(spec);
     while (true) {
       if (this.disposed) {
         throw new Error(`Upstream MCP manager is shut down (cannot start "${spec.id}")`);
       }
       const existing = this.sessions.get(spec.id);
-      if (existing && !existing.closed && existing.specHash === specHash) {
+      if (existing && canReuseSession(existing, specHash, scriptFingerprint)) {
         existing.lastUsedAtMs = Date.now();
         await existing.readyPromise;
         return existing;
@@ -385,24 +558,29 @@ export class UpstreamMcpManager {
       if (!inFlight) break;
       try {
         const session = await inFlight;
-        if (!session.closed && session.specHash === specHash) {
+        if (canReuseSession(session, specHash, scriptFingerprint)) {
           session.lastUsedAtMs = Date.now();
           return session;
         }
       } catch {
         // Previous launch failed; loop will check state and retry cleanly
       }
+      if (this.pendingSessions.get(spec.id) === inFlight) break;
     }
 
     const backoff = this.crashBackoff.get(spec.id);
-    if (backoff && backoff.nextRetryAtMs > this.now()) {
-      const remainingMs = backoff.nextRetryAtMs - this.now();
-      throw new Error(
-        `Upstream MCP "${spec.id}" is in crash backoff (${remainingMs}ms remaining after ${backoff.failures} consecutive failure(s): ${backoff.lastError}).`
-      );
+    if (backoff) {
+      if (backoff.scriptFingerprint !== undefined && backoff.scriptFingerprint !== scriptFingerprint) {
+        this.clearCrashBackoff(spec.id);
+      } else if (backoff.nextRetryAtMs > this.now()) {
+        const remainingMs = backoff.nextRetryAtMs - this.now();
+        throw new Error(
+          `Upstream MCP "${spec.id}" is in crash backoff (${remainingMs}ms remaining after ${backoff.failures} consecutive failure(s): ${backoff.lastError}).`
+        );
+      }
     }
 
-    const launchPromise = this.spawnSession(spec, specHash);
+    const launchPromise = this.spawnSession(spec, specHash, scriptFingerprint);
     this.pendingSessions.set(spec.id, launchPromise);
     try {
       const session = await launchPromise;
@@ -418,15 +596,19 @@ export class UpstreamMcpManager {
     }
   }
 
-  private async spawnSession(spec: StdioMcpSpec, specHash: string): Promise<ActiveStdioSession> {
+  private async spawnSession(
+    spec: StdioMcpSpec,
+    specHash: string,
+    scriptFingerprint: string
+  ): Promise<ActiveStdioSession> {
     const existing = this.sessions.get(spec.id);
-    if (existing && !existing.closed && existing.specHash === specHash) {
+    if (existing && canReuseSession(existing, specHash, scriptFingerprint)) {
       existing.lastUsedAtMs = Date.now();
       await existing.readyPromise;
       return existing;
     }
     if (existing) {
-      this.closeSession(spec.id, "config changed");
+      this.closeSession(spec.id, existing.specHash !== specHash ? "config changed" : "script changed");
     }
 
     let { resolved, missingVars, blockedVars } = resolveEnvPlaceholders(spec.env);
@@ -497,6 +679,7 @@ export class UpstreamMcpManager {
     const session: ActiveStdioSession = {
       id: spec.id,
       specHash,
+      scriptFingerprint,
       child,
       nextRpcId: 1,
       pending: new Map(),
@@ -568,7 +751,7 @@ export class UpstreamMcpManager {
       const msg = `Failed to spawn upstream MCP "${spec.id}": ${err.message}`;
       if (!session.crashRecorded && (!this.sessions.has(spec.id) || this.sessions.get(spec.id) === session)) {
         session.crashRecorded = true;
-        this.recordCrash(spec.id, msg, true);
+        this.recordCrash(spec.id, msg, true, scriptFingerprint);
       }
       failSession(msg);
     });
@@ -581,7 +764,7 @@ export class UpstreamMcpManager {
         (code !== 0 || signal !== null)
       ) {
         session.crashRecorded = true;
-        this.recordCrash(spec.id, msg, false);
+        this.recordCrash(spec.id, msg, false, scriptFingerprint);
       }
       failSession(msg);
     });
@@ -603,7 +786,7 @@ export class UpstreamMcpManager {
       const msg = err instanceof Error ? err.message : String(err);
       if (!session.crashRecorded && (!this.sessions.has(spec.id) || this.sessions.get(spec.id) === session)) {
         session.crashRecorded = true;
-        this.recordCrash(spec.id, msg, true);
+        this.recordCrash(spec.id, msg, true, scriptFingerprint);
       }
       this.closeSession(spec.id, "initialize failed");
       throw err;
