@@ -38,15 +38,20 @@ import {
   getUploadsDir,
   getWorkerHealthReport,
   isAccountLocallyEligible,
+  isChatOnlyAccount as isChatOnlyAccountRecord,
   listAccounts,
+  listRunningAccountsForProfileDir,
   listRunningRemoteTasks,
   mergeAccountRegistry,
   mergeThreadsSnapshot,
+  normalizeThinkingEffort,
   pickAvailableAccount,
   reconcileStaleTasks,
   recordAccountUsage,
+  canonicalProfileDir,
   sanitizeId,
   sanitizeSessionId,
+  sanitizeWorkerStartUrl,
   setAccountState,
   updateTask,
   updateThreadMeta,
@@ -122,14 +127,14 @@ function listClusterRemoteCandidates(excludeAccountIds = [], nowMs = Date.now(),
   const all = [];
   for (const acc of listAccounts()) {
     if (excluded.has(acc.id)) continue;
-    if (requireMcp && acc.supportsMcp === false) continue;
+    if (requireMcp && isChatOnlyAccountRecord(acc)) continue;
     const peers = findOnlineRemotePeersForAccount(acc, nowMs);
     if (peers.length) all.push(peers[0]);
   }
   all.sort((a, b) => {
     if (mode === "chat") {
-      const aChatOnly = a.account?.supportsMcp === false ? 0 : 1;
-      const bChatOnly = b.account?.supportsMcp === false ? 0 : 1;
+      const aChatOnly = isChatOnlyAccountRecord(a.account) ? 0 : 1;
+      const bChatOnly = isChatOnlyAccountRecord(b.account) ? 0 : 1;
       if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
     }
     if (a.currentUsedPct !== b.currentUsedPct) return a.currentUsedPct - b.currentUsedPct;
@@ -148,6 +153,7 @@ async function dispatchToRemotePeer({
   handoffContext = "",
   mode = "work",
   selectedModel = null,
+  thinkingEffort = null,
   resumeTabUrl = null,
   nomsodSessionId = null,
   title = "",
@@ -180,6 +186,7 @@ async function dispatchToRemotePeer({
       handoffContext,
       mode,
       selectedModel,
+      thinkingEffort,
       resumeTabUrl,
       nomsodSessionId,
       title,
@@ -684,9 +691,11 @@ const HTML = `<!doctype html>
     }
     .msg-row.user .bubble {
       background: var(--inv-bg); color: var(--inv-fg); white-space: pre-wrap;
+      padding: 9px 13px; font-size: 13.5px; line-height: 1.5;
     }
     .msg-row.assistant .bubble {
       background: var(--surface); border: 1px solid var(--border); color: var(--text); width: 100%;
+      padding: 14px 18px; font-size: 14px; line-height: 1.68; overflow-wrap: anywhere;
     }
     .msg-row.system .bubble {
       background: var(--surface); border: 1px solid var(--warn); color: var(--warn);
@@ -721,9 +730,69 @@ const HTML = `<!doctype html>
       font-family: var(--mono); font-size: 12px;
     }
     .bubble pre code { background: transparent; border: none; padding: 0; }
-    .bubble p { margin: 0 0 8px; }
+    .bubble > :first-child { margin-top: 0; }
+    .bubble > :last-child { margin-bottom: 0; }
+    .bubble h1 {
+      font-size: 20px; font-weight: 700; line-height: 1.35; margin: 18px 0 10px;
+      padding-bottom: 5px; border-bottom: 1px solid var(--border); letter-spacing: -0.01em;
+    }
+    .bubble h2 { font-size: 17px; font-weight: 700; line-height: 1.38; margin: 16px 0 8px; letter-spacing: -0.005em; }
+    .bubble h3 { font-size: 15px; font-weight: 700; line-height: 1.42; margin: 13px 0 6px; }
+    .bubble h4 { font-size: 14px; font-weight: 700; line-height: 1.45; margin: 11px 0 4px; }
+    .bubble h5, .bubble h6 { font-size: 13px; font-weight: 600; line-height: 1.45; margin: 9px 0 4px; color: var(--text-2); }
+    .bubble p { margin: 0 0 10px; }
     .bubble p:last-child { margin-bottom: 0; }
-    .bubble ul { margin: 6px 0; padding-left: 18px; }
+    .bubble strong, .bubble b { font-weight: 700; }
+    .bubble em, .bubble i { font-style: italic; }
+    .bubble del, .bubble s { text-decoration: line-through; opacity: 0.78; }
+    .bubble u { text-decoration: underline; text-underline-offset: 2px; }
+    .bubble sup, .bubble sub { font-size: 0.76em; line-height: 0; position: relative; vertical-align: baseline; }
+    .bubble sup { top: -0.45em; }
+    .bubble sub { bottom: -0.22em; }
+    .bubble hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+    .bubble ul, .bubble ol { margin: 6px 0 11px; padding-left: 24px; }
+    .bubble ul { list-style-type: disc; }
+    .bubble ol { list-style-type: decimal; }
+    .bubble ul ul, .bubble ol ul { list-style-type: circle; margin: 4px 0; padding-left: 22px; }
+    .bubble ul ul ul, .bubble ol ul ul, .bubble ul ol ul, .bubble ol ol ul { list-style-type: square; }
+    .bubble ol ol, .bubble ul ol { list-style-type: lower-alpha; margin: 4px 0; padding-left: 22px; }
+    .bubble ol ol ol { list-style-type: lower-roman; }
+    .bubble li { margin: 5px 0; padding-left: 3px; line-height: 1.72; }
+    .bubble > ol > li, .bubble > ul > li { margin: 8px 0; }
+    .bubble li li { margin: 3px 0; }
+    .bubble li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .bubble li > ul, .bubble li > ol { margin-top: 4px; margin-bottom: 2px; }
+    .bubble .li-gap { display: block; height: 6px; }
+    .bubble blockquote {
+      margin: 10px 0; padding: 7px 14px; border-left: 3px solid var(--border-strong);
+      background: var(--subtle); border-radius: 0 6px 6px 0; color: var(--text-2);
+    }
+    .bubble blockquote > :first-child { margin-top: 0; }
+    .bubble blockquote > :last-child { margin-bottom: 0; }
+    .bubble .code-wrap {
+      margin: 10px 0; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--bg);
+    }
+    .bubble .code-lang {
+      display: block; font-size: 11px; font-family: var(--mono); color: var(--text-3);
+      background: var(--subtle); padding: 3px 10px; border-bottom: 1px solid var(--border);
+    }
+    .bubble .code-wrap pre { margin: 0; border: none; border-radius: 0; }
+    .bubble .table-wrap { overflow-x: auto; margin: 10px 0; }
+    .bubble table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    .bubble th, .bubble td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+    .bubble th { background: var(--subtle); font-weight: 700; }
+    .bubble math {
+      font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Noto Sans Math", math, serif;
+      font-size: 1.08em;
+    }
+    .bubble math mtext { font-family: inherit; font-size: 0.92em; }
+    .bubble math mfrac { padding: 0 0.08em; }
+    .bubble .math-block-wrap {
+      overflow-x: auto; margin: 12px 0; padding: 8px 12px; text-align: center;
+      background: var(--subtle); border-radius: 7px;
+    }
+    .bubble .math-block-wrap math { font-size: 1.2em; }
+    .bubble a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
     .bubble img.inline-gen-img {
       display: block; max-width: min(100%, 440px); max-height: 440px;
       border-radius: 10px; border: 1px solid var(--border); margin: 8px 0;
@@ -893,7 +962,8 @@ const HTML = `<!doctype html>
                   <button type="button" class="mode-btn" data-mode="chat" title="โหมดแชททั่วไป">แชท</button>
                 </div>
                 <select id="chatAccountSelect" title="เลือกไอดี Worker"><option value="">Auto (โควตาเหลือน้อยสุด)</option></select>
-                <select id="chatModelSelect" title="โมเดลของไอดีที่เลือก (ดึงจาก Gemini Web จริง)"><option value="">โมเดล: ค่าเริ่มต้น</option></select>
+                <select id="chatModelSelect" title="โมเดลของไอดีที่เลือก (เปลี่ยนระหว่างแชทได้)"><option value="">โมเดล: ค่าเริ่มต้น</option></select>
+                <select id="chatEffortSelect" title="ระดับการคิด (เฉพาะ Gemini Web โหมดแชท)" style="display:none"><option value="">การคิด: ค่าเริ่มต้น</option><option value="low">การคิด: ต่ำ (เร็ว)</option><option value="medium">การคิด: ปานกลาง (สมดุล)</option><option value="high">การคิด: สูง (ละเอียด)</option></select>
               </div>
               <button class="btn primary icon-btn" id="btnSendChat" type="button" title="ส่งข้อความ (Enter)">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
@@ -942,7 +1012,7 @@ const HTML = `<!doctype html>
     }
     let currentChatMode = "work";
     function isAccountChatOnly(acc) {
-      return Boolean(acc && (acc.supportsMcp === false || acc.provider === "gemini_enterprise"));
+      return Boolean(acc && (acc.supportsMcp === false || acc.provider === "gemini_enterprise" || acc.provider === "aipass"));
     }
     function syncModeLockForSelectedAccount() {
       const workers = boardData?.accounts || [];
@@ -959,6 +1029,17 @@ const HTML = `<!doctype html>
       if (lockedChatOnly && currentChatMode !== "chat") {
         setChatMode("chat");
       }
+      syncEffortSelectVisibility();
+    }
+    function syncEffortSelectVisibility() {
+      const effortSel = document.getElementById("chatEffortSelect");
+      if (!effortSel) return;
+      const workers = boardData?.accounts || [];
+      const accSelVal = document.getElementById("chatAccountSelect")?.value || "";
+      const targetAccId = (activeThreadMeta && loadedMessages.length > 0 && activeThreadMeta.activeAccountId) ? activeThreadMeta.activeAccountId : accSelVal;
+      const targetAcc = targetAccId ? workers.find(a => a.id === targetAccId) : null;
+      const show = currentChatMode === "chat" && !isAccountChatOnly(targetAcc);
+      effortSel.style.display = show ? "" : "none";
     }
     function setChatMode(mode) {
       const workBtn = document.querySelector('#chatModeToggle .mode-btn[data-mode="work"]');
@@ -969,6 +1050,7 @@ const HTML = `<!doctype html>
       document.querySelectorAll("#chatModeToggle .mode-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.mode === currentChatMode);
       });
+      syncEffortSelectVisibility();
     }
     const PAGE_SIZE = 30;
     let boardData = null;
@@ -983,6 +1065,8 @@ const HTML = `<!doctype html>
     let currentTab = "chat";
     let archiveOpen = false;
     let isSending = false;
+    let refreshInFlight = false;
+    let threadLoadSeq = 0;
     let pendingAttachments = [];
 
     // Signatures to avoid wiping DOM when nothing changed
@@ -1014,61 +1098,724 @@ const HTML = `<!doctype html>
         .replace(/'/g, "&#39;");
     }
 
+    const MATH_SYM_MAP = {
+      times: "×", div: "÷", cdot: "·", ast: "∗", star: "⋆", pm: "±", mp: "∓",
+      oplus: "⊕", otimes: "⊗", odot: "⊙", circ: "∘", bullet: "•", degree: "°",
+      le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈",
+      equiv: "≡", sim: "∼", simeq: "≃", cong: "≅", propto: "∝", ll: "≪", gg: "≫",
+      infty: "∞", partial: "∂", nabla: "∇", prime: "′", hbar: "ℏ", ell: "ℓ",
+      angle: "∠", measuredangle: "∡", triangle: "△", square: "□", perp: "⊥", parallel: "∥",
+      therefore: "∴", because: "∵", colon: ":",
+      in: "∈", notin: "∉", ni: "∋", subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇",
+      cup: "∪", cap: "∩", setminus: "∖", emptyset: "∅", varnothing: "∅",
+      forall: "∀", exists: "∃", nexists: "∄", neg: "¬", lnot: "¬", land: "∧", lor: "∨",
+      to: "→", rightarrow: "→", leftarrow: "←", leftrightarrow: "↔",
+      Rightarrow: "⇒", Leftarrow: "⇐", Leftrightarrow: "⇔", mapsto: "↦", iff: "⇔", implies: "⇒",
+      ldots: "…", dots: "…", cdots: "⋯", vdots: "⋮", ddots: "⋱",
+      sum: "∑", prod: "∏", coprod: "∐", int: "∫", iint: "∬", iiint: "∭", oint: "∮",
+      mid: "∣", lvert: "|", rvert: "|", lVert: "‖", rVert: "‖",
+      lfloor: "⌊", rfloor: "⌋", lceil: "⌈", rceil: "⌉", langle: "⟨", rangle: "⟩",
+      alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε",
+      zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ",
+      lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", varpi: "ϖ",
+      rho: "ρ", varrho: "ϱ", sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ",
+      phi: "ϕ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
+      Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
+      Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+    };
+    const MATH_BIG_OP = new Set(["sum", "prod", "coprod", "lim", "limsup", "liminf", "max", "min", "sup", "inf"]);
+    const MATH_FN_SET = new Set([
+      "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+      "sinh", "cosh", "tanh", "coth", "log", "ln", "lg", "exp", "lim", "limsup", "liminf",
+      "max", "min", "sup", "inf", "arg", "deg", "det", "dim", "gcd", "lcm", "hom", "ker", "Pr", "mod", "bmod", "pmod",
+    ]);
+    const MATH_OP_SET = new Set(["+", "-", "=", "<", ">", "(", ")", "[", "]", "{", "}", "|", ",", ";", ":", "!", "/", "?", "×", "÷", "±", "∓", "·", "≤", "≥", "≠", "≈"]);
+    const MATH_ACCENT_MAP = {
+      bar: "¯", overline: "¯", hat: "^", widehat: "^", vec: "→", tilde: "~", widetilde: "~", dot: "˙", ddot: "¨",
+    };
+
+    function latexToMathInner(src, displayMode, depth) {
+      if (!src || depth > 32) return "";
+      const s = String(src);
+      const len = s.length;
+      let i = 0;
+
+      const skipWs = () => { while (i < len && /\\s/.test(s[i])) i++; };
+      const readBalanced = (openCh, closeCh) => {
+        skipWs();
+        if (i >= len || s[i] !== openCh) return null;
+        i++;
+        let d = 1;
+        const start = i;
+        while (i < len && d > 0) {
+          if (s[i] === "\\\\" && i + 1 < len) { i += 2; continue; }
+          if (s[i] === openCh) d++;
+          else if (s[i] === closeCh) d--;
+          i++;
+        }
+        return s.slice(start, d === 0 ? i - 1 : i);
+      };
+      const readRawArg = () => {
+        skipWs();
+        if (i >= len) return "";
+        if (s[i] === "{") return readBalanced("{", "}") || "";
+        if (s[i] === "\\\\") {
+          const st = i++;
+          if (i < len && /[A-Za-z]/.test(s[i])) { while (i < len && /[A-Za-z]/.test(s[i])) i++; }
+          else if (i < len) { i++; }
+          return s.slice(st, i);
+        }
+        return s[i++];
+      };
+      const readDelim = () => {
+        skipWs();
+        if (i >= len) return "";
+        if (s[i] === ".") { i++; return ""; }
+        if (s[i] === "\\\\") {
+          i++;
+          if (i < len && !/[A-Za-z]/.test(s[i])) return s[i++];
+          const st = i;
+          while (i < len && /[A-Za-z]/.test(s[i])) i++;
+          const cmd = s.slice(st, i);
+          return MATH_SYM_MAP[cmd] || cmd;
+        }
+        return s[i++];
+      };
+      const renderEnv = (env, body) => {
+        const rows = [];
+        let curRow = [];
+        let buf = "";
+        let d = 0;
+        for (let k = 0; k < body.length; k++) {
+          const ch = body[k];
+          if (ch === "{") { d++; buf += ch; continue; }
+          if (ch === "}") { d = Math.max(0, d - 1); buf += ch; continue; }
+          if (d === 0 && ch === "\\\\" && body[k + 1] === "\\\\") {
+            curRow.push(buf);
+            rows.push(curRow);
+            curRow = [];
+            buf = "";
+            k++;
+            while (k + 1 < body.length && body[k + 1] === "[") {
+              const closeIdx = body.indexOf("]", k + 1);
+              if (closeIdx === -1) break;
+              k = closeIdx;
+            }
+            continue;
+          }
+          if (d === 0 && ch === "&") {
+            curRow.push(buf);
+            buf = "";
+            continue;
+          }
+          buf += ch;
+        }
+        if (buf.trim() || curRow.length) {
+          curRow.push(buf);
+          rows.push(curRow);
+        }
+        const mrows = rows
+          .map((r) => "<mtr>" + r.map((c) => "<mtd>" + latexToMathInner(c.trim(), displayMode, depth + 1) + "</mtd>").join("") + "</mtr>")
+          .join("");
+        const tbl = "<mtable>" + mrows + "</mtable>";
+        const e = env.replace(/\\*$/, "");
+        if (e === "cases") return '<mrow><mo stretchy="true">{</mo>' + tbl + "</mrow>";
+        if (e === "pmatrix") return '<mrow><mo stretchy="true">(</mo>' + tbl + '<mo stretchy="true">)</mo></mrow>';
+        if (e === "bmatrix") return '<mrow><mo stretchy="true">[</mo>' + tbl + '<mo stretchy="true">]</mo></mrow>';
+        if (e === "Bmatrix") return '<mrow><mo stretchy="true">{</mo>' + tbl + '<mo stretchy="true">}</mo></mrow>';
+        if (e === "vmatrix") return '<mrow><mo stretchy="true">|</mo>' + tbl + '<mo stretchy="true">|</mo></mrow>';
+        if (e === "Vmatrix") return '<mrow><mo stretchy="true">‖</mo>' + tbl + '<mo stretchy="true">‖</mo></mrow>';
+        return tbl;
+      };
+
+      const nodes = [];
+      let lastKind = "";
+      let lastCmd = "";
+
+      while (i < len) {
+        const ch = s[i];
+        if (/\\s/.test(ch)) { i++; continue; }
+
+        if (ch === "^" || ch === "_") {
+          const isSup = ch === "^";
+          i++;
+          const argHtml = "<mrow>" + latexToMathInner(readRawArg(), false, depth + 1) + "</mrow>";
+          skipWs();
+          let otherSup = null;
+          let otherSub = null;
+          if (i < len && ((isSup && s[i] === "_") || (!isSup && s[i] === "^"))) {
+            const secondIsSup = s[i] === "^";
+            i++;
+            const secondHtml = "<mrow>" + latexToMathInner(readRawArg(), false, depth + 1) + "</mrow>";
+            if (secondIsSup) otherSup = secondHtml;
+            else otherSub = secondHtml;
+          }
+          const base = nodes.length ? nodes.pop() : "<mrow></mrow>";
+          const sup = isSup ? argHtml : otherSup;
+          const sub = isSup ? otherSub : argHtml;
+          const useUnderOver = displayMode && MATH_BIG_OP.has(lastCmd);
+          if (sub && sup) {
+            nodes.push(useUnderOver ? ("<munderover>" + base + sub + sup + "</munderover>") : ("<msubsup>" + base + sub + sup + "</msubsup>"));
+          } else if (sup) {
+            nodes.push(useUnderOver ? ("<mover>" + base + sup + "</mover>") : ("<msup>" + base + sup + "</msup>"));
+          } else {
+            nodes.push(useUnderOver ? ("<munder>" + base + sub + "</munder>") : ("<msub>" + base + sub + "</msub>"));
+          }
+          lastKind = "script";
+          lastCmd = "";
+          continue;
+        }
+
+        if (ch === "{") {
+          const inner = readBalanced("{", "}") || "";
+          nodes.push("<mrow>" + latexToMathInner(inner, displayMode, depth + 1) + "</mrow>");
+          lastKind = "group";
+          lastCmd = "";
+          continue;
+        }
+
+        if (ch === "}") { i++; continue; }
+
+        if (ch === "\\\\") {
+          i++;
+          if (i >= len) break;
+          const next = s[i];
+          if (!/[A-Za-z]/.test(next)) {
+            i++;
+            if (next === ",") { nodes.push('<mspace width="0.167em"/>'); lastKind = "space"; }
+            else if (next === ":") { nodes.push('<mspace width="0.222em"/>'); lastKind = "space"; }
+            else if (next === ";") { nodes.push('<mspace width="0.278em"/>'); lastKind = "space"; }
+            else if (next === "!") { nodes.push('<mspace width="-0.167em"/>'); lastKind = "space"; }
+            else if (next === " ") { nodes.push('<mspace width="0.33em"/>'); lastKind = "space"; }
+            else if (next === "\\\\") { nodes.push('<mspace linebreak="newline"/>'); lastKind = "space"; }
+            else { nodes.push("<mo>" + esc(next) + "</mo>"); lastKind = "op"; }
+            lastCmd = "";
+            continue;
+          }
+          const st = i;
+          while (i < len && /[A-Za-z]/.test(s[i])) i++;
+          const cmd = s.slice(st, i);
+
+          if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac" || cmd === "cfrac") {
+            const num = readRawArg();
+            const den = readRawArg();
+            if (lastKind === "num") {
+              nodes.push('<mspace width="0.08em"/>');
+            }
+            const fracHtml =
+              "<mfrac><mrow>" + latexToMathInner(num, cmd === "dfrac" || cmd === "cfrac", depth + 1) +
+              "</mrow><mrow>" + latexToMathInner(den, cmd === "dfrac" || cmd === "cfrac", depth + 1) + "</mrow></mfrac>";
+            if (cmd === "dfrac" || cmd === "cfrac") nodes.push('<mstyle displaystyle="true">' + fracHtml + "</mstyle>");
+            else if (cmd === "tfrac") nodes.push('<mstyle displaystyle="false">' + fracHtml + "</mstyle>");
+            else nodes.push(fracHtml);
+            lastKind = "frac";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "binom" || cmd === "dbinom" || cmd === "tbinom") {
+            const top = readRawArg();
+            const bot = readRawArg();
+            nodes.push(
+              '<mrow><mo>(</mo><mfrac linethickness="0"><mrow>' + latexToMathInner(top, false, depth + 1) +
+              "</mrow><mrow>" + latexToMathInner(bot, false, depth + 1) + "</mrow></mfrac><mo>)</mo></mrow>"
+            );
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "sqrt") {
+            const opt = readBalanced("[", "]");
+            const body = readRawArg();
+            if (opt !== null) {
+              nodes.push("<mroot><mrow>" + latexToMathInner(body, false, depth + 1) + "</mrow><mrow>" + latexToMathInner(opt, false, depth + 1) + "</mrow></mroot>");
+            } else {
+              nodes.push("<msqrt><mrow>" + latexToMathInner(body, false, depth + 1) + "</mrow></msqrt>");
+            }
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "text" || cmd === "textrm" || cmd === "textup" || cmd === "mbox" || cmd === "operatorname") {
+            const txt = readRawArg().replace(/\\\\([%$_{}&# ])/g, "$1");
+            nodes.push("<mtext>" + esc(txt) + "</mtext>");
+            lastKind = "text";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "mathrm" || cmd === "mathbf" || cmd === "textbf" || cmd === "mathit" || cmd === "textit" || cmd === "mathbb" || cmd === "mathcal" || cmd === "mathsf" || cmd === "mathtt") {
+            const variantMap = {
+              mathrm: "normal", mathbf: "bold", textbf: "bold", mathit: "italic",
+              textit: "italic", mathbb: "double-struck", mathcal: "script", mathsf: "sans-serif", mathtt: "monospace",
+            };
+            const arg = readRawArg();
+            const inner = (cmd === "textbf" || cmd === "textit") ? ("<mtext>" + esc(arg) + "</mtext>") : latexToMathInner(arg, displayMode, depth + 1);
+            nodes.push('<mrow mathvariant="' + variantMap[cmd] + '">' + inner + "</mrow>");
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (MATH_ACCENT_MAP[cmd]) {
+            const arg = readRawArg();
+            nodes.push('<mover accent="true"><mrow>' + latexToMathInner(arg, false, depth + 1) + "</mrow><mo>" + esc(MATH_ACCENT_MAP[cmd]) + "</mo></mover>");
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "underline") {
+            const arg = readRawArg();
+            nodes.push('<munder accentunder="true"><mrow>' + latexToMathInner(arg, false, depth + 1) + "</mrow><mo>_</mo></munder>");
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "boxed") {
+            const arg = readRawArg();
+            nodes.push('<mrow style="border:1px solid currentColor;padding:1px 4px">' + latexToMathInner(arg, displayMode, depth + 1) + "</mrow>");
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "cancel") {
+            const arg = readRawArg();
+            nodes.push('<mrow style="text-decoration:line-through">' + latexToMathInner(arg, displayMode, depth + 1) + "</mrow>");
+            lastKind = "group";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "color" || cmd === "textcolor") {
+            readRawArg();
+            if (cmd === "textcolor") {
+              nodes.push("<mrow>" + latexToMathInner(readRawArg(), displayMode, depth + 1) + "</mrow>");
+            }
+            continue;
+          }
+          if (cmd === "left" || cmd === "right" || cmd === "big" || cmd === "Big" || cmd === "bigg" || cmd === "Bigg" || cmd === "bigl" || cmd === "bigr" || cmd === "Bigl" || cmd === "Bigr") {
+            const delim = readDelim();
+            if (delim) nodes.push('<mo stretchy="true">' + esc(delim) + "</mo>");
+            lastKind = "op";
+            lastCmd = cmd;
+            continue;
+          }
+          if (cmd === "quad") { nodes.push('<mspace width="1em"/>'); lastKind = "space"; lastCmd = ""; continue; }
+          if (cmd === "qquad") { nodes.push('<mspace width="2em"/>'); lastKind = "space"; lastCmd = ""; continue; }
+          if (cmd === "displaystyle" || cmd === "textstyle" || cmd === "scriptstyle" || cmd === "limits" || cmd === "nolimits") {
+            continue;
+          }
+          if (cmd === "begin") {
+            const env = (readRawArg() || "").trim();
+            const endTok = "\\\\end{" + env + "}";
+            const endIdx = s.indexOf(endTok, i);
+            if (endIdx !== -1) {
+              const body = s.slice(i, endIdx);
+              i = endIdx + endTok.length;
+              nodes.push(renderEnv(env, body));
+              lastKind = "group";
+              lastCmd = env;
+              continue;
+            }
+          }
+          if (cmd === "not") {
+            skipWs();
+            const nxt = readRawArg();
+            if (nxt === "=") { nodes.push("<mo>≠</mo>"); lastKind = "op"; continue; }
+            if (nxt === "\\\\in") { nodes.push("<mo>∉</mo>"); lastKind = "op"; continue; }
+            if (nxt === "\\\\equiv") { nodes.push("<mo>≢</mo>"); lastKind = "op"; continue; }
+          }
+          if (MATH_FN_SET.has(cmd)) {
+            const label = cmd === "bmod" ? "mod" : cmd === "pmod" ? ("(mod " + readRawArg() + ")") : cmd;
+            nodes.push("<mo>" + esc(label) + "</mo>");
+            lastKind = "fn";
+            lastCmd = cmd;
+            continue;
+          }
+          if (MATH_SYM_MAP[cmd]) {
+            const sym = MATH_SYM_MAP[cmd];
+            const isGreek = /^[α-ωΑ-Ωϵεϑϖϱςϕφ]$/.test(sym);
+            nodes.push((isGreek ? "<mi>" : "<mo>") + esc(sym) + (isGreek ? "</mi>" : "</mo>"));
+            lastKind = isGreek ? "id" : "op";
+            lastCmd = cmd;
+            continue;
+          }
+          nodes.push("<mi>" + esc(cmd) + "</mi>");
+          lastKind = "id";
+          lastCmd = cmd;
+          continue;
+        }
+
+        const numMatch = s.slice(i).match(/^\\d+(?:,\\d{3})*(?:\\.\\d+)?/);
+        if (numMatch) {
+          nodes.push("<mn>" + esc(numMatch[0]) + "</mn>");
+          i += numMatch[0].length;
+          lastKind = "num";
+          lastCmd = "";
+          continue;
+        }
+
+        if (/[A-Za-z]/.test(ch)) {
+          nodes.push("<mi>" + esc(ch) + "</mi>");
+          i++;
+          lastKind = "id";
+          lastCmd = "";
+          continue;
+        }
+
+        if (/[^\\x00-\\x7F]/.test(ch) && !MATH_OP_SET.has(ch)) {
+          const st = i;
+          while (i < len && /[^\\x00-\\x7F]/.test(s[i]) && !MATH_OP_SET.has(s[i])) i++;
+          nodes.push("<mtext>" + esc(s.slice(st, i)) + "</mtext>");
+          lastKind = "text";
+          lastCmd = "";
+          continue;
+        }
+
+        const outOp = ch === "-" ? "−" : ch;
+        nodes.push("<mo>" + esc(outOp) + "</mo>");
+        i++;
+        lastKind = "op";
+        lastCmd = "";
+      }
+      return nodes.join("");
+    }
+
+    function latexToMathHtml(rawTex, displayMode) {
+      const cleaned = String(rawTex || "").replace(/[\\u200b\\ufeff]/g, "").trim();
+      if (!cleaned) return "";
+      const inner = latexToMathInner(cleaned, Boolean(displayMode), 0);
+      const mathEl = '<math xmlns="http://www.w3.org/1998/Math/MathML"' + (displayMode ? ' display="block"' : "") + ">" + inner + "</math>";
+      return displayMode ? ('<div class="math-block-wrap">' + mathEl + "</div>") : mathEl;
+    }
+
     function renderMd(raw) {
       if (!raw) return "";
       const codeBlocks = [];
       const inlineCodes = [];
-      let text = String(raw).replace(/\\r\\n/g, "\\n");
-      text = text.replace(/\\\`\\\`\\\`([a-z0-9_-]*)\\n([\\s\\S]*?)\\\`\\\`\\\`/gi, (_, lang, code) => {
+      const mathBlocks = [];
+      const mathInlines = [];
+      const links = [];
+      const imgs = [];
+      let text = String(raw).replace(/\\r\\n?/g, "\\n").replace(/[\\u200b\\ufeff]/g, "");
+
+      // 1. Protect fenced code blocks (triple or quadruple backticks)
+      text = text.replace(/([ \\t]*)(\\x60{3,4})([^\\n\\x60]*)\\n([\\s\\S]*?)[ \\t]*\\2/g, (_, lead, _fence, rawLang, code) => {
         const idx = codeBlocks.length;
-        codeBlocks.push("<pre><code>" + esc(code.trimEnd()) + "</code></pre>");
-        return "\\u0000CB_" + idx + "\\u0000";
+        const lang = String(rawLang || "").trim().slice(0, 24);
+        let cleanedCode = code.replace(/\\n+$/, "");
+        if (lead) {
+          cleanedCode = cleanedCode.split("\\n").map((ln) => (ln.startsWith(lead) ? ln.slice(lead.length) : ln)).join("\\n");
+        }
+        const body = "<pre><code>" + esc(cleanedCode) + "</code></pre>";
+        codeBlocks.push(lang ? ('<div class="code-wrap"><span class="code-lang">' + esc(lang) + "</span>" + body + "</div>") : body);
+        return lead + "\\u0000CB" + idx + "\\u0000";
       });
-      text = text.replace(/\\\`([^\\\`\\n]+)\\\`/g, (_, code) => {
+
+      // 2. Protect inline code (single or double backticks)
+      text = text.replace(/(\\x60{1,2})([^\\n\\x60]+?)\\1/g, (_, _ticks, code) => {
         const idx = inlineCodes.length;
-        inlineCodes.push("<code>" + esc(code) + "</code>");
-        return "\\u0000IC_" + idx + "\\u0000";
+        inlineCodes.push("<code>" + esc(code.trim()) + "</code>");
+        return "\\u0000IC" + idx + "\\u0000";
       });
+
+      // 3. Protect display math ($$...$$ and \\[...\\])
+      text = text.replace(/([ \\t]*)\\$\\$([\\s\\S]+?)\\$\\$/g, (full, lead, tex) => {
+        if (!tex.trim()) return full;
+        const idx = mathBlocks.length;
+        mathBlocks.push(latexToMathHtml(tex, true));
+        return "\\n" + lead + "\\u0000MB" + idx + "\\u0000\\n";
+      });
+      text = text.replace(/([ \\t]*)\\\\\\[([\\s\\S]+?)\\\\\\]/g, (full, lead, tex) => {
+        if (!tex.trim()) return full;
+        const idx = mathBlocks.length;
+        mathBlocks.push(latexToMathHtml(tex, true));
+        return "\\n" + lead + "\\u0000MB" + idx + "\\u0000\\n";
+      });
+
+      // 4. Protect escaped literal dollar sign \\$
+      text = text.replace(/\\\\\\$/g, "\\u0000DLR\\u0000");
+
+      // 5. Protect inline math (\\(...\\) and $...$ with currency guard)
+      text = text.replace(/\\\\\\(([^\\n]+?)\\\\\\)/g, (full, tex) => {
+        if (!tex.trim()) return full;
+        const idx = mathInlines.length;
+        mathInlines.push(latexToMathHtml(tex, false));
+        return "\\u0000MI" + idx + "\\u0000";
+      });
+      text = text.replace(/(?<!\\$)\\$(?!\\$)([^\\n$]+?)(?<!\\\\)\\$(?!\\$)/g, (full, tex) => {
+        if (!tex || /^\\s|\\s$/.test(tex)) return full;
+        const hasMathOp = /[\\\\^_{}=+\\-*/×÷<>±≤≥≠≈]/.test(tex);
+        if (!hasMathOp && /^\\d[\\d,.]*(?:[kKmMbB])?(?:\\s|$)/.test(tex) && /\\s[A-Za-z\\u0E00-\\u0E7F]{2,}/.test(tex)) {
+          return full;
+        }
+        const idx = mathInlines.length;
+        mathInlines.push(latexToMathHtml(tex, false));
+        return "\\u0000MI" + idx + "\\u0000";
+      });
+
+      // 6. Escape remaining HTML strictly
       text = esc(text);
+
+      const fmtInline = (seg) => {
+        let s = seg;
+        s = s.replace(/&lt;(u|sup|sub)&gt;([\\s\\S]*?)&lt;\\/\\1&gt;/gi, (_, t, inner) => {
+          const lt = t.toLowerCase();
+          return "<" + lt + ">" + inner + "</" + lt + ">";
+        });
+        s = s.replace(/\\*\\*\\*([^\\s*](?:[\\s\\S]*?[^\\s*])?)\\*\\*\\*/g, "<strong><em>$1</em></strong>");
+        s = s.replace(/\\*\\*([^\\s*](?:[\\s\\S]*?[^\\s*])?)\\*\\*/g, "<strong>$1</strong>");
+        s = s.replace(/(?<!\\*)\\*([^\\s*](?:[^*\\n]*?[^\\s*])?)\\*(?!\\*)/g, "<em>$1</em>");
+        s = s.replace(/(?<![A-Za-z0-9_])_([^\\s_](?:[^_\\n]*?[^\\s_])?)_(?![A-Za-z0-9_])/g, "<em>$1</em>");
+        s = s.replace(/~~([^\\s~](?:[^~\\n]*?[^\\s~])?)~~/g, "<del>$1</del>");
+        return s;
+      };
+
+      // 7. Extract images and safe http(s) links before inline emphasis so URLs stay untouched
       text = text.replace(/!\\[([^\\]]*)\\]\\(((?:https?:\\/\\/|\\/api\\/uploads\\/)[^\\s)]+)\\)/g, (_, alt, rawUrl) => {
         const src = rawUrl.startsWith("/api/uploads/") ? (API_BASE + rawUrl) : rawUrl;
-        return '<a href="' + src + '" target="_blank" rel="noreferrer"><img class="inline-gen-img" src="' + src + '" alt="' + alt + '" loading="lazy" /></a>';
+        const idx = imgs.length;
+        imgs.push('<a href="' + src + '" target="_blank" rel="noreferrer"><img class="inline-gen-img" src="' + src + '" alt="' + alt + '" loading="lazy" /></a>');
+        return "\\u0000IM" + idx + "\\u0000";
       });
-      text = text.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
-      text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
-      const lines = text.split("\\n");
-      let html = "";
-      let inList = false;
-      let inChips = false;
-      const closeBlocks = () => {
-        if (inList) { html += "</ul>"; inList = false; }
-        if (inChips) { html += "</div>"; inChips = false; }
+      text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, (_, label, url) => {
+        const idx = links.length;
+        links.push('<a href="' + url + '" target="_blank" rel="noreferrer">' + fmtInline(label) + "</a>");
+        return "\\u0000LN" + idx + "\\u0000";
+      });
+
+      const restoreAll = (h) => {
+        let out = h;
+        links.forEach((v, i) => { out = out.replaceAll("\\u0000LN" + i + "\\u0000", () => v); });
+        imgs.forEach((v, i) => { out = out.replaceAll("\\u0000IM" + i + "\\u0000", () => v); });
+        mathInlines.forEach((v, i) => { out = out.replaceAll("\\u0000MI" + i + "\\u0000", () => v); });
+        mathBlocks.forEach((v, i) => { out = out.replaceAll("\\u0000MB" + i + "\\u0000", () => v); });
+        inlineCodes.forEach((v, i) => { out = out.replaceAll("\\u0000IC" + i + "\\u0000", () => v); });
+        codeBlocks.forEach((v, i) => { out = out.replaceAll("\\u0000CB" + i + "\\u0000", () => v); });
+        out = out.replaceAll("\\u0000DLR\\u0000", () => "$");
+        return out;
       };
-      for (const line of lines) {
-        const chipMatch = line.trim().match(/^\\[\\[NOMSOD_CHIP:(.+)\\]\\]$/);
-        if (chipMatch) {
-          if (inList) { html += "</ul>"; inList = false; }
-          if (!inChips) { html += '<div class="chip-row">'; inChips = true; }
-          const chipLabel = chipMatch[1].trim();
-          html += '<button class="reply-chip" type="button" data-chip="' + chipLabel + '" onclick="sendQuickReply(this.dataset.chip)">↪ ' + chipLabel + '</button>';
-        } else if (/^\\u0000CB_\\d+\\u0000$/.test(line.trim())) {
-          closeBlocks();
-          html += line.trim();
-        } else if (/^\\s*[-*]\\s+/.test(line)) {
-          if (inChips) { html += "</div>"; inChips = false; }
-          if (!inList) { html += "<ul>"; inList = true; }
-          html += "<li>" + line.replace(/^\\s*[-*]\\s+/, "") + "</li>";
-        } else if (!line.trim()) {
-          if (inList) { html += "</ul>"; inList = false; }
-        } else {
-          closeBlocks();
-          html += "<p>" + line + "</p>";
+
+      const splitTableRow = (ln) => {
+        const trimmed = ln.trim().replace(/^\\|/, "").replace(/(?<!\\\\)\\|$/, "");
+        const cells = [];
+        let cur = "";
+        for (let k = 0; k < trimmed.length; k++) {
+          if (trimmed[k] === "\\\\" && trimmed[k + 1] === "|") { cur += "|"; k++; continue; }
+          if (trimmed[k] === "|") { cells.push(cur.trim()); cur = ""; continue; }
+          cur += trimmed[k];
         }
-      }
-      closeBlocks();
-      inlineCodes.forEach((ic, i) => { html = html.replaceAll("\\u0000IC_" + i + "\\u0000", ic); });
-      codeBlocks.forEach((blk, i) => { html = html.replaceAll("\\u0000CB_" + i + "\\u0000", blk); });
-      return html;
+        cells.push(cur.trim());
+        return cells;
+      };
+      const isTableSep = (ln) => {
+        if (!ln || !ln.includes("|")) return false;
+        const cells = splitTableRow(ln);
+        return cells.length >= 1 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+      };
+      const indentWidth = (ws) => ws.replace(/\\t/g, "  ").length;
+      const parseListLine = (ln) => {
+        const ulm = ln.match(/^([ \\t]*)[-*+•◦▪][ \\t]+(.*)$/);
+        if (ulm) return { indent: indentWidth(ulm[1]), tag: "ul", num: null, text: ulm[2] };
+        const olm = ln.match(/^([ \\t]*)(\\d+)[.)][ \\t]+(.*)$/);
+        if (olm) return { indent: indentWidth(olm[1]), tag: "ol", num: parseInt(olm[2], 10), text: olm[3] };
+        return null;
+      };
+
+      const renderBlockLines = (lines) => {
+        let html = "";
+        let pLines = [];
+        const listStack = [];
+        let inChips = false;
+        let pendingListBlank = false;
+
+        const flushPara = () => {
+          if (!pLines.length) return;
+          html += "<p>" + fmtInline(pLines.join("<br>")) + "</p>";
+          pLines = [];
+        };
+        const closeListTo = (predicate) => {
+          while (listStack.length && predicate(listStack[listStack.length - 1])) {
+            const top = listStack.pop();
+            if (top.hasOpenLi) html += "</li>";
+            html += "</" + top.tag + ">";
+          }
+        };
+        const closeAllLists = () => {
+          closeListTo(() => true);
+          pendingListBlank = false;
+        };
+        const closeChips = () => {
+          if (inChips) { html += "</div>"; inChips = false; }
+        };
+        const closeAll = () => { flushPara(); closeAllLists(); closeChips(); };
+
+        const peekNextNonEmpty = (fromIdx) => {
+          for (let j = fromIdx; j < lines.length; j++) {
+            if (lines[j].trim()) return lines[j];
+          }
+          return null;
+        };
+
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx];
+          const trimmed = line.trim();
+
+          if (!trimmed) {
+            flushPara();
+            closeChips();
+            if (listStack.length) {
+              const nxt = peekNextNonEmpty(idx + 1);
+              if (nxt) {
+                const nxtList = parseListLine(nxt);
+                const nxtLead = indentWidth((nxt.match(/^([ \\t]*)/) || ["", ""])[1]);
+                if ((nxtList && nxtList.indent >= listStack[0].indent) || nxtLead > listStack[0].indent) {
+                  pendingListBlank = true;
+                  continue;
+                }
+              }
+              closeAllLists();
+            }
+            continue;
+          }
+
+          const chipMatch = trimmed.match(/^\\[\\[NOMSOD_CHIP:(.+)\\]\\]$/);
+          if (chipMatch) {
+            flushPara();
+            closeAllLists();
+            if (!inChips) { html += '<div class="chip-row">'; inChips = true; }
+            const chipLabel = chipMatch[1].trim();
+            html += '<button class="reply-chip" type="button" data-chip="' + chipLabel + '" onclick="sendQuickReply(this.dataset.chip)">↪ ' + chipLabel + "</button>";
+            continue;
+          }
+
+          if (/^\\u0000(?:CB|MB)\\d+\\u0000$/.test(trimmed)) {
+            const lead = indentWidth((line.match(/^([ \\t]*)/) || ["", ""])[1]);
+            if (listStack.length && lead > listStack[listStack.length - 1].indent && listStack[listStack.length - 1].hasOpenLi) {
+              html += trimmed;
+              pendingListBlank = false;
+            } else {
+              closeAll();
+              html += trimmed;
+            }
+            continue;
+          }
+
+          if (/^(?:---+|\\*\\*\\*+|___+)$/.test(trimmed)) {
+            closeAll();
+            html += "<hr>";
+            continue;
+          }
+
+          const hMatch = trimmed.match(/^(#{1,6})[ \\t]+(.+?)(?:[ \\t]+#+)?$/);
+          if (hMatch) {
+            closeAll();
+            const lvl = hMatch[1].length;
+            html += "<h" + lvl + ">" + fmtInline(hMatch[2].trim()) + "</h" + lvl + ">";
+            continue;
+          }
+
+          if (/^[ \\t]*&gt;(?:[ \\t]|$)/.test(line)) {
+            closeAll();
+            const bqLines = [];
+            while (idx < lines.length && /^[ \\t]*&gt;(?:[ \\t]|$)/.test(lines[idx])) {
+              bqLines.push(lines[idx].replace(/^[ \\t]*&gt;[ \\t]?/, ""));
+              idx++;
+            }
+            idx--;
+            html += "<blockquote>" + renderBlockLines(bqLines) + "</blockquote>";
+            continue;
+          }
+
+          if (trimmed.includes("|") && idx + 1 < lines.length && isTableSep(lines[idx + 1])) {
+            closeAll();
+            const headers = splitTableRow(line);
+            const seps = splitTableRow(lines[idx + 1]);
+            const aligns = seps.map((c) => {
+              if (c.startsWith(":") && c.endsWith(":")) return "center";
+              if (c.endsWith(":")) return "right";
+              return "left";
+            });
+            let thtml = '<div class="table-wrap"><table><thead><tr>';
+            headers.forEach((h, ci) => {
+              const al = aligns[ci] && aligns[ci] !== "left" ? (' style="text-align:' + aligns[ci] + '"') : "";
+              thtml += "<th" + al + ">" + fmtInline(h) + "</th>";
+            });
+            thtml += "</tr></thead><tbody>";
+            idx += 2;
+            while (idx < lines.length && lines[idx].trim() && lines[idx].includes("|")) {
+              const rowCells = splitTableRow(lines[idx]);
+              thtml += "<tr>";
+              const cols = Math.max(headers.length, rowCells.length);
+              for (let ci = 0; ci < cols; ci++) {
+                const al = aligns[ci] && aligns[ci] !== "left" ? (' style="text-align:' + aligns[ci] + '"') : "";
+                thtml += "<td" + al + ">" + fmtInline(rowCells[ci] || "") + "</td>";
+              }
+              thtml += "</tr>";
+              idx++;
+            }
+            idx--;
+            thtml += "</tbody></table></div>";
+            html += thtml;
+            continue;
+          }
+
+          const liInfo = parseListLine(line);
+          if (liInfo) {
+            flushPara();
+            closeChips();
+            pendingListBlank = false;
+            if (!listStack.length || liInfo.indent > listStack[listStack.length - 1].indent) {
+              const startAttr = liInfo.tag === "ol" && liInfo.num !== 1 ? (' start="' + liInfo.num + '"') : "";
+              html += "<" + liInfo.tag + startAttr + ">";
+              listStack.push({ tag: liInfo.tag, indent: liInfo.indent, nextNum: liInfo.num || 1, hasOpenLi: false });
+            } else {
+              closeListTo((top) => top.indent > liInfo.indent);
+              if (listStack.length && listStack[listStack.length - 1].tag !== liInfo.tag) {
+                closeListTo((top) => top.indent === liInfo.indent);
+              }
+              if (!listStack.length) {
+                const startAttr = liInfo.tag === "ol" && liInfo.num !== 1 ? (' start="' + liInfo.num + '"') : "";
+                html += "<" + liInfo.tag + startAttr + ">";
+                listStack.push({ tag: liInfo.tag, indent: liInfo.indent, nextNum: liInfo.num || 1, hasOpenLi: false });
+              }
+            }
+            const cur = listStack[listStack.length - 1];
+            if (cur.hasOpenLi) html += "</li>";
+            let valAttr = "";
+            if (cur.tag === "ol" && liInfo.num !== null) {
+              if (liInfo.num !== cur.nextNum) valAttr = ' value="' + liInfo.num + '"';
+              cur.nextNum = liInfo.num + 1;
+            }
+            html += "<li" + valAttr + ">" + fmtInline(liInfo.text);
+            cur.hasOpenLi = true;
+            continue;
+          }
+
+          if (listStack.length) {
+            const lead = indentWidth((line.match(/^([ \\t]*)/) || ["", ""])[1]);
+            if (lead > listStack[listStack.length - 1].indent || (!pendingListBlank && (lead >= 1 || listStack.length === 1))) {
+              const sep = pendingListBlank ? '<span class="li-gap"></span>' : "<br>";
+              html += sep + fmtInline(trimmed);
+              pendingListBlank = false;
+              continue;
+            }
+            if (lead > listStack[0].indent) {
+              closeListTo((top) => top.indent >= lead);
+              if (listStack.length && listStack[listStack.length - 1].hasOpenLi) {
+                const sep = pendingListBlank ? '<span class="li-gap"></span>' : "<br>";
+                html += sep + fmtInline(trimmed);
+                pendingListBlank = false;
+                continue;
+              }
+            }
+            closeAllLists();
+          }
+
+          closeChips();
+          pLines.push(trimmed);
+        }
+        closeAll();
+        return html;
+      };
+
+      return restoreAll(renderBlockLines(text.split("\\n")));
     }
 
     function fmtCountdown(iso) {
@@ -1257,8 +2004,12 @@ const HTML = `<!doctype html>
       }
 
       const artifacts = (m.artifactPaths || []).map(p => '<span class="artifact-chip">' + esc(p) + '</span>').join(" ");
+      const effortLabels = { low: "คิด: ต่ำ", medium: "คิด: ปานกลาง", high: "คิด: สูง" };
+      const effortBadge = m.thinkingEffort && effortLabels[m.thinkingEffort] ? effortLabels[m.thinkingEffort] : "";
       const metaParts = [
         m.accountEmail || m.accountId || "",
+        m.selectedModel || "",
+        effortBadge,
         m.resultSource ? m.resultSource : "",
         m.status && m.status !== "done" ? m.status : "",
       ].filter(Boolean).join(" · ");
@@ -1274,8 +2025,78 @@ const HTML = `<!doctype html>
       \`;
     }
 
+    function getMessageKey(m) {
+      if (m && typeof m.id === "string" && m.id.trim()) return "id:" + m.id.trim();
+      if (m && m.taskId) return (m.role || "assistant") + ":" + String(m.taskId);
+      return "seq:" + String(m?.seq ?? "");
+    }
+
+    function isTerminalMsgStatus(status) {
+      return status === "done" || status === "failed" || status === "error" || status === "cancelled" || status === "canceled";
+    }
+
+    function mergeMessageRecord(prev, next) {
+      if (!prev) return next;
+      if (!next) return prev;
+      const prevTerm = isTerminalMsgStatus(prev.status);
+      const nextTerm = isTerminalMsgStatus(next.status);
+      const prevUp = String(prev.updatedAt || prev.createdAt || "");
+      const nextUp = String(next.updatedAt || next.createdAt || "");
+      let primary = next;
+      let secondary = prev;
+      if (prevTerm && !nextTerm) {
+        const isNewerRetry = prev.status !== "done" && Boolean(nextUp && prevUp && nextUp > prevUp);
+        if (!isNewerRetry) {
+          primary = prev;
+          secondary = next;
+        }
+      } else if (prevTerm === nextTerm && prevUp && nextUp && prevUp > nextUp) {
+        primary = prev;
+        secondary = next;
+      }
+      return {
+        ...secondary,
+        ...primary,
+        text: (typeof primary.text === "string" && primary.text.length > 0) ? primary.text : (secondary.text || ""),
+        error: primary.error || secondary.error || null,
+        resultSource: primary.resultSource || secondary.resultSource || null,
+        selectedModel: primary.selectedModel || secondary.selectedModel || null,
+        thinkingEffort: primary.thinkingEffort || secondary.thinkingEffort || null,
+        tabUrl: primary.tabUrl || secondary.tabUrl || null,
+        latestEvent: isTerminalMsgStatus(primary.status) ? (primary.latestEvent || null) : (primary.latestEvent || secondary.latestEvent || null),
+        artifactPaths: (primary.artifactPaths && primary.artifactPaths.length) ? primary.artifactPaths : (secondary.artifactPaths || []),
+        attachments: (primary.attachments && primary.attachments.length) ? primary.attachments : (secondary.attachments || []),
+      };
+    }
+
+    function compareMessages(a, b) {
+      const ca = String(a?.createdAt || "");
+      const cb = String(b?.createdAt || "");
+      if (ca !== cb) return ca.localeCompare(cb);
+      const ra = a?.role === "user" ? 0 : 1;
+      const rb = b?.role === "user" ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      const sa = Number(a?.seq) || 0;
+      const sb = Number(b?.seq) || 0;
+      if (sa !== sb) return sa - sb;
+      return getMessageKey(a).localeCompare(getMessageKey(b));
+    }
+
+    function mergeMessageLists(existingList, incomingList) {
+      const byKey = new Map();
+      for (const m of existingList || []) {
+        const k = getMessageKey(m);
+        byKey.set(k, mergeMessageRecord(byKey.get(k), m));
+      }
+      for (const m of incomingList || []) {
+        const k = getMessageKey(m);
+        byKey.set(k, mergeMessageRecord(byKey.get(k), m));
+      }
+      return Array.from(byKey.values()).sort(compareMessages);
+    }
+
     function messageSig(m) {
-      return [m.seq, m.status, m.text?.length || 0, m.text?.slice(-40) || "", m.latestEvent || "", m.error || "", m.tabUrl || "", (m.artifactPaths || []).length].join("|");
+      return [getMessageKey(m), m.status, m.text?.length || 0, m.text?.slice(-40) || "", m.latestEvent || "", m.error || "", m.tabUrl || "", m.selectedModel || "", m.thinkingEffort || "", (m.artifactPaths || []).length].join("|");
     }
 
     function renderModelSelect() {
@@ -1298,6 +2119,14 @@ const HTML = `<!doctype html>
       };
       if (targetAcc) {
         addModels(targetAcc.usage?.availableModels);
+        if (modelList.length === 0) {
+          const targetProv = targetAcc.provider || "gemini_web";
+          for (const a of workers) {
+            if (a.id !== targetAcc.id && (a.provider || "gemini_web") === targetProv) {
+              addModels(a.usage?.availableModels);
+            }
+          }
+        }
       } else {
         for (const a of workers) addModels(a.usage?.availableModels);
       }
@@ -1328,9 +2157,10 @@ const HTML = `<!doctype html>
         sel.innerHTML = '<option value="">Auto (โควตาเหลือน้อยสุด)</option>' +
           workers.map(a => {
             const isEnt = a.provider === "gemini_enterprise";
-            const isChatOnly = a.supportsMcp === false || isEnt;
+            const isAipass = a.provider === "aipass";
+            const isChatOnly = a.supportsMcp === false || isEnt || isAipass;
             const pct = typeof a.usage?.currentUsedPct === "number" ? " · " + a.usage.currentUsedPct + "%" : "";
-            const tag = isEnt ? "Enterprise · แชท" : (isChatOnly ? "แชทอย่างเดียว" : "");
+            const tag = isEnt ? "Enterprise · แชท" : (isAipass ? "AiPASS · แชท" : (isChatOnly ? "แชทอย่างเดียว" : ""));
             const stLabel = a.status === "busy" ? "กำลังทำงาน" : a.status;
             const meta = [tag, stLabel + pct].filter(Boolean).join(" · ");
             return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(meta) + ')</option>';
@@ -1365,6 +2195,7 @@ const HTML = `<!doctype html>
         }
       }
       renderModelSelect();
+      syncEffortSelectVisibility();
 
       titleEl.textContent = activeThreadMeta.title || "แชทใหม่";
       const activeAcc = (boardData?.accounts || []).find(a => a.id === activeThreadMeta.activeAccountId);
@@ -1391,7 +2222,15 @@ const HTML = `<!doctype html>
         rightLinks += '<button class="btn sm" onclick="compactSwitchThread()">สลับไอดี (Compact)</button>';
       }
       if (activeThreadMeta.activeTabUrl) {
-        rightLinks += '<a href="' + esc(activeThreadMeta.activeTabUrl) + '" target="_blank" rel="noreferrer" class="meta">เปิดห้องจริงใน Gemini ↗</a>';
+        const providerLabel =
+          activeAcc?.provider === "aipass"
+            ? "AiPASS"
+            : activeAcc?.provider === "gemini_enterprise"
+              ? "Enterprise"
+              : activeThreadMeta.activeTabUrl.includes("aipass.net/chat")
+                ? "AiPASS"
+                : "Gemini";
+        rightLinks += '<a href="' + esc(activeThreadMeta.activeTabUrl) + '" target="_blank" rel="noreferrer" class="meta">เปิดห้องจริงใน ' + providerLabel + ' ↗</a>';
       }
       linksEl.innerHTML = rightLinks;
 
@@ -1455,23 +2294,45 @@ const HTML = `<!doctype html>
         topBar.remove();
       }
 
-      // Incremental DOM sync: update changed bubbles in place, append new ones without wiping text selection!
+      // Incremental DOM sync keyed by globally stable message id (never node-local autoincrement seq).
+      const existingByKey = new Map();
+      for (const el of Array.from(listEl.querySelectorAll(":scope > .msg-row"))) {
+        const k = el.getAttribute("data-msg-key");
+        if (k && !existingByKey.has(k)) {
+          existingByKey.set(k, el);
+        } else {
+          el.remove();
+        }
+      }
+      const activeKeys = new Set(loadedMessages.map(getMessageKey));
+      for (const [k, el] of existingByKey.entries()) {
+        if (!activeKeys.has(k)) {
+          el.remove();
+          renderedMsgSigs.delete(k);
+        }
+      }
+      let cursor = topBar ? topBar.nextSibling : listEl.firstChild;
       for (const m of loadedMessages) {
-        const key = String(m.seq);
+        const key = getMessageKey(m);
         const sig = messageSig(m);
-        const existing = listEl.querySelector('[data-seq="' + key + '"]');
-        if (existing) {
+        let row = existingByKey.get(key);
+        if (row) {
           if (renderedMsgSigs.get(key) !== sig) {
-            existing.innerHTML = renderMessageInnerHtml(m);
+            row.innerHTML = renderMessageInnerHtml(m);
             renderedMsgSigs.set(key, sig);
           }
         } else {
-          const row = document.createElement("div");
+          row = document.createElement("div");
           row.className = "msg-row " + (m.role || "assistant");
-          row.setAttribute("data-seq", key);
+          row.setAttribute("data-msg-key", key);
+          row.setAttribute("data-seq", String(m.seq ?? ""));
           row.innerHTML = renderMessageInnerHtml(m);
-          listEl.appendChild(row);
           renderedMsgSigs.set(key, sig);
+        }
+        if (row !== cursor) {
+          listEl.insertBefore(row, cursor || null);
+        } else {
+          cursor = cursor.nextSibling;
         }
       }
 
@@ -1482,7 +2343,7 @@ const HTML = `<!doctype html>
 
     function renderPool(board) {
       const sig = JSON.stringify({
-        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.provider, a.supportsMcp, a.lastError, a.usage?.currentUsedPct, a.usage?.weeklyUsedPct, a.usage?.checkedAt]),
+        a: board.accounts.map(a => [a.id, a.email, a.profileName, a.status, a.liveRole, a.provider, a.supportsMcp, a.lastError, a.usage?.plan, a.usage?.currentModel, a.usage?.currentResetText, a.usage?.currentUsedPct, a.usage?.weeklyUsedPct, a.usage?.checkedAt]),
         t: board.recentTasks.map(t => [t.taskId, t.threadId, t.status, t.assignedAccountId, t.controllerEmail, t.nomsodSessionId, t.resultSummary?.length, t.error, t.tabUrl]),
         h: board.health ? [board.health.runningCount, board.health.maxConcurrent, board.health.counts, (board.health.stalled || []).map(x => x.taskId), (board.health.zombie || []).map(x => x.taskId), (board.health.needsYou || []).map(x => x.taskId)] : null,
       });
@@ -1528,8 +2389,9 @@ const HTML = `<!doctype html>
 
       document.getElementById("accountsGrid").innerHTML = board.accounts.map(a => {
         const u = a.usage || {};
-        const curPct = typeof u.currentUsedPct === "number" ? u.currentUsedPct : null;
-        const wkPct = typeof u.weeklyUsedPct === "number" ? u.weeklyUsedPct : null;
+        const clampPct = (v) => Math.max(0, Math.min(100, Number.isFinite(v) ? v : 0));
+        const curPct = typeof u.currentUsedPct === "number" && Number.isFinite(u.currentUsedPct) ? clampPct(u.currentUsedPct) : null;
+        const wkPct = typeof u.weeklyUsedPct === "number" && Number.isFinite(u.weeklyUsedPct) ? clampPct(u.weeklyUsedPct) : null;
         const isBusy = a.status === "busy";
         const nodeStateEntries = Object.entries(a.nodeStates || {});
         const nodePillsHtml = nodeStateEntries.length
@@ -1542,28 +2404,39 @@ const HTML = `<!doctype html>
             '</div>'
           : '';
         const isEnt = a.provider === "gemini_enterprise";
-        const isChatOnly = a.supportsMcp === false || isEnt;
+        const isAipass = a.provider === "aipass";
+        const isChatOnly = a.supportsMcp === false || isEnt || isAipass;
         const capPillHtml = isEnt
           ? '<span class="pill sticky">Enterprise · Chat Only</span>'
-          : (isChatOnly ? '<span class="pill sticky">Chat Only</span>' : '');
+          : isAipass
+            ? '<span class="pill sticky">AiPASS · Chat Only</span>'
+            : (isChatOnly ? '<span class="pill sticky">Chat Only</span>' : '');
         const metersHtml = isEnt
           ? '<div class="meta" style="margin:6px 0 4px;">โหมดแชทอย่างเดียว (ไม่มีตัวนับโควตาหน้า /usage' + (u.currentModel ? ' · โมเดล: ' + esc(u.currentModel) : '') + ')</div>'
-          : '<div class="meter-block">' +
+          : isAipass
+            ? (curPct !== null
+                ? '<div class="meter-block">' +
+                    '<div class="row"><span class="brand-sub">Daily Credits</span><span class="meta">' + curPct + '%</span></div>' +
+                    '<div class="bar"><div class="' + barClass(curPct) + '" style="width:' + curPct + '%"></div></div>' +
+                    '<div class="countdown" data-reset="' + esc(u.currentResetAt || "") + '">' + (u.currentResetText ? esc(u.currentResetText) + " · " : "") + '<span>' + esc(fmtCountdown(u.currentResetAt)) + '</span></div>' +
+                  '</div>'
+                : '<div class="meta" style="margin:6px 0 4px;">AiPASS โหมดแชทอย่างเดียว' + (u.currentModel ? ' · โมเดล: ' + esc(u.currentModel) : '') + '</div>')
+            : '<div class="meter-block">' +
               '<div class="row"><span class="brand-sub">Current Window</span><span class="meta">' + (curPct !== null ? curPct + "%" : "N/A") + '</span></div>' +
               '<div class="bar"><div class="' + barClass(curPct || 0) + '" style="width:' + (curPct || 0) + '%"></div></div>' +
-              '<div class="countdown" data-reset="' + esc(u.currentResetAt || "") + '">' + (u.currentResetText ? esc(u.currentResetText) + " · " : "") + '<span>' + fmtCountdown(u.currentResetAt) + '</span></div>' +
+              '<div class="countdown" data-reset="' + esc(u.currentResetAt || "") + '">' + (u.currentResetText ? esc(u.currentResetText) + " · " : "") + '<span>' + esc(fmtCountdown(u.currentResetAt)) + '</span></div>' +
             '</div>' +
             '<div class="meter-block">' +
               '<div class="row"><span class="brand-sub">Weekly Limit</span><span class="meta">' + (wkPct !== null ? wkPct + "%" : "N/A") + '</span></div>' +
               '<div class="bar"><div class="' + barClass(wkPct || 0) + '" style="width:' + (wkPct || 0) + '%"></div></div>' +
-              '<div class="countdown" data-reset="' + esc(u.weeklyResetAt || "") + '">' + (u.weeklyResetText ? esc(u.weeklyResetText) + " · " : "") + '<span>' + fmtCountdown(u.weeklyResetAt) + '</span></div>' +
+              '<div class="countdown" data-reset="' + esc(u.weeklyResetAt || "") + '">' + (u.weeklyResetText ? esc(u.weeklyResetText) + " · " : "") + '<span>' + esc(fmtCountdown(u.weeklyResetAt)) + '</span></div>' +
             '</div>';
         return \`
           <div class="card">
             <div class="row">
               <div>
                 <div class="email">\${esc(a.email || a.id)}</div>
-                <div class="meta">\${esc(a.id)} · \${esc(a.profileName)} · \${esc(u.plan || (isEnt ? "ENTERPRISE" : "-"))}</div>
+                <div class="meta">\${esc(a.id)} · \${esc(a.profileName)} · \${esc(u.plan || (isEnt ? "ENTERPRISE" : isAipass ? "AIPASS" : "-"))}</div>
               </div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
                 <span class="pill \${esc(a.status)}">\${esc(a.status)}</span>
@@ -1662,6 +2535,7 @@ const HTML = `<!doctype html>
     }
 
     async function loadThread(threadId, { reset = false } = {}) {
+      const reqSeq = ++threadLoadSeq;
       if (!threadId) {
         activeThreadMeta = null;
         loadedMessages = [];
@@ -1673,6 +2547,7 @@ const HTML = `<!doctype html>
         return;
       }
       const res = await api("/api/threads/" + encodeURIComponent(threadId) + "?limit=" + PAGE_SIZE);
+      if (reqSeq !== threadLoadSeq || threadId !== activeThreadId) return;
       if (!res.ok || !res.thread) {
         activeThreadId = null;
         activeThreadMeta = null;
@@ -1682,9 +2557,10 @@ const HTML = `<!doctype html>
         return;
       }
       const th = res.thread;
-      activeThreadMeta = th;
+      const incoming = th.messages || [];
       if (reset || renderedThreadId !== threadId) {
-        loadedMessages = th.messages || [];
+        loadedMessages = mergeMessageLists([], incoming);
+        activeThreadMeta = th;
         hasMoreOlder = Boolean(th.hasMore);
         remainingOlder = Number(th.remainingOlder) || 0;
         oldestLoadedSeq = th.oldestSeq || null;
@@ -1693,12 +2569,16 @@ const HTML = `<!doctype html>
         const listEl = document.getElementById("messagesList");
         listEl.scrollTop = listEl.scrollHeight;
       } else {
-        // Merge updated tail messages into loadedMessages while preserving older scrolled-up messages
-        const bySeq = new Map(loadedMessages.map(m => [m.seq, m]));
-        for (const m of th.messages || []) {
-          bySeq.set(m.seq, m);
-        }
-        loadedMessages = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+        // Merge updated tail messages by stable id while keeping terminal replies over stale peer snapshots.
+        loadedMessages = mergeMessageLists(loadedMessages, incoming);
+        const isActiveStatus = (s) => s === "running" || s === "queued" || s === "pending";
+        const hasRunningMerged = loadedMessages.some(m => m.role === "assistant" && isActiveStatus(m.status));
+        const incomingHasRunning = incoming.some(m => m.role === "assistant" && isActiveStatus(m.status));
+        const stalePeerRunning = Boolean(th.isRunning) && incomingHasRunning && !hasRunningMerged;
+        activeThreadMeta = {
+          ...th,
+          isRunning: stalePeerRunning ? false : Boolean(th.isRunning || hasRunningMerged),
+        };
         if (!oldestLoadedSeq || (th.oldestSeq && th.oldestSeq < oldestLoadedSeq)) {
           oldestLoadedSeq = th.oldestSeq;
           hasMoreOlder = Boolean(th.hasMore);
@@ -1711,21 +2591,22 @@ const HTML = `<!doctype html>
 
     window.loadOlderMessages = async () => {
       if (!activeThreadId || !hasMoreOlder || isLoadingOlder || !oldestLoadedSeq) return;
+      const targetThreadId = activeThreadId;
+      const startSeq = threadLoadSeq;
       isLoadingOlder = true;
       renderMessagesDiff(false);
       const listEl = document.getElementById("messagesList");
       const prevScrollHeight = listEl.scrollHeight;
       const prevScrollTop = listEl.scrollTop;
       try {
-        const res = await api("/api/threads/" + encodeURIComponent(activeThreadId) + "?limit=" + PAGE_SIZE + "&beforeSeq=" + oldestLoadedSeq);
+        const res = await api("/api/threads/" + encodeURIComponent(targetThreadId) + "?limit=" + PAGE_SIZE + "&beforeSeq=" + oldestLoadedSeq);
+        if (targetThreadId !== activeThreadId || startSeq !== threadLoadSeq) return;
         if (res.ok && res.thread) {
           const older = res.thread.messages || [];
-          const bySeq = new Map(loadedMessages.map(m => [m.seq, m]));
-          for (const m of older) bySeq.set(m.seq, m);
-          loadedMessages = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+          loadedMessages = mergeMessageLists(loadedMessages, older);
           hasMoreOlder = Boolean(res.thread.hasMore);
           remainingOlder = Number(res.thread.remainingOlder) || 0;
-          oldestLoadedSeq = loadedMessages.length ? loadedMessages[0].seq : oldestLoadedSeq;
+          oldestLoadedSeq = res.thread.oldestSeq || (loadedMessages.length ? loadedMessages[0].seq : oldestLoadedSeq);
           // Rebuild order cleanly then restore exact scroll position
           renderMessagesDiff(true);
           const delta = listEl.scrollHeight - prevScrollHeight;
@@ -1733,11 +2614,12 @@ const HTML = `<!doctype html>
         }
       } finally {
         isLoadingOlder = false;
-        renderMessagesDiff(false);
+        if (targetThreadId === activeThreadId) renderMessagesDiff(false);
       }
     };
 
     async function refresh() {
+      refreshInFlight = true;
       try {
         const board = await api("/api/board");
         boardData = board;
@@ -1755,6 +2637,8 @@ const HTML = `<!doctype html>
         }
       } catch {
         // ignore transient network poll error
+      } finally {
+        refreshInFlight = false;
       }
     }
 
@@ -1785,6 +2669,7 @@ const HTML = `<!doctype html>
         return;
       }
       if (nextArchived && activeThreadId === threadId) {
+        threadLoadSeq += 1;
         activeThreadId = null;
         activeThreadMeta = null;
         loadedMessages = [];
@@ -1801,6 +2686,7 @@ const HTML = `<!doctype html>
         return;
       }
       if (activeThreadMeta?.archived) {
+        threadLoadSeq += 1;
         activeThreadId = null;
         activeThreadMeta = null;
         loadedMessages = [];
@@ -1818,6 +2704,7 @@ const HTML = `<!doctype html>
         return;
       }
       if (activeThreadId === id) {
+        threadLoadSeq += 1;
         activeThreadId = null;
         activeThreadMeta = null;
         loadedMessages = [];
@@ -1935,25 +2822,54 @@ const HTML = `<!doctype html>
     };
 
     window.addEnterpriseAccount = async () => {
-      const id = prompt("ตั้งชื่อ ID สำหรับบัญชีใหม่ (เช่น gunnctm-enterprise):", "");
+      const id = prompt("ตั้งชื่อ ID สำหรับบัญชีใหม่ (เช่น gunnctm-enterprise หรือ gunnctm-aipass):", "");
       if (!id || !id.trim()) return;
       const email = prompt("อีเมลของบัญชีนี้ (เช่น gunnctm@gmail.com):", "");
       if (email === null) return;
-      const startUrl = prompt("URL ของ Gemini Enterprise (ว่างไว้ถ้าเป็น Gemini Web แบบ Chat-only):", "https://vertexaisearch.cloud.google/");
+      const startUrl = prompt(
+        "URL เริ่มต้น (https://de.aipass.net/ge/open สำหรับ Enterprise ผ่าน AiPASS, https://de.aipass.net/chat สำหรับ AiPASS, หรือว่างไว้สำหรับ Gemini Web Chat-only):",
+        "https://de.aipass.net/ge/open"
+      );
       if (startUrl === null) return;
+      const profileNameInput = prompt("ชื่อ Chrome Profile สำหรับแชร์ล็อกอิน (ว่างไว้เพื่อสร้างโปรไฟล์แยกอัตโนมัติ):", "");
+      if (profileNameInput === null) return;
       const trimmedUrl = startUrl.trim();
-      const provider = /vertexaisearch\.cloud\.google/i.test(trimmedUrl) ? "gemini_enterprise" : "gemini_web";
+      let provider = "gemini_web";
+      if (trimmedUrl) {
+        try {
+          const parsedUrl = new URL(trimmedUrl);
+          if (parsedUrl.protocol === "https:") {
+            const host = parsedUrl.hostname.toLowerCase();
+            const pLower = parsedUrl.pathname.toLowerCase();
+            if (
+              host === "vertexaisearch.cloud.google" ||
+              (host === "de.aipass.net" && (pLower === "/ge/open" || pLower.startsWith("/ge/open/")))
+            ) {
+              provider = "gemini_enterprise";
+            } else if (host === "de.aipass.net") {
+              provider = "aipass";
+            }
+          }
+        } catch {}
+      }
+      const noteText =
+        provider === "gemini_enterprise"
+          ? "Gemini Enterprise (Chat-only)"
+          : provider === "aipass"
+            ? "AiPASS (Chat-only)"
+            : "Chat-only account";
       const res = await api("/api/account-status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           accountId: id.trim(),
           email: email.trim(),
+          ...(profileNameInput.trim() ? { profileName: profileNameInput.trim() } : {}),
           provider,
           supportsMcp: false,
           startUrl: trimmedUrl,
           status: "needs_auth",
-          note: provider === "gemini_enterprise" ? "Gemini Enterprise (Chat-only)" : "Chat-only account",
+          note: noteText,
         }),
       });
       if (!res || !res.ok) {
@@ -2042,6 +2958,8 @@ const HTML = `<!doctype html>
           : (document.getElementById("chatAccountSelect").value || undefined);
         const mode = currentChatMode === "chat" ? "chat" : "work";
         const selectedModel = document.getElementById("chatModelSelect")?.value || null;
+        const effortSel = document.getElementById("chatEffortSelect");
+        const thinkingEffort = (mode === "chat" && effortSel && effortSel.style.display !== "none") ? (effortSel.value || null) : null;
 
         const res = await api("/api/threads/" + encodeURIComponent(tid) + "/send", {
           method: "POST",
@@ -2051,6 +2969,7 @@ const HTML = `<!doctype html>
             accountId: preferredAccountId,
             mode,
             selectedModel,
+            thinkingEffort,
             attachments: pendingAttachments,
           }),
         });
@@ -2077,6 +2996,7 @@ const HTML = `<!doctype html>
     }
 
     document.getElementById("btnNewChat").onclick = () => {
+      threadLoadSeq += 1;
       userDraftingNewChat = true;
       activeThreadId = null;
       activeThreadMeta = null;
@@ -2158,11 +3078,37 @@ const HTML = `<!doctype html>
       });
     }, 1000);
 
-    setInterval(refresh, 3000);
+    setInterval(() => {
+      if (!refreshInFlight) void refresh();
+    }, 3000);
     refresh();
   </script>
 </body>
 </html>`;
+
+// Tracks Chrome profile directories currently undergoing a quota/email check so launches cannot collide on shared profiles.
+const activeProfileChecks = new Map();
+const getActiveProfileCheck = (profileDir) => {
+  const key = canonicalProfileDir(profileDir);
+  return key ? activeProfileChecks.get(key) || null : null;
+};
+const getAccountIdsUnderProfileCheck = () => {
+  if (activeProfileChecks.size === 0) return [];
+  const activeKeys = new Set(activeProfileChecks.keys());
+  return listAccounts()
+    .filter((a) => {
+      const key = canonicalProfileDir(a.profileDir);
+      return key && activeKeys.has(key);
+    })
+    .map((a) => a.id);
+};
+const makeProfileCheckBusyError = (acc, checkingId) => {
+  const err = new Error(
+    `Shared Chrome profile "${acc.profileName}" is currently running a quota check (${checkingId}). Wait for it to finish before starting "${acc.id}".`
+  );
+  err.statusCode = 409;
+  return err;
+};
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -2260,7 +3206,12 @@ const server = http.createServer(async (req, res) => {
       if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
       reconcileStaleTasks();
       assertConcurrencyCapacity();
-      const account = pickAvailableAccount(body.accountId || null);
+      const explicitClusterAcc = body.accountId ? getAccount(sanitizeId(body.accountId)) : null;
+      if (explicitClusterAcc) {
+        const checkingId = getActiveProfileCheck(explicitClusterAcc.profileDir);
+        if (checkingId) throw makeProfileCheckBusyError(explicitClusterAcc, checkingId);
+      }
+      const account = pickAvailableAccount(body.accountId || null, body.accountId ? [] : getAccountIdsUnderProfileCheck());
 
       const attachmentPaths = [];
       for (const att of Array.isArray(body.attachments) ? body.attachments : []) {
@@ -2274,6 +3225,10 @@ const server = http.createServer(async (req, res) => {
 
       const mode = body.mode === "chat" ? "chat" : "work";
       const selectedModel = typeof body.selectedModel === "string" && body.selectedModel.trim() ? body.selectedModel.trim().slice(0, 80) : null;
+      const thinkingEffort =
+        mode === "chat" && (account.provider || "gemini_web") === "gemini_web"
+          ? normalizeThinkingEffort(body.thinkingEffort)
+          : null;
       const task = createTask({
         title: String(body.title || prompt).slice(0, 80),
         prompt,
@@ -2283,6 +3238,7 @@ const server = http.createServer(async (req, res) => {
         mentionNomsod: mode !== "chat",
         nomsodSessionId: body.nomsodSessionId || null,
         selectedModel,
+        thinkingEffort,
         notifyTelegram: false,
         headless: account.headless,
       });
@@ -2534,13 +3490,14 @@ const server = http.createServer(async (req, res) => {
             setAccountState(raw.assignedAccountId, { status: "idle", lastError: "Nudged from watchdog" });
           }
         }
-        const exclude = raw.assignedAccountId ? [raw.assignedAccountId] : [];
+        const checkedIds = getAccountIdsUnderProfileCheck();
+        const exclude = [...new Set([...(raw.assignedAccountId ? [raw.assignedAccountId] : []), ...checkedIds])];
         let nextAcc;
         try {
           nextAcc = pickAvailableAccount(null, exclude);
         } catch {
           try {
-            nextAcc = pickAvailableAccount(null, []);
+            nextAcc = pickAvailableAccount(null, checkedIds);
           } catch (pickErr) {
             const msg = pickErr instanceof Error ? pickErr.message : String(pickErr);
             updateTask(
@@ -2630,6 +3587,11 @@ const server = http.createServer(async (req, res) => {
       if (thread.activeAccountId && thread.activeTabUrl) {
         try {
           assertConcurrencyCapacity();
+          const stickyCheckAcc = getAccount(thread.activeAccountId);
+          if (stickyCheckAcc) {
+            const checkingId = getActiveProfileCheck(stickyCheckAcc.profileDir);
+            if (checkingId) throw makeProfileCheckBusyError(stickyCheckAcc, checkingId);
+          }
           const acc = pickAvailableAccount(thread.activeAccountId);
           const task = createTask({
             title: `[Compact Handoff] ${thread.title}`,
@@ -2691,7 +3653,7 @@ const server = http.createServer(async (req, res) => {
       const requestedAccId = body.accountId ? sanitizeId(body.accountId) : null;
       const requestedAcc = requestedAccId ? getAccount(requestedAccId) : null;
       let effectiveMode = body.mode === "chat" ? "chat" : "work";
-      if (requestedAcc && (requestedAcc.supportsMcp === false || requestedAcc.provider === "gemini_enterprise")) {
+      if (requestedAcc && isChatOnlyAccountRecord(requestedAcc)) {
         effectiveMode = "chat";
       }
 
@@ -2700,7 +3662,7 @@ const server = http.createServer(async (req, res) => {
       let localErr = null;
 
       // Case A: explicit accountId requested, NOT locally eligible, but an online peer has it idle!
-      if (requestedAccId && requestedAcc && !isAccountLocallyEligible(requestedAcc)) {
+      if (requestedAccId && requestedAcc && (!isAccountLocallyEligible(requestedAcc) || Boolean(getActiveProfileCheck(requestedAcc.profileDir)))) {
         const peerCandidates = findOnlineRemotePeersForAccount(requestedAcc);
         if (peerCandidates.length > 0) {
           remoteTarget = peerCandidates[0];
@@ -2711,11 +3673,17 @@ const server = http.createServer(async (req, res) => {
       if (!remoteTarget && !requestedAccId) {
         const requireMcp = effectiveMode !== "chat";
         const localEligible = listAccounts()
-          .filter((a) => isAccountLocallyEligible(a) && (!requireMcp || a.supportsMcp !== false))
+          .filter(
+            (a) =>
+              isAccountLocallyEligible(a) &&
+              (!requireMcp || !isChatOnlyAccountRecord(a)) &&
+              !getActiveProfileCheck(a.profileDir) &&
+              listRunningAccountsForProfileDir(a.profileDir, a.id).length === 0
+          )
           .sort((a, b) => {
             if (effectiveMode === "chat") {
-              const aChatOnly = a.supportsMcp === false ? 0 : 1;
-              const bChatOnly = b.supportsMcp === false ? 0 : 1;
+              const aChatOnly = isChatOnlyAccountRecord(a) ? 0 : 1;
+              const bChatOnly = isChatOnlyAccountRecord(b) ? 0 : 1;
               if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
             }
             return (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50);
@@ -2726,7 +3694,7 @@ const server = http.createServer(async (req, res) => {
         if (!hasStickyLocal) {
           // 1) If sticky account is idle on an online peer, keep the SAME account seamlessly on that peer!
           const stickyAcc = thBeforeSend.activeAccountId ? getAccount(thBeforeSend.activeAccountId) : null;
-          if (stickyAcc && (!requireMcp || stickyAcc.supportsMcp !== false)) {
+          if (stickyAcc && (!requireMcp || !isChatOnlyAccountRecord(stickyAcc))) {
             const stickyPeers = findOnlineRemotePeersForAccount(stickyAcc);
             if (stickyPeers.length > 0) {
               remoteTarget = stickyPeers[0];
@@ -2750,8 +3718,45 @@ const server = http.createServer(async (req, res) => {
       if (!remoteTarget) {
         try {
           assertConcurrencyCapacity();
+          let effectivePreferredId = body.accountId || null;
+          if (requestedAcc) {
+            const checkingId = getActiveProfileCheck(requestedAcc.profileDir);
+            if (checkingId) throw makeProfileCheckBusyError(requestedAcc, checkingId);
+          } else if (activeProfileChecks.size > 0) {
+            const checkedIds = new Set(getAccountIdsUnderProfileCheck());
+            const requireMcp = effectiveMode !== "chat";
+            const uncheckedLocal = listAccounts()
+              .filter(
+                (a) =>
+                  !checkedIds.has(a.id) &&
+                  isAccountLocallyEligible(a) &&
+                  (!requireMcp || !isChatOnlyAccountRecord(a)) &&
+                  listRunningAccountsForProfileDir(a.profileDir, a.id).length === 0
+              )
+              .sort((a, b) => {
+                if (effectiveMode === "chat") {
+                  const aChatOnly = isChatOnlyAccountRecord(a) ? 0 : 1;
+                  const bChatOnly = isChatOnlyAccountRecord(b) ? 0 : 1;
+                  if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
+                }
+                return (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50);
+              });
+            const stickyIsChecked = Boolean(thBeforeSend.activeAccountId && checkedIds.has(thBeforeSend.activeAccountId));
+            if (stickyIsChecked || !thBeforeSend.activeAccountId) {
+              if (uncheckedLocal.length > 0) {
+                effectivePreferredId = uncheckedLocal[0].id;
+              } else {
+                const blockedAcc =
+                  (stickyIsChecked ? getAccount(thBeforeSend.activeAccountId) : null) ||
+                  listAccounts().find((a) => checkedIds.has(a.id) && (!requireMcp || !isChatOnlyAccountRecord(a)));
+                if (blockedAcc) {
+                  throw makeProfileCheckBusyError(blockedAcc, getActiveProfileCheck(blockedAcc.profileDir));
+                }
+              }
+            }
+          }
           acquired = acquireAccountForThread(threadId, {
-            preferredAccountId: body.accountId || null,
+            preferredAccountId: effectivePreferredId,
             mode: effectiveMode,
           });
         } catch (err) {
@@ -2786,10 +3791,14 @@ const server = http.createServer(async (req, res) => {
       const account = acquired ? acquired.account : remoteTarget.account;
       const prevAccountId = acquired ? acquired.prevAccountId : (thBeforeSend.activeAccountId || null);
       const mode =
-        effectiveMode === "chat" || account.supportsMcp === false || account.provider === "gemini_enterprise"
+        effectiveMode === "chat" || isChatOnlyAccountRecord(account)
           ? "chat"
           : "work";
       const selectedModel = typeof body.selectedModel === "string" && body.selectedModel.trim() ? body.selectedModel.trim().slice(0, 80) : null;
+      const thinkingEffort =
+        mode === "chat" && (account.provider || "gemini_web") === "gemini_web"
+          ? normalizeThinkingEffort(body.thinkingEffort)
+          : null;
       const hasPrior = acquired ? acquired.hasPrior : (thBeforeSend.messageCount || 0) > 0;
       const prevMode = hasPrior ? (thBeforeSend.activeMode || "work") : null;
       const switchedAccount = acquired
@@ -2899,6 +3908,7 @@ const server = http.createServer(async (req, res) => {
         mentionNomsod: mode !== "chat",
         nomsodSessionId: effectiveSessionId,
         selectedModel,
+        thinkingEffort,
         headless: account.headless,
       });
 
@@ -2932,6 +3942,7 @@ const server = http.createServer(async (req, res) => {
           handoffContext,
           mode,
           selectedModel,
+          thinkingEffort,
           resumeTabUrl,
           nomsodSessionId: effectiveSessionId,
           title: prompt.slice(0, 80),
@@ -3062,31 +4073,57 @@ const server = http.createServer(async (req, res) => {
     };
 
     const verifyAccountQuotaAndEmail = async (acc) => {
-      const r = await checkGeminiUsage({
-        profileDir: acc.profileDir,
-        headless: acc.headless,
-        provider: acc.provider || "gemini_web",
-        startUrl: acc.startUrl || "",
-      });
-      if (r.needsAuth) {
-        setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
-        return { accountId: acc.id, ok: false, error: r.error || "Sign-in required" };
+      const busyOnProfile = listRunningAccountsForProfileDir(acc.profileDir);
+      if (busyOnProfile.length > 0) {
+        return {
+          accountId: acc.id,
+          ok: false,
+          busy: true,
+          error: `Shared profile "${acc.profileName}" is busy (${busyOnProfile.join(", ")})`,
+        };
       }
-      if (r.ok && r.usage) {
-        if (r.detectedEmail && acc.provider !== "gemini_enterprise") {
-          return bindProfileToDetectedEmail({
-            sourceProfileDir: acc.profileDir,
-            sourceAccountId: acc.id,
-            detectedEmail: r.detectedEmail,
-            usage: r.usage,
-          });
+      const profileKey = canonicalProfileDir(acc.profileDir);
+      const existingCheck = profileKey ? activeProfileChecks.get(profileKey) : null;
+      if (existingCheck) {
+        return {
+          accountId: acc.id,
+          ok: false,
+          busy: true,
+          error: `Shared profile "${acc.profileName}" is already checking quota (${existingCheck})`,
+        };
+      }
+      if (profileKey) activeProfileChecks.set(profileKey, acc.id);
+      try {
+        const r = await checkGeminiUsage({
+          profileDir: acc.profileDir,
+          headless: acc.headless,
+          provider: acc.provider || "gemini_web",
+          startUrl: acc.startUrl || "",
+        });
+        if (r.needsAuth) {
+          setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
+          return { accountId: acc.id, ok: false, error: r.error || "Sign-in required" };
         }
-        recordAccountUsage(acc.id, r.usage);
-        if (acc.status === "needs_auth") {
-          setAccountState(acc.id, { status: "idle", lastError: null });
+        if (r.ok && r.usage) {
+          if (r.detectedEmail && acc.provider !== "gemini_enterprise" && acc.provider !== "aipass") {
+            return bindProfileToDetectedEmail({
+              sourceProfileDir: acc.profileDir,
+              sourceAccountId: acc.id,
+              detectedEmail: r.detectedEmail,
+              usage: r.usage,
+            });
+          }
+          recordAccountUsage(acc.id, r.usage);
+          if (acc.status === "needs_auth") {
+            setAccountState(acc.id, { status: "idle", lastError: null });
+          }
+        }
+        return { accountId: acc.id, ok: r.ok, detectedEmail: r.detectedEmail || null, error: r.error || null };
+      } finally {
+        if (profileKey && activeProfileChecks.get(profileKey) === acc.id) {
+          activeProfileChecks.delete(profileKey);
         }
       }
-      return { accountId: acc.id, ok: r.ok, detectedEmail: r.detectedEmail || null, error: r.error || null };
     };
 
     if (req.method === "POST" && pathname === "/api/smart-login") {
@@ -3151,22 +4188,55 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const acc = getAccount(body.accountId);
       if (!acc) return sendJson(res, 404, { ok: false, error: "Account not found" });
-      if (acc.status === "busy") {
-        return sendJson(res, 409, { ok: false, error: `Account "${acc.id}" is currently busy` });
+      const busyOnProfile = listRunningAccountsForProfileDir(acc.profileDir);
+      if (busyOnProfile.length > 0) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: `Cannot start Takeover Login while shared profile "${acc.profileName}" is busy (${busyOnProfile.join(", ")})`,
+        });
       }
+      const checkingId = getActiveProfileCheck(acc.profileDir);
+      if (checkingId) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: `Cannot start Takeover Login while shared profile "${acc.profileName}" is checking quota (${checkingId})`,
+        });
+      }
+      const safeStartUrl = sanitizeWorkerStartUrl(acc.startUrl);
+      const takeoverUrl =
+        safeStartUrl ||
+        (acc.provider === "gemini_enterprise" ? "https://de.aipass.net/ge/open" : "") ||
+        (acc.provider === "aipass" ? "https://de.aipass.net/chat" : "");
       const launched = await launchProfileBrowser({
         profileDir: acc.profileDir,
         headless: false,
         detach: true,
-        ...(acc.startUrl ? { url: acc.startUrl } : {}),
+        ...(takeoverUrl ? { url: takeoverUrl } : {}),
       });
       if (launched.child && typeof launched.child.once === "function") {
         launched.child.once("exit", () => {
           setTimeout(async () => {
             try {
               const latest = getAccount(acc.id);
-              if (!latest || latest.status === "busy") return;
-              await verifyAccountQuotaAndEmail(latest);
+              if (!latest || listRunningAccountsForProfileDir(latest.profileDir).length > 0) return;
+              const primaryRes = await verifyAccountQuotaAndEmail(latest);
+              if (primaryRes?.ok) {
+                const sharedTarget = canonicalProfileDir(latest.profileDir);
+                const siblingIds = listAccounts()
+                  .filter(
+                    (s) =>
+                      s.id !== latest.id &&
+                      s.status === "needs_auth" &&
+                      canonicalProfileDir(s.profileDir) === sharedTarget
+                  )
+                  .map((s) => s.id);
+                for (const sibId of siblingIds) {
+                  if (listRunningAccountsForProfileDir(latest.profileDir).length > 0) break;
+                  const freshSib = getAccount(sibId);
+                  if (!freshSib || freshSib.status !== "needs_auth") continue;
+                  await verifyAccountQuotaAndEmail(freshSib).catch(() => {});
+                }
+              }
               void syncClusterRegistryWithPeers();
             } catch {
               // ignore background post-takeover check errors
@@ -3183,6 +4253,7 @@ const server = http.createServer(async (req, res) => {
       const updated = upsertAccount({
         id: body.accountId,
         email: body.email,
+        profileName: typeof body.profileName === "string" && body.profileName.trim() ? body.profileName.trim() : undefined,
         status: body.status,
         role: body.role,
         provider: body.provider,
@@ -3201,7 +4272,12 @@ const server = http.createServer(async (req, res) => {
       if (!prompt) return sendJson(res, 400, { ok: false, error: "Missing prompt" });
       reconcileStaleTasks();
       assertConcurrencyCapacity();
-      const account = pickAvailableAccount(body.accountId);
+      const explicitDispatchAcc = body.accountId ? getAccount(sanitizeId(body.accountId)) : null;
+      if (explicitDispatchAcc) {
+        const checkingId = getActiveProfileCheck(explicitDispatchAcc.profileDir);
+        if (checkingId) throw makeProfileCheckBusyError(explicitDispatchAcc, checkingId);
+      }
+      const account = pickAvailableAccount(body.accountId, body.accountId ? [] : getAccountIdsUnderProfileCheck());
       const task = createTask({
         prompt,
         accountId: account.id,

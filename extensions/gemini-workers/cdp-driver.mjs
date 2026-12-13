@@ -219,10 +219,16 @@ export async function checkGeminiUsage({
   if (provider === "gemini_enterprise") {
     return checkEnterpriseStatus({ profileDir, startUrl, headless, timeoutMs });
   }
+  if (provider === "aipass") {
+    return checkAipassStatus({ profileDir, startUrl, headless, timeoutMs });
+  }
+  const preferFullChrome =
+    process.platform === "win32" && process.env.NOMSOD_GEMINI_WEB_HEADLESS_SHELL !== "1";
   const browser = await launchProfileBrowser({
     profileDir,
     headless,
     url: GEMINI_USAGE_URL,
+    preferFullChrome,
   });
   try {
     const res = await readUsageFromOpenCdp(browser.cdp, timeoutMs);
@@ -301,9 +307,10 @@ function findBinaryRecursive(dir, targetName, maxDepth = 4) {
   return null;
 }
 
-export function findChromeBinary({ headless = false } = {}) {
-  // For headless worker runs, prefer chrome-headless-shell if installed/configured (lower RAM/CPU, same Blink+V8)
-  if (headless && process.env.NOMSOD_HEADLESS_SHELL_DISABLE !== "1") {
+export function findChromeBinary({ headless = false, preferFullChrome = false } = {}) {
+  // For headless worker runs, prefer chrome-headless-shell if installed/configured (lower RAM/CPU, same Blink+V8),
+  // unless caller requests full Chrome (e.g., gemini_web on Windows where headless-shell cannot decrypt app-bound session cookies).
+  if (headless && !preferFullChrome && process.env.NOMSOD_HEADLESS_SHELL_DISABLE !== "1") {
     if (process.env.NOMSOD_CHROME_HEADLESS_BIN && fs.existsSync(process.env.NOMSOD_CHROME_HEADLESS_BIN)) {
       return process.env.NOMSOD_CHROME_HEADLESS_BIN;
     }
@@ -475,6 +482,10 @@ class SimpleCdpClient {
     });
   }
 
+  isOpen() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
   send(method, params = {}, timeoutMs = 15000) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP WebSocket is not open"));
@@ -553,16 +564,118 @@ function clearDaemonState(profileDir, expectedPort = null) {
   }
 }
 
+const profileLaunchLocks = new Map();
+
+function normalizeProfileLockKey(profileDir) {
+  const resolved = path.resolve(String(profileDir || "")).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function withProfileLaunchLock(profileDir, fn) {
+  const key = normalizeProfileLockKey(profileDir);
+  const prev = profileLaunchLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => {}).then(() => gate);
+  profileLaunchLocks.set(key, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (profileLaunchLocks.get(key) === tail) {
+      profileLaunchLocks.delete(key);
+    }
+  }
+}
+
+export function killOrphanHeadlessForProfile(profileDir) {
+  const targetKey = normalizeProfileLockKey(profileDir);
+  if (!targetKey) return 0;
+  const pids = new Set();
+  try {
+    if (process.platform === "win32") {
+      const psScript = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$target = [IO.Path]::GetFullPath($env:NOMSOD_TARGET_PROFILE).TrimEnd('\\').ToLowerInvariant()",
+        "$procs = Get-CimInstance Win32_Process | Where-Object {",
+        "  $cmd = $_.CommandLine",
+        "  if (-not $cmd) { return $false }",
+        "  $isShell = ($_.Name -ieq 'chrome-headless-shell.exe')",
+        "  $isHeadlessRoot = (-not $isShell) -and ($cmd -match '(?i)(?:^|\\s)--headless(?:=|\\s|$)') -and ($cmd -notmatch '(?i)(?:^|\\s)--type=')",
+        "  if (-not $isShell -and -not $isHeadlessRoot) { return $false }",
+        "  if ($cmd -match '(?i)--user-data-dir=(?:\"([^\"]+)\"|(\\S+))') {",
+        "    $dir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }",
+        "    try { return [IO.Path]::GetFullPath($dir).TrimEnd('\\').ToLowerInvariant() -eq $target } catch { return $false }",
+        "  }",
+        "  return $false",
+        "}",
+        "foreach ($p in $procs) { Write-Output $p.ProcessId }",
+      ].join("\n");
+      const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        {
+          env: { ...process.env, NOMSOD_TARGET_PROFILE: path.resolve(profileDir) },
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 8000,
+        },
+      );
+      for (const line of String(out || "").split(/\r?\n/)) {
+        const pid = Number.parseInt(line.trim(), 10);
+        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) pids.add(pid);
+      }
+    } else {
+      const out = execFileSync("ps", ["-eo", "pid=,args="], {
+        encoding: "utf8",
+        timeout: 4000,
+      });
+      for (const line of String(out || "").split(/\r?\n/)) {
+        const m = line.match(/^\s*(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = Number.parseInt(m[1], 10);
+        const cmd = m[2];
+        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+        const isShell = cmd.includes("chrome-headless-shell");
+        const isHeadlessRoot =
+          !isShell && /(?:^|\s)--headless(?:=|\s|$)/.test(cmd) && !/(?:^|\s)--type=/.test(cmd);
+        if (!isShell && !isHeadlessRoot) continue;
+        const dm = cmd.match(/--user-data-dir=(?:"([^"]+)"|'([^']+)'|(\S+))/);
+        const rawDir = dm?.[1] || dm?.[2] || dm?.[3];
+        if (rawDir && normalizeProfileLockKey(rawDir) === targetKey) {
+          pids.add(pid);
+        }
+      }
+    }
+  } catch {
+    // ignore process enumeration errors
+  }
+  for (const pid of pids) {
+    killPidTree(pid);
+  }
+  return pids.size;
+}
+
 export async function stopSharedHeadlessDaemon(profileDir) {
   const st = readDaemonState(profileDir);
-  if (!st) return;
+  let killed = false;
   try {
-    if (st.pid) killPidTree(st.pid);
-    await sleep(400);
+    if (st?.pid) {
+      killPidTree(st.pid);
+      killed = true;
+    }
+    if (killOrphanHeadlessForProfile(profileDir) > 0) {
+      killed = true;
+    }
+    if (killed) await sleep(500);
   } catch {
     // ignore
   } finally {
-    clearDaemonState(profileDir, st.port);
+    if (st) clearDaemonState(profileDir, st.port);
   }
 }
 
@@ -602,14 +715,33 @@ async function closeTabOnPort(port, targetId) {
   }
 }
 
-async function tryAttachNewTab(profileDir, url) {
+async function tryAttachNewTab(profileDir, url, { preferFullChrome = false } = {}) {
   const st = readDaemonState(profileDir);
   if (!st || !st.headless) return null;
-  try {
-    const ver = await fetchJson(`http://127.0.0.1:${st.port}/json/version`, 1500);
-    if (!ver?.Browser) throw new Error("CDP version check failed");
-  } catch {
+  if (
+    preferFullChrome &&
+    (st.isHeadlessShell || (st.browserBin && isHeadlessShellBinary(st.browserBin)))
+  ) {
+    return null;
+  }
+  let alive = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ver = await fetchJson(`http://127.0.0.1:${st.port}/json/version`, 2000);
+      if (ver?.Browser) {
+        alive = true;
+        break;
+      }
+    } catch {
+      // retry once before tearing down daemon to tolerate brief CPU/GC stalls
+    }
+    if (attempt === 0) await sleep(250);
+  }
+  if (!alive) {
+    // Terminate the unresponsive daemon instead of clearing its PID file and leaking a Cookies DB lock.
+    if (st.pid) killPidTree(st.pid);
     clearDaemonState(profileDir, st.port);
+    await sleep(400);
     return null;
   }
 
@@ -659,9 +791,11 @@ export async function launchProfileBrowser({
   url = GEMINI_APP_URL,
   detach = false,
   retryOnLock = true,
+  preferFullChrome = false,
 }) {
+  return withProfileLaunchLock(profileDir, async () => {
   const useHeadlessBin = Boolean(headless && !detach);
-  const chromeBin = findChromeBinary({ headless: useHeadlessBin });
+  const chromeBin = findChromeBinary({ headless: useHeadlessBin, preferFullChrome });
   const isHeadlessShell = isHeadlessShellBinary(chromeBin);
   fs.mkdirSync(profileDir, { recursive: true });
 
@@ -669,9 +803,23 @@ export async function launchProfileBrowser({
   if (detach || !headless) {
     await stopSharedHeadlessDaemon(profileDir);
   } else {
+    if (preferFullChrome && !isHeadlessShell) {
+      const existingDaemon = readDaemonState(profileDir);
+      if (
+        existingDaemon &&
+        (existingDaemon.isHeadlessShell ||
+          (existingDaemon.browserBin && isHeadlessShellBinary(existingDaemon.browserBin)))
+      ) {
+        await stopSharedHeadlessDaemon(profileDir);
+      }
+    }
     // Multi-Tab Chrome Pool: attach a new tab to the already-running headless Chrome for this profile
-    const attached = await tryAttachNewTab(profileDir, url);
+    const attached = await tryAttachNewTab(profileDir, url, { preferFullChrome });
     if (attached) return attached;
+    // Sweep any orphaned headless instance still holding this profile's Cookies DB before spawning a new one.
+    if (killOrphanHeadlessForProfile(profileDir) > 0) {
+      await sleep(600);
+    }
   }
 
   const attemptLaunch = async () => {
@@ -723,8 +871,20 @@ export async function launchProfileBrowser({
       try {
         const targets = await fetchJson(`http://127.0.0.1:${port}/json/list`, 2000);
         if (Array.isArray(targets)) {
+          let wantedHost = "";
+          try {
+            wantedHost = new URL(url).hostname.toLowerCase();
+          } catch {
+            // ignore
+          }
           pageTarget =
-            targets.find((t) => t.type === "page" && String(t.url || "").includes("gemini.google.com")) ||
+            (wantedHost &&
+              targets.find(
+                (t) =>
+                  t.type === "page" &&
+                  t.webSocketDebuggerUrl &&
+                  String(t.url || "").toLowerCase().includes(wantedHost)
+              )) ||
             targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
           if (pageTarget?.webSocketDebuggerUrl) break;
         }
@@ -813,15 +973,20 @@ export async function launchProfileBrowser({
     // If another tab just booted the shared headless daemon while we were racing, attach to it!
     if (retryOnLock && headless && !detach) {
       await sleep(1200);
-      const attached = await tryAttachNewTab(profileDir, url);
+      const attached = await tryAttachNewTab(profileDir, url, { preferFullChrome });
       if (attached) return attached;
       if (err?.exitCode === 21) {
-        await sleep(800);
+        if (killOrphanHeadlessForProfile(profileDir) > 0) {
+          await sleep(600);
+        } else {
+          await sleep(800);
+        }
         return await attemptLaunch();
       }
     }
     throw err;
   }
+  });
 }
 
 function buildReadStateJs() {
@@ -923,7 +1088,28 @@ function buildSwitchToTasksModeJs() {
     for (const el of candidates) {
       if (!isVisible(el)) continue;
       const txt = (el.innerText || el.textContent || "").trim();
-      if (/^(งาน|tasks)$/i.test(txt)) {
+      if (/^(งาน|tasks?)$/i.test(txt)) {
+        const selected = el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true" || el.classList.contains("selected") || el.classList.contains("active");
+        if (!selected) el.click();
+        return { found: true, label: txt, alreadySelected: selected };
+      }
+    }
+    return { found: false };
+  })()`;
+}
+
+function buildSwitchToChatModeJs() {
+  return `(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const candidates = Array.from(document.querySelectorAll('button.gem-segmented-button-action, button, [role="tab"], [role="radio"], [role="button"]'));
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || "").trim();
+      if (/^(แชท|chat)$/i.test(txt)) {
         const selected = el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true" || el.classList.contains("selected") || el.classList.contains("active");
         if (!selected) el.click();
         return { found: true, label: txt, alreadySelected: selected };
@@ -1032,7 +1218,336 @@ function buildExtractLastBubbleStructuredJs() {
       '.generated-image-controls',
       'tts-control',
       '.disclaimer',
+      'elicitations',
+      '.elicitations-container',
+      'follow-up button',
+      '.follow-up-actions',
     ].join(",");
+
+    const BT = String.fromCharCode(96);
+    const MATH_SELECTOR = '[data-math], [data-latex], [data-tex], .math-inline, .math-block, .katex-display, .katex, mjx-container, math';
+    const MATH_INTERNAL_SELECTOR = '.katex-html, .katex-mathml, mjx-assistive-mml';
+
+    const stripZw = (s) => String(s || "").replace(/[\\u200b\\ufeff]/g, "");
+
+    const cleanInlineText = (s) =>
+      stripZw(s)
+        .replace(/\\r\\n?/g, "\\n")
+        .replace(/[ \\t]+\\n/g, "\\n")
+        .replace(/\\n[ \\t]+/g, "\\n")
+        .replace(/[ \\t]{2,}/g, " ")
+        .replace(/\\n{3,}/g, "\\n\\n")
+        .trim();
+
+    const wrapInline = (open, close, s) => {
+      if (!s || !s.trim()) return s || "";
+      const m = s.match(/^(\\s*)([\\s\\S]*?)(\\s*)$/);
+      const core = m[2];
+      if (!core.includes("\\n")) return m[1] + open + core + close + m[3];
+      const wrapped = core
+        .split("\\n")
+        .map((ln) => {
+          const lm = ln.match(/^([ \\t]*)([\\s\\S]*?)([ \\t]*)$/);
+          return lm[2] ? lm[1] + open + lm[2] + close + lm[3] : ln;
+        })
+        .join("\\n");
+      return m[1] + wrapped + m[3];
+    };
+
+    const isBlockMathEl = (el, forceBlock) => {
+      if (forceBlock) return true;
+      if (!el || el.nodeType !== 1) return false;
+      if (el.tagName === "DIV") return true;
+      if (el.getAttribute && el.getAttribute("display") === "block") return true;
+      const cls = typeof el.className === "string" ? el.className : "";
+      if (/\\b(math-block|katex-display)\\b/.test(cls)) return true;
+      if (el.querySelector && el.querySelector('.katex-display, math[display="block"]')) return true;
+      return false;
+    };
+
+    const extractMathMd = (el, forceBlock) => {
+      if (!el || el.nodeType !== 1) return "";
+      let tex =
+        el.getAttribute("data-math") ||
+        el.getAttribute("data-latex") ||
+        el.getAttribute("data-tex") ||
+        "";
+      if (!tex && el.querySelector) {
+        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation, script[type^="math/tex"]');
+        if (ann) tex = ann.textContent || "";
+      }
+      tex = stripZw(tex).replace(/\\r\\n?/g, "\\n").trim();
+      if (!tex) {
+        const clone = el.cloneNode(true);
+        if (clone.querySelectorAll) {
+          clone.querySelectorAll(".katex-mathml, mjx-assistive-mml").forEach((n) => n.remove());
+        }
+        return stripZw(clone.textContent || "").replace(/\\s+/g, " ").trim();
+      }
+      if (isBlockMathEl(el, forceBlock) || tex.includes("\\n")) {
+        return "$$\\n" + tex + "\\n$$";
+      }
+      return "$" + tex + "$";
+    };
+
+    const extractCodeBlockMd = (el) => {
+      const pre = el.tagName === "PRE" ? el : el.querySelector("pre");
+      if (!pre) return "";
+      const codeEl = pre.querySelector("code");
+      const cls = (codeEl && typeof codeEl.className === "string" ? codeEl.className : "") ||
+        (typeof pre.className === "string" ? pre.className : "");
+      let lang = (cls.match(/language-([\\w+#.-]+)/i) || [])[1] || "";
+      if (!lang && el !== pre) {
+        const labelEl = el.querySelector(".code-block-decoration span, .header span, [data-test-id='code-language']");
+        const cand = stripZw(labelEl ? labelEl.textContent : "").trim();
+        if (cand && cand.length <= 24 && /^[a-z0-9_+#.-]+$/i.test(cand) && !CHROME_BTN_RE.test(cand)) {
+          lang = cand.toLowerCase();
+        }
+      }
+      const body = stripZw(codeEl ? codeEl.textContent : (pre.innerText || pre.textContent || "")).replace(/\\r\\n?/g, "\\n").replace(/\\n+$/, "");
+      if (!body.trim()) return "";
+      const fence = BT.repeat(body.includes(BT.repeat(3)) ? 4 : 3);
+      return fence + lang + "\\n" + body + "\\n" + fence;
+    };
+
+    const preservesNewline = (el) => {
+      if (!el || !window.getComputedStyle) return false;
+      const ws = window.getComputedStyle(el).whiteSpace || "";
+      return /^(pre|pre-wrap|pre-line|break-spaces)$/i.test(ws);
+    };
+
+    const renderInline = (node) => {
+      if (!node) return "";
+      if (node.nodeType === 3) {
+        const raw = stripZw(node.textContent || "");
+        return preservesNewline(node.parentElement)
+          ? raw.replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+/g, " ")
+          : raw.replace(/[\\t\\r\\n ]+/g, " ");
+      }
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName;
+      if (SKIP_TAG.has(tag)) return "";
+      if (node.matches && (node.matches(SKIP_SELECTOR) || node.matches(MATH_INTERNAL_SELECTOR))) return "";
+      if (tag === "BUTTON" || node.getAttribute("role") === "button") return "";
+      if (tag === "BR") return "\\n";
+      if (node.matches && node.matches(MATH_SELECTOR)) {
+        return extractMathMd(node, false);
+      }
+      if (tag === "CODE") {
+        const raw = stripZw(node.textContent || "").replace(/\\r\\n?/g, " ").replace(/\\n/g, " ");
+        if (!raw) return "";
+        const ticks = raw.includes(BT) ? BT + BT : BT;
+        const pad = raw.startsWith(BT) || raw.endsWith(BT) ? " " : "";
+        return ticks + pad + raw + pad + ticks;
+      }
+      let out = "";
+      for (const ch of Array.from(node.childNodes)) {
+        out += renderInline(ch);
+      }
+      if (tag === "STRONG" || tag === "B") return wrapInline("**", "**", out);
+      if (tag === "EM" || tag === "I") return wrapInline("*", "*", out);
+      if (tag === "DEL" || tag === "S" || tag === "STRIKE") return wrapInline("~~", "~~", out);
+      if (tag === "U") return wrapInline("<u>", "</u>", out);
+      if (tag === "SUP") return wrapInline("<sup>", "</sup>", out);
+      if (tag === "SUB") return wrapInline("<sub>", "</sub>", out);
+      if (tag === "A") {
+        const href = (node.getAttribute("href") || "").trim();
+        const label = cleanInlineText(out);
+        if (!href) return out;
+        return label ? "[" + label + "](" + href + ")" : href;
+      }
+      return out;
+    };
+
+    const renderTable = (tableEl) => {
+      const rows = Array.from(tableEl.querySelectorAll("tr")).filter((tr) => tr.closest("table") === tableEl);
+      if (!rows.length) return "";
+      const matrix = [];
+      let aligns = null;
+      for (let r = 0; r < rows.length; r++) {
+        const cells = Array.from(rows[r].children).filter((c) => c.tagName === "TH" || c.tagName === "TD");
+        if (!cells.length) continue;
+        const vals = cells.map((c) =>
+          cleanInlineText(renderInline(c))
+            .replace(/\\n+/g, " ")
+            .replace(/\\|/g, "\\\\|")
+        );
+        if (matrix.length === 0) {
+          aligns = cells.map((c) => {
+            const al = ((c.style && c.style.textAlign) || c.getAttribute("align") || "").toLowerCase();
+            if (al === "center") return ":---:";
+            if (al === "right" || al === "end") return "---:";
+            if (al === "left" || al === "start") return ":---";
+            return "---";
+          });
+        }
+        matrix.push(vals);
+      }
+      if (!matrix.length) return "";
+      const colCount = Math.max(...matrix.map((r) => r.length));
+      const padRow = (r) => {
+        const copy = r.slice();
+        while (copy.length < colCount) copy.push("");
+        return "| " + copy.join(" | ") + " |";
+      };
+      const sep = [];
+      for (let i = 0; i < colCount; i++) sep.push((aligns && aligns[i]) || "---");
+      const out = [padRow(matrix[0]), "| " + sep.join(" | ") + " |"];
+      for (let r = 1; r < matrix.length; r++) out.push(padRow(matrix[r]));
+      return out.join("\\n");
+    };
+
+    const renderBlockquote = (bqEl) => {
+      const parts = [];
+      let inlineBuf = "";
+      const flushInline = () => {
+        const t = cleanInlineText(inlineBuf);
+        if (t) parts.push(t);
+        inlineBuf = "";
+      };
+      for (const ch of Array.from(bqEl.childNodes)) {
+        if (ch.nodeType === 1) {
+          const t = ch.tagName;
+          if (SKIP_TAG.has(t) || (ch.matches && ch.matches(SKIP_SELECTOR))) continue;
+          if (t === "UL" || t === "OL") {
+            flushInline();
+            const lm = renderList(ch, "");
+            if (lm) parts.push(lm);
+            continue;
+          }
+          if (t === "PRE" || (t === "CODE-BLOCK" && ch.querySelector("pre"))) {
+            flushInline();
+            const cm = extractCodeBlockMd(ch);
+            if (cm) parts.push(cm);
+            continue;
+          }
+          if (t === "TABLE") {
+            flushInline();
+            const tm = renderTable(ch);
+            if (tm) parts.push(tm);
+            continue;
+          }
+          if (t === "BLOCKQUOTE") {
+            flushInline();
+            const bm = renderBlockquote(ch);
+            if (bm) parts.push(bm);
+            continue;
+          }
+          if (/^H[1-6]$/.test(t)) {
+            flushInline();
+            const ht = cleanInlineText(renderInline(ch));
+            if (ht) parts.push("#".repeat(Number(t[1])) + " " + ht);
+            continue;
+          }
+          if (t === "P" || t === "DIV") {
+            flushInline();
+            const pt = cleanInlineText(renderInline(ch));
+            if (pt) parts.push(pt);
+            continue;
+          }
+        }
+        inlineBuf += renderInline(ch);
+      }
+      flushInline();
+      if (!parts.length) return "";
+      return parts.join("\\n\\n").split("\\n").map((ln) => (ln ? "> " + ln : ">")).join("\\n");
+    };
+
+    const renderList = (listEl, baseIndent) => {
+      const isOl = listEl.tagName === "OL";
+      const startAttr = parseInt(listEl.getAttribute("start") || "1", 10);
+      let num = Number.isFinite(startAttr) ? startAttr : 1;
+      const items = Array.from(listEl.children).filter((c) => c.tagName === "LI");
+      const lines = [];
+      for (const li of items) {
+        if (li.matches && li.matches(SKIP_SELECTOR)) continue;
+        const valAttr = parseInt(li.getAttribute("value") || "", 10);
+        if (isOl && Number.isFinite(valAttr)) num = valAttr;
+        const marker = isOl ? (num++ + ". ") : "- ";
+        const contIndent = baseIndent + " ".repeat(marker.length);
+        const segs = [];
+        let inlineBuf = "";
+        const flushInline = () => {
+          const t = cleanInlineText(inlineBuf);
+          if (t) segs.push({ kind: "text", val: t });
+          inlineBuf = "";
+        };
+        const collectLiChildren = (parent) => {
+          for (const ch of Array.from(parent.childNodes)) {
+            if (ch.nodeType === 1) {
+              const t = ch.tagName;
+              if (SKIP_TAG.has(t) || (ch.matches && (ch.matches(SKIP_SELECTOR) || ch.matches(MATH_INTERNAL_SELECTOR)))) continue;
+              if (t === "UL" || t === "OL") {
+                flushInline();
+                const nested = renderList(ch, contIndent);
+                if (nested) segs.push({ kind: "raw", val: nested });
+                continue;
+              }
+              if (t === "PRE" || (t === "CODE-BLOCK" && ch.querySelector("pre"))) {
+                flushInline();
+                const cm = extractCodeBlockMd(ch);
+                if (cm) segs.push({ kind: "text", val: cm });
+                continue;
+              }
+              if (t === "TABLE") {
+                flushInline();
+                const tm = renderTable(ch);
+                if (tm) segs.push({ kind: "text", val: tm });
+                continue;
+              }
+              if (t === "BLOCKQUOTE") {
+                flushInline();
+                const bm = renderBlockquote(ch);
+                if (bm) segs.push({ kind: "text", val: bm });
+                continue;
+              }
+              if (ch.matches && ch.matches(MATH_SELECTOR) && isBlockMathEl(ch, false)) {
+                flushInline();
+                const mm = extractMathMd(ch, true);
+                if (mm) segs.push({ kind: "text", val: mm });
+                continue;
+              }
+              if (t === "P" || t === "DIV" || /^H[1-6]$/.test(t)) {
+                if (ch.querySelector && ch.querySelector("ul, ol, pre, code-block, table, blockquote")) {
+                  flushInline();
+                  collectLiChildren(ch);
+                } else {
+                  flushInline();
+                  const pt = cleanInlineText(renderInline(ch));
+                  if (pt) segs.push({ kind: "text", val: /^H[1-6]$/.test(t) ? ("**" + pt + "**") : pt });
+                }
+                continue;
+              }
+            }
+            inlineBuf += renderInline(ch);
+          }
+        };
+        collectLiChildren(li);
+        flushInline();
+        if (!segs.length) continue;
+        let firstLinePlaced = false;
+        for (const seg of segs) {
+          if (seg.kind === "raw") {
+            if (!firstLinePlaced) {
+              lines.push(baseIndent + marker.trimEnd());
+              firstLinePlaced = true;
+            }
+            lines.push(seg.val);
+          } else {
+            const subLines = seg.val.split("\\n");
+            for (const sl of subLines) {
+              if (!firstLinePlaced) {
+                lines.push(baseIndent + marker + sl);
+                firstLinePlaced = true;
+              } else {
+                lines.push(sl ? (contIndent + sl) : "");
+              }
+            }
+          }
+        }
+      }
+      return lines.join("\\n");
+    };
 
     const CHROME_BTN_RE = /^(แก้ไข|edit|คัดลอก|copy|ดาวน์โหลด|download|แชร์|share|ส่งออก|export|ฟัง|listen|เพิ่มเติม|more|แสดงความคิด|show thinking|คิดเสร็จแล้ว|ถูกใจ|ไม่ถูกใจ|ลองอีกครั้ง|regenerate|ไม่อนุญาต|อนุญาตครั้งเดียว|อนุญาตเสมอ|deny|allow once|always allow|หยุด|stop)$/i;
 
@@ -1123,9 +1638,34 @@ function buildExtractLastBubbleStructuredJs() {
         return;
       }
 
-      if (tag === "PRE") {
-        const code = (node.innerText || node.textContent || "").trim();
-        if (code) blocks.push("\\n\`\`\`\\n" + code + "\\n\`\`\`\\n");
+      if (node.matches && node.matches(MATH_INTERNAL_SELECTOR)) return;
+
+      if (node.matches && node.matches(".follow-up-text")) {
+        const ft = cleanInlineText(renderInline(node));
+        if (ft && !CHROME_BTN_RE.test(ft)) blocks.push(wrapInline("**", "**", ft));
+        return;
+      }
+
+      if (tag === "HR") {
+        blocks.push("---");
+        return;
+      }
+
+      if (tag === "PRE" || (tag === "CODE-BLOCK" && node.querySelector("pre"))) {
+        const fenced = extractCodeBlockMd(node);
+        if (fenced) blocks.push(fenced);
+        return;
+      }
+
+      if (node.matches && node.matches(MATH_SELECTOR)) {
+        const mm = extractMathMd(node, false);
+        if (mm) blocks.push(mm);
+        return;
+      }
+
+      if (tag === "TABLE" && !node.querySelector('img, button:not([aria-label*="copy" i]):not([aria-label*="คัดลอก"])')) {
+        const tm = renderTable(node);
+        if (tm) blocks.push(tm);
         return;
       }
 
@@ -1142,23 +1682,28 @@ function buildExtractLastBubbleStructuredJs() {
         return;
       }
 
-      if (tag === "UL" || tag === "OL") {
-        const items = Array.from(node.children).filter((c) => c.tagName === "LI");
-        if (items.length) {
-          const lines = items
-            .map((li) => (li.innerText || li.textContent || "").replace(/\\s+/g, " ").trim())
-            .filter(Boolean)
-            .map((t) => "- " + t);
-          if (lines.length) blocks.push(lines.join("\\n"));
+      if ((tag === "UL" || tag === "OL") && !node.querySelector('img')) {
+        const mdList = renderList(node, "");
+        if (mdList) {
+          blocks.push(mdList);
           return;
         }
       }
 
-      // Leaf-ish text block (<p>, <h1>..<h4>, <blockquote>) with no nested images/buttons
-      if (/^(P|H1|H2|H3|H4|BLOCKQUOTE)$/.test(tag) && !node.querySelector('img, button, [role="button"], pre')) {
-        const txt = (node.innerText || node.textContent || "").trim();
+      // Leaf-ish text block (<p>, <h1>..<h6>, <blockquote>) with no nested images/buttons/code/tables
+      if (/^(P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE)$/.test(tag) && !node.querySelector('img, button, [role="button"], pre, code-block, table')) {
+        if (tag === "BLOCKQUOTE") {
+          const bq = renderBlockquote(node);
+          if (bq && !CHROME_BTN_RE.test(bq)) blocks.push(bq);
+          return;
+        }
+        const txt = cleanInlineText(renderInline(node));
         if (txt && !CHROME_BTN_RE.test(txt)) {
-          blocks.push(txt);
+          if (/^H[1-6]$/.test(tag)) {
+            blocks.push("#".repeat(Number(tag[1])) + " " + txt.replace(/\\n+/g, " "));
+          } else {
+            blocks.push(txt);
+          }
         }
         return;
       }
@@ -1320,36 +1865,60 @@ function buildFindModelMenuButtonJs() {
   })()`;
 }
 
-async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
-  try {
-    const btnInfo = await cdp.evalJs(`(() => {
-      const isVisible = (el) => {
-        if (!el) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      let btn = document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .input-area-switch button, button.input-area-switch');
-      if (!btn || !isVisible(btn)) {
-        const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)});
-        const bar = composer ? (composer.closest('input-container, .input-area-container, form, .bottom-container') || composer.parentElement?.parentElement?.parentElement) : null;
-        if (bar) {
-          btn = Array.from(bar.querySelectorAll('button, [role="button"]')).find((b) => {
-            if (!isVisible(b)) return false;
-            const txt = (b.innerText || b.textContent || "").replace(/\\s+/g, " ").trim();
-            return txt && txt.length >= 2 && txt.length <= 36 && !/^(ส่ง|send|งาน|tasks|แชท|chat|เครื่องมือ|tools|แนบ|upload)/i.test(txt) && (b.getAttribute("aria-haspopup") || b.querySelector("mat-icon, svg"));
-          });
-        }
+function normalizeEffortKey(raw) {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === "low" || norm === "ต่ำ") return "low";
+  if (norm === "medium" || norm === "med" || norm === "ปานกลาง") return "medium";
+  if (norm === "high" || norm === "สูง") return "high";
+  return null;
+}
+
+export async function discoverAndOptionallySelectModel(cdp, desiredModel, emit, desiredEffort = null) {
+  const closeOverlays = async () => {
+    for (let i = 0; i < 2; i++) {
+      const hasOpen = await cdp.evalJs(`(() => {
+        return Array.from(document.querySelectorAll('gem-menu-item, .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-container [role="menuitemradio"]'))
+          .some((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+      })()`).catch(() => false);
+      if (!hasOpen) break;
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
+      await sleep(180);
+    }
+  };
+  const findModelBtn = () => cdp.evalJs(`(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    let btn = document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, .input-area-switch button, button.input-area-switch');
+    if (!btn || !isVisible(btn)) {
+      const composer = document.querySelector(${JSON.stringify(SELECTORS.composer)});
+      const bar = composer ? (composer.closest('input-container, .input-area-container, form, .bottom-container') || composer.parentElement?.parentElement?.parentElement) : null;
+      if (bar) {
+        btn = Array.from(bar.querySelectorAll('button, [role="button"]')).find((b) => {
+          if (!isVisible(b)) return false;
+          const txt = (b.innerText || b.textContent || "").replace(/\\s+/g, " ").trim();
+          return txt && txt.length >= 2 && txt.length <= 36 && !/^(ส่ง|send|งาน|tasks?|แชท|chat|เครื่องมือ|tools|แนบ|upload)/i.test(txt) && (b.getAttribute("aria-haspopup") || b.querySelector("mat-icon, svg"));
+        });
       }
-      if (!btn || !isVisible(btn)) return { found: false, currentModel: null };
-      const r = btn.getBoundingClientRect();
-      return {
-        found: true,
-        currentModel: (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim() || null,
-        x: Math.round(r.left + r.width / 2),
-        y: Math.round(r.top + r.height / 2),
-      };
-    })()`);
-    if (!btnInfo?.found) return { currentModel: null, availableModels: [] };
+    }
+    if (!btn || !isVisible(btn)) return { found: false, currentModel: null };
+    const r = btn.getBoundingClientRect();
+    return {
+      found: true,
+      currentModel: (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim() || null,
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+    };
+  })()`);
+
+  try {
+    const btnInfo = await findModelBtn();
+    if (!btnInfo?.found) return { currentModel: null, availableModels: [], currentEffort: null };
 
     // Use a real trusted CDP mouse click so Angular/Material gem-menu opens reliably
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: btnInfo.x, y: btnInfo.y, button: "left", clickCount: 1 });
@@ -1362,16 +1931,22 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
+      const hasLockIcon = (el) => Array.from(el.querySelectorAll("mat-icon")).some((m) => {
+        const name = (m.getAttribute("fonticon") || m.getAttribute("data-mat-icon-name") || m.textContent || "").trim().toLowerCase();
+        return name === "lock" || name === "lock_outline";
+      });
       const items = Array.from(document.querySelectorAll(
-        'gem-menu-item[role="menuitemradio"], [data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container button.bard-mode-list-button'
-      )).filter(isVisible);
+        'gem-menu-item[role="menuitemradio"], [data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"], .cdk-overlay-container button.bard-mode-list-button'
+      )).filter((el) => isVisible(el) && !el.closest(".submenu-container"));
       const seen = new Set();
       const models = [];
       let selectedTarget = null;
       const desired = ${JSON.stringify(String(desiredModel || "").trim().toLowerCase())};
       for (const el of items) {
         const testId = String(el.getAttribute("data-test-id") || "");
-        if (/upsell/i.test(testId) || el.getAttribute("aria-disabled") === "true") continue;
+        const hasPopup = el.getAttribute("aria-haspopup");
+        if (hasPopup === "true" || hasPopup === "menu") continue;
+        if (/upsell|sign-in/i.test(testId) || el.getAttribute("aria-disabled") === "true" || el.disabled || hasLockIcon(el)) continue;
         const lines = (el.innerText || el.textContent || "").split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
         if (!lines.length) continue;
         let label = lines[0].slice(0, 60);
@@ -1381,7 +1956,8 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
           label = lines[1].slice(0, 60);
           description = lines[0].slice(0, 120);
         }
-        if (!label || seen.has(label.toLowerCase())) continue;
+        if (!label || /^(ระดับการคิด|thinking\\s*(effort|level)|reasoning\\s*effort)$/i.test(label)) continue;
+        if (seen.has(label.toLowerCase())) continue;
         seen.add(label.toLowerCase());
         models.push({ label, description });
         const fullLower = lines.join(" ").toLowerCase();
@@ -1404,20 +1980,152 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
       await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: t.x, y: t.y, button: "left", clickCount: 1 });
       selectedLabel = t.label;
       emit?.("model", `Selected model "${selectedLabel}"`);
-      await sleep(350);
-    } else {
-      // Close menu cleanly with Escape
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }).catch(() => {});
-      await sleep(200);
+      await sleep(450);
     }
+
+    let selectedEffort = null;
+    const targetEffort = normalizeEffortKey(desiredEffort);
+    if (targetEffort) {
+      const menuStillOpen = await cdp.evalJs(`(() => {
+        return Array.from(document.querySelectorAll('gem-menu-item[role="menuitemradio"], [data-test-id^="bard-mode-option-"], .cdk-overlay-pane [role="menuitemradio"]'))
+          .some((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.closest(".submenu-container"); });
+      })()`).catch(() => false);
+      if (!menuStillOpen) {
+        const reopenedBtn = await findModelBtn();
+        if (reopenedBtn?.found) {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: reopenedBtn.x, y: reopenedBtn.y, button: "left", clickCount: 1 });
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: reopenedBtn.x, y: reopenedBtn.y, button: "left", clickCount: 1 });
+          await sleep(600);
+        }
+      }
+
+      const effortTrigger = await cdp.evalJs(`(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const items = Array.from(document.querySelectorAll(
+          'gem-menu-item[role="menuitem"], .cdk-overlay-pane [role="menuitem"][aria-haspopup="true"], .cdk-overlay-pane [role="menuitem"][aria-haspopup="menu"], .cdk-overlay-container [role="menuitem"][aria-haspopup="true"], .cdk-overlay-container [role="menuitem"][aria-haspopup="menu"]'
+        )).filter((el) => isVisible(el) && !el.closest(".submenu-container"));
+        const isEligible = (el) => {
+          const testId = String(el.getAttribute("data-test-id") || "");
+          if (/upsell|sign-in/i.test(testId) || el.getAttribute("aria-disabled") === "true" || el.disabled) return false;
+          return true;
+        };
+        const txtOf = (el) => (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
+        let match = items.find((el) => isEligible(el) && (/ระดับการคิด|thinking\\s*(effort|level)?|reasoning\\s*effort|\\beffort\\b/i.test(txtOf(el)) || /effort|thinking/i.test(el.getAttribute("data-test-id") || "")));
+        if (!match) {
+          match = items.find((el) => isEligible(el) && (el.getAttribute("aria-haspopup") === "true" || el.getAttribute("aria-haspopup") === "menu") && Array.from(el.querySelectorAll("mat-icon")).some((m) => /arrow_right|chevron_right/i.test((m.getAttribute("fonticon") || m.getAttribute("data-mat-icon-name") || m.textContent || "").trim())));
+        }
+        if (!match) return null;
+        const r = match.getBoundingClientRect();
+        return {
+          label: txtOf(match).slice(0, 60),
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+        };
+      })()`).catch(() => null);
+
+      if (!effortTrigger) {
+        emit?.("effort_warn", `Thinking effort "${targetEffort}" is not available for model "${selectedLabel || btnInfo.currentModel || "default"}"; continuing with default`);
+      } else {
+        const readSubmenuOptions = () => cdp.evalJs(`(() => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const hasLockIcon = (el) => Array.from(el.querySelectorAll("mat-icon")).some((m) => {
+            const name = (m.getAttribute("fonticon") || m.getAttribute("data-mat-icon-name") || m.textContent || "").trim().toLowerCase();
+            return name === "lock" || name === "lock_outline";
+          });
+          const raw = Array.from(document.querySelectorAll(
+            '.submenu-container gem-menu-item[role="menuitemradio"], .submenu-container [role="menuitemradio"], .submenu-container [role="menuitem"]'
+          )).filter(isVisible);
+          const seen = new Set();
+          const out = [];
+          for (const el of raw) {
+            const r = el.getBoundingClientRect();
+            const key = Math.round(r.left) + "," + Math.round(r.top);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const lines = (el.innerText || el.textContent || "").split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+            if (!lines.length) continue;
+            out.push({
+              firstLine: lines[0].slice(0, 60),
+              fullText: lines.join(" ").slice(0, 140),
+              checked: el.getAttribute("aria-checked") === "true",
+              disabled: el.getAttribute("aria-disabled") === "true" || Boolean(el.disabled) || hasLockIcon(el),
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+            });
+          }
+          return out;
+        })()`).catch(() => []);
+
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: effortTrigger.x, y: effortTrigger.y });
+        let subOpts = [];
+        for (let i = 0; i < 5; i++) {
+          await sleep(150);
+          subOpts = await readSubmenuOptions();
+          if (subOpts.length > 0) break;
+        }
+        if (subOpts.length === 0) {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: effortTrigger.x, y: effortTrigger.y, button: "left", clickCount: 1 });
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: effortTrigger.x, y: effortTrigger.y, button: "left", clickCount: 1 });
+          for (let i = 0; i < 5; i++) {
+            await sleep(150);
+            subOpts = await readSubmenuOptions();
+            if (subOpts.length > 0) break;
+          }
+        }
+
+        const matchesEffort = (opt) => {
+          const f = String(opt.firstLine || "").trim().toLowerCase();
+          const full = String(opt.fullText || "").trim().toLowerCase();
+          if (targetEffort === "low") {
+            return f === "ต่ำ" || /^low(?:\b|$)/i.test(f) || full.includes("รวดเร็วและมีประสิทธิภาพ") || full.includes("fast and efficient");
+          }
+          if (targetEffort === "medium") {
+            return f === "ปานกลาง" || /^medium(?:\b|$)/i.test(f) || full.includes("ความลึกในระดับที่สมดุล") || full.includes("balanced");
+          }
+          if (targetEffort === "high") {
+            return f === "สูง" || /^high(?:\b|$)/i.test(f) || full.includes("ละเอียดเป็นพิเศษ") || full.includes("extra thorough") || /\bthorough\b/i.test(full);
+          }
+          return false;
+        };
+
+        const chosenOpt = subOpts.find((o) => !o.disabled && matchesEffort(o));
+        if (chosenOpt) {
+          if (chosenOpt.checked) {
+            selectedEffort = targetEffort;
+            emit?.("effort", `Thinking effort already "${chosenOpt.firstLine}" (${targetEffort})`);
+          } else {
+            await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: chosenOpt.x, y: chosenOpt.y });
+            await sleep(80);
+            await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: chosenOpt.x, y: chosenOpt.y, button: "left", clickCount: 1 });
+            await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: chosenOpt.x, y: chosenOpt.y, button: "left", clickCount: 1 });
+            selectedEffort = targetEffort;
+            emit?.("effort", `Selected thinking effort "${chosenOpt.firstLine}" (${targetEffort})`);
+            await sleep(350);
+          }
+        } else {
+          emit?.("effort_warn", `Could not find thinking effort "${targetEffort}" option in submenu (found=${subOpts.length}); continuing with default`);
+        }
+      }
+    }
+
+    await closeOverlays();
 
     return {
       currentModel: selectedLabel || btnInfo.currentModel || null,
       availableModels: Array.isArray(menuRes?.models) ? menuRes.models : [],
+      currentEffort: selectedEffort,
     };
   } catch {
-    return { currentModel: null, availableModels: [] };
+    await closeOverlays().catch(() => {});
+    return { currentModel: null, availableModels: [], currentEffort: null };
   }
 }
 
@@ -1433,6 +2141,7 @@ export async function runGeminiWebWorker({
   mentionChip = "Nomsod Mcp",
   tasksMode = true,
   selectedModel = null,
+  thinkingEffort = null,
   autoApprovePermissions = process.env.NOMSOD_AUTO_APPROVE_MCP !== "0",
   signal,
   isExternallyCompleted,
@@ -1454,15 +2163,33 @@ export async function runGeminiWebWorker({
       onEvent,
     });
   }
+  if (provider === "aipass") {
+    return runAipassWorker({
+      profileDir,
+      startUrl: configuredStartUrl,
+      prompt,
+      resumeTabUrl,
+      attachments,
+      headless,
+      timeoutSec,
+      selectedModel,
+      signal,
+      onBrowserLaunched,
+      onEvent,
+    });
+  }
   const isResuming =
     typeof resumeTabUrl === "string" &&
     /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(resumeTabUrl.trim());
   const startUrl = isResuming ? resumeTabUrl.trim() : GEMINI_APP_URL;
 
+  const preferFullChrome =
+    process.platform === "win32" && process.env.NOMSOD_GEMINI_WEB_HEADLESS_SHELL !== "1";
   const browser = await launchProfileBrowser({
     profileDir,
     headless,
     url: startUrl,
+    preferFullChrome,
   });
 
   try {
@@ -1511,25 +2238,31 @@ export async function runGeminiWebWorker({
       `Gemini Web loaded (${state.url})${isResuming ? " [resumed thread]" : ""} [${browser.isHeadlessShell ? "chrome-headless-shell" : "chrome"}]`
     );
 
-    // 1.5 Switch to Tasks ("งาน") mode on fresh chats (existing threads retain their mode)
-    if (tasksMode && !isResuming) {
+    // 1.5 Switch to Tasks ("งาน") or Chat ("แชท") mode on fresh chats (existing threads retain their mode)
+    if (!isResuming) {
       let sw = null;
       const modeDeadline = Date.now() + 4000;
+      const switchJs = tasksMode ? buildSwitchToTasksModeJs() : buildSwitchToChatModeJs();
       while (Date.now() < modeDeadline) {
-        sw = await browser.cdp.evalJs(buildSwitchToTasksModeJs());
+        sw = await browser.cdp.evalJs(switchJs);
         if (sw?.found) break;
         await sleep(300);
       }
       if (sw?.found) {
         emit("mode", `Switched to "${sw.label}" mode (alreadySelected=${Boolean(sw.alreadySelected)})`);
-        await sleep(700);
-      } else {
+        await sleep(sw.alreadySelected ? 250 : 700);
+      } else if (tasksMode) {
         emit("mode_warn", 'Tasks ("งาน") toggle button not found on page; continuing in current mode');
       }
     }
 
-    // 1.6 Discover this account's live available models & select requested model if specified
-    const modelInfo = await discoverAndOptionallySelectModel(browser.cdp, selectedModel, emit);
+    // 1.6 Discover this account's live available models & select requested model (and chat thinking effort) if specified
+    const modelInfo = await discoverAndOptionallySelectModel(
+      browser.cdp,
+      selectedModel,
+      emit,
+      !tasksMode ? thinkingEffort : null
+    );
 
     // 1.8 Upload file/image attachments if provided
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -1745,6 +2478,7 @@ export async function runGeminiWebWorker({
         autoApprovedPermissions,
         availableModels: modelInfo.availableModels,
         currentModel: modelInfo.currentModel,
+        currentEffort: modelInfo.currentEffort || null,
         images: Array.isArray(structured?.images) ? structured.images : [],
         chips: Array.isArray(structured?.chips) ? structured.chips : [],
         usage,
@@ -1771,6 +2505,7 @@ export async function runGeminiWebWorker({
       autoApprovedPermissions,
       availableModels: modelInfo.availableModels,
       currentModel: modelInfo.currentModel,
+      currentEffort: modelInfo.currentEffort || null,
       images,
       chips,
     };
@@ -1835,17 +2570,65 @@ export async function runGeminiWebWorker({
 // ── Gemini Enterprise (vertexaisearch.cloud.google) Shadow-DOM Adapter ───────
 
 const DEFAULT_ENTERPRISE_URL = "https://vertexaisearch.cloud.google/";
+const AIPASS_CHAT_URL = "https://de.aipass.net/chat";
+
+function isEnterprisePortalUrl(url) {
+  return typeof url === "string" && /^https:\/\/de\.aipass\.net\/ge\/open(?:[/?#]|$)/i.test(url.trim());
+}
+
+function isEnterpriseDirectUrl(url) {
+  return typeof url === "string" && /^https:\/\/vertexaisearch\.cloud\.google\//i.test(url.trim());
+}
 
 function isEnterpriseUrl(url) {
-  return typeof url === "string" && /^https:\/\/vertexaisearch\.cloud\.google\//i.test(url.trim());
+  return isEnterpriseDirectUrl(url) || isEnterprisePortalUrl(url);
+}
+
+function isAipassUrl(url) {
+  return typeof url === "string" && /^https:\/\/de\.aipass\.net(\/|$)/i.test(url.trim());
+}
+
+function isAipassThreadUrl(url) {
+  if (typeof url !== "string") return false;
+  const u = url.trim();
+  return /^https:\/\/de\.aipass\.net\/chat\/[a-z0-9_-]+/i.test(u) && !/[?&]temporary-chat=true\b/i.test(u);
+}
+
+async function cdpClickPoint(cdp, x, y) {
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+}
+
+async function cdpPressEscape(cdp) {
+  await cdp.send("Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27,
+  }).catch(() => {});
+  await cdp.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Escape",
+    code: "Escape",
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27,
+  }).catch(() => {});
 }
 
 function buildEnterpriseStateJs() {
   return `(() => {
     const href = location.href || "";
+    const onEnterpriseHost = /^https:\\/\\/vertexaisearch\\.cloud\\.google\\//i.test(href);
+    const isPortalRedirect = /^https:\\/\\/de\\.aipass\\.net\\/ge\\/open(?:[/?#]|$)/i.test(href);
+    const isAipassSignIn = /^https:\\/\\/de\\.aipass\\.net\\/sign-in/i.test(href);
     const isAuthWall =
-      /^https:\\/\\/(accounts|auth\\.cloud)\\.google\\.com?/i.test(href) ||
-      /\\/signin|\\/select-session|\\/ServiceLogin/i.test(href);
+      isAipassSignIn ||
+      (!isPortalRedirect && (
+        /^https:\\/\\/(accounts|auth\\.cloud)\\.google(?:\\.com)?(?:[/?#]|$)/i.test(href) ||
+        /\\/signin|\\/select-session|\\/ServiceLogin/i.test(href)
+      ));
     function deepAll(root, pred, out = []) {
       if (!root || !root.querySelectorAll) return out;
       for (const el of root.querySelectorAll("*")) {
@@ -1888,7 +2671,10 @@ function buildEnterpriseStateJs() {
     }
     return {
       isAuthWall,
-      hasComposer: boxes.length > 0,
+      isAipassSignIn,
+      isPortalRedirect,
+      onEnterpriseHost,
+      hasComposer: onEnterpriseHost && boxes.length > 0,
       isGen: stopBtns.length > 0,
       count: responses.length,
       lastLen: t.length,
@@ -1908,37 +2694,202 @@ function buildEnterpriseExtractJs() {
       }
       return out;
     }
-    function toMd(node) {
+    const BT = String.fromCharCode(96);
+    const SKIP_TAGS = new Set(["style", "script", "noscript", "button", "md-icon", "md-icon-button", "svg"]);
+    const MATH_SEL = '[data-math], [data-latex], [data-tex], .math-inline, .math-block, .katex-display, .katex, mjx-container, math';
+    const MATH_SKIP_SEL = '.katex-html, .katex-mathml, mjx-assistive-mml';
+    const stripZw = (s) => String(s || "").replace(/[\\u200b\\ufeff]/g, "");
+    const getChildren = (el) => { const out = []; if (el.shadowRoot) out.push(...el.shadowRoot.childNodes); out.push(...el.childNodes); return out; };
+    const queryOne = (el, sel) => { return (el.shadowRoot && el.shadowRoot.querySelector(sel)) || (el.querySelector && el.querySelector(sel)) || null; };
+    const cleanInline = (s) => stripZw(s).replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n[ \\t]+/g, "\\n").replace(/[ \\t]{2,}/g, " ").replace(/\\n{3,}/g, "\\n\\n").trim();
+    const wrapInline = (open, close, s) => {
+      if (!s || !s.trim()) return s || "";
+      const m = s.match(/^(\\s*)([\\s\\S]*?)(\\s*)$/);
+      if (!m[2].includes("\\n")) return m[1] + open + m[2] + close + m[3];
+      return m[1] + m[2].split("\\n").map((ln) => {
+        const lm = ln.match(/^([ \\t]*)([\\s\\S]*?)([ \\t]*)$/);
+        return lm[2] ? lm[1] + open + lm[2] + close + lm[3] : ln;
+      }).join("\\n") + m[3];
+    };
+    const isBlockMath = (el) => {
+      const t = el.tagName.toLowerCase();
+      if (t === "div" || el.getAttribute("display") === "block") return true;
+      const cls = typeof el.className === "string" ? el.className : "";
+      if (/\\b(math-block|katex-display)\\b/.test(cls)) return true;
+      return Boolean(queryOne(el, '.katex-display, math[display="block"]'));
+    };
+    const extractMath = (el) => {
+      let tex = el.getAttribute("data-math") || el.getAttribute("data-latex") || el.getAttribute("data-tex") || "";
+      if (!tex) {
+        const ann = queryOne(el, 'annotation[encoding="application/x-tex"], annotation, script[type^="math/tex"]');
+        if (ann) tex = ann.textContent || "";
+      }
+      tex = stripZw(tex).replace(/\\r\\n?/g, "\\n").trim();
+      if (!tex) {
+        const clone = el.cloneNode(true);
+        if (clone.querySelectorAll) clone.querySelectorAll(".katex-mathml, mjx-assistive-mml").forEach((n) => n.remove());
+        return stripZw(clone.textContent || "").replace(/\\s+/g, " ").trim();
+      }
+      return (isBlockMath(el) || tex.includes("\\n")) ? ("\\n$$\\n" + tex + "\\n$$\\n\\n") : ("$" + tex + "$");
+    };
+    const renderCodeBlock = (node) => {
+      const pre = node.tagName.toLowerCase() === "pre" ? node : queryOne(node, "pre");
+      if (!pre) return "";
+      const code = queryOne(pre, "code");
+      const cls = (code && typeof code.className === "string" ? code.className : "") || "";
+      const lang = (cls.match(/language-([\\w+#.-]+)/i) || [])[1] || "";
+      const body = stripZw(code ? code.textContent : pre.textContent || "").replace(/\\r\\n?/g, "\\n").replace(/\\n+$/, "");
+      if (!body.trim()) return "";
+      const fence = BT.repeat(body.includes(BT.repeat(3)) ? 4 : 3);
+      return fence + lang + "\\n" + body + "\\n" + fence;
+    };
+    const renderInline = (node) => {
       if (!node) return "";
-      if (node.nodeType === 3) return node.textContent || "";
+      if (node.nodeType === 3) {
+        const raw = stripZw(node.textContent || "");
+        const ws = (node.parentElement && window.getComputedStyle) ? (window.getComputedStyle(node.parentElement).whiteSpace || "") : "";
+        return /^(pre|pre-wrap|pre-line|break-spaces)$/i.test(ws) ? raw.replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+/g, " ") : raw.replace(/[\\t\\r\\n ]+/g, " ");
+      }
       if (node.nodeType !== 1) return "";
       const tag = node.tagName.toLowerCase();
-      if (tag === "style" || tag === "script" || tag === "button" || tag === "md-icon" || tag === "md-icon-button") return "";
+      if (SKIP_TAGS.has(tag)) return "";
+      if (node.matches && node.matches(MATH_SKIP_SEL)) return "";
       if (tag === "br") return "\\n";
-      if (tag === "pre") {
-        const code = node.querySelector("code");
-        const cls = (code && code.className) || "";
-        const lang = (cls.match(/language-([\\w+-]+)/) || [])[1] || "";
-        const body = (code ? code.textContent : node.textContent || "").replace(/\\n$/, "");
-        return "\\n\`\`\`" + lang + "\\n" + body + "\\n\`\`\`\\n\\n";
+      if (node.matches && node.matches(MATH_SEL)) return extractMath(node).trim();
+      if (tag === "code") {
+        const raw = stripZw(node.textContent || "").replace(/\\r\\n?/g, " ").replace(/\\n/g, " ");
+        if (!raw) return "";
+        const ticks = raw.includes(BT) ? BT + BT : BT;
+        const pad = raw.startsWith(BT) || raw.endsWith(BT) ? " " : "";
+        return ticks + pad + raw + pad + ticks;
       }
-      if (tag === "code") return "\`" + (node.textContent || "") + "\`";
-      let inner = "";
-      if (node.shadowRoot) {
-        for (const ch of node.shadowRoot.childNodes) inner += toMd(ch);
-      }
-      for (const ch of node.childNodes) inner += toMd(ch);
-      if (/^h[1-6]$/.test(tag)) return "\\n" + "#".repeat(Number(tag[1])) + " " + inner.trim() + "\\n\\n";
-      if (tag === "li") return "- " + inner.trim() + "\\n";
-      if (tag === "p" || tag === "div" || tag === "ul" || tag === "ol" || tag === "blockquote") {
-        const s = inner.trim();
-        return s ? s + "\\n\\n" : "";
-      }
-      if (tag === "strong" || tag === "b") return "**" + inner + "**";
-      if (tag === "em" || tag === "i") return "*" + inner + "*";
+      let out = "";
+      for (const ch of getChildren(node)) out += renderInline(ch);
+      if (tag === "strong" || tag === "b") return wrapInline("**", "**", out);
+      if (tag === "em" || tag === "i") return wrapInline("*", "*", out);
+      if (tag === "del" || tag === "s" || tag === "strike") return wrapInline("~~", "~~", out);
+      if (tag === "u") return wrapInline("<u>", "</u>", out);
+      if (tag === "sup") return wrapInline("<sup>", "</sup>", out);
+      if (tag === "sub") return wrapInline("<sub>", "</sub>", out);
       if (tag === "a") {
-        const href = node.getAttribute("href") || "";
-        return href ? "[" + inner.trim() + "](" + href + ")" : inner;
+        const href = (node.getAttribute("href") || "").trim();
+        const label = cleanInline(out);
+        return href ? (label ? "[" + label + "](" + href + ")" : href) : out;
+      }
+      return out;
+    };
+    const renderTable = (tableEl) => {
+      const root = tableEl.shadowRoot || tableEl;
+      const rows = Array.from(root.querySelectorAll("tr")).filter((tr) => tr.closest("table") === tableEl || !tr.closest("table"));
+      const matrix = [];
+      let aligns = null;
+      for (const row of rows) {
+        const cells = Array.from(row.children).filter((c) => /^(th|td)$/i.test(c.tagName));
+        if (!cells.length) continue;
+        if (!matrix.length) {
+          aligns = cells.map((c) => {
+            const al = ((c.style && c.style.textAlign) || c.getAttribute("align") || "").toLowerCase();
+            if (al === "center") return ":---:";
+            if (al === "right" || al === "end") return "---:";
+            if (al === "left" || al === "start") return ":---";
+            return "---";
+          });
+        }
+        matrix.push(cells.map((c) => cleanInline(renderInline(c)).replace(/\\n+/g, " ").replace(/\\|/g, "\\\\|")));
+      }
+      if (!matrix.length) return "";
+      const cols = Math.max(...matrix.map((r) => r.length));
+      const pad = (r) => { const a = r.slice(); while (a.length < cols) a.push(""); return "| " + a.join(" | ") + " |"; };
+      const sep = Array.from({ length: cols }, (_, i) => (aligns && aligns[i]) || "---");
+      return [pad(matrix[0]), "| " + sep.join(" | ") + " |", ...matrix.slice(1).map(pad)].join("\\n");
+    };
+    const renderList = (listEl, baseIndent) => {
+      const isOl = listEl.tagName.toLowerCase() === "ol";
+      const startAttr = parseInt(listEl.getAttribute("start") || "1", 10);
+      let num = Number.isFinite(startAttr) ? startAttr : 1;
+      const items = getChildren(listEl).filter((c) => c.nodeType === 1 && c.tagName.toLowerCase() === "li");
+      const lines = [];
+      for (const li of items) {
+        const valAttr = parseInt(li.getAttribute("value") || "", 10);
+        if (isOl && Number.isFinite(valAttr)) num = valAttr;
+        const marker = isOl ? (num++ + ". ") : "- ";
+        const contIndent = baseIndent + " ".repeat(marker.length);
+        const segs = [];
+        let buf = "";
+        const flush = () => { const t = cleanInline(buf); if (t) segs.push({ kind: "text", val: t }); buf = ""; };
+        const visit = (parent) => {
+          for (const ch of getChildren(parent)) {
+            if (ch.nodeType === 1) {
+              const t = ch.tagName.toLowerCase();
+              if (SKIP_TAGS.has(t) || (ch.matches && ch.matches(MATH_SKIP_SEL))) continue;
+              if (t === "ul" || t === "ol") { flush(); const sub = renderList(ch, contIndent); if (sub) segs.push({ kind: "raw", val: sub }); continue; }
+              if (t === "pre") { flush(); const cm = renderCodeBlock(ch); if (cm) segs.push({ kind: "text", val: cm }); continue; }
+              if (t === "table") { flush(); const tm = renderTable(ch); if (tm) segs.push({ kind: "text", val: tm }); continue; }
+              if (t === "blockquote") { flush(); const bm = toMd(ch).trim(); if (bm) segs.push({ kind: "text", val: bm }); continue; }
+              if (t === "p" || t === "div" || /^h[1-6]$/.test(t)) {
+                if (queryOne(ch, "ul, ol, pre, table, blockquote")) { flush(); visit(ch); }
+                else { flush(); const pt = cleanInline(renderInline(ch)); if (pt) segs.push({ kind: "text", val: /^h[1-6]$/.test(t) ? ("**" + pt + "**") : pt }); }
+                continue;
+              }
+            }
+            buf += renderInline(ch);
+          }
+        };
+        visit(li);
+        flush();
+        let placed = false;
+        for (const seg of segs) {
+          if (seg.kind === "raw") {
+            if (!placed) { lines.push(baseIndent + marker.trimEnd()); placed = true; }
+            lines.push(seg.val);
+          } else {
+            for (const sl of seg.val.split("\\n")) {
+              if (!placed) { lines.push(baseIndent + marker + sl); placed = true; }
+              else { lines.push(sl ? (contIndent + sl) : ""); }
+            }
+          }
+        }
+      }
+      return lines.join("\\n");
+    };
+    function toMd(node) {
+      if (!node) return "";
+      if (node.nodeType === 3) {
+        const raw = stripZw(node.textContent || "");
+        const ws = (node.parentElement && window.getComputedStyle) ? (window.getComputedStyle(node.parentElement).whiteSpace || "") : "";
+        return /^(pre|pre-wrap|pre-line|break-spaces)$/i.test(ws) ? raw.replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+/g, " ") : raw.replace(/[\\t\\r\\n ]+/g, " ");
+      }
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName.toLowerCase();
+      if (SKIP_TAGS.has(tag)) return "";
+      if (node.matches && node.matches(MATH_SKIP_SEL)) return "";
+      if (tag === "br") return "\\n";
+      if (tag === "hr") return "\\n---\\n\\n";
+      if (node.matches && node.matches(MATH_SEL)) return extractMath(node);
+      if (tag === "pre") { const cm = renderCodeBlock(node); return cm ? ("\\n" + cm + "\\n\\n") : ""; }
+      if (tag === "table") { const tm = renderTable(node); return tm ? ("\\n" + tm + "\\n\\n") : ""; }
+      if (tag === "ul" || tag === "ol") { const lm = renderList(node, ""); return lm ? ("\\n" + lm + "\\n\\n") : ""; }
+      if (/^h[1-6]$/.test(tag)) { const ht = cleanInline(renderInline(node)).replace(/\\n+/g, " "); return ht ? ("\\n" + "#".repeat(Number(tag[1])) + " " + ht + "\\n\\n") : ""; }
+      if (tag === "blockquote") {
+        let inner = "";
+        for (const ch of getChildren(node)) inner += toMd(ch);
+        const s = inner.replace(/\\n{3,}/g, "\\n\\n").trim();
+        return s ? ("\\n" + s.split("\\n").map((ln) => (ln ? "> " + ln : ">")).join("\\n") + "\\n\\n") : "";
+      }
+      if (tag === "p") {
+        if (!queryOne(node, "pre, table, ul, ol, blockquote")) {
+          const s = cleanInline(renderInline(node));
+          return s ? (s + "\\n\\n") : "";
+        }
+      }
+      if (tag === "code" || tag === "strong" || tag === "b" || tag === "em" || tag === "i" || tag === "del" || tag === "s" || tag === "strike" || tag === "u" || tag === "sup" || tag === "sub" || tag === "a") {
+        return renderInline(node);
+      }
+      let inner = "";
+      for (const ch of getChildren(node)) inner += toMd(ch);
+      if (tag === "div" || tag === "section" || tag === "article") {
+        const s = inner.trim();
+        return s ? (s + "\\n\\n") : "";
       }
       return inner;
     }
@@ -1979,9 +2930,15 @@ async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
         const combined = (txt + " " + aria).toLowerCase();
         return /^(auto|อัตโนมัติ|gemini|4\\s|3\\.)/i.test(txt)
           || /(^|\\s)(auto|carbon|hydrogen|argon|neon|3\\.1 pro|2\\.5|3\\.5|flash|pro)(\\s|$)/i.test(combined)
-          || /(model|โมเดล|เลือกโมเดล)/i.test(aria);
+          || /(model|โมเดล|เลือกโมเดล|เลือกรุ่น|รุ่น)/i.test(aria);
       });
+      const ariaScore = (el) => {
+        const a = (el.getAttribute && el.getAttribute("aria-label")) || "";
+        return /(เลือกรุ่น|เลือกโมเดล|select model|choose model)/i.test(a) ? 0 : 1;
+      };
       btns.sort((a, b) => {
+        const sa = ariaScore(a), sb = ariaScore(b);
+        if (sa !== sb) return sa - sb;
         const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
         if (Math.abs(rb.top - ra.top) > 30) return rb.top - ra.top;
         return (ra.width * ra.height) - (rb.width * rb.height);
@@ -1990,15 +2947,53 @@ async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
       if (!trigger) return { ok: false };
       const curText = cleanText(trigger.innerText || trigger.textContent || "");
       const innerBtn = (trigger.shadowRoot && trigger.shadowRoot.querySelector('button, [role="button"], a')) || trigger;
-      try { innerBtn.focus && innerBtn.focus(); } catch {}
-      innerBtn.click();
-      return { ok: true, current: curText };
+      innerBtn.scrollIntoView && innerBtn.scrollIntoView({ block: "center", inline: "center" });
+      const rect = innerBtn.getBoundingClientRect();
+      return {
+        ok: true,
+        current: curText,
+        x: Math.round(rect.left + rect.width / 2),
+        y: Math.round(rect.top + rect.height / 2),
+      };
     })()`;
 
     const opened = await cdp.evalJs(findTriggerJs, 8_000).catch(() => null);
     if (!opened?.ok) return result;
     result.currentModel = opened.current || null;
-    await sleep(550);
+    if (opened.x > 0 && opened.y > 0) {
+      await cdpClickPoint(cdp, opened.x, opened.y);
+      await sleep(600);
+    }
+
+    const clickTriggerFallbackJs = `(() => {
+      function deepAll(root, pred, out = []) {
+        if (!root || !root.querySelectorAll) return out;
+        for (const el of root.querySelectorAll("*")) {
+          if (pred(el)) out.push(el);
+          if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+        }
+        return out;
+      }
+      const hasMenu = deepAll(document, (el) => {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width < 30 || r.height < 18) return false;
+        const tag = (el.tagName || "").toUpperCase();
+        const role = (el.getAttribute && el.getAttribute("role")) || "";
+        return tag === "MD-MENU-ITEM" || tag === "MAT-OPTION" || role === "menuitem" || role === "menuitemradio" || role === "option";
+      }).length > 0;
+      if (hasMenu) return { alreadyOpen: true };
+      const btn = deepAll(document, (el) => {
+        const a = (el.getAttribute && el.getAttribute("aria-label")) || "";
+        return /(เลือกรุ่น|เลือกโมเดล|select model|choose model)/i.test(a);
+      })[0];
+      if (!btn) return { clicked: false };
+      const inner = (btn.shadowRoot && btn.shadowRoot.querySelector('button, [role="button"]')) || btn;
+      inner.focus && inner.focus();
+      inner.click();
+      return { clicked: true };
+    })()`;
+    const fb = await cdp.evalJs(clickTriggerFallbackJs, 5_000).catch(() => null);
+    if (fb?.clicked) await sleep(550);
 
     const targetNorm = String(selectedModel || "").trim().toLowerCase();
     const readAndPickJs = `(() => {
@@ -2025,6 +3020,8 @@ async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
       const models = [];
       let pickedEl = null;
       let pickedLabel = null;
+      let pickedExact = false;
+      let activeLabel = null;
       for (const el of items) {
         const raw = (el.innerText || el.textContent || "").trim();
         const lines = raw.split(/\\n+/).map((x) => cleanText(x)).filter(Boolean);
@@ -2033,9 +3030,21 @@ async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
         if (!label || seen.has(label.toLowerCase())) continue;
         seen.add(label.toLowerCase());
         models.push({ label, description });
-        if (target && !pickedEl) {
+        if (!activeLabel) {
+          const isSel =
+            el.selected === true ||
+            el.getAttribute?.("selected") !== null ||
+            el.getAttribute?.("aria-selected") === "true" ||
+            el.getAttribute?.("aria-checked") === "true";
+          if (isSel) activeLabel = label;
+        }
+        if (target && !pickedExact) {
           const low = label.toLowerCase();
-          if (low === target || low.includes(target) || target.includes(low)) {
+          if (low === target) {
+            pickedEl = el;
+            pickedLabel = label;
+            pickedExact = true;
+          } else if (!pickedEl && (low.includes(target) || target.includes(low))) {
             pickedEl = el;
             pickedLabel = label;
           }
@@ -2043,22 +3052,43 @@ async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
       }
       if (pickedEl) {
         const innerOpt = (pickedEl.shadowRoot && pickedEl.shadowRoot.querySelector('li, button, [role="menuitem"], [tabindex]')) || pickedEl;
-        try { innerOpt.focus && innerOpt.focus(); } catch {}
-        innerOpt.click();
-        return { models, picked: pickedLabel };
+        innerOpt.scrollIntoView && innerOpt.scrollIntoView({ block: "center" });
+        const pr = innerOpt.getBoundingClientRect();
+        return {
+          models,
+          activeLabel,
+          picked: pickedLabel,
+          pickX: Math.round(pr.left + pr.width / 2),
+          pickY: Math.round(pr.top + pr.height / 2),
+        };
       }
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }));
-      return { models, picked: null };
+      return { models, activeLabel, picked: null };
     })()`;
 
     const menuRes = await cdp.evalJs(readAndPickJs, 8_000).catch(() => null);
     if (Array.isArray(menuRes?.models) && menuRes.models.length > 0) {
       result.availableModels = menuRes.models;
     }
+    if (!result.currentModel && menuRes?.activeLabel) {
+      result.currentModel = menuRes.activeLabel;
+    }
     if (menuRes?.picked) {
+      if (menuRes.pickX > 0 && menuRes.pickY > 0) {
+        await cdpClickPoint(cdp, menuRes.pickX, menuRes.pickY);
+      } else {
+        await cdp.evalJs(`(() => {
+          const t = ${JSON.stringify(menuRes.picked.toLowerCase())};
+          function deepAll(r, o = []) { for (const e of r.querySelectorAll("*")) { o.push(e); if (e.shadowRoot) deepAll(e.shadowRoot, o); } return o; }
+          const hit = deepAll(document).find((e) => e.tagName === "MD-MENU-ITEM" && (e.innerText || "").trim().toLowerCase().startsWith(t));
+          hit?.click?.();
+        })()`, 4_000).catch(() => {});
+      }
       result.currentModel = menuRes.picked;
       emit?.("model", `Selected Enterprise model "${menuRes.picked}"`);
       await sleep(350);
+    } else {
+      await cdpPressEscape(cdp);
+      await cdp.evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }))`, 3_000).catch(() => {});
     }
   } catch {
     // best-effort
@@ -2101,7 +3131,133 @@ async function attachFilesToEnterprise(cdp, attachments, emit) {
   }
 }
 
-async function checkEnterpriseStatus({ profileDir, startUrl = "", headless = true, timeoutMs = 25_000 }) {
+function mergeEnterpriseSessionParam(resumeUrl, freshUrl) {
+  try {
+    const target = new URL(resumeUrl);
+    const fresh = new URL(freshUrl);
+    const freshIdx = fresh.searchParams.get("csesidx");
+    if (freshIdx) {
+      target.searchParams.set("csesidx", freshIdx);
+    }
+    return target.toString();
+  } catch {
+    return resumeUrl;
+  }
+}
+
+async function waitForEnterpriseReady(
+  cdp,
+  { timeoutMs = 40_000, portalUrl = null, resumeUrl = null, startedOnPortal = false, signal = null, emit = null }
+) {
+  let deadline = Date.now() + timeoutMs;
+  let state = null;
+  let retriedViaPortal = false;
+  let navigatedBackToResume = false;
+  let navigatedBackAt = 0;
+  let authWallSince = 0;
+  let aipassSignInHits = 0;
+  const resumeCidMatch = typeof resumeUrl === "string" ? resumeUrl.match(/\/cid\/([a-z0-9-]+)/i) : null;
+  const resumeSessionMatch = typeof resumeUrl === "string" ? resumeUrl.match(/\/session\/([a-z0-9-]+)/i) : null;
+  const expectedCidSeg = resumeCidMatch ? `/cid/${resumeCidMatch[1].toLowerCase()}` : null;
+  const expectedSessionSeg = resumeSessionMatch ? `/session/${resumeSessionMatch[1].toLowerCase()}` : null;
+
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error("Task cancelled");
+    if (!cdp.isOpen()) {
+      return {
+        ok: false,
+        needsAuth: false,
+        disconnected: true,
+        state,
+        error: "Browser CDP connection closed while waiting for Gemini Enterprise.",
+      };
+    }
+    state = await cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null);
+    if (!state && !cdp.isOpen()) {
+      return {
+        ok: false,
+        needsAuth: false,
+        disconnected: true,
+        state,
+        error: "Browser CDP connection closed while waiting for Gemini Enterprise.",
+      };
+    }
+    if (state?.isAipassSignIn) {
+      aipassSignInHits += 1;
+      if (aipassSignInHits >= 2) {
+        return {
+          ok: false,
+          needsAuth: true,
+          state,
+          error: `Sign-in required on AiPASS (${state.url}). Run Takeover Login to sign in.`,
+        };
+      }
+    } else {
+      aipassSignInHits = 0;
+    }
+
+    if (state?.isAuthWall && !state.isAipassSignIn) {
+      if (!authWallSince) authWallSince = Date.now();
+      const authGraceMs = startedOnPortal && !retriedViaPortal ? 12_000 : 3_500;
+      if (Date.now() - authWallSince >= authGraceMs) {
+        if (portalUrl && !retriedViaPortal) {
+          retriedViaPortal = true;
+          authWallSince = 0;
+          deadline = Math.max(deadline, Date.now() + 30_000);
+          emit?.("auth", `Enterprise hit auth wall; refreshing SSO via ${portalUrl}`);
+          await cdp.send("Page.navigate", { url: portalUrl }, 15_000).catch(() => {});
+          await sleep(1800);
+          continue;
+        }
+        return {
+          ok: false,
+          needsAuth: true,
+          state,
+          error: `Sign-in required on Gemini Enterprise (${state.url}). Run Takeover Login first.`,
+        };
+      }
+    } else {
+      authWallSince = 0;
+    }
+
+    if (state?.hasComposer) {
+      if (retriedViaPortal && resumeUrl && isEnterpriseDirectUrl(resumeUrl) && !navigatedBackToResume) {
+        navigatedBackToResume = true;
+        navigatedBackAt = Date.now();
+        deadline = Math.max(deadline, navigatedBackAt + 20_000);
+        const resumeTarget = mergeEnterpriseSessionParam(resumeUrl, state.url || "");
+        emit?.("resume", "SSO refreshed via AiPASS; returning to Enterprise thread");
+        await cdp.send("Page.navigate", { url: resumeTarget }, 15_000).catch(() => {});
+        await sleep(1500);
+        continue;
+      }
+      if (navigatedBackToResume && expectedCidSeg) {
+        const curLower = String(state.url || "").toLowerCase();
+        const cidReady = curLower.includes(expectedCidSeg);
+        const sessionReady = !expectedSessionSeg || curLower.includes(expectedSessionSeg);
+        if (!cidReady || !sessionReady) {
+          if (Date.now() - navigatedBackAt < 15_000) {
+            await sleep(600);
+            continue;
+          }
+          emit?.("resume_warn", `Enterprise resume URL did not settle on expected thread within 15s (url=${state.url || "unknown"})`);
+        }
+      }
+      return { ok: true, needsAuth: false, state };
+    }
+    await sleep(700);
+  }
+
+  return {
+    ok: false,
+    needsAuth: authWallSince > 0 || aipassSignInHits > 0,
+    state,
+    error: `Gemini Enterprise composer did not load (${state?.url || portalUrl || DEFAULT_ENTERPRISE_URL}).`,
+  };
+}
+
+async function checkEnterpriseStatus({ profileDir, startUrl = "", headless = true, timeoutMs = 35_000 }) {
+  const portalUrl = isEnterprisePortalUrl(startUrl) ? startUrl.trim() : null;
   const targetUrl = isEnterpriseUrl(startUrl) ? startUrl.trim() : DEFAULT_ENTERPRISE_URL;
   const browser = await launchProfileBrowser({
     profileDir,
@@ -2109,25 +3265,16 @@ async function checkEnterpriseStatus({ profileDir, startUrl = "", headless = tru
     url: targetUrl,
   });
   try {
-    const deadline = Date.now() + timeoutMs;
-    let state = null;
-    while (Date.now() < deadline) {
-      state = await browser.cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null);
-      if (state?.isAuthWall) {
-        return {
-          ok: false,
-          needsAuth: true,
-          error: `Sign-in required on Gemini Enterprise (${state.url}). Run Takeover Login first.`,
-        };
-      }
-      if (state?.hasComposer) break;
-      await sleep(700);
-    }
-    if (!state?.hasComposer) {
+    const ready = await waitForEnterpriseReady(browser.cdp, {
+      timeoutMs: Math.max(timeoutMs, portalUrl ? 40_000 : timeoutMs),
+      portalUrl,
+      startedOnPortal: Boolean(portalUrl && targetUrl === portalUrl),
+    });
+    if (!ready.ok) {
       return {
         ok: false,
-        needsAuth: true,
-        error: `Gemini Enterprise composer did not load (${state?.url || targetUrl}).`,
+        needsAuth: Boolean(ready.needsAuth),
+        error: ready.error,
       };
     }
     await sleep(500);
@@ -2163,8 +3310,10 @@ async function runGeminiEnterpriseWorker({
   onBrowserLaunched,
   onEvent,
 }) {
-  const startUrl = isEnterpriseUrl(resumeTabUrl)
-    ? resumeTabUrl.trim()
+  const portalUrl = isEnterprisePortalUrl(configuredStartUrl) ? configuredStartUrl.trim() : null;
+  const resumeUrl = isEnterpriseDirectUrl(resumeTabUrl) ? resumeTabUrl.trim() : null;
+  const startUrl = resumeUrl
+    ? resumeUrl
     : isEnterpriseUrl(configuredStartUrl)
       ? configuredStartUrl.trim()
       : DEFAULT_ENTERPRISE_URL;
@@ -2190,33 +3339,24 @@ async function runGeminiEnterpriseWorker({
   };
 
   try {
-    const readyDeadline = Date.now() + 45_000;
-    let state = null;
-    while (Date.now() < readyDeadline) {
-      if (signal?.aborted) throw new Error("Task cancelled");
-      state = await browser.cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null);
-      if (state?.isAuthWall) {
-        return {
-          outcome: "needs_auth",
-          tabUrl: state.url,
-          browserBin: browser.browserBin || null,
-          isHeadlessShell: Boolean(browser.isHeadlessShell),
-          error: `Gemini Enterprise sign-in required (${state.url}). Run Takeover Login to sign in.`,
-        };
-      }
-      if (state?.hasComposer) break;
-      await sleep(700);
-    }
-
-    if (!state?.hasComposer) {
+    const ready = await waitForEnterpriseReady(browser.cdp, {
+      timeoutMs: 50_000,
+      portalUrl,
+      resumeUrl,
+      startedOnPortal: Boolean(portalUrl && startUrl === portalUrl),
+      signal,
+      emit,
+    });
+    if (!ready.ok) {
       return {
-        outcome: "needs_auth",
-        tabUrl: state?.url || startUrl,
+        outcome: ready.needsAuth ? "needs_auth" : "failed",
+        tabUrl: ready.state?.url || startUrl,
         browserBin: browser.browserBin || null,
         isHeadlessShell: Boolean(browser.isHeadlessShell),
-        error: `Gemini Enterprise composer did not load within 45s (url=${state?.url || startUrl}).`,
+        error: ready.error,
       };
     }
+    const state = ready.state;
 
     emit(
       "ready",
@@ -2366,6 +3506,8 @@ async function runGeminiEnterpriseWorker({
 
     const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 300) * 1000;
     let seenNew = false;
+    let stabilized = false;
+    let cdpDisconnected = false;
     let stableCount = 0;
     let prevSig = "";
     let lastTabUrl = state.url;
@@ -2381,7 +3523,15 @@ async function runGeminiEnterpriseWorker({
           error: "Cancelled by user",
         };
       }
+      if (!browser.cdp.isOpen()) {
+        cdpDisconnected = true;
+        break;
+      }
       const st = await browser.cdp.evalJs(buildEnterpriseStateJs(), 10_000).catch(() => null);
+      if (!st && !browser.cdp.isOpen()) {
+        cdpDisconnected = true;
+        break;
+      }
       if (st) {
         if (st.url) lastTabUrl = st.url;
         if (st.isGen || st.count > before.count || st.lastHash !== before.lastHash) {
@@ -2391,7 +3541,10 @@ async function runGeminiEnterpriseWorker({
           const sig = `${st.count}:${st.lastLen}:${st.lastHash}`;
           if (sig === prevSig) {
             stableCount += 1;
-            if (stableCount >= 2) break;
+            if (stableCount >= 2) {
+              stabilized = true;
+              break;
+            }
           } else {
             prevSig = sig;
             stableCount = 0;
@@ -2403,11 +3556,34 @@ async function runGeminiEnterpriseWorker({
       await sleep(1500);
     }
 
+    if (cdpDisconnected) {
+      return {
+        outcome: "failed",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: "Browser CDP connection closed while waiting for Gemini Enterprise response.",
+      };
+    }
+
     const extracted = await browser.cdp.evalJs(buildEnterpriseExtractJs(), 15_000).catch(() => null);
+    if (!extracted && !browser.cdp.isOpen()) {
+      return {
+        outcome: "failed",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: "Browser CDP connection closed while extracting Gemini Enterprise response.",
+      };
+    }
     if (extracted?.url) lastTabUrl = extracted.url;
     const answer = String(extracted?.text || "").trim();
 
-    if (Date.now() >= deadline && !seenNew) {
+    if (Date.now() >= deadline && (!seenNew || !stabilized || !answer)) {
       return {
         outcome: "timeout",
         tabUrl: lastTabUrl,
@@ -2415,7 +3591,9 @@ async function runGeminiEnterpriseWorker({
         isHeadlessShell: Boolean(browser.isHeadlessShell),
         availableModels: modelInfo.availableModels,
         currentModel: modelInfo.currentModel,
-        error: `Timed out after ${timeoutSec}s waiting for a new Gemini Enterprise response.`,
+        error: !seenNew
+          ? `Timed out after ${timeoutSec}s waiting for a new Gemini Enterprise response.`
+          : `Timed out after ${timeoutSec}s before Gemini Enterprise finished streaming.`,
       };
     }
 
@@ -2431,6 +3609,954 @@ async function runGeminiEnterpriseWorker({
       images: [],
       chips: [],
       answer: answer || "(Enterprise worker finished without text output)",
+    };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+// ── AiPASS (de.aipass.net) Multi-Model Chat Adapter ──────────────────────────
+
+function parseAipassQuota(payload) {
+  const cs = payload?.creditStatus;
+  const c = cs?.credits;
+  if (!c) return null;
+  const toFiniteNum = (v) => (v == null || v === "" || typeof v === "boolean" ? NaN : Number(v));
+  const decimals =
+    Number.isInteger(cs?.creditsDecimals) && cs.creditsDecimals >= 0 && cs.creditsDecimals <= 18
+      ? cs.creditsDecimals
+      : 6;
+  const scale = 10 ** decimals;
+  const limitRaw = toFiniteNum(c.limit);
+  const usedRaw = toFiniteNum(c.used);
+  const availRaw = toFiniteNum(c.available);
+  if (!Number.isFinite(limitRaw) || limitRaw <= 0) return null;
+  if (!Number.isFinite(usedRaw) && !Number.isFinite(availRaw)) return null;
+  const limit = Math.round(limitRaw / scale);
+  const used = Number.isFinite(usedRaw)
+    ? Math.max(0, Math.round(usedRaw / scale))
+    : Math.max(0, limit - Math.round(availRaw / scale));
+  const available = Number.isFinite(availRaw)
+    ? Math.max(0, Math.round(availRaw / scale))
+    : Math.max(0, limit - used);
+  const rawRatio = Number.isFinite(usedRaw)
+    ? usedRaw / limitRaw
+    : (limitRaw - availRaw) / limitRaw;
+  const pct = Number.isFinite(rawRatio)
+    ? Math.max(0, Math.min(100, Math.round(rawRatio * 100)))
+    : 0;
+  const resetAt = typeof cs?.periodEndsAt === "string" && cs.periodEndsAt ? cs.periodEndsAt : null;
+  return {
+    currentUsedPct: pct,
+    weeklyUsedPct: null,
+    currentResetAt: resetAt,
+    currentResetText: `คงเหลือ ${available.toLocaleString("en-US")} / ${limit.toLocaleString("en-US")} เครดิต`,
+    weeklyResetAt: null,
+    weeklyResetText: null,
+    creditsLimit: limit,
+    creditsUsed: used,
+    creditsAvailable: available,
+  };
+}
+
+async function readAipassQuotaAndSession(cdp) {
+  try {
+    const res = await cdp.send(
+      "Runtime.evaluate",
+      {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          let quota = null;
+          let email = null;
+          try {
+            const qr = await fetch("/loaders/get-usage-quota", { credentials: "include" });
+            if (qr.ok) quota = await qr.json();
+          } catch {}
+          try {
+            const sr = await fetch("/api/v1/auth/get-session", { credentials: "include" });
+            if (sr.ok) {
+              const sj = await sr.json();
+              if (typeof sj?.user?.email === "string" && sj.user.email.trim()) {
+                email = sj.user.email.trim().toLowerCase();
+              }
+            }
+          } catch {}
+          return { quota, email };
+        })()`,
+      },
+      10_000
+    );
+    const val = res?.result?.value || {};
+    return {
+      quota: parseAipassQuota(val.quota),
+      email: val.email || null,
+    };
+  } catch {
+    return { quota: null, email: null };
+  }
+}
+
+function buildAipassStateJs() {
+  return `(() => {
+    const href = location.href || "";
+    const isAuthWall =
+      /^https:\\/\\/de\\.aipass\\.net\\/sign-in/i.test(href) ||
+      /^https:\\/\\/(accounts|auth\\.cloud)\\.google(?:\\.com)?(?:[/?#]|$)/i.test(href);
+    const onChat = /^https:\\/\\/de\\.aipass\\.net\\/chat/i.test(href);
+    const box = onChat ? document.querySelector("textarea") : null;
+    const stopBtn = Array.from(document.querySelectorAll("button")).find((b) => {
+      const r = b.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const label = ((b.getAttribute("aria-label") || "") + " " + (b.innerText || "")).trim();
+      return /stop generating|หยุดสร้าง|หยุดตอบ/i.test(label);
+    });
+    const turns = Array.from(document.querySelectorAll('[data-role="assistant"]'));
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const mdBlocks = lastTurn ? Array.from(lastTurn.querySelectorAll(".markdown-content")) : [];
+    const lastEl = mdBlocks.length > 0 ? mdBlocks[mdBlocks.length - 1] : lastTurn;
+    const t = lastEl ? (lastEl.innerText || "").trim() : "";
+    let h = 5381;
+    for (let i = 0; i < t.length; i++) {
+      h = ((h << 5) + h + t.charCodeAt(i)) | 0;
+    }
+    return {
+      isAuthWall,
+      onChat,
+      hasComposer: Boolean(box),
+      isGen: Boolean(stopBtn),
+      count: turns.length,
+      lastLen: t.length,
+      lastHash: h,
+      url: href,
+    };
+  })()`;
+}
+
+function buildAipassExtractJs() {
+  return `(() => {
+    const BT = String.fromCharCode(96);
+    const SKIP_TAGS = new Set(["style", "script", "noscript", "button", "svg"]);
+    const MATH_SEL = '[data-math], [data-latex], [data-tex], .math-inline, .math-block, .katex-display, .katex, mjx-container, math';
+    const MATH_SKIP_SEL = '.katex-html, .katex-mathml, mjx-assistive-mml';
+    const stripZw = (s) => String(s || "").replace(/[\\u200b\\ufeff]/g, "");
+    const getChildren = (el) => { return Array.from(el.childNodes); };
+    const queryOne = (el, sel) => { return (el.querySelector && el.querySelector(sel)) || null; };
+    const cleanInline = (s) => stripZw(s).replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n[ \\t]+/g, "\\n").replace(/[ \\t]{2,}/g, " ").replace(/\\n{3,}/g, "\\n\\n").trim();
+    const wrapInline = (open, close, s) => {
+      if (!s || !s.trim()) return s || "";
+      const m = s.match(/^(\\s*)([\\s\\S]*?)(\\s*)$/);
+      if (!m[2].includes("\\n")) return m[1] + open + m[2] + close + m[3];
+      return m[1] + m[2].split("\\n").map((ln) => {
+        const lm = ln.match(/^([ \\t]*)([\\s\\S]*?)([ \\t]*)$/);
+        return lm[2] ? lm[1] + open + lm[2] + close + lm[3] : ln;
+      }).join("\\n") + m[3];
+    };
+    const isBlockMath = (el) => {
+      const t = el.tagName.toLowerCase();
+      if (t === "div" || el.getAttribute("display") === "block") return true;
+      const cls = typeof el.className === "string" ? el.className : "";
+      if (/\\b(math-block|katex-display)\\b/.test(cls)) return true;
+      return Boolean(queryOne(el, '.katex-display, math[display="block"]'));
+    };
+    const extractMath = (el) => {
+      let tex = el.getAttribute("data-math") || el.getAttribute("data-latex") || el.getAttribute("data-tex") || "";
+      if (!tex) {
+        const ann = queryOne(el, 'annotation[encoding="application/x-tex"], annotation, script[type^="math/tex"]');
+        if (ann) tex = ann.textContent || "";
+      }
+      tex = stripZw(tex).replace(/\\r\\n?/g, "\\n").trim();
+      if (!tex) {
+        const clone = el.cloneNode(true);
+        if (clone.querySelectorAll) clone.querySelectorAll(".katex-mathml, mjx-assistive-mml").forEach((n) => n.remove());
+        return stripZw(clone.textContent || "").replace(/\\s+/g, " ").trim();
+      }
+      return (isBlockMath(el) || tex.includes("\\n")) ? ("\\n$$\\n" + tex + "\\n$$\\n\\n") : ("$" + tex + "$");
+    };
+    const renderCodeBlock = (node) => {
+      const pre = node.tagName.toLowerCase() === "pre" ? node : queryOne(node, "pre");
+      if (!pre) return "";
+      const code = queryOne(pre, "code");
+      const cls = (code && typeof code.className === "string" ? code.className : "") || "";
+      const lang = (cls.match(/language-([\\w+#.-]+)/i) || [])[1] || "";
+      const body = stripZw(code ? code.textContent : pre.textContent || "").replace(/\\r\\n?/g, "\\n").replace(/\\n+$/, "");
+      if (!body.trim()) return "";
+      const fence = BT.repeat(body.includes(BT.repeat(3)) ? 4 : 3);
+      return fence + lang + "\\n" + body + "\\n" + fence;
+    };
+    const renderInline = (node) => {
+      if (!node) return "";
+      if (node.nodeType === 3) {
+        const raw = stripZw(node.textContent || "");
+        const ws = (node.parentElement && window.getComputedStyle) ? (window.getComputedStyle(node.parentElement).whiteSpace || "") : "";
+        return /^(pre|pre-wrap|pre-line|break-spaces)$/i.test(ws) ? raw.replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+/g, " ") : raw.replace(/[\\t\\r\\n ]+/g, " ");
+      }
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName.toLowerCase();
+      if (SKIP_TAGS.has(tag)) return "";
+      if (node.matches && node.matches(MATH_SKIP_SEL)) return "";
+      if (tag === "br") return "\\n";
+      if (node.matches && node.matches(MATH_SEL)) return extractMath(node).trim();
+      if (tag === "code") {
+        const raw = stripZw(node.textContent || "").replace(/\\r\\n?/g, " ").replace(/\\n/g, " ");
+        if (!raw) return "";
+        const ticks = raw.includes(BT) ? BT + BT : BT;
+        const pad = raw.startsWith(BT) || raw.endsWith(BT) ? " " : "";
+        return ticks + pad + raw + pad + ticks;
+      }
+      let out = "";
+      for (const ch of getChildren(node)) out += renderInline(ch);
+      if (tag === "strong" || tag === "b") return wrapInline("**", "**", out);
+      if (tag === "em" || tag === "i") return wrapInline("*", "*", out);
+      if (tag === "del" || tag === "s" || tag === "strike") return wrapInline("~~", "~~", out);
+      if (tag === "u") return wrapInline("<u>", "</u>", out);
+      if (tag === "sup") return wrapInline("<sup>", "</sup>", out);
+      if (tag === "sub") return wrapInline("<sub>", "</sub>", out);
+      if (tag === "a") {
+        const href = (node.getAttribute("href") || "").trim();
+        const label = cleanInline(out);
+        return href ? (label ? "[" + label + "](" + href + ")" : href) : out;
+      }
+      return out;
+    };
+    const renderTable = (tableEl) => {
+      const root = tableEl;
+      const rows = Array.from(root.querySelectorAll("tr")).filter((tr) => tr.closest("table") === tableEl || !tr.closest("table"));
+      const matrix = [];
+      let aligns = null;
+      for (const row of rows) {
+        const cells = Array.from(row.children).filter((c) => /^(th|td)$/i.test(c.tagName));
+        if (!cells.length) continue;
+        if (!matrix.length) {
+          aligns = cells.map((c) => {
+            const al = ((c.style && c.style.textAlign) || c.getAttribute("align") || "").toLowerCase();
+            if (al === "center") return ":---:";
+            if (al === "right" || al === "end") return "---:";
+            if (al === "left" || al === "start") return ":---";
+            return "---";
+          });
+        }
+        matrix.push(cells.map((c) => cleanInline(renderInline(c)).replace(/\\n+/g, " ").replace(/\\|/g, "\\\\|")));
+      }
+      if (!matrix.length) return "";
+      const cols = Math.max(...matrix.map((r) => r.length));
+      const pad = (r) => { const a = r.slice(); while (a.length < cols) a.push(""); return "| " + a.join(" | ") + " |"; };
+      const sep = Array.from({ length: cols }, (_, i) => (aligns && aligns[i]) || "---");
+      return [pad(matrix[0]), "| " + sep.join(" | ") + " |", ...matrix.slice(1).map(pad)].join("\\n");
+    };
+    const renderList = (listEl, baseIndent) => {
+      const isOl = listEl.tagName.toLowerCase() === "ol";
+      const startAttr = parseInt(listEl.getAttribute("start") || "1", 10);
+      let num = Number.isFinite(startAttr) ? startAttr : 1;
+      const items = getChildren(listEl).filter((c) => c.nodeType === 1 && c.tagName.toLowerCase() === "li");
+      const lines = [];
+      for (const li of items) {
+        const valAttr = parseInt(li.getAttribute("value") || "", 10);
+        if (isOl && Number.isFinite(valAttr)) num = valAttr;
+        const marker = isOl ? (num++ + ". ") : "- ";
+        const contIndent = baseIndent + " ".repeat(marker.length);
+        const segs = [];
+        let buf = "";
+        const flush = () => { const t = cleanInline(buf); if (t) segs.push({ kind: "text", val: t }); buf = ""; };
+        const visit = (parent) => {
+          for (const ch of getChildren(parent)) {
+            if (ch.nodeType === 1) {
+              const t = ch.tagName.toLowerCase();
+              if (SKIP_TAGS.has(t) || (ch.matches && ch.matches(MATH_SKIP_SEL))) continue;
+              if (t === "ul" || t === "ol") { flush(); const sub = renderList(ch, contIndent); if (sub) segs.push({ kind: "raw", val: sub }); continue; }
+              if (t === "pre") { flush(); const cm = renderCodeBlock(ch); if (cm) segs.push({ kind: "text", val: cm }); continue; }
+              if (t === "table") { flush(); const tm = renderTable(ch); if (tm) segs.push({ kind: "text", val: tm }); continue; }
+              if (t === "blockquote") { flush(); const bm = toMd(ch).trim(); if (bm) segs.push({ kind: "text", val: bm }); continue; }
+              if (t === "p" || t === "div" || /^h[1-6]$/.test(t)) {
+                if (queryOne(ch, "ul, ol, pre, table, blockquote")) { flush(); visit(ch); }
+                else { flush(); const pt = cleanInline(renderInline(ch)); if (pt) segs.push({ kind: "text", val: /^h[1-6]$/.test(t) ? ("**" + pt + "**") : pt }); }
+                continue;
+              }
+            }
+            buf += renderInline(ch);
+          }
+        };
+        visit(li);
+        flush();
+        let placed = false;
+        for (const seg of segs) {
+          if (seg.kind === "raw") {
+            if (!placed) { lines.push(baseIndent + marker.trimEnd()); placed = true; }
+            lines.push(seg.val);
+          } else {
+            for (const sl of seg.val.split("\\n")) {
+              if (!placed) { lines.push(baseIndent + marker + sl); placed = true; }
+              else { lines.push(sl ? (contIndent + sl) : ""); }
+            }
+          }
+        }
+      }
+      return lines.join("\\n");
+    };
+    function toMd(node) {
+      if (!node) return "";
+      if (node.nodeType === 3) {
+        const raw = stripZw(node.textContent || "");
+        const ws = (node.parentElement && window.getComputedStyle) ? (window.getComputedStyle(node.parentElement).whiteSpace || "") : "";
+        return /^(pre|pre-wrap|pre-line|break-spaces)$/i.test(ws) ? raw.replace(/\\r\\n?/g, "\\n").replace(/[ \\t]+/g, " ") : raw.replace(/[\\t\\r\\n ]+/g, " ");
+      }
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName.toLowerCase();
+      if (SKIP_TAGS.has(tag)) return "";
+      if (node.matches && node.matches(MATH_SKIP_SEL)) return "";
+      if (tag === "br") return "\\n";
+      if (tag === "hr") return "\\n---\\n\\n";
+      if (node.matches && node.matches(MATH_SEL)) return extractMath(node);
+      if (tag === "pre") { const cm = renderCodeBlock(node); return cm ? ("\\n" + cm + "\\n\\n") : ""; }
+      if (tag === "table") { const tm = renderTable(node); return tm ? ("\\n" + tm + "\\n\\n") : ""; }
+      if (tag === "ul" || tag === "ol") { const lm = renderList(node, ""); return lm ? ("\\n" + lm + "\\n\\n") : ""; }
+      if (/^h[1-6]$/.test(tag)) { const ht = cleanInline(renderInline(node)).replace(/\\n+/g, " "); return ht ? ("\\n" + "#".repeat(Number(tag[1])) + " " + ht + "\\n\\n") : ""; }
+      if (tag === "blockquote") {
+        let inner = "";
+        for (const ch of getChildren(node)) inner += toMd(ch);
+        const s = inner.replace(/\\n{3,}/g, "\\n\\n").trim();
+        return s ? ("\\n" + s.split("\\n").map((ln) => (ln ? "> " + ln : ">")).join("\\n") + "\\n\\n") : "";
+      }
+      if (tag === "p") {
+        if (!queryOne(node, "pre, table, ul, ol, blockquote")) {
+          const s = cleanInline(renderInline(node));
+          return s ? (s + "\\n\\n") : "";
+        }
+      }
+      if (tag === "code" || tag === "strong" || tag === "b" || tag === "em" || tag === "i" || tag === "del" || tag === "s" || tag === "strike" || tag === "u" || tag === "sup" || tag === "sub" || tag === "a") {
+        return renderInline(node);
+      }
+      let inner = "";
+      for (const ch of getChildren(node)) inner += toMd(ch);
+      if (tag === "div" || tag === "section" || tag === "article") {
+        const s = inner.trim();
+        return s ? (s + "\\n\\n") : "";
+      }
+      return inner;
+    }
+    const turns = Array.from(document.querySelectorAll('[data-role="assistant"]'));
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const mdBlocks = lastTurn ? Array.from(lastTurn.querySelectorAll(".markdown-content")) : [];
+    const lastEl = mdBlocks.length > 0 ? mdBlocks[mdBlocks.length - 1] : lastTurn;
+    const text = lastEl ? toMd(lastEl).replace(/\\n{3,}/g, "\\n\\n").trim() : "";
+    return { text, count: turns.length, url: location.href };
+  })()`;
+}
+
+async function discoverAndSelectAipassModel(cdp, selectedModel, emit) {
+  const result = { currentModel: null, availableModels: [], matchedRequested: !selectedModel };
+  const targetNorm = String(selectedModel || "").trim().toLowerCase();
+  const pickTriggerHelper = `
+    const clean = (s) => (s || "").replace(/\\s+/g, " ").trim();
+    const modelRe = /^(Auto|Gemini|GLM|Kimi|Llama|Mistral|OpenThai|Claude|DeepSeek|GPT|Qwen|MiniMax|Grok)\\b/i;
+    const ta = Array.from(document.querySelectorAll("textarea")).find((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width >= 100 && r.height >= 16;
+    }) || null;
+    const taR = ta ? ta.getBoundingClientRect() : null;
+    const inComposerBand = (b) => {
+      if (!taR) return false;
+      const r = b.getBoundingClientRect();
+      return (
+        r.left >= taR.left - 40 &&
+        r.right <= taR.right + 40 &&
+        r.top >= taR.top - 20 &&
+        r.top <= taR.bottom + 140
+      );
+    };
+    const inNav = (b) => Boolean(b.closest("aside, nav"));
+    const btns = Array.from(document.querySelectorAll("button")).filter((b) => {
+      if (b.disabled) return false;
+      const r = b.getBoundingClientRect();
+      if (r.width < 36 || r.height < 18 || r.width > 360 || r.height > 72) return false;
+      const txt = clean(b.innerText || b.textContent || "");
+      return txt.length > 0 && txt.length <= 60 && modelRe.test(txt);
+    });
+    btns.sort((a, b) => {
+      const ia = inComposerBand(a) ? 0 : 1;
+      const ib = inComposerBand(b) ? 0 : 1;
+      if (ia !== ib) return ia - ib;
+      const na = inNav(a) ? 1 : 0;
+      const nb = inNav(b) ? 1 : 0;
+      if (na !== nb) return na - nb;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      if (Math.abs(rb.top - ra.top) > 30) return rb.top - ra.top;
+      return ra.left - rb.left;
+    });
+    const trigger = btns[0] || null;
+  `;
+  const findTriggerJs = `(() => {${pickTriggerHelper}
+    if (!trigger) return { ok: false };
+    const r = trigger.getBoundingClientRect();
+    return {
+      ok: true,
+      current: clean(trigger.innerText || trigger.textContent || ""),
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      inComposerBand: inComposerBand(trigger),
+    };
+  })()`;
+
+  try {
+    const trigger = await cdp.evalJs(findTriggerJs, 8_000).catch(() => null);
+    if (!trigger?.ok) return result;
+    result.currentModel = trigger.current || null;
+
+    if (trigger.x > 0 && trigger.y > 0) {
+      await cdpClickPoint(cdp, trigger.x, trigger.y);
+    }
+    const dlgDeadline = Date.now() + 4_500;
+    let dlgOpen = false;
+    while (Date.now() < dlgDeadline) {
+      dlgOpen = await cdp
+        .evalJs(`Boolean(document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]'))`, 3_000)
+        .catch(() => false);
+      if (dlgOpen) break;
+      await sleep(250);
+    }
+    if (!dlgOpen) {
+      await cdp.evalJs(`(() => {${pickTriggerHelper}
+        trigger?.click?.();
+      })()`, 3_000).catch(() => {});
+      await sleep(500);
+      dlgOpen = await cdp
+        .evalJs(`Boolean(document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]'))`, 3_000)
+        .catch(() => false);
+      if (!dlgOpen) {
+        if (targetNorm && result.currentModel && result.currentModel.toLowerCase() === targetNorm) {
+          result.matchedRequested = true;
+        }
+        return result;
+      }
+    }
+
+    // Click "สนทนา" tab inside the dialog when present
+    const tabRes = await cdp.evalJs(`(() => {
+      const dlg = document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]');
+      if (!dlg) return null;
+      const tab = Array.from(dlg.querySelectorAll('button, [role="tab"]')).find(
+        (el) => (el.innerText || "").trim() === "สนทนา"
+      );
+      if (!tab) return null;
+      const r = tab.getBoundingClientRect();
+      tab.click();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`, 4_000).catch(() => null);
+    if (tabRes) await sleep(350);
+
+    const scanAndPickJs = `(() => {
+      const target = ${JSON.stringify(targetNorm)};
+      const dlg = document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]');
+      if (!dlg) return { models: [], picked: null };
+      const clean = (s) => (s || "").replace(/\\s+/g, " ").trim();
+      const isActiveText = (t) => /^(เลือกแล้ว|ใช้งานอยู่|selected|active)$/i.test(t);
+      const isPickText = (t) => /^(เลือก|select)$/i.test(t) || isActiveText(t);
+      const isNoiseLine = (t) =>
+        !t ||
+        isPickText(t) ||
+        /^(ใหม่|new|beta|pro|hot|แนะนำ|recommended|ยอดนิยม|popular|ตั้งค่าเพิ่มเติม|more settings)$/i.test(t);
+
+      const pickBtns = Array.from(dlg.querySelectorAll("button")).filter((b) => {
+        const txt = clean(b.innerText || "");
+        if (!isPickText(txt)) return false;
+        const isDisabled = b.disabled || b.getAttribute("aria-disabled") === "true";
+        // Retain disabled buttons when they represent the currently active model
+        return !isDisabled || isActiveText(txt);
+      });
+
+      const seen = new Set(["auto"]);
+      const models = [{ label: "Auto", description: "เลือกโมเดลให้อัตโนมัติ" }];
+      let exactCandidate = null;
+
+      for (const btn of pickBtns) {
+        let card = btn.parentElement;
+        while (card && card !== dlg) {
+          const parent = card.parentElement;
+          if (!parent || parent === dlg) break;
+          const countInParent = Array.from(parent.querySelectorAll("button")).filter((x) =>
+            isPickText(clean(x.innerText || ""))
+          ).length;
+          if (countInParent > 1) break;
+          card = parent;
+        }
+        if (!card) continue;
+        const lines = (card.innerText || "")
+          .split(/\\n+/)
+          .map((x) => clean(x))
+          .filter((x) => !isNoiseLine(x));
+        const headingEl = card.querySelector("h1, h2, h3, h4, h5, [class*='font-semibold'], [class*='font-bold']");
+        const heading = headingEl ? clean(headingEl.innerText || "") : "";
+        const label = (heading && !isNoiseLine(heading) && heading.length <= 60 ? heading : (lines[0] || "")).slice(0, 60);
+        if (!label || seen.has(label.toLowerCase())) continue;
+        seen.add(label.toLowerCase());
+        const descParts = lines.filter((l) => l !== label).slice(0, 2);
+        const description = descParts.join(" · ").slice(0, 120);
+        models.push({ label, description });
+
+        if (target) {
+          const low = label.toLowerCase();
+          if (low === target && !exactCandidate) {
+            exactCandidate = { btn, label, already: isActiveText(clean(btn.innerText || "")) };
+          }
+        }
+      }
+
+      if (target === "auto") {
+        const autoBtn = Array.from(dlg.querySelectorAll('button, [role="button"], [role="option"]')).find((el) => {
+          const txt = clean(el.innerText || "");
+          return /^auto(\\s|$|·|-)/i.test(txt) && !el.disabled;
+        });
+        if (autoBtn) {
+          autoBtn.scrollIntoView && autoBtn.scrollIntoView({ block: "center" });
+          autoBtn.click();
+          const confirmBtn = Array.from(dlg.querySelectorAll("button")).find((b) => /^(ยืนยัน|confirm)$/i.test(clean(b.innerText || "")) && !b.disabled);
+          if (confirmBtn) confirmBtn.click();
+          return { models, picked: "Auto" };
+        }
+      }
+
+      const chosen = exactCandidate;
+      if (chosen) {
+        if (!chosen.already) {
+          chosen.btn.scrollIntoView && chosen.btn.scrollIntoView({ block: "center" });
+          chosen.btn.click();
+        }
+        return { models, picked: chosen.label, already: chosen.already };
+      }
+
+      return { models, picked: null };
+    })()`;
+
+    const scanRes = await cdp.evalJs(scanAndPickJs, 8_000).catch(() => null);
+    if (Array.isArray(scanRes?.models) && scanRes.models.length > 0) {
+      result.availableModels = scanRes.models;
+    }
+
+    if (scanRes?.picked) {
+      await sleep(350);
+      // Confirm button fallback if dialog stayed open
+      await cdp.evalJs(`(() => {
+        const dlg = document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]');
+        if (!dlg) return;
+        const confirmBtn = Array.from(dlg.querySelectorAll("button")).find(
+          (b) => /^(ยืนยัน|confirm)$/i.test((b.innerText || "").trim()) && !b.disabled
+        );
+        if (confirmBtn) confirmBtn.click();
+      })()`, 3_000).catch(() => {});
+      await sleep(250);
+      const stillOpen = await cdp
+        .evalJs(`Boolean(document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]'))`, 2_000)
+        .catch(() => false);
+      if (stillOpen) await cdpPressEscape(cdp);
+      const afterTrigger = await cdp.evalJs(findTriggerJs, 4_000).catch(() => null);
+      const normModel = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (afterTrigger?.current) {
+        result.currentModel = afterTrigger.current;
+      }
+      const verified = Boolean(afterTrigger?.current && normModel(afterTrigger.current) === normModel(scanRes.picked));
+      result.matchedRequested = verified;
+      if (verified) {
+        emit?.("model", `Selected AiPASS model "${afterTrigger.current}"`);
+      } else {
+        emit?.("model_warn", `Clicked AiPASS model "${scanRes.picked}" but trigger shows "${afterTrigger?.current || "unknown"}"`);
+      }
+    } else {
+      await cdpPressEscape(cdp);
+      await sleep(200);
+      await cdp.evalJs(`(() => {
+        const dlg = document.querySelector('[role="dialog"], [data-radix-popper-content-wrapper]');
+        if (!dlg) return;
+        const closeBtn = dlg.querySelector('button[aria-label*="Close" i], button[aria-label*="ปิด" i]');
+        closeBtn?.click?.();
+      })()`, 2_000).catch(() => {});
+      if (targetNorm && result.currentModel && result.currentModel.toLowerCase() === targetNorm) {
+        result.matchedRequested = true;
+      }
+    }
+  } catch {
+    await cdpPressEscape(cdp);
+  }
+  return result;
+}
+
+async function attachFilesToAipass(cdp, attachments, emit) {
+  const validFiles = (attachments || []).filter((p) => typeof p === "string" && fs.existsSync(p));
+  if (!validFiles.length) return;
+  try {
+    await cdp.send("DOM.getDocument", { depth: 0 }, 10_000);
+    const evalRes = await cdp.send(
+      "Runtime.evaluate",
+      { expression: `document.querySelector('input[type="file"]')`, returnByValue: false },
+      10_000
+    );
+    const objId = evalRes?.result?.objectId;
+    if (!objId) {
+      emit?.("attach_warn", "input[type=file] not found on AiPASS page");
+      return;
+    }
+    const reqNode = await cdp.send("DOM.requestNode", { objectId: objId }, 10_000);
+    const nodeId = reqNode?.nodeId;
+    if (!nodeId) return;
+    await cdp.send("DOM.setFileInputFiles", { files: validFiles, nodeId }, 15_000);
+    emit?.("attach", `Attached ${validFiles.length} file(s) to AiPASS`);
+    await sleep(1800);
+  } catch (err) {
+    emit?.("attach_warn", `AiPASS file upload failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function waitForAipassReady(cdp, { timeoutMs = 30_000, signal = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let state = null;
+  let authHits = 0;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error("Task cancelled");
+    if (!cdp.isOpen()) {
+      return {
+        ok: false,
+        needsAuth: false,
+        disconnected: true,
+        state,
+        error: "Browser CDP connection closed while waiting for AiPASS.",
+      };
+    }
+    state = await cdp.evalJs(buildAipassStateJs(), 8_000).catch(() => null);
+    if (!state && !cdp.isOpen()) {
+      return {
+        ok: false,
+        needsAuth: false,
+        disconnected: true,
+        state,
+        error: "Browser CDP connection closed while waiting for AiPASS.",
+      };
+    }
+    if (state?.isAuthWall) {
+      authHits += 1;
+      if (authHits >= 2) {
+        return {
+          ok: false,
+          needsAuth: true,
+          state,
+          error: `Sign-in required on AiPASS (${state.url}). Run Takeover Login first.`,
+        };
+      }
+    } else {
+      authHits = 0;
+    }
+    if (state?.hasComposer) {
+      return { ok: true, needsAuth: false, state };
+    }
+    await sleep(600);
+  }
+  return {
+    ok: false,
+    needsAuth: authHits > 0,
+    state,
+    error: `AiPASS chat composer did not load (${state?.url || AIPASS_CHAT_URL}).`,
+  };
+}
+
+function buildAipassUsageObject(quota, modelInfo) {
+  return {
+    plan: "AIPASS",
+    currentUsedPct: quota?.currentUsedPct ?? null,
+    weeklyUsedPct: null,
+    currentResetAt: quota?.currentResetAt ?? null,
+    currentResetText: quota?.currentResetText ?? null,
+    weeklyResetAt: null,
+    weeklyResetText: null,
+    ...(typeof quota?.creditsLimit === "number" ? { creditsLimit: quota.creditsLimit } : {}),
+    ...(typeof quota?.creditsUsed === "number" ? { creditsUsed: quota.creditsUsed } : {}),
+    ...(typeof quota?.creditsAvailable === "number" ? { creditsAvailable: quota.creditsAvailable } : {}),
+    availableModels: modelInfo?.availableModels || [],
+    currentModel: modelInfo?.currentModel || null,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+async function checkAipassStatus({ profileDir, startUrl = "", headless = true, timeoutMs = 30_000 }) {
+  const targetUrl = isAipassUrl(startUrl) && !isEnterprisePortalUrl(startUrl) ? startUrl.trim() : AIPASS_CHAT_URL;
+  const browser = await launchProfileBrowser({
+    profileDir,
+    headless,
+    url: targetUrl,
+  });
+  try {
+    const ready = await waitForAipassReady(browser.cdp, { timeoutMs });
+    if (!ready.ok) {
+      return { ok: false, needsAuth: Boolean(ready.needsAuth), error: ready.error };
+    }
+    await sleep(400);
+    const [info, modelInfo] = await Promise.all([
+      readAipassQuotaAndSession(browser.cdp),
+      discoverAndSelectAipassModel(browser.cdp, null, null),
+    ]);
+    return {
+      ok: true,
+      needsAuth: false,
+      detectedEmail: info.email || null,
+      usage: buildAipassUsageObject(info.quota, modelInfo),
+    };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+async function runAipassWorker({
+  profileDir,
+  startUrl: configuredStartUrl = "",
+  prompt,
+  resumeTabUrl = null,
+  attachments = [],
+  headless = true,
+  timeoutSec = 300,
+  selectedModel = null,
+  signal,
+  onBrowserLaunched,
+  onEvent,
+}) {
+  const startUrl = isAipassThreadUrl(resumeTabUrl)
+    ? resumeTabUrl.trim()
+    : isAipassUrl(configuredStartUrl) && !isEnterprisePortalUrl(configuredStartUrl)
+      ? configuredStartUrl.trim()
+      : AIPASS_CHAT_URL;
+
+  const browser = await launchProfileBrowser({
+    profileDir,
+    headless,
+    url: startUrl,
+  });
+
+  try {
+    onBrowserLaunched?.(browser.pid);
+  } catch {
+    // ignore
+  }
+
+  const emit = (type, msg) => {
+    try {
+      onEvent?.(type, msg);
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    const ready = await waitForAipassReady(browser.cdp, { timeoutMs: 40_000, signal });
+    if (!ready.ok) {
+      return {
+        outcome: ready.needsAuth ? "needs_auth" : "failed",
+        tabUrl: ready.state?.url || startUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        error: ready.error,
+      };
+    }
+    const state = ready.state;
+    emit(
+      "ready",
+      `AiPASS loaded (${state.url}) [${browser.isHeadlessShell ? "chrome-headless-shell" : "chrome"}]`
+    );
+
+    const modelInfo = await discoverAndSelectAipassModel(browser.cdp, selectedModel, emit);
+    if (selectedModel && !modelInfo.matchedRequested) {
+      return {
+        outcome: "failed",
+        noFailover: true,
+        tabUrl: state.url,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: `Could not select requested AiPASS model "${selectedModel}" (current="${modelInfo.currentModel || "unknown"}"). Aborted to avoid unintended credit usage.`,
+      };
+    }
+
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await attachFilesToAipass(browser.cdp, attachments, emit);
+    }
+
+    const before = (await browser.cdp.evalJs(buildAipassStateJs(), 8_000).catch(() => null)) || {
+      isGen: false,
+      count: 0,
+      lastLen: 0,
+      lastHash: 5381,
+    };
+
+    const typeJs = `(() => {
+      const promptText = ${JSON.stringify(String(prompt || ""))};
+      const box = document.querySelector("textarea");
+      if (!box) return { ok: false, error: "NO_TEXTAREA" };
+      box.focus();
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+      if (setter) setter.call(box, promptText);
+      else box.value = promptText;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true, len: (box.value || "").trim().length };
+    })()`;
+    const typeRes = await browser.cdp.evalJs(typeJs, 10_000);
+    if (!typeRes?.ok || !typeRes?.len) {
+      return {
+        outcome: "failed",
+        tabUrl: state.url,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        error: `Could not insert prompt into AiPASS composer: ${JSON.stringify(typeRes)}`,
+      };
+    }
+
+    await sleep(350);
+
+    const sendBtnInfo = await browser.cdp.evalJs(`(() => {
+      const btns = Array.from(document.querySelectorAll("button")).filter((b) => {
+        if (b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const label = ((b.getAttribute("aria-label") || "") + " " + (b.innerText || "")).trim();
+        if (/stop|หยุด|mic/i.test(label)) return false;
+        return /^(send message|send|submit|ส่งข้อความ|ส่ง)$/i.test(label);
+      });
+      const btn = btns[btns.length - 1];
+      if (!btn) return { found: false };
+      const r = btn.getBoundingClientRect();
+      return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`, 8_000).catch(() => null);
+
+    let sendMethod = "NONE";
+    if (sendBtnInfo?.found && sendBtnInfo.x > 0 && sendBtnInfo.y > 0) {
+      await cdpClickPoint(browser.cdp, sendBtnInfo.x, sendBtnInfo.y);
+      sendMethod = "CDP_CLICK_SEND";
+    } else {
+      const enterSent = await browser.cdp.evalJs(`(() => {
+        const box = document.querySelector("textarea");
+        if (!box) return false;
+        box.focus();
+        box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        return true;
+      })()`, 5_000).catch(() => false);
+      if (!enterSent) {
+        return {
+          outcome: "failed",
+          tabUrl: state.url,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          error: "Could not click Send button on AiPASS",
+        };
+      }
+      sendMethod = "KEY_ENTER";
+    }
+    emit("sent", `Prompt submitted to AiPASS via ${sendMethod}`);
+
+    const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 300) * 1000;
+    let seenNew = false;
+    let stabilized = false;
+    let cdpDisconnected = false;
+    let stableCount = 0;
+    let prevSig = "";
+    let lastTabUrl = state.url;
+
+    await sleep(1400);
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        return {
+          outcome: "cancelled",
+          tabUrl: lastTabUrl,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          error: "Cancelled by user",
+        };
+      }
+      if (!browser.cdp.isOpen()) {
+        cdpDisconnected = true;
+        break;
+      }
+      const st = await browser.cdp.evalJs(buildAipassStateJs(), 10_000).catch(() => null);
+      if (!st && !browser.cdp.isOpen()) {
+        cdpDisconnected = true;
+        break;
+      }
+      if (st) {
+        if (st.url) lastTabUrl = st.url;
+        if (st.isGen || st.count > before.count || st.lastHash !== before.lastHash) {
+          seenNew = true;
+        }
+        if (seenNew && !st.isGen && st.lastLen > 0) {
+          const sig = `${st.count}:${st.lastLen}:${st.lastHash}`;
+          if (sig === prevSig) {
+            stableCount += 1;
+            if (stableCount >= 2) {
+              stabilized = true;
+              break;
+            }
+          } else {
+            prevSig = sig;
+            stableCount = 0;
+          }
+        } else {
+          stableCount = 0;
+        }
+      }
+      await sleep(1200);
+    }
+
+    if (cdpDisconnected) {
+      return {
+        outcome: "failed",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: "Browser CDP connection closed while waiting for AiPASS response.",
+      };
+    }
+
+    const extracted = await browser.cdp.evalJs(buildAipassExtractJs(), 15_000).catch(() => null);
+    if (!extracted && !browser.cdp.isOpen()) {
+      return {
+        outcome: "failed",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: "Browser CDP connection closed while extracting AiPASS response.",
+      };
+    }
+    if (extracted?.url) lastTabUrl = extracted.url;
+    const answer = String(extracted?.text || "").trim();
+
+    const postInfo = await readAipassQuotaAndSession(browser.cdp);
+    const usage = buildAipassUsageObject(postInfo.quota, modelInfo);
+
+    if (Date.now() >= deadline && (!seenNew || !stabilized || !answer)) {
+      return {
+        outcome: "timeout",
+        tabUrl: lastTabUrl,
+        usage,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: !seenNew
+          ? `Timed out after ${timeoutSec}s waiting for a new AiPASS response.`
+          : `Timed out after ${timeoutSec}s before AiPASS finished streaming.`,
+      };
+    }
+
+    return {
+      outcome: "dom_done",
+      tabUrl: lastTabUrl,
+      usage,
+      browserBin: browser.browserBin || null,
+      isHeadlessShell: Boolean(browser.isHeadlessShell),
+      autoApprovedPermissions: [],
+      availableModels: modelInfo.availableModels,
+      currentModel: modelInfo.currentModel,
+      images: [],
+      chips: [],
+      answer: answer || "(AiPASS worker finished without text output)",
     };
   } finally {
     await browser.close().catch(() => {});

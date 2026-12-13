@@ -145,6 +145,16 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
+export function normalizeThinkingEffort(raw) {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === "low" || norm === "ต่ำ") return "low";
+  if (norm === "medium" || norm === "med" || norm === "ปานกลาง") return "medium";
+  if (norm === "high" || norm === "สูง") return "high";
+  return null;
+}
+
 export function sanitizeId(raw, fallback = "worker") {
   const clean = String(raw || "")
     .trim()
@@ -160,8 +170,62 @@ export function isGeminiThreadUrl(url) {
   const u = url.trim();
   return (
     /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(u) ||
-    /^https:\/\/vertexaisearch\.cloud\.google\/.*\/cid\/[a-z0-9-]+/i.test(u)
+    /^https:\/\/vertexaisearch\.cloud\.google\/.*\/cid\/[a-z0-9-]+/i.test(u) ||
+    (/^https:\/\/de\.aipass\.net\/chat\/[a-z0-9_-]+/i.test(u) && !/[?&]temporary-chat=true\b/i.test(u))
   );
+}
+
+const SPECIALIZED_PROVIDERS = new Set(["gemini_enterprise", "aipass"]);
+const ALLOWED_START_URL_HOSTS = new Set([
+  "vertexaisearch.cloud.google",
+  "de.aipass.net",
+  "gemini.google.com",
+]);
+
+export function isSpecializedProvider(provider) {
+  return SPECIALIZED_PROVIDERS.has(provider);
+}
+
+export function isChatOnlyAccount(acc) {
+  return Boolean(acc && (acc.supportsMcp === false || isSpecializedProvider(acc.provider)));
+}
+
+export function canonicalProfileDir(profileDir) {
+  if (!profileDir || typeof profileDir !== "string") return "";
+  const resolved = path.resolve(profileDir);
+  return process.platform === "win32" || process.platform === "darwin"
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+export function sanitizeWorkerStartUrl(url) {
+  if (typeof url !== "string") return "";
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return "";
+    if (!ALLOWED_START_URL_HOSTS.has(parsed.hostname.toLowerCase())) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+export function inferSpecializedProviderFromUrl(url) {
+  const safe = sanitizeWorkerStartUrl(url);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "vertexaisearch.cloud.google") return "gemini_enterprise";
+    if (host === "de.aipass.net") {
+      return /^\/ge\/open(?:\/|$)/i.test(parsed.pathname) ? "gemini_enterprise" : "aipass";
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 const SESSION_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,95}$/i;
@@ -330,6 +394,9 @@ function initSchema(db) {
   }
   if (!taskCols.includes("selected_model")) {
     db.exec("ALTER TABLE tasks ADD COLUMN selected_model TEXT");
+  }
+  if (!taskCols.includes("thinking_effort")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN thinking_effort TEXT");
   }
   const accCols = db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name);
   if (!accCols.includes("node_states_json")) {
@@ -577,6 +644,7 @@ function rowToTask(r) {
     notifyTelegram: r.notify_telegram !== 0,
     nomsodSessionId: r.nomsod_session_id || null,
     selectedModel: r.selected_model || null,
+    thinkingEffort: normalizeThinkingEffort(r.thinking_effort),
     headless: Boolean(r.headless),
     timeoutSec: Number(r.timeout_sec) || 300,
     runnerPid: Number.isInteger(r.runner_pid) ? r.runner_pid : null,
@@ -689,19 +757,18 @@ export function upsertAccount({
     const resolvedRole = ["pool", "worker", "controller", "both"].includes(role)
       ? role
       : existing.role || "pool";
-    const resolvedProvider = ["gemini_web", "gemini_enterprise"].includes(provider)
+    const resolvedProvider = ["gemini_web", "gemini_enterprise", "aipass"].includes(provider)
       ? provider
       : existing.provider || "gemini_web";
-    const resolvedSupportsMcp =
-      typeof supportsMcp === "boolean"
+    const resolvedSupportsMcp = isSpecializedProvider(resolvedProvider)
+      ? false
+      : typeof supportsMcp === "boolean"
         ? supportsMcp
-        : resolvedProvider === "gemini_enterprise"
-          ? false
-          : (existing.supportsMcp ?? true);
+        : (existing.supportsMcp ?? true);
     const resolvedStartUrl =
       typeof startUrl === "string"
-        ? startUrl.trim()
-        : (existing.startUrl || "");
+        ? sanitizeWorkerStartUrl(startUrl)
+        : sanitizeWorkerStartUrl(existing.startUrl || "");
 
     let cooldownUntil = existing.cooldownUntil ?? null;
     let manualCooldown = existing.manualCooldown ? 1 : 0;
@@ -820,7 +887,8 @@ function pickBestIdleAccountInTx(
   excludeIds = [],
   nowMs = Date.now(),
   excludeEmails = [],
-  mode = "work"
+  mode = "work",
+  requiredProvider = null
 ) {
   expireCooldownsInTx(db, nowMs);
   const requireMcp = mode !== "chat";
@@ -839,7 +907,28 @@ function pickBestIdleAccountInTx(
     .all()) {
     runningCountByAcc.set(row.acc_id, Number(row.c) || 0);
   }
-  const hasTabCapacity = (acc) => (runningCountByAcc.get(acc.id) || 0) < maxTabsPerAcc;
+  const runningByProfile = new Map();
+  for (const a of accounts) {
+    const key = canonicalProfileDir(a.profileDir);
+    if (!key) continue;
+    if (a.status === "busy" || (runningCountByAcc.get(a.id) || 0) > 0) {
+      const list = runningByProfile.get(key) || [];
+      list.push(a.id);
+      runningByProfile.set(key, list);
+    }
+  }
+  const busySiblingsFor = (acc) => {
+    const key = canonicalProfileDir(acc?.profileDir);
+    if (!key) return [];
+    return (runningByProfile.get(key) || []).filter((id) => id !== acc.id);
+  };
+  const hasTabCapacity = (acc) => {
+    if (busySiblingsFor(acc).length > 0) return false;
+    const cap = process.platform === "win32" && isSpecializedProvider(acc.provider) ? 1 : maxTabsPerAcc;
+    const rawRunning = runningCountByAcc.get(acc.id) || 0;
+    const active = cap === 1 && acc.status === "busy" ? Math.max(rawRunning, 1) : rawRunning;
+    return active < cap;
+  };
 
   let chosen = null;
   if (preferredAccountId) {
@@ -848,11 +937,22 @@ function pickBestIdleAccountInTx(
     if (!exact) {
       throw new Error(`Worker account "${preferredAccountId}" not found. Register it first via worker_account_upsert.`);
     }
-    if (requireMcp && exact.supportsMcp === false) {
+    if (requireMcp && isChatOnlyAccount(exact)) {
       throw new Error(`Account "${exact.id}" is chat-only (no MCP) and cannot run work tasks.`);
     }
-    if (exact.status === "busy" && !hasTabCapacity(exact)) {
-      throw new Error(`Worker account "${exact.id}" reached max concurrent tabs (${maxTabsPerAcc}).`);
+    const busySiblings = busySiblingsFor(exact);
+    if (busySiblings.length > 0) {
+      const err = new Error(
+        `Shared Chrome profile "${exact.profileName}" is currently busy (${busySiblings.join(", ")}). Wait for it to finish before starting "${exact.id}".`
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+    if (!hasTabCapacity(exact)) {
+      const cap = process.platform === "win32" && isSpecializedProvider(exact.provider) ? 1 : maxTabsPerAcc;
+      const err = new Error(`Worker account "${exact.id}" reached max concurrent tabs (${cap}).`);
+      err.statusCode = 409;
+      throw err;
     }
     if (exact.status === "needs_auth") {
       throw new Error(`Worker account "${exact.id}" needs sign-in. Run worker_account_takeover(accountId="${exact.id}") first.`);
@@ -865,8 +965,10 @@ function pickBestIdleAccountInTx(
     const eligible = accounts.filter((a) => {
       if (excluded.has(a.id)) return false;
       if (a.email && excludedEmailSet.has(a.email.trim().toLowerCase())) return false;
-      if (requireMcp && a.supportsMcp === false) return false;
-      if (isAccEligibleForWork(a, nowMs)) return true;
+      if (requiredProvider && (a.provider || "gemini_web") !== requiredProvider) return false;
+      if (requireMcp && isChatOnlyAccount(a)) return false;
+      if (busySiblingsFor(a).length > 0) return false;
+      if (isAccEligibleForWork(a, nowMs) && hasTabCapacity(a)) return true;
       // Multi-tab Chrome pool: allow busy accounts that still have tab capacity and quota
       if (a.status === "busy" && hasTabCapacity(a)) {
         const curPct = typeof a.usage?.currentUsedPct === "number" ? a.usage.currentUsedPct : 0;
@@ -876,14 +978,14 @@ function pickBestIdleAccountInTx(
       return false;
     });
     if (!eligible.length) {
-      const summary = accounts.map((a) => `${a.id}:${a.status}${a.supportsMcp === false ? "(chat)" : ""}`).join(", ") || "(no accounts registered)";
+      const summary = accounts.map((a) => `${a.id}:${a.status}${isChatOnlyAccount(a) ? "(chat)" : ""}`).join(", ") || "(no accounts registered)";
       throw new Error(`No idle ${requireMcp ? "MCP-capable " : ""}worker accounts with remaining quota (${summary}).`);
     }
     eligible.sort((a, b) => {
       // In chat mode, prioritize chat-only / Enterprise accounts first to preserve MCP Pro quota
       if (mode === "chat") {
-        const aChatOnly = a.supportsMcp === false ? 0 : 1;
-        const bChatOnly = b.supportsMcp === false ? 0 : 1;
+        const aChatOnly = isChatOnlyAccount(a) ? 0 : 1;
+        const bChatOnly = isChatOnlyAccount(b) ? 0 : 1;
         if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
       }
       const ra = runningCountByAcc.get(a.id) || 0;
@@ -913,7 +1015,8 @@ function pickBestIdleAccountInTx(
 export function pickAvailableAccount(preferredAccountId, excludeIds = [], options = {}) {
   const excludeEmails = Array.isArray(options?.excludeEmails) ? options.excludeEmails : [];
   const mode = options?.mode === "chat" ? "chat" : "work";
-  return withTransaction((db) => pickBestIdleAccountInTx(db, preferredAccountId, excludeIds, Date.now(), excludeEmails, mode));
+  const requiredProvider = typeof options?.requiredProvider === "string" && options.requiredProvider ? options.requiredProvider : null;
+  return withTransaction((db) => pickBestIdleAccountInTx(db, preferredAccountId, excludeIds, Date.now(), excludeEmails, mode, requiredProvider));
 }
 
 export function isAccountUsableForSticky(accountId) {
@@ -955,7 +1058,7 @@ export function acquireAccountForThread(threadId, { preferredAccountId = null, f
     let switchedAccount = false;
 
     const prevAcc = prevAccId ? rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(prevAccId)) : null;
-    const prevSupportsMode = prevAcc && (mode === "chat" || prevAcc.supportsMcp !== false);
+    const prevSupportsMode = prevAcc && (mode === "chat" || !isChatOnlyAccount(prevAcc));
 
     if (!forceSwitch && hasPrior && prevSupportsMode && isAccEligibleForWork(prevAcc, nowMs)) {
       account = pickBestIdleAccountInTx(db, prevAcc.id, [], nowMs, [], mode);
@@ -1132,7 +1235,11 @@ export function recordAccountUsage(accountId, usage) {
       ...(acc.usage && typeof acc.usage === "object" ? acc.usage : {}),
       ...(usage && typeof usage === "object" ? usage : {}),
     };
-    if (!Array.isArray(usage?.availableModels) && Array.isArray(acc.usage?.availableModels)) {
+    if (
+      (!Array.isArray(usage?.availableModels) || usage.availableModels.length === 0) &&
+      Array.isArray(acc.usage?.availableModels) &&
+      acc.usage.availableModels.length > 0
+    ) {
       mergedUsage.availableModels = acc.usage.availableModels;
     }
     if (!usage?.currentModel && acc.usage?.currentModel) {
@@ -1228,9 +1335,18 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
         const mergedStates = { ...remoteStates };
         mergedStates[localNode] = buildLocalNodeSnapshot({ status: "needs_auth" }, nowIso);
         const remoteUsageJson = raw.usage && typeof raw.usage === "object" ? JSON.stringify(raw.usage) : null;
-        const resolvedProvider = ["gemini_web", "gemini_enterprise"].includes(raw.provider) ? raw.provider : "gemini_web";
-        const resolvedSupportsMcp = typeof raw.supportsMcp === "boolean" ? (raw.supportsMcp ? 1 : 0) : (resolvedProvider === "gemini_enterprise" ? 0 : 1);
-        const resolvedStartUrl = typeof raw.startUrl === "string" ? raw.startUrl.trim() : "";
+        const resolvedStartUrl = sanitizeWorkerStartUrl(raw.startUrl);
+        const inferredNewProvider = inferSpecializedProviderFromUrl(resolvedStartUrl);
+        const resolvedProvider = isSpecializedProvider(raw.provider)
+          ? raw.provider
+          : inferredNewProvider || "gemini_web";
+        const resolvedSupportsMcp = isSpecializedProvider(resolvedProvider)
+          ? 0
+          : typeof raw.supportsMcp === "boolean"
+            ? (raw.supportsMcp ? 1 : 0)
+            : 1;
+        const rawInsertUpdatedMs = typeof raw.updatedAt === "string" && raw.updatedAt ? Date.parse(raw.updatedAt) : NaN;
+        const insertUpdatedAt = Number.isFinite(rawInsertUpdatedMs) && rawInsertUpdatedMs > 0 ? raw.updatedAt : nowIso;
         db.prepare(`
           INSERT INTO accounts (
             id, email, profile_name, profile_dir, role, host_node, headless, status,
@@ -1252,7 +1368,7 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
           resolvedSupportsMcp,
           resolvedStartUrl,
           nowIso,
-          nowIso
+          insertUpdatedAt
         );
         inserted += 1;
         continue;
@@ -1273,18 +1389,53 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
 
       const nextEmail = existing.email || (typeof raw.email === "string" ? raw.email.trim() : "");
       const nextNote = existing.note || (typeof raw.note === "string" ? raw.note.trim() : "");
-      const nextProvider = ["gemini_web", "gemini_enterprise"].includes(raw.provider) ? raw.provider : (existing.provider || "gemini_web");
-      const nextSupportsMcp = typeof raw.supportsMcp === "boolean" ? raw.supportsMcp : (existing.supportsMcp !== false);
-      const nextStartUrl = (typeof raw.startUrl === "string" && raw.startUrl.trim()) ? raw.startUrl.trim() : (existing.startUrl || "");
-      if (
+      const rawUpdatedMs = typeof raw.updatedAt === "string" && raw.updatedAt ? Date.parse(raw.updatedAt) : NaN;
+      const existingUpdatedMs = typeof existing.updatedAt === "string" && existing.updatedAt ? Date.parse(existing.updatedAt) : NaN;
+      const incomingIsNewer =
+        Number.isFinite(rawUpdatedMs) &&
+        rawUpdatedMs > 0 &&
+        (!Number.isFinite(existingUpdatedMs) || rawUpdatedMs > existingUpdatedMs);
+      const rawStartUrl = sanitizeWorkerStartUrl(raw.startUrl);
+      const existingStartUrl = sanitizeWorkerStartUrl(existing.startUrl);
+      const nextStartUrl = !existingStartUrl
+        ? rawStartUrl
+        : rawStartUrl && incomingIsNewer
+          ? rawStartUrl
+          : existingStartUrl;
+      const incomingProvider = ["gemini_web", "gemini_enterprise", "aipass"].includes(raw.provider) ? raw.provider : null;
+      const existingProvider = existing.provider || "gemini_web";
+      const inferredProvider = inferSpecializedProviderFromUrl(nextStartUrl);
+      // Guard against older cluster peers downgrading a newer specialized provider back to "gemini_web",
+      // and gate specialized-vs-specialized switches on incomingIsNewer to avoid peer ping-pong.
+      const nextProvider =
+        incomingProvider && isSpecializedProvider(incomingProvider)
+          ? isSpecializedProvider(existingProvider)
+            ? (incomingIsNewer ? incomingProvider : existingProvider)
+            : incomingProvider
+          : isSpecializedProvider(existingProvider)
+            ? existingProvider
+            : inferredProvider || (incomingIsNewer && incomingProvider) || existingProvider;
+      const nextSupportsMcp = isSpecializedProvider(nextProvider)
+        ? false
+        : incomingIsNewer && typeof raw.supportsMcp === "boolean"
+          ? raw.supportsMcp
+          : (existing.supportsMcp !== false);
+      const rawProfile = typeof raw.profileName === "string" && raw.profileName.trim() ? sanitizeId(raw.profileName, "") : "";
+      const nextProfileName = rawProfile && existing.status === "needs_auth" && incomingIsNewer ? rawProfile : existing.profileName;
+      const nextProfileDir = nextProfileName !== existing.profileName
+        ? path.join(getProfilesBaseDir(), nextProfileName)
+        : existing.profileDir;
+      const metaChanged =
         nextEmail !== existing.email ||
         nextNote !== existing.note ||
         nextProvider !== existing.provider ||
         nextSupportsMcp !== existing.supportsMcp ||
-        nextStartUrl !== existing.startUrl
-      ) {
+        nextStartUrl !== existing.startUrl ||
+        nextProfileName !== existing.profileName;
+      if (metaChanged) {
         changed = true;
       }
+      const nextUpdatedAt = metaChanged && incomingIsNewer ? raw.updatedAt : (existing.updatedAt || nowIso);
 
       // Account-level quota LWW sync: newest checkedAt wins across all cluster nodes
       let nextUsage = existing.usage || null;
@@ -1300,16 +1451,19 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
       if (changed) {
         db.prepare(`
           UPDATE accounts
-          SET email = ?, note = ?, usage_json = ?, node_states_json = ?, provider = ?, supports_mcp = ?, start_url = ?
+          SET email = ?, note = ?, profile_name = ?, profile_dir = ?, usage_json = ?, node_states_json = ?, provider = ?, supports_mcp = ?, start_url = ?, updated_at = ?
           WHERE id = ?
         `).run(
           nextEmail,
           nextNote,
+          nextProfileName,
+          nextProfileDir,
           nextUsage ? JSON.stringify(nextUsage) : null,
           JSON.stringify(mergedStates),
           nextProvider,
           nextSupportsMcp ? 1 : 0,
           nextStartUrl,
+          nextUpdatedAt,
           accountId
         );
         updated += 1;
@@ -2177,8 +2331,11 @@ export function getThreadWithLiveEvents(threadId, { limit = 30, beforeSeq = null
           text: t.resultSummary || m.text || "",
           error: t.error || m.error || null,
           resultSource: t.resultSource || m.resultSource || null,
+          selectedModel: t.selectedModel || tRow.selected_model || null,
+          thinkingEffort: normalizeThinkingEffort(t.thinkingEffort ?? tRow.thinking_effort),
           artifactPaths: t.artifactPaths?.length ? t.artifactPaths : m.artifactPaths,
           tabUrl: t.tabUrl || m.tabUrl || null,
+          updatedAt: t.updatedAt && t.updatedAt > (m.updatedAt || "") ? t.updatedAt : m.updatedAt,
           latestEvent: latestEv ? `${latestEv.type}: ${latestEv.message}` : null,
         };
       }
@@ -2254,6 +2411,7 @@ export function createTask({
   wakeOnComplete = false,
   nomsodSessionId,
   selectedModel = null,
+  thinkingEffort = null,
   headless,
   timeoutSec,
   maxRetries = 2,
@@ -2292,10 +2450,10 @@ export function createTask({
         task_id, thread_id, resume_tab_url, title, prompt, dispatched_prompt, attachments_json,
         mention_nomsod, is_handoff_compact, assigned_account_id, controller_account_id,
         controller_email, controller_chat_url, wake_on_complete, can_auto_wake_controller,
-        tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id, selected_model,
+        tried_account_ids_json, attempt, max_retries, notify_telegram, nomsod_session_id, selected_model, thinking_effort,
         headless, timeout_sec, runner_pid, chrome_pid, status, result_summary, result_source,
         artifact_paths_json, error, tab_url, last_event_id, created_at, started_at, updated_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, 'running', '', NULL, '[]', NULL, NULL, 0, ?, ?, ?, NULL)
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'running', '', NULL, '[]', NULL, NULL, 0, ?, ?, ?, NULL)
     `).run(
       taskId,
       threadId || null,
@@ -2316,6 +2474,7 @@ export function createTask({
       notifyTelegram !== false ? 1 : 0,
       nomsodSessionId || null,
       typeof selectedModel === "string" && selectedModel.trim() ? selectedModel.trim().slice(0, 80) : null,
+      normalizeThinkingEffort(thinkingEffort),
       headless === false ? 0 : 1,
       Number(timeoutSec) || 300,
       now,
@@ -2485,13 +2644,38 @@ export function countRunningTasks() {
   return Number(row?.c) || 0;
 }
 
-export function countRunningTasksForAccount(accountId) {
+export function countRunningTasksForAccount(accountId, excludeTaskId = null) {
   if (!accountId) return 0;
   const db = getDb();
-  const row = db
-    .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ?")
-    .get(sanitizeId(accountId));
+  const id = sanitizeId(accountId);
+  const row = excludeTaskId
+    ? db
+        .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ? AND task_id != ?")
+        .get(id, String(excludeTaskId))
+    : db
+        .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ?")
+        .get(id);
   return Number(row?.c) || 0;
+}
+
+export function listRunningAccountsForProfileDir(profileDir, excludeAccountId = null) {
+  const target = canonicalProfileDir(profileDir);
+  if (!target) return [];
+  const excludedId = excludeAccountId ? sanitizeId(excludeAccountId) : null;
+  const db = getDb();
+  const siblings = listAccounts().filter(
+    (a) => a.id !== excludedId && canonicalProfileDir(a.profileDir) === target
+  );
+  const busy = [];
+  for (const acc of siblings) {
+    const row = db
+      .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'running' AND assigned_account_id = ?")
+      .get(acc.id);
+    if (acc.status === "busy" || (Number(row?.c) || 0) > 0) {
+      busy.push(acc.id);
+    }
+  }
+  return busy;
 }
 
 export function listRunningRemoteTasks() {
@@ -2548,9 +2732,12 @@ export function getWorkerHealthReport({ stalledMs = 180_000, needsYouWindowMs = 
   const cutoffIso = new Date(nowMs - needsYouWindowMs).toISOString();
   const recentProblemRows = db
     .prepare(
-      `SELECT * FROM tasks
-       WHERE status IN ('blocked', 'failed') AND updated_at >= ?
-       ORDER BY updated_at DESC LIMIT 20`
+      `SELECT t.* FROM tasks t
+       LEFT JOIN threads th ON th.thread_id = t.thread_id
+       WHERE t.status IN ('blocked', 'failed')
+         AND t.updated_at >= ?
+         AND (t.thread_id IS NULL OR (th.thread_id IS NOT NULL AND COALESCE(th.archived, 0) = 0))
+       ORDER BY t.updated_at DESC LIMIT 20`
     )
     .all(cutoffIso);
 
@@ -2696,6 +2883,9 @@ export function getPoolBoard(limitTasks = 15, options = {}) {
       id: a.id,
       email: a.email,
       profileName: a.profileName,
+      provider: a.provider || "gemini_web",
+      supportsMcp: !isChatOnlyAccount(a),
+      startUrl: a.startUrl || "",
       role: a.role || "pool",
       liveRole,
       hostNode: a.hostNode,
@@ -2716,6 +2906,11 @@ export function getPoolBoard(limitTasks = 15, options = {}) {
             weeklyResetText: u.weeklyResetText,
             weeklyResetAt: u.weeklyResetAt,
             weeklyResetsInMin: minsUntil(u.weeklyResetAt, nowMs),
+            creditsLimit: u.creditsLimit ?? null,
+            creditsUsed: u.creditsUsed ?? null,
+            creditsAvailable: u.creditsAvailable ?? null,
+            availableModels: Array.isArray(u.availableModels) ? u.availableModels : [],
+            currentModel: u.currentModel || null,
             checkedAt: u.checkedAt,
           }
         : null,

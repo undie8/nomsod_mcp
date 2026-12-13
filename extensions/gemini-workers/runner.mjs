@@ -23,6 +23,7 @@ import {
   getThreadMeta,
   getUploadsDir,
   ingestTaskImages,
+  isChatOnlyAccount as checkIsChatOnlyAccount,
   listAccounts,
   pickAvailableAccount,
   recordAccountUsage,
@@ -195,8 +196,17 @@ function tryAutoFailover(currentTask, reason) {
     const excludeIds = [...tried];
     if (currentTask.controllerAccountId) excludeIds.push(currentTask.controllerAccountId);
     const excludeEmails = currentTask.controllerEmail ? [currentTask.controllerEmail] : [];
-    const failoverMode = currentTask.mentionNomsod === false ? "chat" : "work";
-    nextAcc = pickAvailableAccount(null, excludeIds, { excludeEmails, mode: failoverMode });
+    const currentAcc = getAccount(currentTask.assignedAccountId);
+    const currentProvider = currentAcc?.provider || "gemini_web";
+    const failoverMode =
+      currentTask.mentionNomsod === false || checkIsChatOnlyAccount(currentAcc) ? "chat" : "work";
+    const requiredProvider =
+      currentTask.selectedModel || currentTask.thinkingEffort || currentProvider !== "gemini_web" ? currentProvider : null;
+    nextAcc = pickAvailableAccount(null, excludeIds, {
+      excludeEmails,
+      mode: failoverMode,
+      requiredProvider,
+    });
   } catch {
     return null;
   }
@@ -342,18 +352,18 @@ function releaseAccountAfterBrowserClosed(usage, lastError = null) {
   }
   const curPct = typeof usage?.currentUsedPct === "number" ? usage.currentUsedPct : 0;
   const wkPct = typeof usage?.weeklyUsedPct === "number" ? usage.weeklyUsedPct : 0;
-  if (curPct < 95 && wkPct < 98 && countRunningTasksForAccount(account.id) === 0) {
+  if (curPct < 95 && wkPct < 98 && countRunningTasksForAccount(account.id, taskId) === 0) {
     setAccountState(account.id, { status: "idle", lastError });
   }
 }
 
 const runStartedMs = Date.now();
-const isChatOnlyAccount = account.supportsMcp === false || account.provider === "gemini_enterprise";
+const isChatOnlyAccount = checkIsChatOnlyAccount(account);
 const taskMode = task.mentionNomsod === false || isChatOnlyAccount ? "chat" : "work";
 const hostNodeName = process.env.NOMSOD_NODE_NAME?.trim() || os.hostname();
 
 log(
-  `Starting runner PID=${process.pid} for task=${taskId} account=${account.id} provider=${account.provider || "gemini_web"} mode=${taskMode} headless=${task.headless} resume=${Boolean(task.resumeTabUrl)} attachments=${task.attachments?.length || 0}`
+  `Starting runner PID=${process.pid} for task=${taskId} account=${account.id} provider=${account.provider || "gemini_web"} mode=${taskMode}${task.thinkingEffort ? ` effort=${task.thinkingEffort}` : ""} headless=${task.headless} resume=${Boolean(task.resumeTabUrl)} attachments=${task.attachments?.length || 0}`
 );
 
 try {
@@ -369,6 +379,10 @@ try {
     mentionChip: taskMode === "chat" ? null : "Nomsod Mcp",
     tasksMode: taskMode !== "chat",
     selectedModel: task.selectedModel || null,
+    thinkingEffort:
+      taskMode === "chat" && (account.provider || "gemini_web") === "gemini_web"
+        ? task.thinkingEffort || null
+        : null,
     signal: ac.signal,
     isExternallyCompleted,
     onBrowserLaunched: (chromePid) => {
@@ -415,6 +429,8 @@ try {
     mode: taskMode,
     selectedModel: task.selectedModel || null,
     currentModel: res.currentModel || null,
+    thinkingEffort: task.thinkingEffort || null,
+    currentEffort: res.currentEffort || null,
     browserBin: res.browserBin ? path.basename(res.browserBin) : null,
     isHeadlessShell: Boolean(res.isHeadlessShell),
     headless: Boolean(task.headless),
@@ -598,7 +614,6 @@ try {
   }
 
   if (res.outcome === "cancelled") {
-    releaseAccountAfterBrowserClosed(res.usage, null);
     updateTask(
       taskId,
       {
@@ -609,12 +624,15 @@ try {
       },
       "Task cancelled"
     );
+    releaseAccountAfterBrowserClosed(res.usage, null);
     process.exit(0);
   }
 
-  // Timeout or transient failed -> release account & attempt failover!
+  // Timeout or transient failed -> release account & attempt failover when retryable!
   releaseAccountAfterBrowserClosed(res.usage, res.error || res.outcome);
-  const failoverAcc = tryAutoFailover(task, `${res.outcome} on ${account.id}`);
+  const failoverAcc = res.noFailover
+    ? null
+    : tryAutoFailover(task, `${res.outcome} on ${account.id}`);
   if (failoverAcc) {
     log(`Failover dispatched to ${failoverAcc.id} after ${res.outcome}`);
     process.exit(0);
