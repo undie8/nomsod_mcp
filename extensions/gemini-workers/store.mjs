@@ -156,7 +156,12 @@ export function sanitizeId(raw, fallback = "worker") {
 }
 
 export function isGeminiThreadUrl(url) {
-  return typeof url === "string" && /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(url.trim());
+  if (typeof url !== "string") return false;
+  const u = url.trim();
+  return (
+    /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(u) ||
+    /^https:\/\/vertexaisearch\.cloud\.google\/.*\/cid\/[a-z0-9-]+/i.test(u)
+  );
 }
 
 const SESSION_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,95}$/i;
@@ -202,6 +207,9 @@ function initSchema(db) {
       note TEXT DEFAULT '',
       usage_json TEXT,
       node_states_json TEXT DEFAULT '{}',
+      provider TEXT NOT NULL DEFAULT 'gemini_web',
+      supports_mcp INTEGER NOT NULL DEFAULT 1,
+      start_url TEXT DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -326,6 +334,15 @@ function initSchema(db) {
   const accCols = db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name);
   if (!accCols.includes("node_states_json")) {
     db.exec("ALTER TABLE accounts ADD COLUMN node_states_json TEXT DEFAULT '{}'");
+  }
+  if (!accCols.includes("provider")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'gemini_web'");
+  }
+  if (!accCols.includes("supports_mcp")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN supports_mcp INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!accCols.includes("start_url")) {
+    db.exec("ALTER TABLE accounts ADD COLUMN start_url TEXT DEFAULT ''");
   }
 }
 
@@ -528,6 +545,9 @@ function rowToAccount(r) {
     note: r.note || "",
     usage: safeJsonParse(r.usage_json, null),
     nodeStates: normalizeNodeStates(safeJsonParse(r.node_states_json, {})),
+    provider: r.provider || "gemini_web",
+    supportsMcp: r.supports_mcp === undefined || r.supports_mcp === null ? true : Boolean(r.supports_mcp),
+    startUrl: r.start_url || "",
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -657,6 +677,9 @@ export function upsertAccount({
   status,
   cooldownMinutes,
   note,
+  provider,
+  supportsMcp,
+  startUrl,
 }) {
   return withTransaction((db) => {
     const accountId = sanitizeId(id || (email ? email.split("@")[0] : ""), "worker");
@@ -666,6 +689,19 @@ export function upsertAccount({
     const resolvedRole = ["pool", "worker", "controller", "both"].includes(role)
       ? role
       : existing.role || "pool";
+    const resolvedProvider = ["gemini_web", "gemini_enterprise"].includes(provider)
+      ? provider
+      : existing.provider || "gemini_web";
+    const resolvedSupportsMcp =
+      typeof supportsMcp === "boolean"
+        ? supportsMcp
+        : resolvedProvider === "gemini_enterprise"
+          ? false
+          : (existing.supportsMcp ?? true);
+    const resolvedStartUrl =
+      typeof startUrl === "string"
+        ? startUrl.trim()
+        : (existing.startUrl || "");
 
     let cooldownUntil = existing.cooldownUntil ?? null;
     let manualCooldown = existing.manualCooldown ? 1 : 0;
@@ -698,6 +734,9 @@ export function upsertAccount({
       lastError: status === "idle" ? null : (existing.lastError || null),
       note: typeof note === "string" ? note.trim() : (existing.note || ""),
       usage: existing.usage || null,
+      provider: resolvedProvider,
+      supportsMcp: resolvedSupportsMcp,
+      startUrl: resolvedStartUrl,
       createdAt: existing.createdAt || now,
       updatedAt: now,
     };
@@ -706,8 +745,9 @@ export function upsertAccount({
     db.prepare(`
       INSERT OR REPLACE INTO accounts (
         id, email, profile_name, profile_dir, role, host_node, headless, status,
-        cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json,
+        provider, supports_mcp, start_url, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       record.id,
       record.email,
@@ -724,6 +764,9 @@ export function upsertAccount({
       record.note,
       record.usage ? JSON.stringify(record.usage) : null,
       JSON.stringify(record.nodeStates),
+      record.provider,
+      record.supportsMcp ? 1 : 0,
+      record.startUrl,
       record.createdAt,
       record.updatedAt
     );
@@ -771,8 +814,16 @@ function isAccEligibleForWork(acc, nowMs) {
   return true;
 }
 
-function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs = Date.now(), excludeEmails = []) {
+function pickBestIdleAccountInTx(
+  db,
+  preferredAccountId,
+  excludeIds = [],
+  nowMs = Date.now(),
+  excludeEmails = [],
+  mode = "work"
+) {
   expireCooldownsInTx(db, nowMs);
+  const requireMcp = mode !== "chat";
   const excluded = new Set((excludeIds || []).filter(Boolean).map((x) => sanitizeId(x)));
   const excludedEmailSet = new Set(
     (excludeEmails || [])
@@ -797,6 +848,9 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
     if (!exact) {
       throw new Error(`Worker account "${preferredAccountId}" not found. Register it first via worker_account_upsert.`);
     }
+    if (requireMcp && exact.supportsMcp === false) {
+      throw new Error(`Account "${exact.id}" is chat-only (no MCP) and cannot run work tasks.`);
+    }
     if (exact.status === "busy" && !hasTabCapacity(exact)) {
       throw new Error(`Worker account "${exact.id}" reached max concurrent tabs (${maxTabsPerAcc}).`);
     }
@@ -811,6 +865,7 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
     const eligible = accounts.filter((a) => {
       if (excluded.has(a.id)) return false;
       if (a.email && excludedEmailSet.has(a.email.trim().toLowerCase())) return false;
+      if (requireMcp && a.supportsMcp === false) return false;
       if (isAccEligibleForWork(a, nowMs)) return true;
       // Multi-tab Chrome pool: allow busy accounts that still have tab capacity and quota
       if (a.status === "busy" && hasTabCapacity(a)) {
@@ -821,10 +876,16 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
       return false;
     });
     if (!eligible.length) {
-      const summary = accounts.map((a) => `${a.id}:${a.status}`).join(", ") || "(no accounts registered)";
-      throw new Error(`No idle Gemini Web worker accounts with remaining quota (${summary}).`);
+      const summary = accounts.map((a) => `${a.id}:${a.status}${a.supportsMcp === false ? "(chat)" : ""}`).join(", ") || "(no accounts registered)";
+      throw new Error(`No idle ${requireMcp ? "MCP-capable " : ""}worker accounts with remaining quota (${summary}).`);
     }
     eligible.sort((a, b) => {
+      // In chat mode, prioritize chat-only / Enterprise accounts first to preserve MCP Pro quota
+      if (mode === "chat") {
+        const aChatOnly = a.supportsMcp === false ? 0 : 1;
+        const bChatOnly = b.supportsMcp === false ? 0 : 1;
+        if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
+      }
       const ra = runningCountByAcc.get(a.id) || 0;
       const rb = runningCountByAcc.get(b.id) || 0;
       if (ra !== rb) return ra - rb;
@@ -851,7 +912,8 @@ function pickBestIdleAccountInTx(db, preferredAccountId, excludeIds = [], nowMs 
 
 export function pickAvailableAccount(preferredAccountId, excludeIds = [], options = {}) {
   const excludeEmails = Array.isArray(options?.excludeEmails) ? options.excludeEmails : [];
-  return withTransaction((db) => pickBestIdleAccountInTx(db, preferredAccountId, excludeIds, Date.now(), excludeEmails));
+  const mode = options?.mode === "chat" ? "chat" : "work";
+  return withTransaction((db) => pickBestIdleAccountInTx(db, preferredAccountId, excludeIds, Date.now(), excludeEmails, mode));
 }
 
 export function isAccountUsableForSticky(accountId) {
@@ -865,7 +927,7 @@ export function isAccountUsableForSticky(accountId) {
  * - Prevents concurrent sends while a task is already running in this thread (409).
  * - Atomically checks sticky account usability & reserves either sticky or fallback account (zero TOCTOU).
  */
-export function acquireAccountForThread(threadId, { preferredAccountId = null, forceSwitch = false } = {}) {
+export function acquireAccountForThread(threadId, { preferredAccountId = null, forceSwitch = false, mode = "work" } = {}) {
   return withTransaction((db) => {
     const th = db.prepare("SELECT * FROM threads WHERE thread_id = ?").get(threadId);
     if (!th) {
@@ -893,9 +955,10 @@ export function acquireAccountForThread(threadId, { preferredAccountId = null, f
     let switchedAccount = false;
 
     const prevAcc = prevAccId ? rowToAccount(db.prepare("SELECT * FROM accounts WHERE id = ?").get(prevAccId)) : null;
+    const prevSupportsMode = prevAcc && (mode === "chat" || prevAcc.supportsMcp !== false);
 
-    if (!forceSwitch && hasPrior && prevAcc && isAccEligibleForWork(prevAcc, nowMs)) {
-      account = pickBestIdleAccountInTx(db, prevAcc.id, [], nowMs);
+    if (!forceSwitch && hasPrior && prevSupportsMode && isAccEligibleForWork(prevAcc, nowMs)) {
+      account = pickBestIdleAccountInTx(db, prevAcc.id, [], nowMs, [], mode);
       if (isGeminiThreadUrl(th.active_tab_url)) {
         resumeTabUrl = th.active_tab_url.trim();
         resumedSameChat = true;
@@ -903,7 +966,7 @@ export function acquireAccountForThread(threadId, { preferredAccountId = null, f
     } else {
       const exclude = forceSwitch && prevAccId ? [prevAccId] : [];
       const reqAcc = !hasPrior && preferredAccountId ? preferredAccountId : null;
-      account = pickBestIdleAccountInTx(db, reqAcc, exclude, nowMs);
+      account = pickBestIdleAccountInTx(db, reqAcc, exclude, nowMs, [], mode);
       if (hasPrior && prevAccId && prevAccId !== account.id) {
         switchedAccount = true;
       }
@@ -1113,6 +1176,9 @@ export function exportAccountRegistry() {
       headless: Boolean(a.headless),
       note: a.note || "",
       usage: a.usage || null,
+      provider: a.provider || "gemini_web",
+      supportsMcp: a.supportsMcp !== false,
+      startUrl: a.startUrl || "",
       updatedAt: a.updatedAt || nowIso,
       nodeStates,
     };
@@ -1162,11 +1228,15 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
         const mergedStates = { ...remoteStates };
         mergedStates[localNode] = buildLocalNodeSnapshot({ status: "needs_auth" }, nowIso);
         const remoteUsageJson = raw.usage && typeof raw.usage === "object" ? JSON.stringify(raw.usage) : null;
+        const resolvedProvider = ["gemini_web", "gemini_enterprise"].includes(raw.provider) ? raw.provider : "gemini_web";
+        const resolvedSupportsMcp = typeof raw.supportsMcp === "boolean" ? (raw.supportsMcp ? 1 : 0) : (resolvedProvider === "gemini_enterprise" ? 0 : 1);
+        const resolvedStartUrl = typeof raw.startUrl === "string" ? raw.startUrl.trim() : "";
         db.prepare(`
           INSERT INTO accounts (
             id, email, profile_name, profile_dir, role, host_node, headless, status,
-            cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'needs_auth', NULL, 0, NULL, NULL, ?, ?, ?, ?, ?)
+            cooldown_until, manual_cooldown, last_used_at, last_error, note, usage_json, node_states_json,
+            provider, supports_mcp, start_url, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'needs_auth', NULL, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           accountId,
           typeof raw.email === "string" ? raw.email.trim() : "",
@@ -1178,6 +1248,9 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
           typeof raw.note === "string" ? raw.note.trim() : "",
           remoteUsageJson,
           JSON.stringify(mergedStates),
+          resolvedProvider,
+          resolvedSupportsMcp,
+          resolvedStartUrl,
           nowIso,
           nowIso
         );
@@ -1200,7 +1273,16 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
 
       const nextEmail = existing.email || (typeof raw.email === "string" ? raw.email.trim() : "");
       const nextNote = existing.note || (typeof raw.note === "string" ? raw.note.trim() : "");
-      if (nextEmail !== existing.email || nextNote !== existing.note) {
+      const nextProvider = ["gemini_web", "gemini_enterprise"].includes(raw.provider) ? raw.provider : (existing.provider || "gemini_web");
+      const nextSupportsMcp = typeof raw.supportsMcp === "boolean" ? raw.supportsMcp : (existing.supportsMcp !== false);
+      const nextStartUrl = (typeof raw.startUrl === "string" && raw.startUrl.trim()) ? raw.startUrl.trim() : (existing.startUrl || "");
+      if (
+        nextEmail !== existing.email ||
+        nextNote !== existing.note ||
+        nextProvider !== existing.provider ||
+        nextSupportsMcp !== existing.supportsMcp ||
+        nextStartUrl !== existing.startUrl
+      ) {
         changed = true;
       }
 
@@ -1218,9 +1300,18 @@ export function mergeAccountRegistry(remoteAccounts, options = {}) {
       if (changed) {
         db.prepare(`
           UPDATE accounts
-          SET email = ?, note = ?, usage_json = ?, node_states_json = ?
+          SET email = ?, note = ?, usage_json = ?, node_states_json = ?, provider = ?, supports_mcp = ?, start_url = ?
           WHERE id = ?
-        `).run(nextEmail, nextNote, nextUsage ? JSON.stringify(nextUsage) : null, JSON.stringify(mergedStates), accountId);
+        `).run(
+          nextEmail,
+          nextNote,
+          nextUsage ? JSON.stringify(nextUsage) : null,
+          JSON.stringify(mergedStates),
+          nextProvider,
+          nextSupportsMcp ? 1 : 0,
+          nextStartUrl,
+          accountId
+        );
         updated += 1;
       }
     }

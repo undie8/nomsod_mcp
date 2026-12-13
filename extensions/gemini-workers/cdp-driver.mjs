@@ -209,7 +209,16 @@ export async function readUsageFromOpenCdp(cdp, timeoutMs = 20_000) {
   };
 }
 
-export async function checkGeminiUsage({ profileDir, headless = true, timeoutMs = 25_000 }) {
+export async function checkGeminiUsage({
+  profileDir,
+  headless = true,
+  timeoutMs = 25_000,
+  provider = "gemini_web",
+  startUrl = "",
+}) {
+  if (provider === "gemini_enterprise") {
+    return checkEnterpriseStatus({ profileDir, startUrl, headless, timeoutMs });
+  }
   const browser = await launchProfileBrowser({
     profileDir,
     headless,
@@ -1415,6 +1424,8 @@ async function discoverAndOptionallySelectModel(cdp, desiredModel, emit) {
 export async function runGeminiWebWorker({
   profileDir,
   prompt,
+  provider = "gemini_web",
+  startUrl: configuredStartUrl = "",
   resumeTabUrl = null,
   attachments = [],
   headless = true,
@@ -1428,6 +1439,21 @@ export async function runGeminiWebWorker({
   onBrowserLaunched,
   onEvent,
 }) {
+  if (provider === "gemini_enterprise") {
+    return runGeminiEnterpriseWorker({
+      profileDir,
+      startUrl: configuredStartUrl,
+      prompt,
+      resumeTabUrl,
+      attachments,
+      headless,
+      timeoutSec,
+      selectedModel,
+      signal,
+      onBrowserLaunched,
+      onEvent,
+    });
+  }
   const isResuming =
     typeof resumeTabUrl === "string" &&
     /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(resumeTabUrl.trim());
@@ -1805,3 +1831,609 @@ export async function runGeminiWebWorker({
     await browser.close().catch(() => {});
   }
 }
+
+// ── Gemini Enterprise (vertexaisearch.cloud.google) Shadow-DOM Adapter ───────
+
+const DEFAULT_ENTERPRISE_URL = "https://vertexaisearch.cloud.google/";
+
+function isEnterpriseUrl(url) {
+  return typeof url === "string" && /^https:\/\/vertexaisearch\.cloud\.google\//i.test(url.trim());
+}
+
+function buildEnterpriseStateJs() {
+  return `(() => {
+    const href = location.href || "";
+    const isAuthWall =
+      /^https:\\/\\/(accounts|auth\\.cloud)\\.google\\.com?/i.test(href) ||
+      /\\/signin|\\/select-session|\\/ServiceLogin/i.test(href);
+    function deepAll(root, pred, out = []) {
+      if (!root || !root.querySelectorAll) return out;
+      for (const el of root.querySelectorAll("*")) {
+        if (pred(el)) out.push(el);
+        if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+      }
+      return out;
+    }
+    function deepText(node) {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.textContent || "";
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName.toLowerCase();
+      if (tag === "style" || tag === "script") return "";
+      let out = "";
+      if (node.shadowRoot) {
+        for (const ch of node.shadowRoot.childNodes) out += deepText(ch);
+      }
+      for (const ch of node.childNodes) out += deepText(ch);
+      return out;
+    }
+    const boxes = deepAll(document, (el) =>
+      (el.getAttribute && el.getAttribute("role") === "textbox" && el.classList && el.classList.contains("ProseMirror")) ||
+      (el.getAttribute && el.getAttribute("role") === "textbox" && el.isContentEditable) ||
+      el.tagName === "TEXTAREA"
+    );
+    const stopBtns = deepAll(document, (el) => {
+      const tag = el.tagName.toLowerCase();
+      if (tag !== "button" && tag !== "md-icon-button" && el.getAttribute("role") !== "button") return false;
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      const txt = (el.innerText || "").trim().toLowerCase();
+      return /^(หยุด|stop|cancel)$/i.test(aria) || txt === "stop";
+    });
+    const responses = deepAll(document, (el) => el.tagName.toLowerCase() === "ucs-response-markdown");
+    const lastEl = responses.length > 0 ? responses[responses.length - 1] : null;
+    const t = lastEl ? deepText(lastEl).trim() : "";
+    let h = 5381;
+    for (let i = 0; i < t.length; i++) {
+      h = ((h << 5) + h + t.charCodeAt(i)) | 0;
+    }
+    return {
+      isAuthWall,
+      hasComposer: boxes.length > 0,
+      isGen: stopBtns.length > 0,
+      count: responses.length,
+      lastLen: t.length,
+      lastHash: h,
+      url: href,
+    };
+  })()`;
+}
+
+function buildEnterpriseExtractJs() {
+  return `(() => {
+    function deepAll(root, pred, out = []) {
+      if (!root || !root.querySelectorAll) return out;
+      for (const el of root.querySelectorAll("*")) {
+        if (pred(el)) out.push(el);
+        if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+      }
+      return out;
+    }
+    function toMd(node) {
+      if (!node) return "";
+      if (node.nodeType === 3) return node.textContent || "";
+      if (node.nodeType !== 1) return "";
+      const tag = node.tagName.toLowerCase();
+      if (tag === "style" || tag === "script" || tag === "button" || tag === "md-icon" || tag === "md-icon-button") return "";
+      if (tag === "br") return "\\n";
+      if (tag === "pre") {
+        const code = node.querySelector("code");
+        const cls = (code && code.className) || "";
+        const lang = (cls.match(/language-([\\w+-]+)/) || [])[1] || "";
+        const body = (code ? code.textContent : node.textContent || "").replace(/\\n$/, "");
+        return "\\n\`\`\`" + lang + "\\n" + body + "\\n\`\`\`\\n\\n";
+      }
+      if (tag === "code") return "\`" + (node.textContent || "") + "\`";
+      let inner = "";
+      if (node.shadowRoot) {
+        for (const ch of node.shadowRoot.childNodes) inner += toMd(ch);
+      }
+      for (const ch of node.childNodes) inner += toMd(ch);
+      if (/^h[1-6]$/.test(tag)) return "\\n" + "#".repeat(Number(tag[1])) + " " + inner.trim() + "\\n\\n";
+      if (tag === "li") return "- " + inner.trim() + "\\n";
+      if (tag === "p" || tag === "div" || tag === "ul" || tag === "ol" || tag === "blockquote") {
+        const s = inner.trim();
+        return s ? s + "\\n\\n" : "";
+      }
+      if (tag === "strong" || tag === "b") return "**" + inner + "**";
+      if (tag === "em" || tag === "i") return "*" + inner + "*";
+      if (tag === "a") {
+        const href = node.getAttribute("href") || "";
+        return href ? "[" + inner.trim() + "](" + href + ")" : inner;
+      }
+      return inner;
+    }
+    const responses = deepAll(document, (el) => el.tagName.toLowerCase() === "ucs-response-markdown");
+    const lastEl = responses.length > 0 ? responses[responses.length - 1] : null;
+    const text = lastEl ? toMd(lastEl).replace(/\\n{3,}/g, "\\n\\n").trim() : "";
+    return { text, count: responses.length, url: location.href };
+  })()`;
+}
+
+async function discoverAndSelectEnterpriseModel(cdp, selectedModel, emit) {
+  const result = { currentModel: null, availableModels: [] };
+  try {
+    const findTriggerJs = `(() => {
+      const cleanText = (s) => (s || "")
+        .replace(/\\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|chevron_down|check|done)\\b/gi, "")
+        .replace(/\\s+/g, " ").trim();
+      function deepAll(root, pred, out = []) {
+        if (!root || !root.querySelectorAll) return out;
+        for (const el of root.querySelectorAll("*")) {
+          if (pred(el)) out.push(el);
+          if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+        }
+        return out;
+      }
+      const btns = deepAll(document, (el) => {
+        const tag = (el.tagName || "").toUpperCase();
+        const role = (el.getAttribute && el.getAttribute("role")) || "";
+        const isBtn = tag === "BUTTON" || role === "button" || role === "combobox"
+          || tag.includes("BUTTON") || tag.includes("MODEL") || Boolean(el.getAttribute && el.getAttribute("aria-haspopup"));
+        if (!isBtn) return false;
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width < 20 || r.height < 16 || r.width > 340 || r.height > 80) return false;
+        const txt = cleanText(el.innerText || el.textContent || "");
+        const aria = cleanText((el.getAttribute && el.getAttribute("aria-label")) || "");
+        if (!txt && !aria) return false;
+        if (txt.length > 60) return false;
+        const combined = (txt + " " + aria).toLowerCase();
+        return /^(auto|อัตโนมัติ|gemini|4\\s|3\\.)/i.test(txt)
+          || /(^|\\s)(auto|carbon|hydrogen|argon|neon|3\\.1 pro|2\\.5|3\\.5|flash|pro)(\\s|$)/i.test(combined)
+          || /(model|โมเดล|เลือกโมเดล)/i.test(aria);
+      });
+      btns.sort((a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        if (Math.abs(rb.top - ra.top) > 30) return rb.top - ra.top;
+        return (ra.width * ra.height) - (rb.width * rb.height);
+      });
+      const trigger = btns[0];
+      if (!trigger) return { ok: false };
+      const curText = cleanText(trigger.innerText || trigger.textContent || "");
+      const innerBtn = (trigger.shadowRoot && trigger.shadowRoot.querySelector('button, [role="button"], a')) || trigger;
+      try { innerBtn.focus && innerBtn.focus(); } catch {}
+      innerBtn.click();
+      return { ok: true, current: curText };
+    })()`;
+
+    const opened = await cdp.evalJs(findTriggerJs, 8_000).catch(() => null);
+    if (!opened?.ok) return result;
+    result.currentModel = opened.current || null;
+    await sleep(550);
+
+    const targetNorm = String(selectedModel || "").trim().toLowerCase();
+    const readAndPickJs = `(() => {
+      const target = ${JSON.stringify(targetNorm)};
+      const cleanText = (s) => (s || "")
+        .replace(/\\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|chevron_down|check|done|spark|auto_awesome)\\b/gi, "")
+        .replace(/\\s+/g, " ").trim();
+      function deepAll(root, pred, out = []) {
+        if (!root || !root.querySelectorAll) return out;
+        for (const el of root.querySelectorAll("*")) {
+          if (pred(el)) out.push(el);
+          if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+        }
+        return out;
+      }
+      const items = deepAll(document, (el) => {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        if (!r || r.width < 30 || r.height < 18 || r.width > 560 || r.height > 160) return false;
+        const role = (el.getAttribute && el.getAttribute("role")) || "";
+        const tag = (el.tagName || "").toUpperCase();
+        return role === "menuitem" || role === "menuitemradio" || role === "option" || tag === "MD-MENU-ITEM" || tag === "MAT-OPTION";
+      });
+      const seen = new Set();
+      const models = [];
+      let pickedEl = null;
+      let pickedLabel = null;
+      for (const el of items) {
+        const raw = (el.innerText || el.textContent || "").trim();
+        const lines = raw.split(/\\n+/).map((x) => cleanText(x)).filter(Boolean);
+        const label = (lines[0] || "").slice(0, 60);
+        const description = (lines.slice(1).join(" ") || "").slice(0, 120);
+        if (!label || seen.has(label.toLowerCase())) continue;
+        seen.add(label.toLowerCase());
+        models.push({ label, description });
+        if (target && !pickedEl) {
+          const low = label.toLowerCase();
+          if (low === target || low.includes(target) || target.includes(low)) {
+            pickedEl = el;
+            pickedLabel = label;
+          }
+        }
+      }
+      if (pickedEl) {
+        const innerOpt = (pickedEl.shadowRoot && pickedEl.shadowRoot.querySelector('li, button, [role="menuitem"], [tabindex]')) || pickedEl;
+        try { innerOpt.focus && innerOpt.focus(); } catch {}
+        innerOpt.click();
+        return { models, picked: pickedLabel };
+      }
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }));
+      return { models, picked: null };
+    })()`;
+
+    const menuRes = await cdp.evalJs(readAndPickJs, 8_000).catch(() => null);
+    if (Array.isArray(menuRes?.models) && menuRes.models.length > 0) {
+      result.availableModels = menuRes.models;
+    }
+    if (menuRes?.picked) {
+      result.currentModel = menuRes.picked;
+      emit?.("model", `Selected Enterprise model "${menuRes.picked}"`);
+      await sleep(350);
+    }
+  } catch {
+    // best-effort
+  }
+  return result;
+}
+
+async function attachFilesToEnterprise(cdp, attachments, emit) {
+  const validFiles = (attachments || []).filter((p) => typeof p === "string" && fs.existsSync(p));
+  if (!validFiles.length) return;
+  try {
+    await cdp.send("DOM.getDocument", { depth: 0 }, 10_000);
+    const findJs = `(() => {
+      function findFile(root) {
+        for (const el of root.querySelectorAll("*")) {
+          if (el.tagName === "INPUT" && el.type === "file") return el;
+          if (el.shadowRoot) {
+            const hit = findFile(el.shadowRoot);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      }
+      return findFile(document);
+    })()`;
+    const evalRes = await cdp.send("Runtime.evaluate", { expression: findJs, returnByValue: false }, 10_000);
+    const objId = evalRes?.result?.objectId;
+    if (!objId) {
+      emit?.("attach_warn", "input[type=file] not found in Enterprise Shadow DOM");
+      return;
+    }
+    const reqNode = await cdp.send("DOM.requestNode", { objectId: objId }, 10_000);
+    const nodeId = reqNode?.nodeId;
+    if (!nodeId) return;
+    await cdp.send("DOM.setFileInputFiles", { files: validFiles, nodeId }, 15_000);
+    emit?.("attach", `Attached ${validFiles.length} file(s) to Gemini Enterprise`);
+    await sleep(2000);
+  } catch (err) {
+    emit?.("attach_warn", `Enterprise file upload failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function checkEnterpriseStatus({ profileDir, startUrl = "", headless = true, timeoutMs = 25_000 }) {
+  const targetUrl = isEnterpriseUrl(startUrl) ? startUrl.trim() : DEFAULT_ENTERPRISE_URL;
+  const browser = await launchProfileBrowser({
+    profileDir,
+    headless,
+    url: targetUrl,
+  });
+  try {
+    const deadline = Date.now() + timeoutMs;
+    let state = null;
+    while (Date.now() < deadline) {
+      state = await browser.cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null);
+      if (state?.isAuthWall) {
+        return {
+          ok: false,
+          needsAuth: true,
+          error: `Sign-in required on Gemini Enterprise (${state.url}). Run Takeover Login first.`,
+        };
+      }
+      if (state?.hasComposer) break;
+      await sleep(700);
+    }
+    if (!state?.hasComposer) {
+      return {
+        ok: false,
+        needsAuth: true,
+        error: `Gemini Enterprise composer did not load (${state?.url || targetUrl}).`,
+      };
+    }
+    await sleep(500);
+    const modelInfo = await discoverAndSelectEnterpriseModel(browser.cdp, null, null);
+    return {
+      ok: true,
+      needsAuth: false,
+      detectedEmail: null,
+      usage: {
+        plan: "ENTERPRISE",
+        currentUsedPct: null,
+        weeklyUsedPct: null,
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        checkedAt: new Date().toISOString(),
+      },
+    };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+async function runGeminiEnterpriseWorker({
+  profileDir,
+  startUrl: configuredStartUrl = "",
+  prompt,
+  resumeTabUrl = null,
+  attachments = [],
+  headless = true,
+  timeoutSec = 300,
+  selectedModel = null,
+  signal,
+  onBrowserLaunched,
+  onEvent,
+}) {
+  const startUrl = isEnterpriseUrl(resumeTabUrl)
+    ? resumeTabUrl.trim()
+    : isEnterpriseUrl(configuredStartUrl)
+      ? configuredStartUrl.trim()
+      : DEFAULT_ENTERPRISE_URL;
+
+  const browser = await launchProfileBrowser({
+    profileDir,
+    headless,
+    url: startUrl,
+  });
+
+  try {
+    onBrowserLaunched?.(browser.pid);
+  } catch {
+    // ignore
+  }
+
+  const emit = (type, msg) => {
+    try {
+      onEvent?.(type, msg);
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    const readyDeadline = Date.now() + 45_000;
+    let state = null;
+    while (Date.now() < readyDeadline) {
+      if (signal?.aborted) throw new Error("Task cancelled");
+      state = await browser.cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null);
+      if (state?.isAuthWall) {
+        return {
+          outcome: "needs_auth",
+          tabUrl: state.url,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          error: `Gemini Enterprise sign-in required (${state.url}). Run Takeover Login to sign in.`,
+        };
+      }
+      if (state?.hasComposer) break;
+      await sleep(700);
+    }
+
+    if (!state?.hasComposer) {
+      return {
+        outcome: "needs_auth",
+        tabUrl: state?.url || startUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        error: `Gemini Enterprise composer did not load within 45s (url=${state?.url || startUrl}).`,
+      };
+    }
+
+    emit(
+      "ready",
+      `Gemini Enterprise loaded (${state.url}) [${browser.isHeadlessShell ? "chrome-headless-shell" : "chrome"}]`
+    );
+
+    const modelInfo = await discoverAndSelectEnterpriseModel(browser.cdp, selectedModel, emit);
+
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      await attachFilesToEnterprise(browser.cdp, attachments, emit);
+    }
+
+    const before = (await browser.cdp.evalJs(buildEnterpriseStateJs(), 8_000).catch(() => null)) || {
+      isGen: false,
+      count: 0,
+      lastLen: 0,
+      lastHash: 5381,
+    };
+
+    const typeJs = `(() => {
+      const promptText = ${JSON.stringify(String(prompt || ""))};
+      function deepFind(root, pred) {
+        for (const el of root.querySelectorAll("*")) {
+          if (pred(el)) return el;
+          if (el.shadowRoot) {
+            const hit = deepFind(el.shadowRoot, pred);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      }
+      const box = deepFind(document, (el) =>
+        (el.getAttribute && el.getAttribute("role") === "textbox" && el.classList && el.classList.contains("ProseMirror")) ||
+        (el.getAttribute && el.getAttribute("role") === "textbox" && el.isContentEditable)
+      ) || deepFind(document, (el) => el.tagName === "TEXTAREA");
+      if (!box) return { ok: false, error: "NO_BOX" };
+      box.focus();
+      let method = "UNKNOWN";
+      if (box.tagName === "TEXTAREA") {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+        if (setter) setter.call(box, promptText);
+        else box.value = promptText;
+        box.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        box.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        method = "TEXTAREA_VALUE";
+      } else {
+        try {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          range.deleteContents();
+        } catch {}
+        let okPaste = false;
+        try {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", promptText);
+          const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true, composed: true });
+          box.dispatchEvent(ev);
+          okPaste = (box.innerText || "").trim().length > 0;
+          if (okPaste) method = "CLIPBOARD_PASTE";
+        } catch {}
+        if (!okPaste) {
+          try {
+            document.execCommand("selectAll", false, null);
+            if (document.execCommand("insertText", false, promptText) && (box.innerText || "").trim().length > 0) {
+              okPaste = true;
+              method = "EXEC_INSERT_TEXT";
+            }
+          } catch {}
+        }
+        if (!okPaste) {
+          box.textContent = promptText;
+          box.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: promptText }));
+          method = "TEXTCONTENT_INPUT";
+        }
+      }
+      return { ok: true, len: (box.innerText || box.value || "").trim().length, method };
+    })()`;
+
+    const typeRes = await browser.cdp.evalJs(typeJs, 10_000);
+    if (!typeRes?.ok || !typeRes?.len) {
+      return {
+        outcome: "failed",
+        tabUrl: state.url,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        error: `Could not insert prompt into Gemini Enterprise composer: ${JSON.stringify(typeRes)}`,
+      };
+    }
+
+    await sleep(500);
+
+    const sendJs = `(() => {
+      function deepAll(root, pred, out = []) {
+        for (const el of root.querySelectorAll("*")) {
+          if (pred(el)) out.push(el);
+          if (el.shadowRoot) deepAll(el.shadowRoot, pred, out);
+        }
+        return out;
+      }
+      const sends = deepAll(document, (el) => {
+        const tag = (el.tagName || "").toUpperCase();
+        if (!["BUTTON", "MD-ICON-BUTTON", "MD-FILLED-ICON-BUTTON", "MD-FILLED-BUTTON", "MD-TEXT-BUTTON"].includes(tag) && el.getAttribute?.("role") !== "button") {
+          return false;
+        }
+        const cls = (el.className || "").toString().toLowerCase();
+        const aria = ((el.getAttribute && el.getAttribute("aria-label")) || "").trim();
+        const title = ((el.getAttribute && el.getAttribute("title")) || "").trim();
+        if (cls.includes("microphone") || /mic|stop|หยุด/i.test(aria)) return false;
+        if (el.disabled || el.getAttribute?.("aria-disabled") === "true") return false;
+        return (cls.includes("send-button") && !cls.includes("microphone"))
+          || /^(ส่ง|send|submit|ส่งข้อความ|send message)$/i.test(aria)
+          || /^(ส่ง|send|submit)$/i.test(title);
+      });
+      if (sends.length) {
+        const btn = sends[sends.length - 1];
+        const target = (btn.shadowRoot && btn.shadowRoot.querySelector("button")) || btn;
+        target.focus?.();
+        target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
+        target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, composed: true }));
+        target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, composed: true }));
+        target.click();
+        return { sent: true, method: "CLICKED_SEND(" + btn.tagName + ")" };
+      }
+      const box = deepAll(document, (el) => el.getAttribute && el.getAttribute("role") === "textbox")[0];
+      if (box) {
+        box.focus();
+        box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, composed: true, cancelable: true }));
+        return { sent: true, method: "KEY_ENTER" };
+      }
+      return { sent: false };
+    })()`;
+
+    const sent = await browser.cdp.evalJs(sendJs, 10_000);
+    if (!sent?.sent) {
+      return {
+        outcome: "failed",
+        tabUrl: state.url,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        error: "Could not click Send button on Gemini Enterprise",
+      };
+    }
+    emit("sent", `Prompt submitted to Gemini Enterprise via ${sent.method}`);
+
+    const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 300) * 1000;
+    let seenNew = false;
+    let stableCount = 0;
+    let prevSig = "";
+    let lastTabUrl = state.url;
+
+    await sleep(1800);
+    while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        return {
+          outcome: "cancelled",
+          tabUrl: lastTabUrl,
+          browserBin: browser.browserBin || null,
+          isHeadlessShell: Boolean(browser.isHeadlessShell),
+          error: "Cancelled by user",
+        };
+      }
+      const st = await browser.cdp.evalJs(buildEnterpriseStateJs(), 10_000).catch(() => null);
+      if (st) {
+        if (st.url) lastTabUrl = st.url;
+        if (st.isGen || st.count > before.count || st.lastHash !== before.lastHash) {
+          seenNew = true;
+        }
+        if (seenNew && !st.isGen && st.lastLen > 0) {
+          const sig = `${st.count}:${st.lastLen}:${st.lastHash}`;
+          if (sig === prevSig) {
+            stableCount += 1;
+            if (stableCount >= 2) break;
+          } else {
+            prevSig = sig;
+            stableCount = 0;
+          }
+        } else {
+          stableCount = 0;
+        }
+      }
+      await sleep(1500);
+    }
+
+    const extracted = await browser.cdp.evalJs(buildEnterpriseExtractJs(), 15_000).catch(() => null);
+    if (extracted?.url) lastTabUrl = extracted.url;
+    const answer = String(extracted?.text || "").trim();
+
+    if (Date.now() >= deadline && !seenNew) {
+      return {
+        outcome: "timeout",
+        tabUrl: lastTabUrl,
+        browserBin: browser.browserBin || null,
+        isHeadlessShell: Boolean(browser.isHeadlessShell),
+        availableModels: modelInfo.availableModels,
+        currentModel: modelInfo.currentModel,
+        error: `Timed out after ${timeoutSec}s waiting for a new Gemini Enterprise response.`,
+      };
+    }
+
+    return {
+      outcome: "dom_done",
+      tabUrl: lastTabUrl,
+      usage: null,
+      browserBin: browser.browserBin || null,
+      isHeadlessShell: Boolean(browser.isHeadlessShell),
+      autoApprovedPermissions: [],
+      availableModels: modelInfo.availableModels,
+      currentModel: modelInfo.currentModel,
+      images: [],
+      chips: [],
+      answer: answer || "(Enterprise worker finished without text output)",
+    };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+

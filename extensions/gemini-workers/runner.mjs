@@ -195,7 +195,8 @@ function tryAutoFailover(currentTask, reason) {
     const excludeIds = [...tried];
     if (currentTask.controllerAccountId) excludeIds.push(currentTask.controllerAccountId);
     const excludeEmails = currentTask.controllerEmail ? [currentTask.controllerEmail] : [];
-    nextAcc = pickAvailableAccount(null, excludeIds, { excludeEmails });
+    const failoverMode = currentTask.mentionNomsod === false ? "chat" : "work";
+    nextAcc = pickAvailableAccount(null, excludeIds, { excludeEmails, mode: failoverMode });
   } catch {
     return null;
   }
@@ -347,16 +348,19 @@ function releaseAccountAfterBrowserClosed(usage, lastError = null) {
 }
 
 const runStartedMs = Date.now();
-const taskMode = task.mentionNomsod === false ? "chat" : "work";
+const isChatOnlyAccount = account.supportsMcp === false || account.provider === "gemini_enterprise";
+const taskMode = task.mentionNomsod === false || isChatOnlyAccount ? "chat" : "work";
 const hostNodeName = process.env.NOMSOD_NODE_NAME?.trim() || os.hostname();
 
 log(
-  `Starting runner PID=${process.pid} for task=${taskId} account=${account.id} mode=${taskMode} headless=${task.headless} resume=${Boolean(task.resumeTabUrl)} attachments=${task.attachments?.length || 0}`
+  `Starting runner PID=${process.pid} for task=${taskId} account=${account.id} provider=${account.provider || "gemini_web"} mode=${taskMode} headless=${task.headless} resume=${Boolean(task.resumeTabUrl)} attachments=${task.attachments?.length || 0}`
 );
 
 try {
   const res = await runGeminiWebWorker({
     profileDir: account.profileDir,
+    provider: account.provider || "gemini_web",
+    startUrl: account.startUrl || "",
     prompt: fullPrompt,
     resumeTabUrl: task.resumeTabUrl || null,
     attachments: task.attachments || [],

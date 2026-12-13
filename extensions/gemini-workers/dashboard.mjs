@@ -108,15 +108,22 @@ function findOnlineRemotePeersForAccount(acc, nowMs = Date.now()) {
   return candidates;
 }
 
-function listClusterRemoteCandidates(excludeAccountIds = [], nowMs = Date.now()) {
+function listClusterRemoteCandidates(excludeAccountIds = [], nowMs = Date.now(), mode = "work") {
   const excluded = new Set((excludeAccountIds || []).filter(Boolean).map((x) => sanitizeId(x)));
+  const requireMcp = mode !== "chat";
   const all = [];
   for (const acc of listAccounts()) {
     if (excluded.has(acc.id)) continue;
+    if (requireMcp && acc.supportsMcp === false) continue;
     const peers = findOnlineRemotePeersForAccount(acc, nowMs);
     if (peers.length) all.push(peers[0]);
   }
   all.sort((a, b) => {
+    if (mode === "chat") {
+      const aChatOnly = a.account?.supportsMcp === false ? 0 : 1;
+      const bChatOnly = b.account?.supportsMcp === false ? 0 : 1;
+      if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
+    }
     if (a.currentUsedPct !== b.currentUsedPct) return a.currentUsedPct - b.currentUsedPct;
     if (a.weeklyUsedPct !== b.weeklyUsedPct) return a.weeklyUsedPct - b.weeklyUsedPct;
     return a.lastUsedAtMs - b.lastUsedAtMs;
@@ -898,6 +905,7 @@ const HTML = `<!doctype html>
           <div class="section-title">
             <span>Accounts &amp; Live Quota Timers</span>
             <div style="display:flex;align-items:center;gap:10px;">
+              <button class="btn sm" onclick="addEnterpriseAccount()">+ เพิ่มไอดี Enterprise / Chat-only</button>
               <button class="btn sm primary" onclick="smartLogin()">+ ล็อกอินบัญชีบนเครื่องนี้</button>
               <span id="accCount"></span>
             </div>
@@ -925,7 +933,30 @@ const HTML = `<!doctype html>
       if (logoImg) logoImg.src = API_BASE + "/api/nomsod-icon.png";
     }
     let currentChatMode = "work";
+    function isAccountChatOnly(acc) {
+      return Boolean(acc && (acc.supportsMcp === false || acc.provider === "gemini_enterprise"));
+    }
+    function syncModeLockForSelectedAccount() {
+      const workers = boardData?.accounts || [];
+      const accSelVal = document.getElementById("chatAccountSelect")?.value || "";
+      const targetAccId = (activeThreadMeta && loadedMessages.length > 0 && activeThreadMeta.activeAccountId) ? activeThreadMeta.activeAccountId : accSelVal;
+      const targetAcc = targetAccId ? workers.find(a => a.id === targetAccId) : null;
+      const lockedChatOnly = isAccountChatOnly(targetAcc);
+      const workBtn = document.querySelector('#chatModeToggle .mode-btn[data-mode="work"]');
+      if (workBtn) {
+        workBtn.disabled = lockedChatOnly;
+        workBtn.style.opacity = lockedChatOnly ? "0.4" : "";
+        workBtn.title = lockedChatOnly ? "ไอดีนี้รองรับเฉพาะโหมดแชท (ไม่มี MCP)" : "โหมดงาน (Work + MCP)";
+      }
+      if (lockedChatOnly && currentChatMode !== "chat") {
+        setChatMode("chat");
+      }
+    }
     function setChatMode(mode) {
+      const workBtn = document.querySelector('#chatModeToggle .mode-btn[data-mode="work"]');
+      if (mode !== "chat" && workBtn && workBtn.disabled) {
+        mode = "chat";
+      }
       currentChatMode = mode === "chat" ? "chat" : "work";
       document.querySelectorAll("#chatModeToggle .mode-btn").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.mode === currentChatMode);
@@ -1282,15 +1313,19 @@ const HTML = `<!doctype html>
     function renderChatHeaderAndControls() {
       const sel = document.getElementById("chatAccountSelect");
       const workers = boardData?.accounts || [];
-      const selSig = JSON.stringify(workers.map(a => [a.id, a.status, a.usage?.currentUsedPct]));
+      const selSig = JSON.stringify(workers.map(a => [a.id, a.status, a.provider, a.supportsMcp, a.usage?.currentUsedPct]));
       if (selSig !== lastSelectSig) {
         const prevSel = sel.value;
         lastSelectSig = selSig;
         sel.innerHTML = '<option value="">Auto (โควตาเหลือน้อยสุด)</option>' +
           workers.map(a => {
+            const isEnt = a.provider === "gemini_enterprise";
+            const isChatOnly = a.supportsMcp === false || isEnt;
             const pct = typeof a.usage?.currentUsedPct === "number" ? " · " + a.usage.currentUsedPct + "%" : "";
+            const tag = isEnt ? "Enterprise · แชท" : (isChatOnly ? "แชทอย่างเดียว" : "");
             const stLabel = a.status === "busy" ? "กำลังทำงาน" : a.status;
-            return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(stLabel) + pct + ')</option>';
+            const meta = [tag, stLabel + pct].filter(Boolean).join(" · ");
+            return '<option value="' + esc(a.id) + '">' + esc(a.id) + ' (' + esc(meta) + ')</option>';
           }).join("");
         sel.value = prevSel;
       }
@@ -1309,6 +1344,7 @@ const HTML = `<!doctype html>
         linksEl.innerHTML = "";
         sel.disabled = false;
         btnSend.disabled = isSending;
+        syncModeLockForSelectedAccount();
         renderModelSelect();
         return;
       }
@@ -1357,6 +1393,7 @@ const HTML = `<!doctype html>
       } else {
         sel.disabled = false;
       }
+      syncModeLockForSelectedAccount();
 
       btnSend.disabled = isSending || Boolean(activeThreadMeta.isRunning);
     }
@@ -1437,7 +1474,7 @@ const HTML = `<!doctype html>
 
     function renderPool(board) {
       const sig = JSON.stringify({
-        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.lastError, a.usage?.currentUsedPct, a.usage?.weeklyUsedPct, a.usage?.checkedAt]),
+        a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.provider, a.supportsMcp, a.lastError, a.usage?.currentUsedPct, a.usage?.weeklyUsedPct, a.usage?.checkedAt]),
         t: board.recentTasks.map(t => [t.taskId, t.threadId, t.status, t.assignedAccountId, t.controllerEmail, t.nomsodSessionId, t.resultSummary?.length, t.error, t.tabUrl]),
         h: board.health ? [board.health.runningCount, board.health.maxConcurrent, board.health.counts, (board.health.stalled || []).map(x => x.taskId), (board.health.zombie || []).map(x => x.taskId), (board.health.needsYou || []).map(x => x.taskId)] : null,
       });
@@ -1496,32 +1533,41 @@ const HTML = `<!doctype html>
               }).join("") +
             '</div>'
           : '';
+        const isEnt = a.provider === "gemini_enterprise";
+        const isChatOnly = a.supportsMcp === false || isEnt;
+        const capPillHtml = isEnt
+          ? '<span class="pill sticky">Enterprise · Chat Only</span>'
+          : (isChatOnly ? '<span class="pill sticky">Chat Only</span>' : '');
+        const metersHtml = isEnt
+          ? '<div class="meta" style="margin:6px 0 4px;">โหมดแชทอย่างเดียว (ไม่มีตัวนับโควตาหน้า /usage' + (u.currentModel ? ' · โมเดล: ' + esc(u.currentModel) : '') + ')</div>'
+          : '<div class="meter-block">' +
+              '<div class="row"><span class="brand-sub">Current Window</span><span class="meta">' + (curPct !== null ? curPct + "%" : "N/A") + '</span></div>' +
+              '<div class="bar"><div class="' + barClass(curPct || 0) + '" style="width:' + (curPct || 0) + '%"></div></div>' +
+              '<div class="countdown" data-reset="' + esc(u.currentResetAt || "") + '">' + (u.currentResetText ? esc(u.currentResetText) + " · " : "") + '<span>' + fmtCountdown(u.currentResetAt) + '</span></div>' +
+            '</div>' +
+            '<div class="meter-block">' +
+              '<div class="row"><span class="brand-sub">Weekly Limit</span><span class="meta">' + (wkPct !== null ? wkPct + "%" : "N/A") + '</span></div>' +
+              '<div class="bar"><div class="' + barClass(wkPct || 0) + '" style="width:' + (wkPct || 0) + '%"></div></div>' +
+              '<div class="countdown" data-reset="' + esc(u.weeklyResetAt || "") + '">' + (u.weeklyResetText ? esc(u.weeklyResetText) + " · " : "") + '<span>' + fmtCountdown(u.weeklyResetAt) + '</span></div>' +
+            '</div>';
         return \`
           <div class="card">
             <div class="row">
               <div>
                 <div class="email">\${esc(a.email || a.id)}</div>
-                <div class="meta">\${esc(a.id)} · \${esc(a.profileName)} · \${esc(u.plan || "-")}</div>
+                <div class="meta">\${esc(a.id)} · \${esc(a.profileName)} · \${esc(u.plan || (isEnt ? "ENTERPRISE" : "-"))}</div>
               </div>
-              <div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
                 <span class="pill \${esc(a.status)}">\${esc(a.status)}</span>
+                \${capPillHtml}
                 <span class="pill role \${a.liveRole === "working" ? "role-working" : a.liveRole === "controller" ? "role-controller" : ""}">\${esc(a.liveRole || "pool")}</span>
               </div>
             </div>
             \${nodePillsHtml}
-            <div class="meter-block">
-              <div class="row"><span class="brand-sub">Current Window</span><span class="meta">\${curPct !== null ? curPct + "%" : "N/A"}</span></div>
-              <div class="bar"><div class="\${barClass(curPct || 0)}" style="width:\${curPct || 0}%"></div></div>
-              <div class="countdown" data-reset="\${esc(u.currentResetAt || "")}">\${u.currentResetText ? esc(u.currentResetText) + " · " : ""}<span>\${fmtCountdown(u.currentResetAt)}</span></div>
-            </div>
-            <div class="meter-block">
-              <div class="row"><span class="brand-sub">Weekly Limit</span><span class="meta">\${wkPct !== null ? wkPct + "%" : "N/A"}</span></div>
-              <div class="bar"><div class="\${barClass(wkPct || 0)}" style="width:\${wkPct || 0}%"></div></div>
-              <div class="countdown" data-reset="\${esc(u.weeklyResetAt || "")}">\${u.weeklyResetText ? esc(u.weeklyResetText) + " · " : ""}<span>\${fmtCountdown(u.weeklyResetAt)}</span></div>
-            </div>
+            \${metersHtml}
             \${a.lastError ? '<div class="meta" style="color:var(--err);">' + esc(a.lastError) + '</div>' : ''}
             <div class="card-actions">
-              <button class="btn sm" \${isBusy ? "disabled" : ""} onclick="checkQuota('\${esc(a.id)}')">Check Quota</button>
+              <button class="btn sm" \${isBusy ? "disabled" : ""} onclick="checkQuota('\${esc(a.id)}')">\${isEnt ? "Check Status" : "Check Quota"}</button>
               <button class="btn sm" \${isBusy ? "disabled" : ""} onclick="takeover('\${esc(a.id)}')">Takeover Login</button>
               \${a.status !== "idle" ? '<button class="btn sm" onclick="markIdle(\\'' + esc(a.id) + '\\')">Set Idle</button>' : ''}
             </div>
@@ -1880,6 +1926,37 @@ const HTML = `<!doctype html>
       await refresh();
     };
 
+    window.addEnterpriseAccount = async () => {
+      const id = prompt("ตั้งชื่อ ID สำหรับบัญชีใหม่ (เช่น gunnctm-enterprise):", "");
+      if (!id || !id.trim()) return;
+      const email = prompt("อีเมลของบัญชีนี้ (เช่น gunnctm@gmail.com):", "");
+      if (email === null) return;
+      const startUrl = prompt("URL ของ Gemini Enterprise (ว่างไว้ถ้าเป็น Gemini Web แบบ Chat-only):", "https://vertexaisearch.cloud.google/");
+      if (startUrl === null) return;
+      const trimmedUrl = startUrl.trim();
+      const provider = /vertexaisearch\.cloud\.google/i.test(trimmedUrl) ? "gemini_enterprise" : "gemini_web";
+      const res = await api("/api/account-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accountId: id.trim(),
+          email: email.trim(),
+          provider,
+          supportsMcp: false,
+          startUrl: trimmedUrl,
+          status: "needs_auth",
+          note: provider === "gemini_enterprise" ? "Gemini Enterprise (Chat-only)" : "Chat-only account",
+        }),
+      });
+      if (!res || !res.ok) {
+        showToast("Error: " + (res?.error || "เพิ่มบัญชีไม่สำเร็จ"));
+        return;
+      }
+      lastPoolSig = "";
+      lastSelectSig = "";
+      await refresh();
+    };
+
     window.smartLogin = async () => {
       const res = await api("/api/smart-login", {
         method: "POST",
@@ -2015,6 +2092,7 @@ const HTML = `<!doctype html>
       btn.onclick = () => setChatMode(btn.dataset.mode);
     });
     document.getElementById("chatAccountSelect").addEventListener("change", () => {
+      syncModeLockForSelectedAccount();
       lastModelSig = "";
       renderModelSelect();
     });
@@ -2591,6 +2669,10 @@ const server = http.createServer(async (req, res) => {
       if (!thBeforeSend) return sendJson(res, 404, { ok: false, error: "Thread not found" });
       const requestedAccId = body.accountId ? sanitizeId(body.accountId) : null;
       const requestedAcc = requestedAccId ? getAccount(requestedAccId) : null;
+      let effectiveMode = body.mode === "chat" ? "chat" : "work";
+      if (requestedAcc && (requestedAcc.supportsMcp === false || requestedAcc.provider === "gemini_enterprise")) {
+        effectiveMode = "chat";
+      }
 
       let acquired = null;
       let remoteTarget = null;
@@ -2606,16 +2688,24 @@ const server = http.createServer(async (req, res) => {
 
       // Case B: Auto mode — compare all (accountId, node) pairs across local + online peers
       if (!remoteTarget && !requestedAccId) {
+        const requireMcp = effectiveMode !== "chat";
         const localEligible = listAccounts()
-          .filter((a) => isAccountLocallyEligible(a))
-          .sort((a, b) => (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50));
+          .filter((a) => isAccountLocallyEligible(a) && (!requireMcp || a.supportsMcp !== false))
+          .sort((a, b) => {
+            if (effectiveMode === "chat") {
+              const aChatOnly = a.supportsMcp === false ? 0 : 1;
+              const bChatOnly = b.supportsMcp === false ? 0 : 1;
+              if (aChatOnly !== bChatOnly) return aChatOnly - bChatOnly;
+            }
+            return (a.usage?.currentUsedPct ?? 50) - (b.usage?.currentUsedPct ?? 50);
+          });
         const hasStickyLocal =
           thBeforeSend.activeAccountId &&
           localEligible.some((a) => a.id === thBeforeSend.activeAccountId);
         if (!hasStickyLocal) {
           // 1) If sticky account is idle on an online peer, keep the SAME account seamlessly on that peer!
           const stickyAcc = thBeforeSend.activeAccountId ? getAccount(thBeforeSend.activeAccountId) : null;
-          if (stickyAcc) {
+          if (stickyAcc && (!requireMcp || stickyAcc.supportsMcp !== false)) {
             const stickyPeers = findOnlineRemotePeersForAccount(stickyAcc);
             if (stickyPeers.length > 0) {
               remoteTarget = stickyPeers[0];
@@ -2623,7 +2713,7 @@ const server = http.createServer(async (req, res) => {
           }
           // 2) Otherwise pick lowest-quota (account, node) across the entire cluster (preferring local within 5%)
           if (!remoteTarget) {
-            const remotePool = listClusterRemoteCandidates([]);
+            const remotePool = listClusterRemoteCandidates([], Date.now(), effectiveMode);
             if (remotePool.length > 0) {
               const bestLocalPct = localEligible.length
                 ? (typeof localEligible[0].usage?.currentUsedPct === "number" ? localEligible[0].usage.currentUsedPct : 50)
@@ -2641,6 +2731,7 @@ const server = http.createServer(async (req, res) => {
           assertConcurrencyCapacity();
           acquired = acquireAccountForThread(threadId, {
             preferredAccountId: body.accountId || null,
+            mode: effectiveMode,
           });
         } catch (err) {
           localErr = err;
@@ -2650,7 +2741,7 @@ const server = http.createServer(async (req, res) => {
             const peerCandidates = findOnlineRemotePeersForAccount(requestedAcc);
             if (peerCandidates.length > 0) remoteTarget = peerCandidates[0];
           } else {
-            const remotePool = listClusterRemoteCandidates([]);
+            const remotePool = listClusterRemoteCandidates([], Date.now(), effectiveMode);
             if (remotePool.length > 0) remoteTarget = remotePool[0];
           }
           if (!remoteTarget) {
@@ -2673,7 +2764,10 @@ const server = http.createServer(async (req, res) => {
 
       const account = acquired ? acquired.account : remoteTarget.account;
       const prevAccountId = acquired ? acquired.prevAccountId : (thBeforeSend.activeAccountId || null);
-      const mode = body.mode === "chat" ? "chat" : "work";
+      const mode =
+        effectiveMode === "chat" || account.supportsMcp === false || account.provider === "gemini_enterprise"
+          ? "chat"
+          : "work";
       const selectedModel = typeof body.selectedModel === "string" && body.selectedModel.trim() ? body.selectedModel.trim().slice(0, 80) : null;
       const hasPrior = acquired ? acquired.hasPrior : (thBeforeSend.messageCount || 0) > 0;
       const prevMode = hasPrior ? (thBeforeSend.activeMode || "work") : null;
@@ -2947,13 +3041,18 @@ const server = http.createServer(async (req, res) => {
     };
 
     const verifyAccountQuotaAndEmail = async (acc) => {
-      const r = await checkGeminiUsage({ profileDir: acc.profileDir, headless: acc.headless });
+      const r = await checkGeminiUsage({
+        profileDir: acc.profileDir,
+        headless: acc.headless,
+        provider: acc.provider || "gemini_web",
+        startUrl: acc.startUrl || "",
+      });
       if (r.needsAuth) {
         setAccountState(acc.id, { status: "needs_auth", lastError: r.error });
         return { accountId: acc.id, ok: false, error: r.error || "Sign-in required" };
       }
       if (r.ok && r.usage) {
-        if (r.detectedEmail) {
+        if (r.detectedEmail && acc.provider !== "gemini_enterprise") {
           return bindProfileToDetectedEmail({
             sourceProfileDir: acc.profileDir,
             sourceAccountId: acc.id,
@@ -2962,6 +3061,9 @@ const server = http.createServer(async (req, res) => {
           });
         }
         recordAccountUsage(acc.id, r.usage);
+        if (acc.status === "needs_auth") {
+          setAccountState(acc.id, { status: "idle", lastError: null });
+        }
       }
       return { accountId: acc.id, ok: r.ok, detectedEmail: r.detectedEmail || null, error: r.error || null };
     };
@@ -3031,7 +3133,12 @@ const server = http.createServer(async (req, res) => {
       if (acc.status === "busy") {
         return sendJson(res, 409, { ok: false, error: `Account "${acc.id}" is currently busy` });
       }
-      const launched = await launchProfileBrowser({ profileDir: acc.profileDir, headless: false, detach: true });
+      const launched = await launchProfileBrowser({
+        profileDir: acc.profileDir,
+        headless: false,
+        detach: true,
+        ...(acc.startUrl ? { url: acc.startUrl } : {}),
+      });
       if (launched.child && typeof launched.child.once === "function") {
         launched.child.once("exit", () => {
           setTimeout(async () => {
@@ -3052,7 +3159,16 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/account-status") {
       const body = await readBody(req);
-      const updated = upsertAccount({ id: body.accountId, status: body.status, role: body.role });
+      const updated = upsertAccount({
+        id: body.accountId,
+        email: body.email,
+        status: body.status,
+        role: body.role,
+        provider: body.provider,
+        supportsMcp: typeof body.supportsMcp === "boolean" ? body.supportsMcp : undefined,
+        startUrl: typeof body.startUrl === "string" ? body.startUrl : undefined,
+        note: typeof body.note === "string" ? body.note : undefined,
+      });
       void syncClusterRegistryWithPeers();
       sendJson(res, 200, { ok: true, account: updated });
       return;
@@ -3299,7 +3415,12 @@ async function autoRefreshStaleQuotas() {
       try {
         const latest = getAccount(acc.id);
         if (!latest || latest.status === "busy" || latest.status === "needs_auth") continue;
-        const r = await checkGeminiUsage({ profileDir: latest.profileDir, headless: latest.headless });
+        const r = await checkGeminiUsage({
+          profileDir: latest.profileDir,
+          headless: latest.headless,
+          provider: latest.provider || "gemini_web",
+          startUrl: latest.startUrl || "",
+        });
         if (r.needsAuth) {
           setAccountState(latest.id, { status: "needs_auth", lastError: r.error });
         } else if (r.ok && r.usage) {
