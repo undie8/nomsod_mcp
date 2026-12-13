@@ -16,6 +16,11 @@ import {
   type MiniActorId
 } from "../shared/mini-types.js";
 import { getNomsodVersion } from "../shared/version.js";
+import { CoordinationStore } from "../supervisor/coordination-store.js";
+import { ClusterMemoryStore } from "../supervisor/memory-store.js";
+import { ClusterProfileStore } from "../supervisor/profile-store.js";
+import { ClusterSessionStore } from "../supervisor/session-store.js";
+import { ClusterUpstreamMcpStore } from "../supervisor/upstream-mcp-store.js";
 import { MiniAuditHub } from "./audit-log.js";
 import { MiniDesktopEnrollService } from "./desktop-enroll.js";
 import {
@@ -106,6 +111,11 @@ interface PinnedMcpSession {
 export interface MiniTenantBundle {
   clusterId: string;
   rootDir: string;
+  profileStore: ClusterProfileStore;
+  sessionStore: ClusterSessionStore;
+  memoryStore: ClusterMemoryStore;
+  upstreamMcpStore: ClusterUpstreamMcpStore;
+  coordinationStore: CoordinationStore;
 }
 
 export interface MiniServerOptions {
@@ -267,7 +277,60 @@ export class MiniServer {
       tenantsRoot,
       openBundle: async (clusterId, rootDir) => {
         await quotaLedger.hydrateCluster(clusterId, { cleanupOrphanTmp: true });
-        return { clusterId, rootDir };
+        const silentLog = (): void => undefined;
+        const profileStore = new ClusterProfileStore({
+          rootDir,
+          nodeName: clusterId,
+          clusterId,
+          profileDir: path.join(rootDir, "profile"),
+          now,
+          log: silentLog
+        });
+        const sessionStore = new ClusterSessionStore({
+          rootDir,
+          nodeName: clusterId,
+          clusterId,
+          sessionsDir: path.join(rootDir, "sessions"),
+          now,
+          log: silentLog
+        });
+        const memoryStore = new ClusterMemoryStore({
+          rootDir,
+          nodeName: clusterId,
+          clusterId,
+          memoriesDir: path.join(rootDir, "memories"),
+          now,
+          log: silentLog
+        });
+        const upstreamMcpStore = new ClusterUpstreamMcpStore({
+          rootDir,
+          nodeName: clusterId,
+          clusterId,
+          storeDir: path.join(rootDir, "upstreams"),
+          now,
+          log: silentLog
+        });
+        const coordinationStore = new CoordinationStore({
+          stateDir: path.join(rootDir, "coordination"),
+          now
+        });
+        return {
+          clusterId,
+          rootDir,
+          profileStore,
+          sessionStore,
+          memoryStore,
+          upstreamMcpStore,
+          coordinationStore
+        };
+      },
+      closeBundle: async (_clusterId, bundle) => {
+        await Promise.allSettled([
+          bundle.profileStore.stop(),
+          bundle.sessionStore.stop(),
+          bundle.memoryStore.stop(),
+          bundle.upstreamMcpStore.stop()
+        ]);
       },
       now
     });

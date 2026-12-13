@@ -8,10 +8,12 @@ import {
   type McpToolsetName
 } from "../gateway/mcp.js";
 import type { BearerAuthResult } from "./mini-oauth.js";
-import { intersectMiniToolsets } from "./mini-policy.js";
-import type { MiniServerContext } from "./server.js";
+import { intersectMiniToolsets, isAllowedMiniUpstreamTransport } from "./mini-policy.js";
+import { assertAllowedMiniUpstreamSave, callMiniHttpUpstreamMcp } from "./mini-upstream-http.js";
+import type { MiniServerContext, MiniTenantBundle } from "./server.js";
 
-const MINI_MCP_DEVICE_TOOLSETS = new Set<McpToolsetName>([
+const MINI_MCP_ENABLED_TOOLSETS = new Set<McpToolsetName>([
+  "cluster-context",
   "device-info",
   "filesystem",
   "browser",
@@ -26,6 +28,8 @@ function buildMiniScopedHub(
   const clusterId = auth.cluster.clusterId;
   const callerUserId = auth.user.userId;
   const tokenId = auth.token.tokenId;
+  const withTenant = <T>(fn: (bundle: MiniTenantBundle) => Promise<T>): Promise<T> =>
+    ctx.tenantManager.withTenant(clusterId, lease => fn(lease.bundle));
 
   return {
     listDevices() {
@@ -63,6 +67,135 @@ function buildMiniScopedHub(
         callerUserId,
         tokenId
       });
+    },
+    async getGlobalContext(params) {
+      return withTenant(b => b.profileStore.getGlobalContext(params));
+    },
+    async readGlobalSkill(params) {
+      return withTenant(b => b.profileStore.readGlobalSkill(params.name, params.file));
+    },
+    async saveGlobalPolicy(params) {
+      return withTenant(b => b.profileStore.saveGlobalPolicy(params));
+    },
+    async saveGlobalSkill(params) {
+      return withTenant(b => b.profileStore.saveGlobalSkill(params));
+    },
+    async deleteGlobalSkill(params) {
+      return withTenant(b => b.profileStore.deleteGlobalSkill(params));
+    },
+    async listSessions(params) {
+      return withTenant(b => b.sessionStore.listSessions(params));
+    },
+    async getSession(params) {
+      return withTenant(b => b.sessionStore.getSession(params));
+    },
+    async saveSessionCheckpoint(params) {
+      return withTenant(b => b.sessionStore.saveSessionCheckpoint(params));
+    },
+    async closeSession(params) {
+      return withTenant(b => b.sessionStore.closeSession(params));
+    },
+    async searchMemories(params) {
+      return withTenant(b => b.memoryStore.searchMemories(params));
+    },
+    async getMemory(params) {
+      return withTenant(b => b.memoryStore.getMemory(params));
+    },
+    async saveMemory(params) {
+      return withTenant(b => b.memoryStore.saveMemory(params));
+    },
+    async deleteMemory(params) {
+      return withTenant(b => b.memoryStore.deleteMemory(params));
+    },
+    async listFileLocks(params) {
+      return withTenant(b => b.coordinationStore.listFileLocks(params));
+    },
+    async acquireFileLock(params) {
+      return withTenant(b => b.coordinationStore.acquireFileLock(params));
+    },
+    async releaseFileLock(params) {
+      return withTenant(b => b.coordinationStore.releaseFileLock(params));
+    },
+    async listCoordinationTasks(params) {
+      return withTenant(b => b.coordinationStore.listTasks(params));
+    },
+    async upsertCoordinationTask(params) {
+      return withTenant(b => b.coordinationStore.upsertTask(params));
+    },
+    async deleteCoordinationTask(params) {
+      return withTenant(b => b.coordinationStore.deleteTask(params));
+    },
+    async listUpstreamMcps() {
+      return withTenant(async b => {
+        const all = await b.upstreamMcpStore.list();
+        const allowed = all.filter(
+          record =>
+            record.transport === "http" &&
+            isAllowedMiniUpstreamTransport("streamable-http", record.url).allowed
+        );
+        return { mcps: allowed };
+      });
+    },
+    async saveUpstreamMcp(params) {
+      assertAllowedMiniUpstreamSave(params);
+      return withTenant(b => b.upstreamMcpStore.save(params));
+    },
+    async setUpstreamMcpEnabled(params) {
+      return withTenant(b => b.upstreamMcpStore.setEnabled(params.id, params.enabled));
+    },
+    async deleteUpstreamMcp(params) {
+      return withTenant(b => b.upstreamMcpStore.delete(params.id));
+    },
+    async upstreamMcpListTools(params) {
+      return withTenant(async b => {
+        const record = await b.upstreamMcpStore.get(params.mcpId);
+        if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
+        if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
+        const tools = await callMiniHttpUpstreamMcp(record, "list_tools", {
+          timeoutMs: params.timeoutMs
+        });
+        return { mcpId: record.id, transport: record.transport, tools };
+      });
+    },
+    async upstreamMcpDescribeTool(params) {
+      return withTenant(async b => {
+        const record = await b.upstreamMcpStore.get(params.mcpId);
+        if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
+        if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
+        const tool = await callMiniHttpUpstreamMcp(record, "describe_tool", {
+          toolName: params.toolName,
+          timeoutMs: params.timeoutMs
+        });
+        if (!tool) {
+          throw new Error(`Tool "${params.toolName}" not found on upstream MCP "${record.id}".`);
+        }
+        return { mcpId: record.id, tool };
+      });
+    },
+    async upstreamMcpCallTool(params) {
+      if (params.fileBase64Fields && params.fileBase64Fields.length > 0) {
+        throw new Error(
+          "fileBase64Fields is not supported for upstream MCP calls in Nomsod Mini."
+        );
+      }
+      return withTenant(async b => {
+        const record = await b.upstreamMcpStore.get(params.mcpId);
+        if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
+        if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
+        const result = await callMiniHttpUpstreamMcp(record, "call_tool", {
+          toolName: params.toolName,
+          arguments: params.arguments,
+          timeoutMs: params.timeoutMs
+        });
+        return { mcpId: record.id, toolName: params.toolName, result };
+      });
+    },
+    async upstreamMcpStop(params) {
+      return {
+        ok: true,
+        mcpId: params.mcpId,
+        message: "HTTPS Streamable HTTP upstream MCP servers are stateless in Nomsod Mini."
+      };
     }
   };
 }
@@ -81,7 +214,7 @@ export function createMiniMcpHandler(): (
     const allowedByPolicy = intersectMiniToolsets(requested);
     const activeToolsets = new Set<McpToolsetName>();
     for (const toolset of allowedByPolicy) {
-      if (MINI_MCP_DEVICE_TOOLSETS.has(toolset as McpToolsetName)) {
+      if (MINI_MCP_ENABLED_TOOLSETS.has(toolset as McpToolsetName)) {
         activeToolsets.add(toolset as McpToolsetName);
       }
     }

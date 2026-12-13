@@ -346,8 +346,9 @@ export async function listTenantUpstreams(
   const out: Array<Record<string, unknown>> = [];
   for (const { file, data } of entries) {
     const transport = asString(data.transport, "");
+    const normalizedTransport = transport === "http" ? "streamable-http" : transport;
     const url = asString(data.url, "");
-    if (!isAllowedMiniUpstreamTransport(transport, url).allowed) continue;
+    if (!isAllowedMiniUpstreamTransport(normalizedTransport, url).allowed) continue;
     const scrubbed = redactMiniValue(data) as Record<string, unknown>;
     out.push({
       ...scrubbed,
@@ -375,7 +376,9 @@ export async function toggleTenantUpstream(
     if (!raw) continue;
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) continue;
-    if (!isAllowedMiniUpstreamTransport(asString(parsed.transport, ""), asString(parsed.url, "")).allowed) {
+    const rawTransport = asString(parsed.transport, "");
+    const normalizedTransport = rawTransport === "http" ? "streamable-http" : rawTransport;
+    if (!isAllowedMiniUpstreamTransport(normalizedTransport, asString(parsed.url, "")).allowed) {
       return null;
     }
     const updated: Record<string, unknown> = { ...parsed, enabled, updatedAtMs: nowMs };
