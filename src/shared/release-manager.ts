@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -50,6 +50,7 @@ export class ReleaseManager {
   readonly statePath: string;
   readonly entryRelativePath: string;
   readonly builtEntryRelativePath: string;
+  readonly isPrebuiltBundle: boolean;
   private readonly activeProcesses = new Set<ChildProcess>();
 
   constructor(
@@ -61,14 +62,31 @@ export class ReleaseManager {
     this.entryRelativePath = options.entryRelativePath || path.join("src", "gateway", "main.ts");
 
     const fromSrc = path.relative("src", this.entryRelativePath);
-    if (fromSrc.startsWith("..") || path.isAbsolute(fromSrc)) {
+    const isUnderSrc = !fromSrc.startsWith("..") && !path.isAbsolute(fromSrc);
+    const normalizedEntry = path.normalize(this.entryRelativePath);
+    const isSafeRelativeBundle =
+      !isUnderSrc &&
+      !path.isAbsolute(this.entryRelativePath) &&
+      !normalizedEntry.startsWith("..") &&
+      /\.(?:m?js|cjs)$/i.test(normalizedEntry);
+
+    if (isUnderSrc) {
+      this.isPrebuiltBundle = false;
+      this.builtEntryRelativePath = path.join(
+        "dist",
+        fromSrc.replace(/\.tsx?$/i, ".js")
+      );
+    } else if (isSafeRelativeBundle) {
+      this.isPrebuiltBundle = true;
+      this.builtEntryRelativePath = normalizedEntry;
+    } else {
       throw new Error(`Release entry must be under src/: ${this.entryRelativePath}`);
     }
+  }
 
-    this.builtEntryRelativePath = path.join(
-      "dist",
-      fromSrc.replace(/\.tsx?$/i, ".js")
-    );
+  private async computeFileSha256(filePath: string): Promise<string> {
+    const data = await fs.readFile(filePath);
+    return createHash("sha256").update(data).digest("hex");
   }
 
   async initialize(): Promise<void> {
@@ -154,6 +172,16 @@ export class ReleaseManager {
   }
 
   async runTypecheck(timeoutMs = 240_000): Promise<CommandResult> {
+    if (this.isPrebuiltBundle) {
+      const bundlePath = path.join(this.root, this.entryRelativePath);
+      try {
+        await fs.access(bundlePath);
+        return { ok: true, stdout: `Prebuilt bundle verified: ${this.entryRelativePath}`, stderr: "" };
+      } catch {
+        return { ok: false, stdout: "", stderr: `Prebuilt bundle entry not found: ${bundlePath}` };
+      }
+    }
+
     const tscCli = path.join(this.root, "node_modules", "typescript", "bin", "tsc");
     const project = path.join(this.root, "tsconfig.json");
 
@@ -208,34 +236,59 @@ export class ReleaseManager {
 
     await fs.mkdir(dir, { recursive: true });
     try {
-      await fs.cp(path.join(this.root, "src"), path.join(dir, "src"), {
-        recursive: true,
-        force: false,
-        errorOnExist: true
-      });
+      if (this.isPrebuiltBundle) {
+        const sourceEntry = path.join(this.root, this.entryRelativePath);
+        const destEntry = path.join(dir, this.builtEntryRelativePath);
+        await fs.mkdir(path.dirname(destEntry), { recursive: true });
+        await fs.copyFile(sourceEntry, destEntry);
+        const entrySha256 = await this.computeFileSha256(sourceEntry);
 
-      for (const file of [
-        "package.json",
-        "package-lock.json",
-        "tsconfig.json",
-        "tsconfig.build.json",
-        "VERSION"
-      ]) {
-        await fs.copyFile(path.join(this.root, file), path.join(dir, file));
+        for (const file of ["package.json", "VERSION"]) {
+          await fs.copyFile(path.join(this.root, file), path.join(dir, file)).catch(() => {});
+        }
+
+        await fs.writeFile(
+          path.join(dir, "release.json"),
+          JSON.stringify({
+            id,
+            createdAt,
+            entryRelativePath: this.entryRelativePath,
+            builtEntryRelativePath: this.builtEntryRelativePath,
+            prebuiltBundle: true,
+            entrySha256
+          }, null, 2),
+          { encoding: "utf8", mode: 0o600 }
+        );
+      } else {
+        await fs.cp(path.join(this.root, "src"), path.join(dir, "src"), {
+          recursive: true,
+          force: false,
+          errorOnExist: true
+        });
+
+        for (const file of [
+          "package.json",
+          "package-lock.json",
+          "tsconfig.json",
+          "tsconfig.build.json",
+          "VERSION"
+        ]) {
+          await fs.copyFile(path.join(this.root, file), path.join(dir, file));
+        }
+
+        await this.buildSnapshot(dir);
+
+        await fs.writeFile(
+          path.join(dir, "release.json"),
+          JSON.stringify({
+            id,
+            createdAt,
+            entryRelativePath: this.entryRelativePath,
+            builtEntryRelativePath: this.builtEntryRelativePath
+          }, null, 2),
+          { encoding: "utf8", mode: 0o600 }
+        );
       }
-
-      await this.buildSnapshot(dir);
-
-      await fs.writeFile(
-        path.join(dir, "release.json"),
-        JSON.stringify({
-          id,
-          createdAt,
-          entryRelativePath: this.entryRelativePath,
-          builtEntryRelativePath: this.builtEntryRelativePath
-        }, null, 2),
-        { encoding: "utf8", mode: 0o600 }
-      );
     } catch (err) {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
       throw err;
@@ -303,9 +356,23 @@ export class ReleaseManager {
 
   async getLastGood(): Promise<RuntimeRelease | undefined> {
     const state = await this.readState();
-    return state.lastGoodReleaseId
-      ? this.getRelease(state.lastGoodReleaseId)
-      : undefined;
+    if (!state.lastGoodReleaseId) return undefined;
+    const release = await this.getRelease(state.lastGoodReleaseId);
+    if (!release) return undefined;
+    if (this.isPrebuiltBundle) {
+      try {
+        const metadata = JSON.parse(await fs.readFile(path.join(release.dir, "release.json"), "utf8")) as {
+          entrySha256?: unknown;
+        };
+        const currentSha = await this.computeFileSha256(path.join(this.root, this.entryRelativePath));
+        if (typeof metadata.entrySha256 !== "string" || metadata.entrySha256 !== currentSha) {
+          return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    return release;
   }
 
   async getPreviousGood(): Promise<RuntimeRelease | undefined> {

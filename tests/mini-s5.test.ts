@@ -23,6 +23,7 @@ import { runKksm2Cli } from "../src/mini/kksm2-cli.js";
 import { MiniAuditHub } from "../src/mini/audit-log.js";
 import { MiniServer } from "../src/mini/server.js";
 import { TenantRegistry } from "../src/mini/tenant-registry.js";
+import { ReleaseManager } from "../src/shared/release-manager.js";
 
 interface BundleAuditReport {
   ok: boolean;
@@ -475,5 +476,45 @@ describe("Slice S5 — kksm2-cli emergency override & audit verification", () =>
     expect(await runKksm2Cli(["verify-audit", "--data-dir", dataDir, "--json"], verifyFailCap.io)).toBe(1);
     const verifyFailJson = JSON.parse(verifyFailCap.out.join("\n")) as { ok: boolean };
     expect(verifyFailJson.ok).toBe(false);
+  });
+
+  it("ReleaseManager supports prebuilt worker-bundle.mjs snapshots and invalidates on bundle update", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "nomsod-mini-rm-"));
+    try {
+      const workerBundlePath = path.join(tmpRoot, "worker-bundle.mjs");
+      await fs.writeFile(workerBundlePath, "console.log('v1');\n", "utf8");
+      await fs.writeFile(path.join(tmpRoot, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+      await fs.writeFile(path.join(tmpRoot, "VERSION"), "0.4.148\n", "utf8");
+
+      const rm = new ReleaseManager(tmpRoot, {
+        releasesDirName: "agent-releases",
+        stateFileName: "agent-runtime-state.json",
+        entryRelativePath: "worker-bundle.mjs"
+      });
+      expect(rm.isPrebuiltBundle).toBe(true);
+      await rm.initialize();
+
+      const checked = await rm.runTypecheck();
+      expect(checked.ok).toBe(true);
+
+      const snap1 = await rm.createSnapshot();
+      expect(snap1.main).toBe(path.join(snap1.dir, "worker-bundle.mjs"));
+      expect(existsSync(snap1.main)).toBe(true);
+
+      await rm.markLastGood(snap1);
+      const lastGood1 = await rm.getLastGood();
+      expect(lastGood1?.id).toBe(snap1.id);
+
+      // Updating worker-bundle.mjs invalidates stale snapshot so next boot snapshots the new bundle.
+      await fs.writeFile(workerBundlePath, "console.log('v2');\n", "utf8");
+      const lastGoodAfterUpgrade = await rm.getLastGood();
+      expect(lastGoodAfterUpgrade).toBeUndefined();
+
+      const snap2 = await rm.createSnapshot();
+      expect(snap2.id).not.toBe(snap1.id);
+      expect(await fs.readFile(snap2.main, "utf8")).toContain("v2");
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });

@@ -62,10 +62,12 @@ const pairingToken = process.env.NOMSOD_PAIRING_TOKEN || "";
 const heartbeatMs = Number(process.env.NOMSOD_HEARTBEAT_MS || 15_000);
 const staleMs = Number(process.env.NOMSOD_STALE_MS || 45_000);
 const workerPorts: [number, number] = [
-  Number(process.env.NOMSOD_AGENT_WORKER_PORT_A || 3230),
-  Number(process.env.NOMSOD_AGENT_WORKER_PORT_B || 3231)
+  Number(process.env.NOMSOD_AGENT_WORKER_PORT_A || (miniMode ? 3330 : 3230)),
+  Number(process.env.NOMSOD_AGENT_WORKER_PORT_B || (miniMode ? 3331 : 3231))
 ];
-const healthPort = Number(process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || 3232);
+const healthPort = Number(
+  process.env.NOMSOD_AGENT_GUARDIAN_HEALTH_PORT || (miniMode ? 3332 : 3232)
+);
 const dnsServers = (process.env.NOMSOD_DNS_SERVERS || "1.1.1.1,8.8.8.8")
   .split(",")
   .map(value => value.trim())
