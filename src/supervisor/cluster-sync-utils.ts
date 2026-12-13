@@ -41,11 +41,18 @@ export function clipTextSafe(
   raw: string,
   maxChars: number,
   fieldName?: string,
-  truncatedFields?: string[]
+  truncatedFields?: string[],
+  truncationDetails?: Record<string, { originalLength: number; limit: number }>
 ): string {
   if (raw.length <= maxChars) return raw;
   if (fieldName && truncatedFields && !truncatedFields.includes(fieldName)) {
     truncatedFields.push(fieldName);
+  }
+  if (fieldName && truncationDetails) {
+    const prev = truncationDetails[fieldName];
+    if (!prev || raw.length > prev.originalLength) {
+      truncationDetails[fieldName] = { originalLength: raw.length, limit: maxChars };
+    }
   }
   let cut = Math.max(0, maxChars - 3);
   if (cut > 0) {

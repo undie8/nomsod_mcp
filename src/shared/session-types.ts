@@ -137,6 +137,11 @@ export interface SessionSaveParams {
   reopen?: boolean;
 }
 
+export interface SessionFieldTruncation {
+  originalLength: number;
+  limit: number;
+}
+
 export interface SessionSaveResult {
   ok: true;
   created: boolean;
@@ -147,6 +152,7 @@ export interface SessionSaveResult {
   sha256?: string;
   checkpointCount: number;
   truncatedFields: string[];
+  truncationDetails?: Record<string, SessionFieldTruncation>;
   privateBlocksStripped?: number;
   syncedPeers: number;
 }
@@ -163,6 +169,7 @@ export interface SessionCloseResult {
   status: "done";
   closedAtMs: number;
   truncatedFields: string[];
+  truncationDetails?: Record<string, SessionFieldTruncation>;
   privateBlocksStripped?: number;
   syncedPeers: number;
 }

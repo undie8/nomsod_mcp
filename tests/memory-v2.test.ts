@@ -162,6 +162,115 @@ describe("Slice 2: CheckpointNudgeTracker", () => {
     for (let i = 0; i < 10; i++) {
       expect(tracker.recordToolSuccess("execute_command")).toBeNull();
     }
+    expect(tracker.recordToolSuccess("reload_runtime")).toBeNull();
+    expect(tracker.recordToolSuccess("reload_device_runtime")).toBeNull();
+  });
+
+  it("escalates reminder urgency at 1x, 2x, and 3x+ threshold multiples", () => {
+    const tracker = new CheckpointNudgeTracker({ threshold: 2 });
+    expect(tracker.recordToolSuccess("patch_text_file")).toBeNull();
+    const tier1 = tracker.recordToolSuccess("patch_text_file");
+    expect(tier1).toMatch(/^Soft reminder: 2 mutating operations/);
+
+    expect(tracker.recordToolSuccess("patch_text_file")).toBeNull();
+    const tier2 = tracker.recordToolSuccess("patch_text_file");
+    expect(tier2).toMatch(/^Overdue reminder: 4 mutating operations/);
+    expect(tier2).toContain("Relay");
+
+    expect(tracker.recordToolSuccess("patch_text_file")).toBeNull();
+    const tier3 = tracker.recordToolSuccess("patch_text_file");
+    expect(tier3).toMatch(/^Urgent checkpoint reminder: 6 mutating operations/);
+
+    expect(tracker.recordToolSuccess("patch_text_file")).toBeNull();
+    const tier4 = tracker.recordToolSuccess("patch_text_file");
+    expect(tier4).toMatch(/^Urgent checkpoint reminder: 8 mutating operations/);
+  });
+
+  it("emits immediate non-blocking reminder after reload milestone tools", () => {
+    const tracker = new CheckpointNudgeTracker({ threshold: 6 });
+    const m1 = tracker.recordToolSuccess("reload_runtime");
+    expect(m1).toMatch(/^Milestone reminder: reload_runtime succeeded \(1 mutating operation/);
+
+    const m2 = tracker.recordToolSuccess("reload_device_runtime");
+    expect(m2).toMatch(/^Milestone reminder: reload_device_runtime succeeded \(2 mutating operations/);
+
+    expect(tracker.recordToolSuccess("save_session_checkpoint")).toBeNull();
+    expect(tracker.count).toBe(0);
+  });
+});
+
+describe("Session note limit separation and truncationDetails", () => {
+  it("defaults checkpointNote/finalNote limit to 1200 while keeping list items at 600 and emitting truncationDetails only when clipped", async () => {
+    const root = await makeTempDir("nomsod-note-limit-");
+    const store = new ClusterSessionStore({ rootDir: root, nodeName: "Undie" });
+
+    const note1100 = "n".repeat(1_100);
+    const clean = await store.saveSessionCheckpoint({
+      sessionId: "note-limit-ok",
+      title: "Note Limit Check",
+      decisions: ["d".repeat(550)],
+      checkpointNote: note1100
+    });
+    expect(clean.truncatedFields).toEqual([]);
+    expect(clean.truncationDetails).toBeUndefined();
+
+    const clipped = await store.saveSessionCheckpoint({
+      sessionId: "note-limit-ok",
+      decisions: ["d".repeat(650)],
+      checkpointNote: "c".repeat(1_350)
+    });
+    expect(clipped.truncatedFields).toEqual(["decisions", "checkpointNote"]);
+    expect(clipped.truncationDetails).toEqual({
+      decisions: { originalLength: 650, limit: 600 },
+      checkpointNote: { originalLength: 1_350, limit: 1_200 }
+    });
+
+    const closedOk = await store.closeSession({
+      sessionId: "note-limit-ok",
+      finalNote: "f".repeat(1_200)
+    });
+    expect(closedOk.truncatedFields).toEqual([]);
+    expect(closedOk.truncationDetails).toBeUndefined();
+  });
+
+  it("clamps maxCheckpointNoteChars to 200..4000 and reports close finalNote & list-count overflow", async () => {
+    const lowRoot = await makeTempDir("nomsod-note-low-");
+    const lowStore = new ClusterSessionStore({
+      rootDir: lowRoot,
+      nodeName: "Undie",
+      maxListItems: 5,
+      maxCheckpointNoteChars: 50
+    });
+    const savedLow = await lowStore.saveSessionCheckpoint({
+      sessionId: "clamp-low",
+      decisions: ["1", "2", "3", "4", "5", "6", "7"],
+      checkpointNote: "x".repeat(250)
+    });
+    expect(savedLow.truncationDetails).toEqual({
+      decisions: { originalLength: 7, limit: 5 },
+      checkpointNote: { originalLength: 250, limit: 200 }
+    });
+    const closedLow = await lowStore.closeSession({
+      sessionId: "clamp-low",
+      finalNote: "y".repeat(260)
+    });
+    expect(closedLow.truncationDetails).toEqual({
+      finalNote: { originalLength: 260, limit: 200 }
+    });
+
+    const highRoot = await makeTempDir("nomsod-note-high-");
+    const highStore = new ClusterSessionStore({
+      rootDir: highRoot,
+      nodeName: "Undie",
+      maxCheckpointNoteChars: 9_999
+    });
+    const savedHigh = await highStore.saveSessionCheckpoint({
+      sessionId: "clamp-high",
+      checkpointNote: "z".repeat(4_100)
+    });
+    expect(savedHigh.truncationDetails).toEqual({
+      checkpointNote: { originalLength: 4_100, limit: 4_000 }
+    });
   });
 });
 

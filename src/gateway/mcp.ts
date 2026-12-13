@@ -81,6 +81,11 @@ const MUTATING_WORK_TOOLS = new Set([
   "reload_device_runtime"
 ]);
 
+const MILESTONE_NUDGE_TOOLS = new Set([
+  "reload_runtime",
+  "reload_device_runtime"
+]);
+
 const CHECKPOINT_RESET_TOOLS = new Set([
   "save_session_checkpoint",
   "close_session"
@@ -124,10 +129,24 @@ export class CheckpointNudgeTracker {
     }
 
     this.mutatingCalls += 1;
-    if (this.mutatingCalls > 0 && this.mutatingCalls % this.threshold === 0) {
-      return `Soft reminder: ${this.mutatingCalls} mutating operations have completed since your last session checkpoint. Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) at the next milestone to preserve progress across chats/accounts.`;
+    const isMilestone = MILESTONE_NUDGE_TOOLS.has(toolName);
+    const isThresholdHit = this.mutatingCalls > 0 && this.mutatingCalls % this.threshold === 0;
+    if (!isMilestone && !isThresholdHit) {
+      return null;
     }
-    return null;
+
+    const opsLabel = `${this.mutatingCalls} mutating operation${this.mutatingCalls === 1 ? "" : "s"}`;
+    const milestoneNote = isMilestone ? ` (including ${toolName})` : "";
+    if (this.mutatingCalls >= this.threshold * 3) {
+      return `Urgent checkpoint reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint (cluster session and Relay notifications are significantly behind). Please call save_session_checkpoint soon (include accountEmail and chatTitle when known) to avoid losing progress across chats/accounts.`;
+    }
+    if (this.mutatingCalls >= this.threshold * 2) {
+      return `Overdue reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint (cluster session and Relay notifications have not been updated yet). Call save_session_checkpoint (include accountEmail and chatTitle when known) before moving to the next phase.`;
+    }
+    if (isMilestone && !isThresholdHit) {
+      return `Milestone reminder: ${toolName} succeeded (${opsLabel} since your last session checkpoint). Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) to record this milestone across chats/accounts.`;
+    }
+    return `Soft reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint. Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) at the next milestone to preserve progress across chats/accounts.`;
   }
 
   get count(): number {

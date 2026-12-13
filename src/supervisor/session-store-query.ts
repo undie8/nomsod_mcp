@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type {
   SessionCheckpoint,
   SessionCloseParams,
+  SessionFieldTruncation,
   SessionGetParams,
   SessionGetResult,
   SessionListItem,
@@ -265,8 +266,14 @@ export function buildSavedSessionRecord(opts: {
   maxFieldChars: number;
   maxListItems: number;
   maxItemChars: number;
+  maxCheckpointNoteChars?: number;
   maxCheckpoints: number;
-}): { record: SessionRecord; truncatedFields: string[]; privateBlocksStripped: number } {
+}): {
+  record: SessionRecord;
+  truncatedFields: string[];
+  truncationDetails?: Record<string, SessionFieldTruncation>;
+  privateBlocksStripped: number;
+} {
   const {
     sessionId,
     existing,
@@ -276,9 +283,12 @@ export function buildSavedSessionRecord(opts: {
     maxFieldChars,
     maxListItems,
     maxItemChars,
+    maxCheckpointNoteChars,
     maxCheckpoints
   } = opts;
+  const noteLimit = maxCheckpointNoteChars ?? maxItemChars;
   const truncatedFields: string[] = [];
+  const truncationDetails: Record<string, SessionFieldTruncation> = {};
   let privateBlocksStripped = 0;
 
   const cleanText = (val: string): string => {
@@ -292,35 +302,36 @@ export function buildSavedSessionRecord(opts: {
     cleanText((params.title ?? existing?.title ?? sessionId).trim()) || sessionId,
     200,
     "title",
-    truncatedFields
+    truncatedFields,
+    truncationDetails
   );
   const summary =
     params.summary !== undefined
-      ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields)
+      ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields, truncationDetails)
       : existing?.summary ?? "";
   const currentState =
     params.currentState !== undefined
-      ? clipTextSafe(cleanText(params.currentState.trim()), maxFieldChars, "currentState", truncatedFields)
+      ? clipTextSafe(cleanText(params.currentState.trim()), maxFieldChars, "currentState", truncatedFields, truncationDetails)
       : existing?.currentState ?? "";
   const baseTags =
     params.tags !== undefined
-      ? normalizeStringList(params.tags, 20, 48, "tags", truncatedFields, true)
+      ? normalizeStringList(params.tags, 20, 48, "tags", truncatedFields, true, truncationDetails)
       : existing?.tags ?? [];
   const tags =
     params.addTags && params.addTags.length > 0
-      ? normalizeStringList([...baseTags, ...params.addTags], 20, 48, "tags", truncatedFields, true)
+      ? normalizeStringList([...baseTags, ...params.addTags], 20, 48, "tags", truncatedFields, true, truncationDetails)
       : baseTags;
   const relatedRepos =
     params.relatedRepos !== undefined
-      ? normalizeStringList(params.relatedRepos, 20, 260, "relatedRepos", truncatedFields, true)
+      ? normalizeStringList(params.relatedRepos, 20, 260, "relatedRepos", truncatedFields, true, truncationDetails)
       : existing?.relatedRepos ?? [];
   const devices =
     params.devices !== undefined
-      ? normalizeStringList(params.devices, 20, 64, "devices", truncatedFields, true)
+      ? normalizeStringList(params.devices, 20, 64, "devices", truncatedFields, true, truncationDetails)
       : existing?.devices ?? [];
   const baseDecisions =
     params.decisions !== undefined
-      ? normalizeStringList(cleanList(params.decisions), maxListItems, maxItemChars, "decisions", truncatedFields)
+      ? normalizeStringList(cleanList(params.decisions), maxListItems, maxItemChars, "decisions", truncatedFields, false, truncationDetails)
       : existing?.decisions ?? [];
   const decisions =
     params.appendDecisions && params.appendDecisions.length > 0
@@ -329,12 +340,14 @@ export function buildSavedSessionRecord(opts: {
           maxListItems,
           maxItemChars,
           "decisions",
-          truncatedFields
+          truncatedFields,
+          false,
+          truncationDetails
         )
       : baseDecisions;
   const baseNextSteps =
     params.nextSteps !== undefined
-      ? normalizeStringList(cleanList(params.nextSteps), maxListItems, maxItemChars, "nextSteps", truncatedFields)
+      ? normalizeStringList(cleanList(params.nextSteps), maxListItems, maxItemChars, "nextSteps", truncatedFields, false, truncationDetails)
       : existing?.nextSteps ?? [];
   const nextSteps =
     params.appendNextSteps && params.appendNextSteps.length > 0
@@ -343,7 +356,9 @@ export function buildSavedSessionRecord(opts: {
           maxListItems,
           maxItemChars,
           "nextSteps",
-          truncatedFields
+          truncatedFields,
+          false,
+          truncationDetails
         )
       : baseNextSteps;
 
@@ -360,12 +375,12 @@ export function buildSavedSessionRecord(opts: {
   ).slice(0, 20);
   const chatPlatform =
     params.chatPlatform !== undefined
-      ? clipTextSafe(params.chatPlatform.trim().toLowerCase(), 64, "chatPlatform", truncatedFields) ||
+      ? clipTextSafe(params.chatPlatform.trim().toLowerCase(), 64, "chatPlatform", truncatedFields, truncationDetails) ||
         undefined
       : existing?.chatPlatform;
   const chatTitle =
     params.chatTitle !== undefined
-      ? clipTextSafe(params.chatTitle.trim(), 200, "chatTitle", truncatedFields) || undefined
+      ? clipTextSafe(params.chatTitle.trim(), 200, "chatTitle", truncatedFields, truncationDetails) || undefined
       : existing?.chatTitle;
   const conversationUrl =
     params.conversationUrl !== undefined
@@ -373,7 +388,7 @@ export function buildSavedSessionRecord(opts: {
       : existing?.conversationUrl;
   const relatedMemoryIds =
     params.relatedMemoryIds !== undefined
-      ? normalizeStringList(params.relatedMemoryIds, 20, 96, "relatedMemoryIds", truncatedFields, true)
+      ? normalizeStringList(params.relatedMemoryIds, 20, 96, "relatedMemoryIds", truncatedFields, true, truncationDetails)
       : existing?.relatedMemoryIds;
 
   const checkpoints: SessionCheckpoint[] = [...(existing?.checkpoints ?? [])];
@@ -382,7 +397,7 @@ export function buildSavedSessionRecord(opts: {
   if (params.checkpointNote && params.checkpointNote.trim()) {
     const cleanedNote = cleanText(params.checkpointNote.trim());
     if (cleanedNote) {
-      const note = clipTextSafe(cleanedNote, maxItemChars, "checkpointNote", truncatedFields);
+      const note = clipTextSafe(cleanedNote, noteLimit, "checkpointNote", truncatedFields, truncationDetails);
       checkpoints.push({
         id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
         atMs: updatedAtMs,
@@ -425,7 +440,12 @@ export function buildSavedSessionRecord(opts: {
     ...(relatedMemoryIds && relatedMemoryIds.length > 0 ? { relatedMemoryIds } : {})
   };
 
-  return { record, truncatedFields, privateBlocksStripped };
+  return {
+    record,
+    truncatedFields,
+    ...(Object.keys(truncationDetails).length > 0 ? { truncationDetails } : {}),
+    privateBlocksStripped
+  };
 }
 
 export function buildClosedSessionRecord(opts: {
@@ -435,10 +455,18 @@ export function buildClosedSessionRecord(opts: {
   nodeName: string;
   maxFieldChars: number;
   maxItemChars: number;
+  maxCheckpointNoteChars?: number;
   maxCheckpoints: number;
-}): { record: SessionRecord; truncatedFields: string[]; privateBlocksStripped: number } {
-  const { existing, params, updatedAtMs, nodeName, maxFieldChars, maxItemChars, maxCheckpoints } = opts;
+}): {
+  record: SessionRecord;
+  truncatedFields: string[];
+  truncationDetails?: Record<string, SessionFieldTruncation>;
+  privateBlocksStripped: number;
+} {
+  const { existing, params, updatedAtMs, nodeName, maxFieldChars, maxItemChars, maxCheckpointNoteChars, maxCheckpoints } = opts;
+  const noteLimit = maxCheckpointNoteChars ?? maxItemChars;
   const truncatedFields: string[] = [];
+  const truncationDetails: Record<string, SessionFieldTruncation> = {};
   let privateBlocksStripped = 0;
 
   const cleanText = (val: string): string => {
@@ -455,7 +483,7 @@ export function buildClosedSessionRecord(opts: {
       checkpoints.push({
         id: `cp_${updatedAtMs}_${randomBytes(2).toString("hex")}`,
         atMs: updatedAtMs,
-        note: clipTextSafe(cleanedFinalNote, maxItemChars, "finalNote", truncatedFields),
+        note: clipTextSafe(cleanedFinalNote, noteLimit, "finalNote", truncatedFields, truncationDetails),
         nodeName
       });
       totalCheckpointsRecorded += 1;
@@ -470,7 +498,7 @@ export function buildClosedSessionRecord(opts: {
     status: "done",
     summary:
       params.summary !== undefined
-        ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields)
+        ? clipTextSafe(cleanText(params.summary.trim()), maxFieldChars, "summary", truncatedFields, truncationDetails)
         : existing.summary,
     checkpoints,
     totalCheckpointsRecorded,
@@ -479,5 +507,10 @@ export function buildClosedSessionRecord(opts: {
     originNode: nodeName
   };
 
-  return { record, truncatedFields, privateBlocksStripped };
+  return {
+    record,
+    truncatedFields,
+    ...(Object.keys(truncationDetails).length > 0 ? { truncationDetails } : {}),
+    privateBlocksStripped
+  };
 }

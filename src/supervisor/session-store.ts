@@ -76,6 +76,7 @@ export interface ClusterSessionStoreOptions {
   maxFieldChars?: number;
   maxListItems?: number;
   maxItemChars?: number;
+  maxCheckpointNoteChars?: number;
   maxCheckpoints?: number;
   maxFileBytes?: number;
   retentionDays?: number;
@@ -104,6 +105,7 @@ export class ClusterSessionStore {
   private readonly maxFieldChars: number;
   private readonly maxListItems: number;
   private readonly maxItemChars: number;
+  private readonly maxCheckpointNoteChars: number;
   private readonly maxCheckpoints: number;
   private readonly maxFileBytes: number;
   private readonly retentionDays: number;
@@ -142,6 +144,7 @@ export class ClusterSessionStore {
     this.maxFieldChars = clampInt(options.maxFieldChars, 8_000, 500, 64_000);
     this.maxListItems = clampInt(options.maxListItems, 50, 5, 200);
     this.maxItemChars = clampInt(options.maxItemChars, 600, 100, 4_000);
+    this.maxCheckpointNoteChars = clampInt(options.maxCheckpointNoteChars, 1_200, 200, 4_000);
     this.maxCheckpoints = clampInt(options.maxCheckpoints, 50, 5, 500);
     this.maxFileBytes = clampInt(options.maxFileBytes, 256 * 1024, 16 * 1024, 2 * 1024 * 1024);
     this.retentionDays = clampInt(options.retentionDays, 30, 0, 3650);
@@ -616,7 +619,7 @@ export class ClusterSessionStore {
       }
       const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
-      const { record, truncatedFields, privateBlocksStripped } = buildSavedSessionRecord({
+      const { record, truncatedFields, truncationDetails, privateBlocksStripped } = buildSavedSessionRecord({
         sessionId,
         existing,
         params,
@@ -625,6 +628,7 @@ export class ClusterSessionStore {
         maxFieldChars: this.maxFieldChars,
         maxListItems: this.maxListItems,
         maxItemChars: this.maxItemChars,
+        maxCheckpointNoteChars: this.maxCheckpointNoteChars,
         maxCheckpoints: this.maxCheckpoints
       });
 
@@ -663,6 +667,7 @@ export class ClusterSessionStore {
         updatedAtMs,
         checkpointCount: record.checkpoints.length,
         truncatedFields,
+        truncationDetails,
         privateBlocksStripped,
         sha256: writtenSha
       };
@@ -678,6 +683,7 @@ export class ClusterSessionStore {
       updatedAtMs: result.updatedAtMs,
       checkpointCount: result.checkpointCount,
       truncatedFields: result.truncatedFields,
+      ...(result.truncationDetails ? { truncationDetails: result.truncationDetails } : {}),
       ...(result.privateBlocksStripped > 0 ? { privateBlocksStripped: result.privateBlocksStripped } : {}),
       syncedPeers,
       sha256: result.sha256
@@ -702,13 +708,14 @@ export class ClusterSessionStore {
         : undefined;
       const updatedAtMs = Math.max(nowMs, (prevManifest?.updatedAtMs ?? 0) + 1);
 
-      const { record, truncatedFields, privateBlocksStripped } = buildClosedSessionRecord({
+      const { record, truncatedFields, truncationDetails, privateBlocksStripped } = buildClosedSessionRecord({
         existing,
         params,
         updatedAtMs,
         nodeName: this.nodeName,
         maxFieldChars: this.maxFieldChars,
         maxItemChars: this.maxItemChars,
+        maxCheckpointNoteChars: this.maxCheckpointNoteChars,
         maxCheckpoints: this.maxCheckpoints
       });
 
@@ -739,7 +746,7 @@ export class ClusterSessionStore {
       };
       this.manifest.updatedAtMs = Math.max(this.manifest.updatedAtMs, updatedAtMs);
       await this.saveManifestLocked();
-      return { sessionId, updatedAtMs, truncatedFields, privateBlocksStripped };
+      return { sessionId, updatedAtMs, truncatedFields, truncationDetails, privateBlocksStripped };
     });
 
     const syncedPeers = await this.notifyPeers();
@@ -749,6 +756,7 @@ export class ClusterSessionStore {
       status: "done",
       closedAtMs: result.updatedAtMs,
       truncatedFields: result.truncatedFields,
+      ...(result.truncationDetails ? { truncationDetails: result.truncationDetails } : {}),
       ...(result.privateBlocksStripped > 0 ? { privateBlocksStripped: result.privateBlocksStripped } : {}),
       syncedPeers
     };

@@ -204,13 +204,13 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           addTags: z.array(z.string()).optional().describe("Appends/merges tags into existing tags without overwriting."),
           relatedRepos: z.array(z.string()).optional().describe("Replaces existing relatedRepos when provided."),
           devices: z.array(z.string()).optional().describe("Replaces existing devices when provided."),
-          summary: z.string().optional(),
-          currentState: z.string().optional(),
-          decisions: z.array(z.string()).optional().describe("Replaces existing decisions list when provided."),
-          appendDecisions: z.array(z.string()).optional().describe("Appends new items to existing decisions without overwriting."),
-          nextSteps: z.array(z.string()).optional().describe("Replaces existing nextSteps list when provided."),
-          appendNextSteps: z.array(z.string()).optional().describe("Appends new items to existing nextSteps without overwriting."),
-          checkpointNote: z.string().optional().describe("Appended as a new timestamped checkpoint."),
+          summary: z.string().optional().describe("Rolling session summary (default limit: 8000 chars)."),
+          currentState: z.string().optional().describe("Current work state snapshot (default limit: 8000 chars)."),
+          decisions: z.array(z.string()).optional().describe("Replaces existing decisions list when provided (default limit: 50 items, 600 chars/item)."),
+          appendDecisions: z.array(z.string()).optional().describe("Appends new items to existing decisions without overwriting (default limit: 50 items, 600 chars/item)."),
+          nextSteps: z.array(z.string()).optional().describe("Replaces existing nextSteps list when provided (default limit: 50 items, 600 chars/item)."),
+          appendNextSteps: z.array(z.string()).optional().describe("Appends new items to existing nextSteps without overwriting (default limit: 50 items, 600 chars/item)."),
+          checkpointNote: z.string().optional().describe("Appended as a new timestamped checkpoint (default limit: 1200 chars; configurable via NOMSOD_SESSION_MAX_NOTE_CHARS)."),
           reopen: z.boolean().optional().describe("Must be true to update a session already marked done."),
           accountEmail: z.string().min(1).max(254).optional().describe("Active account email for multi-account chat discovery (auto-filled from OAuth identity when available)."),
           chatPlatform: z.string().min(1).max(64).optional().describe("Chat platform where this checkpoint was recorded (e.g. gemini, chatgpt, claude)."),
@@ -245,8 +245,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
           "Mark a cluster-synced work session as done with an optional final summary/note and sync across nodes.",
         inputSchema: z.object({
           sessionId: z.string().min(1),
-          summary: z.string().optional(),
-          finalNote: z.string().optional()
+          summary: z.string().optional().describe("Optional final session summary (default limit: 8000 chars)."),
+          finalNote: z.string().optional().describe("Optional closing checkpoint note (default limit: 1200 chars; configurable via NOMSOD_SESSION_MAX_NOTE_CHARS).")
         })
       },
       writeAnnotations

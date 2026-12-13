@@ -281,6 +281,7 @@ const sessionStore = new ClusterSessionStore({
   maxFieldChars: envOptionalInt("NOMSOD_SESSION_MAX_FIELD_CHARS"),
   maxListItems: envOptionalInt("NOMSOD_SESSION_MAX_LIST_ITEMS"),
   maxItemChars: envOptionalInt("NOMSOD_SESSION_MAX_ITEM_CHARS"),
+  maxCheckpointNoteChars: envOptionalInt("NOMSOD_SESSION_MAX_NOTE_CHARS"),
   maxCheckpoints: envOptionalInt("NOMSOD_SESSION_MAX_CHECKPOINTS"),
   maxFileBytes: envOptionalInt("NOMSOD_SESSION_MAX_FILE_BYTES"),
   retentionDays: envOptionalNonNegInt("NOMSOD_SESSION_RETENTION_DAYS"),

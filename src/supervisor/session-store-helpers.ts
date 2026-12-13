@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { URL } from "node:url";
 import type {
   SessionCheckpoint,
+  SessionFieldTruncation,
   SessionGetParams,
   SessionRecord
 } from "../shared/session-types.js";
@@ -154,11 +155,13 @@ export function normalizeStringList(
   maxItemChars: number,
   fieldName: string,
   truncatedFields: string[],
-  dedupe = false
+  dedupe = false,
+  truncationDetails?: Record<string, SessionFieldTruncation>
 ): string[] {
   if (!Array.isArray(items)) return [];
   const cleaned: string[] = [];
   const seen = new Set<string>();
+  let overflowCount = 0;
   for (const item of items) {
     const trimmed = String(item ?? "").trim();
     if (!trimmed) continue;
@@ -169,9 +172,14 @@ export function normalizeStringList(
     }
     if (cleaned.length >= maxItems) {
       if (!truncatedFields.includes(fieldName)) truncatedFields.push(fieldName);
-      break;
+      if (!truncationDetails) break;
+      overflowCount += 1;
+      continue;
     }
-    cleaned.push(clipTextSafe(trimmed, maxItemChars, fieldName, truncatedFields));
+    cleaned.push(clipTextSafe(trimmed, maxItemChars, fieldName, truncatedFields, truncationDetails));
+  }
+  if (overflowCount > 0 && truncationDetails && !truncationDetails[fieldName]) {
+    truncationDetails[fieldName] = { originalLength: cleaned.length + overflowCount, limit: maxItems };
   }
   return cleaned;
 }
