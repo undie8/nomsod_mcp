@@ -136,7 +136,8 @@ export interface MiniServerOptions {
     res: ServerResponse,
     url: URL,
     auth: Extract<BearerAuthResult, { ok: true }>,
-    sessionId: string
+    sessionId: string,
+    ctx: MiniServerContext
   ) => Promise<void> | void;
 }
 
@@ -512,11 +513,19 @@ export class MiniServer {
       return;
     }
 
-    if (req.method === "GET" && pathname === "/.well-known/oauth-authorization-server") {
+    if (
+      req.method === "GET" &&
+      (pathname === "/.well-known/oauth-authorization-server" ||
+        pathname === "/.well-known/openid-configuration")
+    ) {
       sendJson(res, 200, buildAuthorizationServerMetadata(this.miniOrigin));
       return;
     }
-    if (req.method === "GET" && pathname === "/.well-known/oauth-protected-resource/mcp") {
+    if (
+      req.method === "GET" &&
+      (pathname === "/.well-known/oauth-protected-resource" ||
+        pathname === "/.well-known/oauth-protected-resource/mcp")
+    ) {
       sendJson(res, 200, buildProtectedResourceMetadata(this.miniOrigin, "/mcp"));
       return;
     }
@@ -706,7 +715,7 @@ export class MiniServer {
       });
     }
 
-    if (req.method === "GET") {
+    if (req.method === "GET" && !this.options.onMcpRequest) {
       const lease = await this.context.tenantManager.acquire(auth.cluster.clusterId);
       const streamId = randomBytes(12).toString("hex");
       const controller = new AbortController();
@@ -735,7 +744,7 @@ export class MiniServer {
 
     await this.context.tenantManager.withTenant(auth.cluster.clusterId, async () => {
       if (this.options.onMcpRequest) {
-        await this.options.onMcpRequest(req, res, url, auth, sessionId);
+        await this.options.onMcpRequest(req, res, url, auth, sessionId, this.context);
         return;
       }
       const rawToolsets = url.searchParams.get("toolsets") ?? url.searchParams.get("tools");
@@ -956,6 +965,15 @@ export class MiniServer {
       ws.on("pong", () => {
         this.aliveSockets.add(ws);
         this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
+      });
+      ws.on("message", frame => {
+        this.aliveSockets.add(ws);
+        this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
+        this.context.hub.handleDeviceMessage(
+          device.clusterId,
+          device.innerDeviceId,
+          rawDataToString(frame)
+        );
       });
       ws.once("close", () => {
         this.context.hub.unregisterDeviceSocket(regResult.wireDeviceId, ws);

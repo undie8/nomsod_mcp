@@ -4,6 +4,7 @@ import { z } from "zod";
 import { createMiniAdminRpcHandler, parseMiniAdminRpcConfigFromEnv } from "../mini/admin-rpc.js";
 import { createMiniAdminHandler } from "../mini/admin-ui.js";
 import { createMiniInstallHandler } from "../mini/install-handler.js";
+import { createMiniMcpHandler } from "../mini/mcp-handler.js";
 import { GOOGLE_JWKS_URL, JwksCache } from "../mini/jwt-jwks.js";
 import { assertNoWorkersEnvVars, installMiniSpawnGuard } from "../mini/runtime-guard.js";
 import { MiniServer, type MiniServerOptions } from "../mini/server.js";
@@ -98,6 +99,7 @@ async function main(): Promise<void> {
     onAdminRequest: createMiniAdminHandler(),
     onPortalRequest: createMiniPortalHandler(),
     onInstallRequest: createMiniInstallHandler(),
+    onMcpRequest: createMiniMcpHandler(),
     ...(adminRpcConfig ? { onAdminRpcRequest: createMiniAdminRpcHandler(adminRpcConfig) } : {})
   });
   const bound = await server.start();

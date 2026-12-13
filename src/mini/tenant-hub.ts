@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { formatMiniDeviceId } from "../shared/device-visibility.js";
 import {
   MINI_CLUSTER_ID_HEX_RE,
@@ -96,6 +97,15 @@ export class TenantHub {
   private readonly wireIdsByCluster = new Map<string, Set<string>>();
   private readonly sseStreams = new Map<string, RegisteredSseStream>();
   private readonly pendingRpcs = new Map<string, RegisteredPendingRpc>();
+  private readonly rpcWaiters = new Map<
+    string,
+    {
+      clusterId: string;
+      innerDeviceId: string;
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+    }
+  >();
 
   constructor(options: TenantHubOptions = {}) {
     this.maxSockets = options.maxSockets ?? MINI_DEFAULT_MAX_SOCKETS;
@@ -235,6 +245,125 @@ export class TenantHub {
     if (!existing) return;
     this.pendingRpcs.delete(rpcId);
     existing.onRelease?.();
+  }
+
+  handleDeviceMessage(clusterId: string, innerDeviceId: string, raw: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+    const frame = parsed as {
+      type?: unknown;
+      requestId?: unknown;
+      result?: unknown;
+      error?: { message?: unknown; code?: unknown };
+    };
+    if (frame.type !== "response" || typeof frame.requestId !== "string" || !frame.requestId) {
+      return;
+    }
+    const waiter = this.rpcWaiters.get(frame.requestId);
+    if (!waiter || waiter.clusterId !== clusterId || waiter.innerDeviceId !== innerDeviceId) {
+      return;
+    }
+    this.rpcWaiters.delete(frame.requestId);
+    this.unregisterPendingRpc(frame.requestId);
+    if (frame.error && typeof frame.error === "object") {
+      const code = typeof frame.error.code === "string" ? frame.error.code : "agent_rpc_error";
+      const message =
+        typeof frame.error.message === "string" && frame.error.message.trim()
+          ? frame.error.message
+          : "Agent RPC failed";
+      waiter.reject(new MiniHubError(code, message));
+      return;
+    }
+    waiter.resolve(frame.result);
+  }
+
+  invokeDevice(params: {
+    clusterId: string;
+    innerDeviceId: string;
+    method: string;
+    params?: unknown;
+    timeoutMs?: number;
+    callerUserId?: string;
+    tokenId?: string;
+  }): Promise<unknown> {
+    const { clusterId, innerDeviceId, method, callerUserId, tokenId } = params;
+    const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 120_000, 1_000), 330_000);
+    const requestId = randomUUID();
+    const controller = new AbortController();
+
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.rpcWaiters.delete(requestId);
+        this.unregisterPendingRpc(requestId);
+      };
+      const finishResolve = (value: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        finishReject(new MiniHubError("rpc_timeout", `Device RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          const reason =
+            controller.signal.reason instanceof Error
+              ? controller.signal.reason.message
+              : "rpc_aborted";
+          finishReject(new MiniHubError("rpc_aborted", `Device RPC "${method}" aborted: ${reason}`));
+        },
+        { once: true }
+      );
+
+      this.rpcWaiters.set(requestId, {
+        clusterId,
+        innerDeviceId,
+        resolve: finishResolve,
+        reject: finishReject
+      });
+      this.registerPendingRpc({
+        rpcId: requestId,
+        clusterId,
+        innerDeviceId,
+        callerUserId,
+        tokenId,
+        controller
+      });
+
+      try {
+        this.sendToDevice(
+          clusterId,
+          innerDeviceId,
+          method,
+          JSON.stringify({
+            type: "request",
+            requestId,
+            method,
+            params: params.params
+          })
+        );
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   disconnectCluster(
