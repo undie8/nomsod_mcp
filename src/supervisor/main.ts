@@ -48,6 +48,7 @@ import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import { SupportRateLimiter, SupportSessionStore } from "./support-sessions.js";
 import type { SupportSessionRecord } from "../shared/support-types.js";
 import { startMacHousekeeping, type MacHousekeepingHandle } from "./mac-housekeeping.js";
+import { createClusterUpdateService } from "./update-coordinator.js";
 import {
   buildVirtualSshDevices as buildVirtualSshDevicesHelper,
   createPeerJsonRequester,
@@ -685,6 +686,16 @@ const tunnelReadyTimer = setInterval(() => void refreshTunnelReady(), 15_000);
 tunnelReadyTimer.unref();
 void refreshTunnelReady();
 
+const updateCoordinator = createClusterUpdateService({
+  root,
+  nodeName,
+  clusterId,
+  clusterKey,
+  getPeerUrls: () => resolveAuthenticatedPeersRef().catch(() => [] as string[]),
+  peerJsonRequest,
+  getReadyTunnelPeers: () => clusterMonitor.current().peers.filter(p => p.reachable && p.tunnelReady).length
+});
+
 const controlServer = createControlHttpServer({
   controlKey,
   controlPort,
@@ -720,7 +731,8 @@ const controlServer = createControlHttpServer({
   renameSupportSessionAcrossCluster,
   endSupportSessionAcrossCluster,
   miniFederation,
-  miniFederationActorEmail
+  miniFederationActorEmail,
+  updateCoordinator
 });
 
 function exitOnServerError(name: string) {
@@ -786,6 +798,7 @@ const createPeerServer = (): http.Server =>
     relayStore,
     clusterSecretsStore,
     enrollment,
+    updateCoordinator,
     oauth,
     supportSessions
   });

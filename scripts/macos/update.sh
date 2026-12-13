@@ -63,6 +63,7 @@ BACKUP_DIR=
 UPDATE_STARTED=0
 UPDATE_COMMITTED=0
 TUNNEL_DRAINED=0
+HUB_LEASE_HELD=0
 HAD_VERSION=0
 CURRENT=0.0.0
 mkdir -p "$LOG_DIR"
@@ -80,15 +81,63 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 echo $$ > "$LOCK_DIR/pid"
 
-restore_tunnel_if_drained() {
-  [ "$TUNNEL_DRAINED" = "1" ] || return 0
-  TUNNEL_DRAINED=0
+ensure_tunnel_running() {
+  FORCE_RELOAD=${1:-0}
+  TUNNEL_RESTORED=0
   TUNNEL_DOMAIN="gui/$(id -u)"
   TUNNEL_LABEL="com.nomsod.mcp.cloudflared"
   TUNNEL_PLIST="$HOME/Library/LaunchAgents/${TUNNEL_LABEL}.plist"
-  if [ -f "$TUNNEL_PLIST" ]; then
+  [ -f "$TUNNEL_PLIST" ] || return 0
+  IS_RUNNING=0
+  if /bin/launchctl print "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" 2>/dev/null | grep -q 'state = running'; then
+    IS_RUNNING=1
+  fi
+  if [ "$TUNNEL_DRAINED" = "1" ] || [ "$FORCE_RELOAD" = "1" ] || [ "$IS_RUNNING" -ne 1 ]; then
+    TUNNEL_DRAINED=0
+    if [ "$FORCE_RELOAD" = "1" ] && [ "$IS_RUNNING" -eq 1 ]; then
+      /bin/launchctl bootout "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" >/dev/null 2>&1 || true
+      WAIT=0
+      while /bin/launchctl print "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" >/dev/null 2>&1 && [ "$WAIT" -lt 20 ]; do
+        WAIT=$((WAIT + 1))
+        sleep 0.25
+      done
+    fi
     /bin/launchctl bootstrap "$TUNNEL_DOMAIN" "$TUNNEL_PLIST" >/dev/null 2>&1 || true
     /bin/launchctl kickstart "${TUNNEL_DOMAIN}/${TUNNEL_LABEL}" >/dev/null 2>&1 || true
+    TUNNEL_RESTORED=1
+  fi
+}
+
+restore_tunnel_if_drained() {
+  [ "$TUNNEL_DRAINED" = "1" ] || return 0
+  ensure_tunnel_running 0
+}
+
+release_hub_update_lease() {
+  MAX_ATTEMPTS=${1:-5}
+  [ "$HUB_LEASE_HELD" = "1" ] || return 0
+  UTILS_SCRIPT="$ROOT/scripts/release/release-utils.mjs"
+  RELEASE_OK=0
+  if [ -n "${NODE_BIN:-}" ] && [ -x "$NODE_BIN" ] && [ -f "$UTILS_SCRIPT" ]; then
+    EMPTY_B64="e30="
+    ATTEMPT=1
+    while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
+      REL_RESP=$("$NODE_BIN" "$UTILS_SCRIPT" control-call --runtime-root "$ROOT" --method POST --path /cluster/update-lease/release --body-base64 "$EMPTY_B64" --timeout 4000 2>/dev/null || true)
+      RELEASE_OK=$(printf '%s' "$REL_RESP" | "$NODE_BIN" -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);const cfg=Number(j.json&&j.json.configuredPeers||0);const ok=j.status===200&&j.json&&j.json.ok===true&&(cfg<=0||(Number(j.json.peersNotified||0)+Number(j.json.legacyPeers||0))>=cfg);console.log(ok?"1":"0");}catch{console.log("0");}});' 2>/dev/null || echo 0)
+      if [ "$RELEASE_OK" = "1" ]; then
+        break
+      fi
+      if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+        SLEEP_SEC=$ATTEMPT
+        [ "$SLEEP_SEC" -gt 4 ] && SLEEP_SEC=4
+        sleep "$SLEEP_SEC"
+      fi
+      ATTEMPT=$((ATTEMPT + 1))
+    done
+  fi
+  HUB_LEASE_HELD=0
+  if [ "$RELEASE_OK" != "1" ]; then
+    log "WARN could not confirm cluster update lease release across peers after ${MAX_ATTEMPTS} attempt(s)"
   fi
 }
 
@@ -97,6 +146,7 @@ cleanup() {
   trap - EXIT HUP INT TERM
 
   restore_tunnel_if_drained
+  release_hub_update_lease 2
 
   if [ "$UPDATE_STARTED" = "1" ] && [ "$UPDATE_COMMITTED" != "1" ]; then
     if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
@@ -412,31 +462,264 @@ drain_tunnel_for_supervisor_restart() {
 }
 
 wait_for_supervisor_health() {
-  HEALTH_DEADLINE=$(( $(date +%s) + 15 ))
+  HEALTH_DEADLINE=$(( $(date +%s) + 20 ))
   while [ "$(date +%s)" -lt "$HEALTH_DEADLINE" ]; do
     if /usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
+  return 1
+}
+
+wait_for_tunnel_ready() {
+  TUNNEL_DEADLINE=$(( $(date +%s) + 20 ))
+  while [ "$(date +%s)" -lt "$TUNNEL_DEADLINE" ]; do
+    H_JSON=$(/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" 2>/dev/null || true)
+    if [ -n "$H_JSON" ]; then
+      T_READY=$(printf '%s' "$H_JSON" | /usr/bin/plutil -extract tunnelReady raw -o - - 2>/dev/null || echo false)
+      if [ "$T_READY" = "true" ] || [ "$T_READY" = "1" ]; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+has_cluster_peers() {
+  H_JSON=$(/usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" 2>/dev/null || true)
+  if [ -n "$H_JSON" ]; then
+    R_PEERS=$(printf '%s' "$H_JSON" | /usr/bin/plutil -extract cluster.readyTunnelPeers raw -o - - 2>/dev/null || echo 0)
+    E_PEERS=$(printf '%s' "$H_JSON" | /usr/bin/plutil -extract cluster.expectedPeers raw -o - - 2>/dev/null || echo 0)
+    case "$R_PEERS" in ''|*[!0-9]*) R_PEERS=0 ;; esac
+    case "$E_PEERS" in ''|*[!0-9]*) E_PEERS=0 ;; esac
+    if [ "$R_PEERS" -gt 0 ] || [ "$E_PEERS" -gt 0 ]; then
+      return 0
+    fi
+  fi
+  if [ -f "$ROOT/.env" ]; then
+    ENV_PEERS=$(sed -n 's/^[[:space:]]*\(NOMSOD_PEER_URLS\|NOMSOD_CLUSTER_PEERS\|NOMSOD_PEERS\)[[:space:]]*=[[:space:]]*//p' "$ROOT/.env" | tr -d ' \r\n\t"'"'"'' || true)
+    if [ -n "$ENV_PEERS" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+fallback_stagger_seconds() {
+  ASSUME_PEERS=${1:-0}
+  ENV_STAGGER=""
+  ENV_NODE=""
+  if [ -f "$ROOT/.env" ]; then
+    ENV_STAGGER=$(sed -n 's/^[[:space:]]*NOMSOD_UPDATE_STAGGER_SECONDS[[:space:]]*=[[:space:]]*"\{0,1\}\([0-9][0-9]*\)"\{0,1\}[[:space:]]*$/\1/p' "$ROOT/.env" | tail -n 1 || true)
+    ENV_NODE=$(sed -n 's/^[[:space:]]*NOMSOD_NODE_NAME[[:space:]]*=[[:space:]]*//p' "$ROOT/.env" | tail -n 1 | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true)
+  fi
+  if [ -n "$ENV_STAGGER" ]; then
+    printf '%s' "$ENV_STAGGER"
+    return 0
+  fi
+  if [ "$ASSUME_PEERS" != "1" ] && ! has_cluster_peers; then
+    printf '0'
+    return 0
+  fi
+  NODE_LC=$(printf '%s' "${ENV_NODE:-$(hostname -s 2>/dev/null || echo mac)}" | tr '[:upper:]' '[:lower:]')
+  case "$NODE_LC" in
+    [a-m]*) printf '30' ;;
+    *) printf '0' ;;
+  esac
+}
+
+acquire_hub_update_lease() {
+  [ "$FORCE" -eq 1 ] && return 0
+  case "$ROLE" in
+    both|supervisor) ;;
+    *) return 0 ;;
+  esac
+  UTILS_SCRIPT="$ROOT/scripts/release/release-utils.mjs"
+  LEASE_BODY_B64=$("$NODE_BIN" -e 'process.stdout.write(Buffer.from(JSON.stringify({targetVersion:process.argv[1],ttlMs:180000})).toString("base64"));' "$LATEST" 2>/dev/null || true)
+  LEASE_DEADLINE=$(( $(date +%s) + 195 ))
+  LOGGED_LEASE_WAIT=0
+  while [ "$(date +%s)" -lt "$LEASE_DEADLINE" ]; do
+    RESP=""
+    if [ -n "${NODE_BIN:-}" ] && [ -x "$NODE_BIN" ] && [ -f "$UTILS_SCRIPT" ] && [ -n "$LEASE_BODY_B64" ]; then
+      RESP=$("$NODE_BIN" "$UTILS_SCRIPT" control-call --runtime-root "$ROOT" --method POST --path /cluster/update-lease/acquire --body-base64 "$LEASE_BODY_B64" --timeout 4000 2>/dev/null || true)
+    fi
+    PARSED_LINE=$(printf '%s' "$RESP" | "$NODE_BIN" -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{const j=JSON.parse(d);const st=Number(j.status||0);const gr=j.json&&j.json.granted===true?"1":(j.json&&j.json.granted===false?"0":"x");const leg=Number(j.json&&j.json.legacyPeers||0);const h=String((j.json&&j.json.holder&&j.json.holder.nodeName)||"peer").replace(/[\r\n|]+/g," ");console.log(`${st}|${gr}|${leg}|${h}`);}catch{console.log("0|x|0|peer");}});' 2>/dev/null || echo "0|x|0|peer")
+    IFS='|' read -r STATUS_CODE GRANTED LEGACY_PEERS HOLDER <<EOF
+$PARSED_LINE
+EOF
+    STATUS_CODE=${STATUS_CODE:-0}
+    GRANTED=${GRANTED:-x}
+    LEGACY_PEERS=${LEGACY_PEERS:-0}
+    HOLDER=${HOLDER:-peer}
+    if [ "$STATUS_CODE" = "0" ] || [ "$STATUS_CODE" = "404" ]; then
+      STAGGER=$(fallback_stagger_seconds 0)
+      if [ "${STAGGER:-0}" -gt 0 ]; then
+        log "rolling update lease endpoint unavailable; waiting fallback stagger ${STAGGER}s before Supervisor restart"
+        sleep "$STAGGER"
+      fi
+      return 0
+    fi
+    if [ "$STATUS_CODE" = "200" ] && [ "$GRANTED" = "1" ]; then
+      HUB_LEASE_HELD=1
+      if [ "${LEGACY_PEERS:-0}" -gt 0 ]; then
+        STAGGER=$(fallback_stagger_seconds 1)
+        if [ "${STAGGER:-0}" -gt 0 ]; then
+          log "acquired update lease with ${LEGACY_PEERS} legacy peer(s); applying ${STAGGER}s stagger before restart"
+          sleep "$STAGGER"
+        fi
+      elif [ "$LOGGED_LEASE_WAIT" -eq 1 ]; then
+        log "acquired cluster rolling-update lease; proceeding with Supervisor restart"
+      fi
+      return 0
+    fi
+    if [ "$STATUS_CODE" = "409" ] && [ "$GRANTED" = "0" ]; then
+      if [ "$LOGGED_LEASE_WAIT" -eq 0 ]; then
+        log "waiting up to 195s for cluster update lease held by ${HOLDER}"
+        LOGGED_LEASE_WAIT=1
+      fi
+      sleep 5
+      continue
+    fi
+    log "WARN cluster update lease endpoint returned HTTP ${STATUS_CODE}; stopping lease wait"
+    STAGGER=$(fallback_stagger_seconds 0)
+    if [ "${STAGGER:-0}" -gt 0 ]; then
+      sleep "$STAGGER"
+    fi
+    return 0
+  done
+  log "WARN timed out waiting 195s for cluster update lease; proceeding with Supervisor restart"
   return 0
 }
 
-drain_tunnel_for_supervisor_restart
+stop_lingering_mac_script() {
+  TARGET_SCRIPT=$1
+  [ -n "$TARGET_SCRIPT" ] || return 0
+  PIDS=$(/bin/ps -eo pid=,args= 2>/dev/null | /usr/bin/grep -F -- "$TARGET_SCRIPT" | /usr/bin/awk -v self="$$" '$1 != self && $2 !~ /grep$/ { print $1 }' || true)
+  [ -n "$PIDS" ] || return 0
+  for PID in $PIDS; do
+    kill -TERM "$PID" 2>/dev/null || true
+  done
+  WAIT=0
+  while [ "$WAIT" -lt 20 ]; do
+    ALIVE=""
+    for PID in $PIDS; do
+      if kill -0 "$PID" 2>/dev/null; then ALIVE="$ALIVE $PID"; fi
+    done
+    [ -z "$ALIVE" ] && return 0
+    WAIT=$((WAIT + 1))
+    sleep 0.25
+  done
+  for PID in $ALIVE; do
+    kill -KILL "$PID" 2>/dev/null || true
+  done
+  sleep 0.5
+}
 
-set -- "$ROLE"
+restart_user_launch_agent() {
+  LABEL=$1
+  SCRIPT_MATCH=${2:-}
+  DOMAIN="gui/$(id -u)"
+  PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
+  [ -f "$PLIST" ] || return 0
+  if /bin/launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1; then
+    /bin/launchctl bootout "${DOMAIN}/${LABEL}" >/dev/null 2>&1 || true
+    WAIT=0
+    while /bin/launchctl print "${DOMAIN}/${LABEL}" >/dev/null 2>&1 && [ "$WAIT" -lt 20 ]; do
+      WAIT=$((WAIT + 1))
+      sleep 0.25
+    done
+  fi
+  if [ -n "$SCRIPT_MATCH" ]; then
+    stop_lingering_mac_script "$SCRIPT_MATCH"
+  fi
+  ATTEMPT=1
+  while [ "$ATTEMPT" -le 3 ]; do
+    if /bin/launchctl bootstrap "$DOMAIN" "$PLIST" >/dev/null 2>&1; then
+      /bin/launchctl kickstart -k "${DOMAIN}/${LABEL}" >/dev/null 2>&1 || true
+      return 0
+    fi
+    ATTEMPT=$((ATTEMPT + 1))
+    sleep 1
+  done
+  log "ERROR failed to restart ${LABEL}"
+  return 1
+}
+
+TUNNEL_PLIST_PATH="$HOME/Library/LaunchAgents/com.nomsod.mcp.cloudflared.plist"
+TUNNEL_PLIST_SHA_BEFORE=""
+if [ -f "$TUNNEL_PLIST_PATH" ]; then
+  TUNNEL_PLIST_SHA_BEFORE=$(/usr/bin/shasum -a 256 "$TUNNEL_PLIST_PATH" 2>/dev/null | awk '{print $1}' || true)
+fi
+
+# Build dependencies, dist, control app, and plists BEFORE draining cloudflared
+# so this Hub continues serving traffic throughout the entire build phase.
+set -- "$ROLE" --no-start
 if [ "$SKIP_CUA_DRIVER" -eq 1 ]; then
   set -- "$@" --skip-cua-driver
 fi
 if [ "$SKIP_SSH_MESH" -eq 1 ]; then
   set -- "$@" --skip-ssh-mesh
 fi
-NOMSOD_UPDATE_IN_PROGRESS=1 NOMSOD_TUNNEL_DRAINED_FOR_UPDATE="$TUNNEL_DRAINED" /bin/sh "$ROOT/scripts/macos/install.sh" "$@"
+NOMSOD_UPDATE_IN_PROGRESS=1 /bin/sh "$ROOT/scripts/macos/install.sh" "$@"
 
-if [ "$TUNNEL_DRAINED" = "1" ]; then
-  wait_for_supervisor_health
-  restore_tunnel_if_drained
+TUNNEL_PLIST_CHANGED=0
+if [ -f "$TUNNEL_PLIST_PATH" ]; then
+  TUNNEL_PLIST_SHA_AFTER=$(/usr/bin/shasum -a 256 "$TUNNEL_PLIST_PATH" 2>/dev/null | awk '{print $1}' || true)
+  if [ "$TUNNEL_PLIST_SHA_AFTER" != "$TUNNEL_PLIST_SHA_BEFORE" ]; then
+    TUNNEL_PLIST_CHANGED=1
+  fi
 fi
+
+case "$ROLE" in
+  both|supervisor)
+    USE_SYSTEM_SUPERVISOR=0
+    SYS_SUP_PLIST="/Library/LaunchDaemons/com.nomsod.mcp.supervisor.plist"
+    if /bin/launchctl print "system/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+      USE_SYSTEM_SUPERVISOR=1
+      SYS_PIDS=$(/bin/ps -eo pid=,uid=,args= 2>/dev/null | /usr/bin/grep -F -- "$ROOT/dist/bootstrap/supervisor.js" | /usr/bin/awk -v self="$$" '$1 != self && $3 !~ /grep$/ { print $1 ":" $2 }' || true)
+      CUR_UID=$(id -u)
+      for ENTRY in $SYS_PIDS; do
+        P_UID=${ENTRY#*:}
+        if [ "$CUR_UID" -ne 0 ] && [ "$P_UID" != "$CUR_UID" ]; then
+          log "ERROR cannot recycle system LaunchDaemon com.nomsod.mcp.supervisor owned by uid=${P_UID} from uid=${CUR_UID}"
+          exit 6
+        fi
+      done
+    elif [ -f "$SYS_SUP_PLIST" ]; then
+      log "ERROR $SYS_SUP_PLIST exists on disk but com.nomsod.mcp.supervisor is not loaded in the system domain; refusing to silently skip restart"
+      exit 6
+    fi
+    acquire_hub_update_lease
+    drain_tunnel_for_supervisor_restart
+    rm -f "$ROOT/data/runtime-state.json"
+    if [ "$USE_SYSTEM_SUPERVISOR" -eq 1 ]; then
+      stop_lingering_mac_script "$ROOT/dist/bootstrap/supervisor.js"
+    else
+      restart_user_launch_agent com.nomsod.mcp.supervisor "$ROOT/dist/bootstrap/supervisor.js"
+    fi
+    if ! wait_for_supervisor_health; then
+      log "WARN Supervisor /health did not respond within 20s after restart"
+    fi
+    ensure_tunnel_running "$TUNNEL_PLIST_CHANGED"
+    if [ "${TUNNEL_RESTORED:-0}" = "1" ] && [ "$HUB_LEASE_HELD" = "1" ]; then
+      if ! wait_for_tunnel_ready; then
+        log "WARN local tunnel did not report tunnelReady=true within 20s after restart"
+      fi
+    fi
+    release_hub_update_lease 5
+    ;;
+esac
+
+case "$ROLE" in
+  both|agent)
+    rm -f "$ROOT/data/agent-runtime-state.json"
+    restart_user_launch_agent com.nomsod.mcp.agent "$ROOT/dist/bootstrap/agent.js"
+    ;;
+esac
+
+restart_user_launch_agent com.nomsod.mcp.control "" || log "WARN failed to restart com.nomsod.mcp.control (continuing)"
 
 INSTALLED=$(tr -d ' \r\n\t' < "$ROOT/VERSION")
 if [ "$INSTALLED" != "$LATEST" ]; then

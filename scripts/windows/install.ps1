@@ -231,16 +231,60 @@ if (-not $DryRun) {
   $prevNpmEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    Write-Host "Installing dependencies..."
-    if (Test-Path (Join-Path $Root "package-lock.json")) {
-      & $Npm ci --ignore-scripts --no-fund --no-audit
-    } else {
-      & $Npm install --ignore-scripts --no-fund --no-audit
+    $lockFile = Join-Path $Root "package-lock.json"
+    $lockStamp = Join-Path $Root "node_modules\.nomsod-lock.sha256"
+    $releaseUtils = Join-Path $Root "scripts\release\release-utils.mjs"
+    $currentLockHash = ""
+    $skipNpmInstall = $false
+    if ((Test-Path $lockFile) -and (Test-Path $releaseUtils)) {
+      $computedHash = (& $Node $releaseUtils lock-hash $lockFile 2>$null | Out-String).Trim()
+      if ($LASTEXITCODE -eq 0 -and $computedHash -match '^[0-9a-f]{64}$') {
+        $currentLockHash = $computedHash
+      }
     }
-    if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
+    $hasTsc = (Test-Path (Join-Path $Root "node_modules\.bin\tsc.cmd")) -or (Test-Path (Join-Path $Root "node_modules\.bin\tsc"))
+    if ($env:NOMSOD_FORCE_NPM_CI -ne "1" -and $currentLockHash -and $hasTsc -and (Test-Path $lockStamp)) {
+      $savedHash = ""
+      try { $savedHash = ([IO.File]::ReadAllText($lockStamp)).Trim() } catch { $savedHash = "" }
+      if ($savedHash -eq $currentLockHash) {
+        $skipNpmInstall = $true
+      }
+    }
+    function Invoke-InstallDependencies {
+      Write-Host "Installing dependencies..."
+      if (Test-Path $lockFile) {
+        & $Npm ci --ignore-scripts --no-fund --no-audit
+      } else {
+        & $Npm install --ignore-scripts --no-fund --no-audit
+      }
+      if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
+      if ($currentLockHash -and (Test-Path (Join-Path $Root "node_modules"))) {
+        $tmpStamp = "$lockStamp.$PID." + [guid]::NewGuid().ToString("N") + ".tmp"
+        try {
+          [IO.File]::WriteAllText($tmpStamp, $currentLockHash + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+          if (Test-Path $lockStamp) {
+            [IO.File]::Replace($tmpStamp, $lockStamp, [NullString]::Value)
+          } else {
+            [IO.File]::Move($tmpStamp, $lockStamp)
+          }
+        } catch {
+          Remove-Item $tmpStamp -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    if ($skipNpmInstall) {
+      Write-Host "Skipping npm ci (normalized package-lock.json hash unchanged)."
+    } else {
+      Invoke-InstallDependencies
+    }
 
     Write-Host "Building immutable bootstrap..."
     & $Npm run build
+    if ($LASTEXITCODE -ne 0 -and $skipNpmInstall) {
+      Write-Warning "npm run build failed after skipping npm ci; reinstalling dependencies and retrying build once."
+      Invoke-InstallDependencies
+      & $Npm run build
+    }
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
   } finally {
     $ErrorActionPreference = $prevNpmEap

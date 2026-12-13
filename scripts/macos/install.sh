@@ -101,12 +101,47 @@ cd "$ROOT"
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] would run npm ci --ignore-scripts, npm run build, and build-control.sh"
 else
-  if [ -f "$ROOT/package-lock.json" ]; then
-    "$NPM" ci --ignore-scripts --no-fund --no-audit
-  else
-    "$NPM" install --ignore-scripts --no-fund --no-audit
+  LOCK_STAMP="$ROOT/node_modules/.nomsod-lock.sha256"
+  RELEASE_UTILS="$ROOT/scripts/release/release-utils.mjs"
+  CURRENT_LOCK_HASH=""
+  SKIP_NPM_CI=0
+  if [ -f "$ROOT/package-lock.json" ] && [ -f "$RELEASE_UTILS" ]; then
+    RAW_HASH=$("$NODE" "$RELEASE_UTILS" lock-hash "$ROOT/package-lock.json" 2>/dev/null || true)
+    if printf '%s\n' "$RAW_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+      CURRENT_LOCK_HASH=$RAW_HASH
+    fi
   fi
-  "$NPM" run build
+  if [ "${NOMSOD_FORCE_NPM_CI:-0}" != "1" ] && [ -n "$CURRENT_LOCK_HASH" ] && [ -d "$ROOT/node_modules" ] && [ -x "$ROOT/node_modules/.bin/tsc" ] && [ -f "$LOCK_STAMP" ]; then
+    SAVED_LOCK_HASH=$(tr -d ' \r\n\t' < "$LOCK_STAMP" 2>/dev/null || true)
+    if [ "$SAVED_LOCK_HASH" = "$CURRENT_LOCK_HASH" ]; then
+      SKIP_NPM_CI=1
+    fi
+  fi
+  run_npm_install() {
+    if [ -f "$ROOT/package-lock.json" ]; then
+      "$NPM" ci --ignore-scripts --no-fund --no-audit
+      if [ -n "$CURRENT_LOCK_HASH" ] && [ -d "$ROOT/node_modules" ]; then
+        TMP_STAMP="${LOCK_STAMP}.tmp.$$"
+        (printf '%s\n' "$CURRENT_LOCK_HASH" > "$TMP_STAMP" && mv -f "$TMP_STAMP" "$LOCK_STAMP") 2>/dev/null || rm -f "$TMP_STAMP" 2>/dev/null || true
+      fi
+    else
+      "$NPM" install --ignore-scripts --no-fund --no-audit
+    fi
+  }
+  if [ "$SKIP_NPM_CI" -eq 1 ]; then
+    echo "Skipping npm ci (normalized package-lock.json hash unchanged)."
+  else
+    run_npm_install
+  fi
+  if ! "$NPM" run build; then
+    if [ "$SKIP_NPM_CI" -eq 1 ]; then
+      echo "WARN: build failed after skipping npm ci; retrying once with a clean install." >&2
+      run_npm_install
+      "$NPM" run build
+    else
+      exit 1
+    fi
+  fi
 
   echo "Building Nomsod MCP Control..."
   /bin/sh "$ROOT/scripts/macos/build-control.sh" "$ROOT"
@@ -414,7 +449,7 @@ install_user_agent() {
   fi
 }
 
-if [ "$DRY_RUN" -ne 1 ]; then
+if [ "$DRY_RUN" -ne 1 ] && [ "$NO_START" -eq 0 ]; then
   rm -f "$ROOT/data/runtime-state.json" "$ROOT/data/agent-runtime-state.json"
 fi
 
@@ -601,6 +636,9 @@ if [ "$MODE" = "both" ] || [ "$MODE" = "supervisor" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[dry-run] preserving existing system LaunchDaemon com.nomsod.mcp.supervisor (skipping duplicate user LaunchAgent)"
     else
+      if ! /bin/launchctl print "system/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
+        echo "WARN: /Library/LaunchDaemons/com.nomsod.mcp.supervisor.plist exists on disk but is not loaded in the system domain." >&2
+      fi
       if /bin/launchctl print "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1; then
         /bin/launchctl bootout "$DOMAIN/com.nomsod.mcp.supervisor" >/dev/null 2>&1 || true
       fi

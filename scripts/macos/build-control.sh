@@ -19,6 +19,30 @@ ICNS="$RESOURCES/AppIcon.icns"
 APP_VERSION=$(tr -d ' \r\n\t' < "$ROOT/VERSION")
 if [ -z "$APP_VERSION" ]; then APP_VERSION="0.0.0"; fi
 
+INSTALL_DIR="$HOME/Applications"
+INSTALL_APP="$INSTALL_DIR/$APP_NAME.app"
+CONTROL_STAMP="$ROOT/build/macos/.nomsod-control.sha256"
+RELEASE_UTILS="$ROOT/scripts/release/release-utils.mjs"
+CURRENT_CONTROL_HASH=""
+NODE_BIN=$(command -v node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] && [ -x "$ROOT/.runtime/node/bin/node" ]; then NODE_BIN="$ROOT/.runtime/node/bin/node"; fi
+if [ -n "$NODE_BIN" ] && [ -f "$RELEASE_UTILS" ]; then
+  RAW_CONTROL_HASH=$("$NODE_BIN" "$RELEASE_UTILS" mac-control-hash "$ROOT" 2>/dev/null || true)
+  if printf '%s\n' "$RAW_CONTROL_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+    CURRENT_CONTROL_HASH=$RAW_CONTROL_HASH
+  fi
+fi
+if [ "${NOMSOD_FORCE_CONTROL_BUILD:-0}" != "1" ] \
+  && [ -n "$CURRENT_CONTROL_HASH" ] \
+  && [ -x "$BINARY" ] \
+  && [ -x "$INSTALL_APP/Contents/MacOS/Nomsod MCP Control" ] \
+  && [ -f "$CONTROL_STAMP" ] \
+  && [ "$(tr -d ' \r\n\t' < "$CONTROL_STAMP" 2>/dev/null || true)" = "$CURRENT_CONTROL_HASH" ] \
+  && /usr/bin/codesign --verify --deep --strict "$INSTALL_APP" >/dev/null 2>&1; then
+  echo "Skipping Nomsod MCP Control rebuild (Swift source and icon unchanged)."
+  exit 0
+fi
+
 rm -rf "$APP_BUNDLE" "$ICONSET"
 mkdir -p "$MACOS_DIR" "$RESOURCES" "$ICONSET"
 
@@ -102,5 +126,9 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 if [ -x "$LSREGISTER" ]; then "$LSREGISTER" -f "$INSTALL_APP" >/dev/null 2>&1 || true; fi
 
 rm -rf "$ICONSET"
+if [ -n "$CURRENT_CONTROL_HASH" ]; then
+  TMP_CONTROL_STAMP="${CONTROL_STAMP}.tmp.$$"
+  (mkdir -p "$ROOT/build/macos" && printf '%s\n' "$CURRENT_CONTROL_HASH" > "$TMP_CONTROL_STAMP" && mv -f "$TMP_CONTROL_STAMP" "$CONTROL_STAMP") 2>/dev/null || rm -f "$TMP_CONTROL_STAMP" 2>/dev/null || true
+fi
 echo "Built: $APP_BUNDLE"
 echo "Installed: $INSTALL_APP"

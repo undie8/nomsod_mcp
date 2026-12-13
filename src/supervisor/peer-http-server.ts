@@ -150,6 +150,10 @@ export async function pullOAuthRevocationsFromPeer(options: {
   return { pagesFetched, applied, truncated };
 }
 
+export interface PeerUpdateCoordinatorLike {
+  servePeerHttp: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<boolean>;
+}
+
 export interface PeerHttpServerDeps {
   root: string;
   version: string;
@@ -182,6 +186,7 @@ export interface PeerHttpServerDeps {
   relayStore: Pick<ClusterRelayStore, "servePeerHttp" | "status">;
   clusterSecretsStore: Pick<ClusterSecretsStore, "servePeerHttp" | "status">;
   enrollment: Pick<EnrollmentService, "servePeerHttp">;
+  updateCoordinator?: PeerUpdateCoordinatorLike;
   oauth?: Pick<OAuthService, "exportRevokedTokens" | "mergeRevokedTokens">;
   supportSessions: Pick<
     SupportSessionStore,
@@ -217,6 +222,7 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
     relayStore,
     clusterSecretsStore,
     enrollment,
+    updateCoordinator,
     oauth,
     supportSessions
   } = deps;
@@ -281,6 +287,8 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
       if (await clusterSecretsStore.servePeerHttp(req, res, url)) return;
 
       if (await enrollment.servePeerHttp(req, res, url)) return;
+
+      if (updateCoordinator && (await updateCoordinator.servePeerHttp(req, res, url))) return;
 
       if (
         url.pathname.startsWith("/internal/support/") ||

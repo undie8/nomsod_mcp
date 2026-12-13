@@ -23,7 +23,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "doctor": "node scripts/doctor.mjs",
-    "verify": "npm run typecheck && npm test && npm run build && node scripts/doctor.mjs --offline",
+    "verify": "npm run typecheck && npm test && npm run build && node scripts/doctor.mjs --offline && node scripts/release/release-utils.mjs write-verify-stamp",
+    "release:bump": "node scripts/release/bump-version.mjs",
+    "release:status": "node scripts/release/check-convergence.mjs",
+    "release:mini-drift": "node scripts/release/release-utils.mjs mini-drift",
     "sync:repos": "node scripts/release/sync-cluster-repos.mjs"
   },
   "engines": {

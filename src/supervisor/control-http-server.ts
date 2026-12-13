@@ -90,6 +90,9 @@ export interface ControlHttpServerDeps {
   endSupportSessionAcrossCluster: (id: string, reason?: string) => Promise<{ ok: boolean }>;
   miniFederation?: MiniFederationService;
   miniFederationActorEmail?: string;
+  updateCoordinator?: {
+    serveControlHttp: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<boolean>;
+  };
 }
 
 export function createControlHttpServer(deps: ControlHttpServerDeps): http.Server {
@@ -127,7 +130,8 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
     renameSupportSessionAcrossCluster,
     endSupportSessionAcrossCluster,
     miniFederation,
-    miniFederationActorEmail
+    miniFederationActorEmail,
+    updateCoordinator
   } = deps;
 
   return http.createServer(async (req, res) => {
@@ -804,6 +808,10 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
           tunnelReady: getLocalTunnelReady(),
           ...runtimeManager.status()
         });
+        return;
+      }
+
+      if (updateCoordinator && (await updateCoordinator.serveControlHttp(req, res, url))) {
         return;
       }
 

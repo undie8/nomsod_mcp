@@ -11,6 +11,17 @@ if (-not $RuntimeRoot) {
   $RuntimeRoot = Join-Path $env:LOCALAPPDATA "Nomsod MCP"
 }
 
+$parallelMjs = Join-Path $PSScriptRoot "sync-cluster-repos.mjs"
+if ((Test-Path $parallelMjs) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+  $nodeArgs = @($parallelMjs, "--runtime-root", $RuntimeRoot, "--timeout", [string]$ConnectTimeoutSeconds)
+  if ($IncludeLocal) { $nodeArgs += "--include-local" }
+  foreach ($a in $Aliases) {
+    if ($a) { $nodeArgs += @("--alias", $a) }
+  }
+  & node @nodeArgs
+  exit $LASTEXITCODE
+}
+
 $meshPath = Join-Path $RuntimeRoot "data\ssh-mesh.json"
 $localHost = $env:COMPUTERNAME
 

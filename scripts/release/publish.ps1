@@ -2,17 +2,222 @@ param(
   [string]$Root = "",
   [string]$PublicBaseUrl = "https://mcp.nomsod.net",
   [string]$DistributionTarget = "",
+  [ValidateSet("", "patch", "minor", "major")]
+  [string]$Bump = "",
   [switch]$NoPromote,
   [switch]$Push,
   [switch]$SyncPeers,
   [switch]$AllowDirty,
-  [switch]$AllowUnsigned
+  [switch]$AllowUnsigned,
+  [switch]$SkipVerify,
+  [switch]$FreshInstall,
+  [switch]$ForceNativeBuild,
+  [switch]$NoWakePeers,
+  [switch]$WaitForNodes,
+  [int]$WaitTimeoutSeconds = 180,
+  [int]$PeerSyncTimeoutSeconds = 3,
+  [switch]$DeployMini,
+  [string]$MiniSshHost = "kksm2",
+  [string]$MiniRemoteDir = "/volume1/docker/nomsod-mini"
 )
 
 $ErrorActionPreference = "Stop"
 
 if (-not $Root) {
   $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+}
+
+$releaseUtilsScript = Join-Path $Root "scripts\release\release-utils.mjs"
+$bumpVersionScript = Join-Path $Root "scripts\release\bump-version.mjs"
+$convergenceScript = Join-Path $Root "scripts\release\check-convergence.mjs"
+
+function Invoke-NativeQuiet {
+  param(
+    [string]$FilePath,
+    [string[]]$Arguments
+  )
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $output = (& $FilePath @Arguments 2>&1 | Out-String)
+    return [pscustomobject]@{
+      ExitCode = $LASTEXITCODE
+      Output = $output.Trim()
+    }
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+
+function Assert-MainNotBehindOrigin {
+  param([string]$RepoRoot)
+  if (-not (Get-Command git -ErrorAction SilentlyContinue) -or -not (Test-Path (Join-Path $RepoRoot ".git"))) {
+    return
+  }
+  $branchRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $RepoRoot, "rev-parse", "--abbrev-ref", "HEAD")
+  if ($branchRes.ExitCode -ne 0 -or $branchRes.Output -ne "main") {
+    return
+  }
+  Write-Host "Checking origin/main sync..."
+  $fetchRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $RepoRoot, "fetch", "--prune", "origin", "main")
+  if ($fetchRes.ExitCode -ne 0) {
+    throw ("git fetch origin main failed: " + $fetchRes.Output)
+  }
+  $behindRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $RepoRoot, "rev-list", "--count", "HEAD..origin/main")
+  if ($behindRes.ExitCode -ne 0 -or $behindRes.Output -notmatch '^\d+$') {
+    throw ("git rev-list HEAD..origin/main failed: " + $behindRes.Output)
+  }
+  $behindCount = [int]$behindRes.Output
+  if ($behindCount -gt 0) {
+    throw "Local 'main' is behind origin/main by $behindCount commit(s). Pull or rebase before publishing."
+  }
+}
+
+function New-FastZipArchive {
+  param(
+    [string]$SourceDir,
+    [string]$DestinationPath
+  )
+  $childEntries = @(Get-ChildItem -LiteralPath $SourceDir -Force | Where-Object { $_.Name -notin @(".", "..") })
+  if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      # Enumerate top-level children explicitly (including dotfiles) so zip entries keep flat relative paths without a leading "./".
+      $childNames = @($childEntries | Select-Object -ExpandProperty Name)
+      if ($childNames.Count -eq 0) {
+        Write-Warning "New-FastZipArchive: source directory '$SourceDir' is empty; falling back to Compress-Archive."
+      } else {
+        & tar.exe -a -c -f $DestinationPath -C $SourceDir -- @childNames 2>&1 | Out-Null
+        $tarExit = $LASTEXITCODE
+        if ($tarExit -eq 0 -and (Test-Path $DestinationPath) -and (Get-Item $DestinationPath).Length -gt 0) {
+          return
+        }
+        Remove-Item $DestinationPath -Force -ErrorAction SilentlyContinue
+        Write-Warning "tar.exe zip creation exited with code $tarExit; falling back to Compress-Archive."
+      }
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  }
+  $fallbackItems = @($childEntries | Select-Object -ExpandProperty FullName)
+  if ($fallbackItems.Count -gt 0) {
+    Compress-Archive -LiteralPath $fallbackItems -DestinationPath $DestinationPath -CompressionLevel Optimal
+  } else {
+    Compress-Archive -Path (Join-Path $SourceDir "*") -DestinationPath $DestinationPath -CompressionLevel Optimal
+  }
+}
+
+function ConvertTo-Utf8Base64 {
+  param([string]$Text)
+  $utf8NoBom = New-Object Text.UTF8Encoding($false)
+  return [Convert]::ToBase64String($utf8NoBom.GetBytes($Text))
+}
+
+function Read-StampTextSafe {
+  param([string]$Path)
+  if (-not (Test-Path $Path)) { return "" }
+  try {
+    return ([IO.File]::ReadAllText($Path)).Trim()
+  } catch {
+    return ""
+  }
+}
+
+function Write-StampTextSafe {
+  param(
+    [string]$Path,
+    [string]$Value
+  )
+  $parent = Split-Path -Parent $Path
+  if (-not $parent -or -not (Test-Path $parent)) { return }
+  $tmpPath = "$Path.$PID." + [guid]::NewGuid().ToString("N") + ".tmp"
+  try {
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($tmpPath, $Value + [Environment]::NewLine, $utf8NoBom)
+    if (Test-Path $Path) {
+      [IO.File]::Replace($tmpPath, $Path, [NullString]::Value)
+    } else {
+      [IO.File]::Move($tmpPath, $Path)
+    }
+  } catch {
+    Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Assert-VersionParity {
+  param([string]$RepoRoot)
+  $ver = ([IO.File]::ReadAllText((Join-Path $RepoRoot "VERSION"))).Trim()
+  if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+    throw "VERSION must contain a semantic version such as 0.2.0"
+  }
+  $pkgVer = (Get-Content (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json).version
+  if ($pkgVer -ne $ver) {
+    throw "VERSION ($ver) must match package.json version ($pkgVer)"
+  }
+  $lp = Join-Path $RepoRoot "package-lock.json"
+  if (Test-Path $lp) {
+    $lockPair = (& node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8').replace(/^\uFEFF/,'')); console.log((l.version||'')+'|'+((l.packages&&l.packages['']&&l.packages[''].version)||l.version||''));" $lp | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to parse package-lock.json for version parity check."
+    }
+    $lockParts = $lockPair -split '\|', 2
+    $lockVer = if ($lockParts.Count -ge 1) { $lockParts[0] } else { "" }
+    $lockRootVer = if ($lockParts.Count -ge 2) { $lockParts[1] } else { $lockVer }
+    if ($lockVer -ne $ver -or $lockRootVer -ne $ver) {
+      throw "VERSION ($ver) must match package-lock.json version ($lockVer / $lockRootVer)"
+    }
+  }
+  $cp = Join-Path $RepoRoot "native\nomsod-native\Cargo.toml"
+  if (Test-Path $cp) {
+    $cargoRaw = [IO.File]::ReadAllText($cp)
+    if ($cargoRaw -match '(?ms)^\[package\]\s*(?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"') {
+      $cargoVer = $Matches[1].Trim()
+      if ($cargoVer -ne $ver) {
+        throw "VERSION ($ver) must match native/nomsod-native/Cargo.toml version ($cargoVer)"
+      }
+    }
+  }
+  return $ver
+}
+
+Set-Location $Root
+
+# Fail-fast preflight validation before touching node_modules, committing a version bump, or staging artifacts.
+if ($DeployMini) {
+  if (-not $MiniSshHost -or $MiniSshHost.StartsWith("-") -or $MiniSshHost -notmatch '^[A-Za-z0-9._@:\[\]-]+$') {
+    throw "Invalid -MiniSshHost value: '$MiniSshHost'"
+  }
+  if (-not $MiniRemoteDir -or $MiniRemoteDir -notmatch '^/[A-Za-z0-9._/@ -]+$') {
+    throw "Invalid -MiniRemoteDir value: '$MiniRemoteDir'"
+  }
+}
+
+if ($SkipVerify -and $FreshInstall) {
+  throw "Cannot combine -SkipVerify with -FreshInstall; run full verification after a fresh dependency install."
+}
+
+$preBumpVerified = $false
+if ($SkipVerify) {
+  if (-not (Test-Path $releaseUtilsScript)) {
+    throw "Cannot use -SkipVerify: missing $releaseUtilsScript"
+  }
+  $stampRes = Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "check-verify-stamp", $Root)
+  if ($stampRes.ExitCode -ne 0) {
+    throw ("Refusing -SkipVerify: " + $stampRes.Output)
+  }
+  Write-Host $stampRes.Output
+  $preBumpVerified = $true
+}
+
+if (-not $AllowDirty -and (Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $Root ".git"))) {
+  $dirtyRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $Root, "status", "--porcelain")
+  if ($dirtyRes.ExitCode -ne 0) {
+    throw ("git status failed: " + $dirtyRes.Output)
+  }
+  if ($dirtyRes.Output) {
+    throw "Refusing to publish from a dirty git working tree. Commit/stash changes first, or pass -AllowDirty to override."
+  }
 }
 
 if (-not $DistributionTarget -and -not $NoPromote -and $env:LOCALAPPDATA) {
@@ -23,82 +228,178 @@ if (-not $DistributionTarget -and -not $NoPromote -and $env:LOCALAPPDATA) {
   }
 }
 
-$version = ([IO.File]::ReadAllText((Join-Path $Root "VERSION"))).Trim()
-if ($version -notmatch '^\d+\.\d+\.\d+$') {
-  throw "VERSION must contain a semantic version such as 0.2.0"
-}
-
-$packageVersion = (Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json).version
-if ($packageVersion -ne $version) {
-  throw "VERSION ($version) must match package.json version ($packageVersion)"
-}
-
 $lockPath = Join-Path $Root "package-lock.json"
-if (Test-Path $lockPath) {
-  $lockPair = (& node -e "const l=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log((l.version||'')+'|'+((l.packages&&l.packages['']&&l.packages[''].version)||l.version||''));" $lockPath | Out-String).Trim()
-  $lockParts = $lockPair -split '\|', 2
-  $lockVer = if ($lockParts.Count -ge 1) { $lockParts[0] } else { "" }
-  $lockRootVer = if ($lockParts.Count -ge 2) { $lockParts[1] } else { $lockVer }
-  if ($lockVer -ne $version -or $lockRootVer -ne $version) {
-    throw "VERSION ($version) must match package-lock.json version ($lockVer / $lockRootVer)"
+$version = Assert-VersionParity -RepoRoot $Root
+$plannedVersion = $version
+if ($Bump) {
+  if (-not (Test-Path $bumpVersionScript)) {
+    throw "Missing bump-version helper at $bumpVersionScript"
   }
-}
-
-$cargoPath = Join-Path $Root "native\nomsod-native\Cargo.toml"
-if (Test-Path $cargoPath) {
-  $cargoRaw = [IO.File]::ReadAllText($cargoPath)
-  if ($cargoRaw -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
-    $cargoVer = $Matches[1].Trim()
-    if ($cargoVer -ne $version) {
-      throw "VERSION ($version) must match native/nomsod-native/Cargo.toml version ($cargoVer)"
-    }
+  $planRes = Invoke-NativeQuiet -FilePath "node" -Arguments @(
+    "--input-type=module", "-e",
+    "import { pathToFileURL } from 'node:url'; const { bumpSemver } = await import(pathToFileURL(process.argv[2]).href); process.stdout.write(bumpSemver(process.argv[3], process.argv[4]));",
+    "plan-bump", $bumpVersionScript, $version, $Bump
+  )
+  if ($planRes.ExitCode -ne 0 -or $planRes.Output -notmatch '^\d+\.\d+\.\d+$') {
+    throw ("Failed to compute planned version for -Bump '$Bump': " + $planRes.Output)
   }
+  $plannedVersion = $planRes.Output
 }
-
-Set-Location $Root
-
-if (-not $AllowDirty -and (Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $Root ".git"))) {
-  $dirtyStatus = (& git status --porcelain 2>$null | Out-String).Trim()
-  if ($dirtyStatus) {
-    throw "Refusing to publish from a dirty git working tree. Commit/stash changes first, or pass -AllowDirty to override."
-  }
-}
-
-Write-Host "Validating Nomsod MCP v$version..."
-if (Test-Path $lockPath) {
-  npm ci --no-fund --no-audit
-} else {
-  npm install --no-fund --no-audit
-}
-if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
-npm run typecheck
-if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
-npm test
-if ($LASTEXITCODE -ne 0) { throw "tests failed" }
-npm run build
-if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
 $distribution = Join-Path $Root "data\distribution"
-$releaseDir = Join-Path $distribution ("releases\" + $version)
-$latestDir = Join-Path $distribution "releases\latest"
+$plannedReleaseDir = Join-Path $distribution ("releases\" + $plannedVersion)
+if ((Test-Path $plannedReleaseDir) -and (Get-ChildItem $plannedReleaseDir -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+  throw "Release $plannedVersion already exists. Bump VERSION before publishing; versioned artifacts are immutable."
+}
+if ($DistributionTarget) {
+  $plannedTargetReleaseDir = Join-Path ([IO.Path]::GetFullPath($DistributionTarget)) ("releases\" + $plannedVersion)
+  if ((Test-Path $plannedTargetReleaseDir) -and (Get-ChildItem $plannedTargetReleaseDir -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+    throw "Target release $plannedVersion already exists at $plannedTargetReleaseDir. Bump VERSION before publishing; versioned artifacts are immutable."
+  }
+}
+
+$signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
+$signingKeyPath = if ($env:NOMSOD_RELEASE_SIGNING_KEY) {
+  $env:NOMSOD_RELEASE_SIGNING_KEY
+} elseif ($env:LOCALAPPDATA) {
+  Join-Path $env:LOCALAPPDATA "Nomsod MCP\data\release-signing.key.pem"
+} else {
+  ""
+}
+if (-not $AllowUnsigned -and (-not (Test-Path $signingScript) -or -not $signingKeyPath -or -not (Test-Path $signingKeyPath))) {
+  throw "Ed25519 release signing key not found at '$signingKeyPath'. Refusing to publish unsigned release manifests (pass -AllowUnsigned to override)."
+}
+
+$checkedOriginSync = $false
+if ($Push -or $SyncPeers) {
+  Assert-MainNotBehindOrigin -RepoRoot $Root
+  $checkedOriginSync = $true
+}
+
+$script:skipNpmCi = $false
+$lockStampPath = Join-Path $Root "node_modules\.nomsod-lock.sha256"
+$currentLockHash = ""
+$verifiedReadyToStamp = $false
+
+function Invoke-PublishDependencies {
+  Write-Host "Installing dependencies for Nomsod MCP v$plannedVersion..."
+  if (Test-Path $lockPath) {
+    npm ci --no-fund --no-audit
+  } else {
+    npm install --no-fund --no-audit
+  }
+  if ($LASTEXITCODE -ne 0) { throw "npm dependency install failed" }
+  if ($currentLockHash -and (Test-Path (Join-Path $Root "node_modules"))) {
+    Write-StampTextSafe -Path $lockStampPath -Value $currentLockHash
+  }
+}
+
+function Invoke-PublishBuild {
+  npm run build
+  if ($LASTEXITCODE -ne 0 -and $script:skipNpmCi) {
+    Write-Warning "npm run build failed after skipping npm ci; reinstalling dependencies and retrying build once."
+    $script:skipNpmCi = $false
+    Invoke-PublishDependencies
+    npm run build
+  }
+  if ($LASTEXITCODE -ne 0) { throw "build failed" }
+}
+
+$prevNpmEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+  if ((Test-Path $lockPath) -and (Test-Path $releaseUtilsScript)) {
+    $hashRes = Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "lock-hash", $lockPath)
+    if ($hashRes.ExitCode -eq 0 -and $hashRes.Output -match '^[0-9a-f]{64}$') {
+      $currentLockHash = $hashRes.Output
+    }
+  }
+  $hasTsc = (Test-Path (Join-Path $Root "node_modules\.bin\tsc.cmd")) -or (Test-Path (Join-Path $Root "node_modules\.bin\tsc"))
+  if (-not $FreshInstall -and $currentLockHash -and $hasTsc) {
+    $savedLockHash = Read-StampTextSafe -Path $lockStampPath
+    if ($savedLockHash -eq $currentLockHash) {
+      $script:skipNpmCi = $true
+    }
+  }
+  if ($script:skipNpmCi) {
+    Write-Host "Skipping npm ci (normalized package-lock.json hash unchanged; pass -FreshInstall to force)."
+  } else {
+    Invoke-PublishDependencies
+  }
+
+  if ($SkipVerify -and $preBumpVerified) {
+    Write-Host "Skipping typecheck and tests (-SkipVerify matched clean verified commit); rebuilding dist/..."
+    Invoke-PublishBuild
+  } else {
+    Write-Host "Validating Nomsod MCP v$plannedVersion..."
+    npm run typecheck
+    if ($LASTEXITCODE -ne 0) { throw "typecheck failed" }
+    npm test
+    if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+    Invoke-PublishBuild
+    $doctorScript = Join-Path $Root "scripts\doctor.mjs"
+    if (Test-Path $doctorScript) {
+      node $doctorScript --offline
+      if ($LASTEXITCODE -ne 0) { throw "doctor check failed" }
+    }
+    $verifiedReadyToStamp = $true
+  }
+} finally {
+  $ErrorActionPreference = $prevNpmEap
+}
+
+if ($Bump) {
+  $bumpArgs = @($bumpVersionScript, "--bump", $Bump, "--root", $Root, "--commit")
+  if ($AllowDirty) { $bumpArgs += "--allow-dirty" }
+  if ($checkedOriginSync) { $bumpArgs += "--skip-fetch" }
+  $prevBumpEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & node @bumpArgs
+    if ($LASTEXITCODE -ne 0) { throw "Version bump failed (exit=$LASTEXITCODE)" }
+  } finally {
+    $ErrorActionPreference = $prevBumpEap
+  }
+  $version = Assert-VersionParity -RepoRoot $Root
+  if ($version -ne $plannedVersion) {
+    throw "Post-bump version ($version) differed from planned version ($plannedVersion)."
+  }
+}
+
+$releasesRoot = Join-Path $distribution "releases"
+$releaseDir = Join-Path $releasesRoot $version
+$latestDir = Join-Path $releasesRoot "latest"
 $installDir = Join-Path $distribution "install"
 
 if ((Test-Path $releaseDir) -and (Get-ChildItem $releaseDir -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
   throw "Release $version already exists. Bump VERSION before publishing; versioned artifacts are immutable."
 }
 
-New-Item -ItemType Directory -Force -Path $releaseDir,$latestDir,$installDir | Out-Null
+$stageRoot = Join-Path $Root "data\release-build"
+$releaseStageDir = Join-Path $stageRoot ("release-" + $version)
+$installStageDir = Join-Path $stageRoot "install"
+$pushedOriginMain = $false
+$windowsArchive = Join-Path $releaseDir ("nomsod-mcp-windows-" + $version + ".zip")
+$macArchive = Join-Path $releaseDir ("nomsod-mcp-macos-" + $version + ".tar.gz")
+$supportWindowsArchive = Join-Path $releaseDir ("nomsod-support-windows-" + $version + ".zip")
+$windowsManifestPath = Join-Path $releaseDir "windows.json"
+$macManifestPath = Join-Path $releaseDir "macos.json"
+$supportWindowsManifestPath = Join-Path $releaseDir "support-windows.json"
+$windowsSha = ""
+$macSha = ""
+$supportWindowsSha = ""
+$base = $PublicBaseUrl.TrimEnd("/")
 
-Copy-Item (Join-Path $Root "scripts\bootstrap\windows.ps1") (Join-Path $installDir "windows.ps1") -Force
-Copy-Item (Join-Path $Root "scripts\bootstrap\macos.sh") (Join-Path $installDir "macos.sh") -Force
+Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+try {
+New-Item -ItemType Directory -Force -Path $stageRoot,$releaseStageDir,$installStageDir | Out-Null
+
+Copy-Item (Join-Path $Root "scripts\bootstrap\windows.ps1") (Join-Path $installStageDir "windows.ps1") -Force
+Copy-Item (Join-Path $Root "scripts\bootstrap\macos.sh") (Join-Path $installStageDir "macos.sh") -Force
 $supportBootstrapSrc = Join-Path $Root "scripts\windows\support-bootstrap.ps1"
 if (Test-Path $supportBootstrapSrc) {
-  Copy-Item $supportBootstrapSrc (Join-Path $installDir "support-bootstrap.ps1") -Force
+  Copy-Item $supportBootstrapSrc (Join-Path $installStageDir "support-bootstrap.ps1") -Force
 }
-
-$stageRoot = Join-Path $Root "data\release-build"
-Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
 function Copy-SharedFiles([string]$stage) {
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -141,6 +442,10 @@ function Copy-SharedFiles([string]$stage) {
     Copy-Item $releaseSigningScript (Join-Path $stage "scripts\release\release-signing.mjs") -Force
     Copy-Item $releasePublicKey (Join-Path $stage "scripts\release\release-public.pem") -Force
   }
+  if (Test-Path $releaseUtilsScript) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts\release") | Out-Null
+    Copy-Item $releaseUtilsScript (Join-Path $stage "scripts\release\release-utils.mjs") -Force
+  }
 }
 
 $windowsStage = Join-Path $stageRoot "windows"
@@ -153,9 +458,25 @@ Copy-Item (Join-Path $Root "scripts\bootstrap\windows.ps1") (Join-Path $windowsS
 $nativeCrateDir = Join-Path $Root "native\nomsod-native"
 $nativeBinRelease = Join-Path $nativeCrateDir "target\release\nomsod-native.exe"
 $nativeBinPrebuilt = Join-Path $Root "build\windows\nomsod-native.exe"
+$nativeHashStamp = Join-Path $nativeCrateDir ".nomsod-native.sha256"
+$currentNativeHash = ""
+$skipNativeBuild = $false
+if ((Test-Path (Join-Path $nativeCrateDir "Cargo.toml")) -and (Test-Path $releaseUtilsScript)) {
+  $nativeHashRes = Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "native-hash", $nativeCrateDir)
+  if ($nativeHashRes.ExitCode -eq 0 -and $nativeHashRes.Output -match '^[0-9a-f]{64}$') {
+    $currentNativeHash = $nativeHashRes.Output
+  }
+}
+if (-not $ForceNativeBuild -and $currentNativeHash -and (Test-Path $nativeBinRelease)) {
+  $savedNativeHash = Read-StampTextSafe -Path $nativeHashStamp
+  if ($savedNativeHash -eq $currentNativeHash) {
+    $skipNativeBuild = $true
+    Write-Host "Skipping cargo build for nomsod-native.exe (crate sources unchanged; pass -ForceNativeBuild to force)."
+  }
+}
 $cargoAttempted = $false
-$cargoOk = $false
-if ((Test-Path (Join-Path $nativeCrateDir "Cargo.toml")) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
+$cargoOk = $skipNativeBuild
+if (-not $skipNativeBuild -and (Test-Path (Join-Path $nativeCrateDir "Cargo.toml")) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
   $cargoAttempted = $true
   $prevEap = $ErrorActionPreference
   try {
@@ -164,6 +485,9 @@ if ((Test-Path (Join-Path $nativeCrateDir "Cargo.toml")) -and (Get-Command cargo
     & cargo build --release --manifest-path (Join-Path $nativeCrateDir "Cargo.toml") 2>&1 | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -eq 0) {
       $cargoOk = $true
+      if ($currentNativeHash -and (Test-Path $nativeBinRelease)) {
+        Write-StampTextSafe -Path $nativeHashStamp -Value $currentNativeHash
+      }
     } else {
       Write-Warning "cargo build for nomsod-native exited with code $LASTEXITCODE; skipping stale release binary."
     }
@@ -218,22 +542,21 @@ if (Test-Path (Join-Path $Root "assets\nomsod-mcp-transparent.ico")) {
   Copy-Item (Join-Path $Root "assets\nomsod-mcp-transparent.ico") (Join-Path $supportWindowsStage "assets\nomsod-mcp-transparent.ico") -Force
 }
 
-$windowsArchive = Join-Path $releaseDir ("nomsod-mcp-windows-" + $version + ".zip")
-$macArchive = Join-Path $releaseDir ("nomsod-mcp-macos-" + $version + ".tar.gz")
-$supportWindowsArchive = Join-Path $releaseDir ("nomsod-support-windows-" + $version + ".zip")
-Remove-Item $windowsArchive,$macArchive,$supportWindowsArchive -Force -ErrorAction SilentlyContinue
+$windowsStageArchive = Join-Path $releaseStageDir ("nomsod-mcp-windows-" + $version + ".zip")
+$macStageArchive = Join-Path $releaseStageDir ("nomsod-mcp-macos-" + $version + ".tar.gz")
+$supportWindowsStageArchive = Join-Path $releaseStageDir ("nomsod-support-windows-" + $version + ".zip")
+Remove-Item $windowsStageArchive,$macStageArchive,$supportWindowsStageArchive -Force -ErrorAction SilentlyContinue
 
-Compress-Archive -Path (Join-Path $windowsStage "*") -DestinationPath $windowsArchive -CompressionLevel Optimal
-Compress-Archive -Path (Join-Path $supportWindowsStage "*") -DestinationPath $supportWindowsArchive -CompressionLevel Optimal
+New-FastZipArchive -SourceDir $windowsStage -DestinationPath $windowsStageArchive
+New-FastZipArchive -SourceDir $supportWindowsStage -DestinationPath $supportWindowsStageArchive
 
-& tar.exe -czf $macArchive -C $macStage .
+& tar.exe -czf $macStageArchive -C $macStage .
 if ($LASTEXITCODE -ne 0) { throw "macOS release archive failed" }
 
-$windowsSha = (Get-FileHash -Algorithm SHA256 -Path $windowsArchive).Hash.ToLowerInvariant()
-$macSha = (Get-FileHash -Algorithm SHA256 -Path $macArchive).Hash.ToLowerInvariant()
-$supportWindowsSha = (Get-FileHash -Algorithm SHA256 -Path $supportWindowsArchive).Hash.ToLowerInvariant()
+$windowsSha = (Get-FileHash -Algorithm SHA256 -Path $windowsStageArchive).Hash.ToLowerInvariant()
+$macSha = (Get-FileHash -Algorithm SHA256 -Path $macStageArchive).Hash.ToLowerInvariant()
+$supportWindowsSha = (Get-FileHash -Algorithm SHA256 -Path $supportWindowsStageArchive).Hash.ToLowerInvariant()
 $publishedAt = [DateTime]::UtcNow.ToString("o")
-$base = $PublicBaseUrl.TrimEnd("/")
 
 $windowsManifest = [ordered]@{
   version = $version
@@ -241,7 +564,7 @@ $windowsManifest = [ordered]@{
   publishedAt = $publishedAt
   url = "$base/releases/$version/nomsod-mcp-windows-$version.zip"
   sha256 = $windowsSha
-  bytes = (Get-Item $windowsArchive).Length
+  bytes = (Get-Item $windowsStageArchive).Length
   installer = "$base/install/windows.ps1"
   checkIntervalSeconds = 60
 }
@@ -252,7 +575,7 @@ $macManifest = [ordered]@{
   publishedAt = $publishedAt
   url = "$base/releases/$version/nomsod-mcp-macos-$version.tar.gz"
   sha256 = $macSha
-  bytes = (Get-Item $macArchive).Length
+  bytes = (Get-Item $macStageArchive).Length
   installer = "$base/install/macos.sh"
   checkIntervalSeconds = 60
 }
@@ -264,7 +587,7 @@ $supportWindowsManifest = [ordered]@{
   publishedAt = $publishedAt
   url = "$base/releases/$version/nomsod-support-windows-$version.zip"
   sha256 = $supportWindowsSha
-  bytes = (Get-Item $supportWindowsArchive).Length
+  bytes = (Get-Item $supportWindowsStageArchive).Length
   bootstrap = "$base/install/support-bootstrap.ps1"
 }
 
@@ -273,34 +596,26 @@ $windowsJson = $windowsManifest | ConvertTo-Json -Depth 5
 $macJson = $macManifest | ConvertTo-Json -Depth 5
 $supportWindowsJson = $supportWindowsManifest | ConvertTo-Json -Depth 5
 
-$windowsManifestPath = Join-Path $releaseDir "windows.json"
-$macManifestPath = Join-Path $releaseDir "macos.json"
-$supportWindowsManifestPath = Join-Path $releaseDir "support-windows.json"
+$windowsStageManifestPath = Join-Path $releaseStageDir "windows.json"
+$macStageManifestPath = Join-Path $releaseStageDir "macos.json"
+$supportWindowsStageManifestPath = Join-Path $releaseStageDir "support-windows.json"
 
-[IO.File]::WriteAllText($windowsManifestPath, $windowsJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText($macManifestPath, $macJson + [Environment]::NewLine, $utf8)
-[IO.File]::WriteAllText($supportWindowsManifestPath, $supportWindowsJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText($windowsStageManifestPath, $windowsJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText($macStageManifestPath, $macJson + [Environment]::NewLine, $utf8)
+[IO.File]::WriteAllText($supportWindowsStageManifestPath, $supportWindowsJson + [Environment]::NewLine, $utf8)
 
-$signingScript = Join-Path $Root "scripts\release\release-signing.mjs"
-$signingKeyPath = if ($env:NOMSOD_RELEASE_SIGNING_KEY) {
-  $env:NOMSOD_RELEASE_SIGNING_KEY
-} elseif ($env:LOCALAPPDATA) {
-  Join-Path $env:LOCALAPPDATA "Nomsod MCP\data\release-signing.key.pem"
-} else {
-  ""
-}
 if ((Test-Path $signingScript) -and $signingKeyPath -and (Test-Path $signingKeyPath)) {
-  $winInstallerPath = Join-Path $installDir "windows.ps1"
-  $macInstallerPath = Join-Path $installDir "macos.sh"
-  $supportInstallerPath = Join-Path $installDir "support-bootstrap.ps1"
-  & node $signingScript sign --manifest $windowsManifestPath --private $signingKeyPath --installer $winInstallerPath
+  $winInstallerPath = Join-Path $installStageDir "windows.ps1"
+  $macInstallerPath = Join-Path $installStageDir "macos.sh"
+  $supportInstallerPath = Join-Path $installStageDir "support-bootstrap.ps1"
+  & node $signingScript sign --manifest $windowsStageManifestPath --private $signingKeyPath --installer $winInstallerPath
   if ($LASTEXITCODE -ne 0) { throw "Failed to sign windows.json manifest" }
-  & node $signingScript sign --manifest $macManifestPath --private $signingKeyPath --installer $macInstallerPath
+  & node $signingScript sign --manifest $macStageManifestPath --private $signingKeyPath --installer $macInstallerPath
   if ($LASTEXITCODE -ne 0) { throw "Failed to sign macos.json manifest" }
   if (Test-Path $supportInstallerPath) {
-    & node $signingScript sign --manifest $supportWindowsManifestPath --private $signingKeyPath --installer $supportInstallerPath
+    & node $signingScript sign --manifest $supportWindowsStageManifestPath --private $signingKeyPath --installer $supportInstallerPath
   } else {
-    & node $signingScript sign --manifest $supportWindowsManifestPath --private $signingKeyPath
+    & node $signingScript sign --manifest $supportWindowsStageManifestPath --private $signingKeyPath
   }
   if ($LASTEXITCODE -ne 0) { throw "Failed to sign support-windows.json manifest" }
   Write-Host "Signed release manifests with Ed25519 key."
@@ -310,14 +625,56 @@ if ((Test-Path $signingScript) -and $signingKeyPath -and (Test-Path $signingKeyP
   throw "Ed25519 release signing key not found at '$signingKeyPath'. Refusing to publish unsigned release manifests (pass -AllowUnsigned to override)."
 }
 
+# Push origin/main BEFORE moving staged artifacts into data/distribution/releases/<version> or promoting latest pointers.
+if ($Push -or $SyncPeers) {
+  $branchCheck = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $Root, "rev-parse", "--abbrev-ref", "HEAD")
+  $curBranch = $branchCheck.Output
+  if ($curBranch -eq "main") {
+    if (-not $checkedOriginSync) {
+      Assert-MainNotBehindOrigin -RepoRoot $Root
+    }
+    Write-Host "Pushing origin/main before promoting release pointers..."
+    $pushRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $Root, "push", "origin", "main")
+    if ($pushRes.Output) { Write-Host $pushRes.Output }
+    if ($pushRes.ExitCode -ne 0) { throw "git push origin main failed (release was NOT published or promoted to latest)" }
+    $pushedOriginMain = $true
+  } else {
+    Write-Warning "Skipping git push: current branch is '$curBranch' (expected 'main')."
+  }
+}
+
+New-Item -ItemType Directory -Force -Path $releasesRoot,$latestDir,$installDir | Out-Null
+if ((Test-Path $releaseDir) -and (Get-ChildItem $releaseDir -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+  throw "Release $version already exists. Bump VERSION before publishing; versioned artifacts are immutable."
+}
+if (Test-Path $releaseDir) {
+  Remove-Item -LiteralPath $releaseDir -Recurse -Force
+}
+Move-Item -LiteralPath $releaseStageDir -Destination $releaseDir
+
+Copy-Item (Join-Path $installStageDir "windows.ps1") (Join-Path $installDir "windows.ps1") -Force
+Copy-Item (Join-Path $installStageDir "macos.sh") (Join-Path $installDir "macos.sh") -Force
+if (Test-Path (Join-Path $installStageDir "support-bootstrap.ps1")) {
+  Copy-Item (Join-Path $installStageDir "support-bootstrap.ps1") (Join-Path $installDir "support-bootstrap.ps1") -Force
+}
+
 Copy-Item $windowsManifestPath (Join-Path $latestDir "windows.json") -Force
 Copy-Item $macManifestPath (Join-Path $latestDir "macos.json") -Force
 Copy-Item $supportWindowsManifestPath (Join-Path $latestDir "support-windows.json") -Force
+} finally {
+  Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if (($verifiedReadyToStamp -or $preBumpVerified) -and (Test-Path $releaseUtilsScript)) {
+  [void](Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "write-verify-stamp", $Root))
+}
 
 $promotedTo = ""
+$runtimeRoot = ""
 if ($DistributionTarget) {
   $sourceDistribution = [IO.Path]::GetFullPath($distribution)
   $targetDistribution = [IO.Path]::GetFullPath($DistributionTarget)
+  $runtimeRoot = Split-Path (Split-Path $targetDistribution -Parent) -Parent
 
   if ($targetDistribution -ne $sourceDistribution) {
     $targetReleaseDir = Join-Path $targetDistribution ("releases\" + $version)
@@ -355,9 +712,8 @@ if ($DistributionTarget) {
 }
 
 $nasBootstrapSynced = $false
-if ($DistributionTarget) {
+if ($DistributionTarget -and $runtimeRoot) {
   $nasPublisher = Join-Path $Root "scripts\nas-bootstrap\publish-to-nas.ps1"
-  $runtimeRoot = Split-Path (Split-Path ([IO.Path]::GetFullPath($DistributionTarget)) -Parent) -Parent
   if ((Test-Path $nasPublisher) -and (Test-Path (Join-Path $runtimeRoot ".env"))) {
     try {
       & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $nasPublisher -RuntimeRoot $runtimeRoot
@@ -378,24 +734,136 @@ Write-Host "  SHA256: $supportWindowsSha"
 Write-Host "macOS:   $macArchive"
 Write-Host "  SHA256: $macSha"
 Write-Host "Distribution: $distribution"
+if ($pushedOriginMain) { Write-Host "Git push:     origin/main updated before promote" }
 if ($promotedTo) { Write-Host "Promoted to:  $promotedTo" }
 if ($nasBootstrapSynced) { Write-Host "NAS bootstrap: KKSM2 / KKS updated" }
 
-if ($Push -or $SyncPeers) {
-  $curBranch = (& git rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
-  if ($curBranch -eq "main") {
-    Write-Host "Pushing origin/main..."
-    & git push origin main
-    if ($LASTEXITCODE -ne 0) { throw "git push origin main failed" }
-  } else {
-    Write-Warning "Skipping git push: current branch is '$curBranch' (expected 'main')."
+if ($SyncPeers) {
+  $peerSyncMjs = Join-Path $PSScriptRoot "sync-cluster-repos.mjs"
+  $peerSyncPs1 = Join-Path $PSScriptRoot "sync-cluster-repos.ps1"
+  Write-Host "Syncing registered dev repos across SSH Mesh peers (parallel, timeout=${PeerSyncTimeoutSeconds}s)..."
+  $prevSyncEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    if (Test-Path $peerSyncMjs) {
+      & node $peerSyncMjs --timeout $PeerSyncTimeoutSeconds
+    } elseif (Test-Path $peerSyncPs1) {
+      & $peerSyncPs1 -ConnectTimeoutSeconds $PeerSyncTimeoutSeconds
+    }
+  } finally {
+    $ErrorActionPreference = $prevSyncEap
   }
 }
 
-if ($SyncPeers) {
-  $peerSyncScript = Join-Path $PSScriptRoot "sync-cluster-repos.ps1"
-  if (Test-Path $peerSyncScript) {
-    Write-Host "Syncing registered dev repos across SSH Mesh peers..."
-    & $peerSyncScript
+if (Test-Path $releaseUtilsScript) {
+  $driftRes = Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "mini-drift", "--root", $Root)
+  if ($driftRes.Output) {
+    Write-Host ""
+    Write-Host $driftRes.Output
   }
+}
+
+if ($DeployMini) {
+  Write-Host ""
+  Write-Host "Checking non-interactive Docker access on $MiniSshHost ($MiniRemoteDir)..."
+  $escapedMiniDir = $MiniRemoteDir.Replace("'", "'\''")
+  $probeCmd = "test -f '$escapedMiniDir/docker-compose.yml' && /usr/local/bin/docker info >/dev/null 2>&1"
+  $probeRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", $MiniSshHost, $probeCmd)
+  if ($probeRes.ExitCode -ne 0) {
+    throw "Cannot deploy Nomsod Mini non-interactively on $MiniSshHost (Synology Docker requires interactive sudo or missing $MiniRemoteDir/docker-compose.yml). Run: /usr/local/bin/docker compose -f `"$MiniRemoteDir/docker-compose.yml`" up -d --build (interactively per deploy/nomsod-mini/README.md)."
+  }
+  $deployCmd = "cd '$escapedMiniDir' && /usr/local/bin/docker compose -f docker-compose.yml up -d --build"
+  $deployRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", $MiniSshHost, $deployCmd)
+  if ($deployRes.Output) { Write-Host $deployRes.Output }
+  if ($deployRes.ExitCode -ne 0) {
+    throw "Nomsod Mini compose deploy failed on $MiniSshHost (exit=$($deployRes.ExitCode))."
+  }
+}
+
+$queueLocalUpdater = $false
+if ($promotedTo -and -not $NoWakePeers -and $runtimeRoot -and (Test-Path $releaseUtilsScript)) {
+  $nudgeBodyB64 = ConvertTo-Utf8Base64 '{"reason":"release_published"}'
+  $nudgeRes = Invoke-NativeQuiet -FilePath "node" -Arguments @(
+    $releaseUtilsScript, "control-call",
+    "--runtime-root", $runtimeRoot,
+    "--method", "POST",
+    "--path", "/cluster/update-nudge-peers",
+    "--body-base64", $nudgeBodyB64,
+    "--timeout", "4000"
+  )
+  $nudgeOk = $false
+  $nudgeParsed = $null
+  if ($nudgeRes.ExitCode -eq 0 -and $nudgeRes.Output) {
+    try {
+      $nudgeParsed = $nudgeRes.Output | ConvertFrom-Json
+      if ($null -ne $nudgeParsed -and $nudgeParsed.ok -eq $true) {
+        $nudgeOk = $true
+      }
+    } catch {}
+  }
+  if ($nudgeOk) {
+    $peerResults = if ($nudgeParsed.PSObject.Properties['json'] -and $null -ne $nudgeParsed.json -and $nudgeParsed.json.PSObject.Properties['results'] -and $null -ne $nudgeParsed.json.results) {
+      @($nudgeParsed.json.results)
+    } else {
+      @()
+    }
+    $failedPeers = @($peerResults | Where-Object { $null -ne $_ -and $_.ok -ne $true })
+    if ($failedPeers.Count -gt 0) {
+      $failedSummary = ($failedPeers | ForEach-Object {
+        $label = if ($_.PSObject.Properties['peer'] -and $_.peer) { [string]$_.peer } elseif ($_.PSObject.Properties['url'] -and $_.url) { [string]$_.url } else { "peer" }
+        $err = if ($_.PSObject.Properties['error'] -and $_.error) { [string]$_.error } elseif ($_.PSObject.Properties['status']) { "status=$($_.status)" } else { "failed" }
+        "${label}:${err}"
+      }) -join ", "
+      Write-Warning ("Peer update nudge partially failed ({0}/{1} failed: {2})." -f $failedPeers.Count, $peerResults.Count, $failedSummary)
+    } else {
+      Write-Host "Peer update nudge dispatched."
+    }
+  } else {
+    $detail = if ($nudgeRes.Output) { $nudgeRes.Output } else { "exit=$($nudgeRes.ExitCode)" }
+    Write-Warning "Peer update nudge was not confirmed: $detail"
+  }
+  $queueLocalUpdater = $true
+}
+
+function Start-DeferredLocalUpdater {
+  # Schedule local updater slightly after publish.ps1 exits so this shell finishes cleanly before restart.
+  try {
+    Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList @(
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "Start-Sleep -Seconds 3; schtasks.exe /Run /TN NomsodMCP-Updater 1>`$null 2>`$null"
+    ) | Out-Null
+    Write-Host "Local updater nudge queued (3s delay)."
+  } catch {
+    Write-Warning ("Could not queue local updater nudge: " + $_.Exception.Message)
+  }
+}
+
+if ($WaitForNodes -and (Test-Path $convergenceScript)) {
+  Write-Host ""
+  if ($queueLocalUpdater) {
+    Write-Host "Waiting up to ${WaitTimeoutSeconds}s for remote online cluster nodes to reach v$version before queuing local updater..."
+  } else {
+    Write-Host "Waiting up to ${WaitTimeoutSeconds}s for online cluster nodes to reach v$version..."
+  }
+  $prevWaitEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $waitArgs = @($convergenceScript, "--root", $Root, "--public-base", $base, "--expected-version", $version, "--wait", "--timeout", $WaitTimeoutSeconds)
+    if ($runtimeRoot) {
+      $waitArgs += @("--runtime-root", $runtimeRoot)
+    }
+    if ($queueLocalUpdater) {
+      $waitArgs += "--skip-local"
+    }
+    & node @waitArgs
+    if ($LASTEXITCODE -ne 0) {
+      throw "Cluster nodes did not fully converge to v$version within ${WaitTimeoutSeconds}s."
+    }
+  } finally {
+    $ErrorActionPreference = $prevWaitEap
+  }
+}
+
+if ($queueLocalUpdater) {
+  Start-DeferredLocalUpdater
 }

@@ -289,7 +289,25 @@ try {
       throw "Release checksum mismatch. Expected $expected, got $actual"
     }
 
-    Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
+    $extractedWithTar = $false
+    if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+      $prevTarEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
+      try {
+        & tar.exe -xf $archive -C $stage 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+          $extractedWithTar = $true
+        } else {
+          Write-UpdaterLog ("WARN tar.exe extract exited with code {0}; falling back to Expand-Archive." -f $LASTEXITCODE)
+          Get-ChildItem -Path $stage -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      } finally {
+        $ErrorActionPreference = $prevTarEap
+      }
+    }
+    if (-not $extractedWithTar) {
+      Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
+    }
 
     $releaseRoot = $stage
     if (-not (Test-Path (Join-Path $releaseRoot "VERSION"))) {
@@ -545,6 +563,216 @@ try {
       return $true
     }
 
+    function Wait-NomsodTunnelReady {
+      param([int]$TimeoutSeconds = 20)
+      $healthUrl = (Get-NomsodGatewayBaseUrl) + "/health"
+      $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+      while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+          $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+          if ($null -ne $h -and $h.PSObject.Properties['tunnelReady'] -and $h.tunnelReady -eq $true) {
+            return $true
+          }
+        } catch {}
+        Start-Sleep -Milliseconds 500
+      }
+      return $false
+    }
+
+    function Invoke-NomsodControlApi {
+      param(
+        [string]$Method,
+        [string]$UrlPath,
+        [hashtable]$Body = $null
+      )
+      $utilsScript = Join-Path $Root "scripts\release\release-utils.mjs"
+      if (-not $nodeExe -or -not (Test-Path $nodeExe) -or -not (Test-Path $utilsScript)) {
+        return $null
+      }
+      $cliArgs = @($utilsScript, "control-call", "--runtime-root", $Root, "--method", $Method, "--path", $UrlPath, "--timeout", "4000")
+      if ($null -ne $Body) {
+        $jsonBody = $Body | ConvertTo-Json -Compress
+        $bodyB64 = [Convert]::ToBase64String((New-Object Text.UTF8Encoding($false)).GetBytes($jsonBody))
+        $cliArgs += @("--body-base64", $bodyB64)
+      }
+      $prevCtrlEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
+      try {
+        $raw = (& $nodeExe @cliArgs 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $raw) { return $null }
+        return ($raw | ConvertFrom-Json)
+      } catch {
+        return $null
+      } finally {
+        $ErrorActionPreference = $prevCtrlEap
+      }
+    }
+
+    function Unquote-NomsodDotEnvValue {
+      param([string]$Raw)
+      if ($null -eq $Raw) { return "" }
+      $val = $Raw.Trim()
+      if ($val.Length -eq 0 -or $val.StartsWith("#")) { return "" }
+      if ($val.StartsWith('"')) {
+        if ($val -match '^"([^"]*)"(?:\s*(?:#.*)?)?$') { return $Matches[1].Trim() }
+        return $val.Trim('"').Trim()
+      }
+      if ($val.StartsWith("'")) {
+        if ($val -match "^'([^']*)'(?:\s*(?:#.*)?)?$") { return $Matches[1].Trim() }
+        return $val.Trim("'").Trim()
+      }
+      $val = $val -replace '\s+#.*$', ''
+      return $val.Trim()
+    }
+
+    function Test-NomsodHasClusterPeers {
+      try {
+        $healthUrl = (Get-NomsodGatewayBaseUrl) + "/health"
+        $h = Invoke-RestMethod -UseBasicParsing -TimeoutSec 2 -Uri $healthUrl -ErrorAction Stop
+        if ($h -and $h.cluster) {
+          if ($null -ne $h.cluster.readyTunnelPeers -and [int]$h.cluster.readyTunnelPeers -gt 0) { return $true }
+          if ($null -ne $h.cluster.expectedPeers -and [int]$h.cluster.expectedPeers -gt 0) { return $true }
+        }
+      } catch {}
+      $envPath = Join-Path $Root ".env"
+      if (Test-Path $envPath) {
+        try {
+          $peerVars = @{}
+          foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+            if ($line -match '^\s*(NOMSOD_PEER_URLS|NOMSOD_CLUSTER_PEERS|NOMSOD_PEERS)\s*=(.*)$') {
+              $peerVars[$Matches[1]] = Unquote-NomsodDotEnvValue $Matches[2]
+            }
+          }
+          foreach ($v in $peerVars.Values) {
+            if ($v.Length -gt 0) { return $true }
+          }
+        } catch {}
+      }
+      return $false
+    }
+
+    function Get-NomsodFallbackStaggerSeconds {
+      param([switch]$AssumePeers)
+      $envPath = Join-Path $Root ".env"
+      $nodeName = $env:COMPUTERNAME
+      $envStagger = $null
+      if (Test-Path $envPath) {
+        try {
+          foreach ($line in [IO.File]::ReadAllLines($envPath)) {
+            if ($line -match '^\s*NOMSOD_UPDATE_STAGGER_SECONDS\s*=(.*)$') {
+              $staggerVal = Unquote-NomsodDotEnvValue $Matches[1]
+              if ($staggerVal -match '^\d+$') {
+                $envStagger = [int]$staggerVal
+              }
+            } elseif ($line -match '^\s*NOMSOD_NODE_NAME\s*=(.*)$') {
+              $parsedName = Unquote-NomsodDotEnvValue $Matches[1]
+              if ($parsedName.Length -gt 0) {
+                $nodeName = $parsedName
+              }
+            }
+          }
+        } catch {}
+      }
+      if ($null -ne $envStagger) {
+        return $envStagger
+      }
+      if (-not $AssumePeers -and -not (Test-NomsodHasClusterPeers)) {
+        return 0
+      }
+      if ($nodeName -and $nodeName -match '^[A-Ma-m]') {
+        return 30
+      }
+      return 0
+    }
+
+    $script:hubUpdateLeaseHeld = $false
+    function Acquire-NomsodHubUpdateLease {
+      param(
+        [string]$TargetVersion,
+        [int]$MaxWaitSeconds = 195
+      )
+      if ($Force) { return $false }
+      $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSeconds)
+      $loggedWait = $false
+      while ([DateTime]::UtcNow -lt $deadline) {
+        $resp = Invoke-NomsodControlApi -Method "POST" -UrlPath "/cluster/update-lease/acquire" -Body @{
+          targetVersion = $TargetVersion
+          ttlMs = 180000
+        }
+        $status = if ($null -ne $resp -and $null -ne $resp.status) { [int]$resp.status } else { 0 }
+        if ($null -eq $resp -or $status -eq 0 -or $status -eq 404) {
+          $stagger = Get-NomsodFallbackStaggerSeconds
+          if ($stagger -gt 0) {
+            Write-UpdaterLog ("INFO rolling update lease endpoint unavailable; waiting fallback stagger {0}s before Supervisor restart" -f $stagger)
+            Start-Sleep -Seconds $stagger
+          }
+          return $false
+        }
+        if ($status -eq 200 -and $resp.json -and $resp.json.granted -eq $true) {
+          $legacyPeers = if ($null -ne $resp.json.legacyPeers) { [int]$resp.json.legacyPeers } else { 0 }
+          if ($legacyPeers -gt 0) {
+            $stagger = Get-NomsodFallbackStaggerSeconds -AssumePeers
+            if ($stagger -gt 0) {
+              Write-UpdaterLog ("INFO acquired update lease with {0} legacy peer(s); applying {1}s stagger before restart" -f $legacyPeers, $stagger)
+              Start-Sleep -Seconds $stagger
+            }
+          } elseif ($loggedWait) {
+            Write-UpdaterLog "INFO acquired cluster rolling-update lease; proceeding with Supervisor restart"
+          }
+          return $true
+        }
+        if ($status -eq 409 -and $resp.json -and $resp.json.granted -eq $false) {
+          $holderName = "peer"
+          if ($resp.json.holder -and $resp.json.holder.nodeName) {
+            $holderName = [string]$resp.json.holder.nodeName
+          }
+          if (-not $loggedWait) {
+            Write-UpdaterLog ("INFO waiting up to {0}s for cluster update lease held by {1}" -f $MaxWaitSeconds, $holderName)
+            $loggedWait = $true
+          }
+          Start-Sleep -Seconds 5
+          continue
+        }
+        Write-UpdaterLog ("WARN unexpected cluster update lease response (status={0}); stopping poll before Supervisor restart" -f $status)
+        $stagger = Get-NomsodFallbackStaggerSeconds
+        if ($stagger -gt 0) {
+          Write-UpdaterLog ("INFO applying fallback stagger {0}s after unexpected lease status" -f $stagger)
+          Start-Sleep -Seconds $stagger
+        }
+        return $false
+      }
+      Write-UpdaterLog ("WARN timed out waiting {0}s for cluster update lease; proceeding with Supervisor restart" -f $MaxWaitSeconds)
+      return $false
+    }
+
+    function Release-NomsodHubUpdateLease {
+      param([int]$MaxAttempts = 5)
+      if (-not $script:hubUpdateLeaseHeld) { return }
+      $attempts = [Math]::Max(1, $MaxAttempts)
+      $delaySeconds = 1
+      $confirmed = $false
+      for ($i = 1; $i -le $attempts; $i++) {
+        $resp = Invoke-NomsodControlApi -Method "POST" -UrlPath "/cluster/update-lease/release" -Body @{}
+        if ($null -ne $resp -and [int]$resp.status -eq 200 -and $resp.json -and $resp.json.ok -eq $true) {
+          $cfgPeers = if ($resp.json.PSObject.Properties['configuredPeers'] -and $null -ne $resp.json.configuredPeers) { [int]$resp.json.configuredPeers } else { 0 }
+          $notified = if ($resp.json.PSObject.Properties['peersNotified'] -and $null -ne $resp.json.peersNotified) { [int]$resp.json.peersNotified } else { 0 }
+          $legacy = if ($resp.json.PSObject.Properties['legacyPeers'] -and $null -ne $resp.json.legacyPeers) { [int]$resp.json.legacyPeers } else { 0 }
+          if ($cfgPeers -le 0 -or ($notified + $legacy) -ge $cfgPeers) {
+            $confirmed = $true
+            break
+          }
+        }
+        if ($i -lt $attempts) {
+          Start-Sleep -Seconds $delaySeconds
+          $delaySeconds = [Math]::Min(4, $delaySeconds * 2)
+        }
+      }
+      $script:hubUpdateLeaseHeld = $false
+      if (-not $confirmed) {
+        Write-UpdaterLog ("WARN could not confirm cluster update lease release after {0} attempt(s); lease will expire via TTL." -f $attempts)
+      }
+    }
+
     # Start Supervisor first and wait briefly for /health before restarting Agent
     # so Agent connects cleanly without an ECONNREFUSED storm.
     $tunnelDrainedForUpdate = $false
@@ -555,21 +783,31 @@ try {
         if ($supBlockers.Count -gt 0) { $canRestartSupervisor = $false }
       }
       if ($canRestartSupervisor) {
+        $script:hubUpdateLeaseHeld = Acquire-NomsodHubUpdateLease -TargetVersion ([string]$manifest.version) -MaxWaitSeconds 195
         $tunnelDrainedForUpdate = Invoke-NomsodPreRestartDrain
         $restarted = Restart-NomsodTask "NomsodMCP-Supervisor" -AllowFailureWhenNonElevated
         if ($restarted) {
           Remove-Item (Join-Path $Root "data\runtime-state.json") -Force -ErrorAction SilentlyContinue
-          [void](Wait-NomsodSupervisorHealth -TimeoutSeconds 15)
+          if (-not (Wait-NomsodSupervisorHealth -TimeoutSeconds 20)) {
+            Write-UpdaterLog "WARN Supervisor did not report healthy on /health within 20s after restart."
+          }
         }
       } else {
         Write-UpdaterLog "INFO skipping restart of elevated NomsodMCP-Supervisor from non-elevated updater; existing service and runtime-state.json preserved."
       }
       # install.ps1 ran with -NoStart (or we drained cloudflared above); bring Cloudflared back once Supervisor is healthy.
       $cfTask = Get-ScheduledTask -TaskName "NomsodMCP-Cloudflared" -ErrorAction SilentlyContinue
+      $restoredTunnel = $false
       if ($null -ne $cfTask -and ($tunnelDrainedForUpdate -or [string]$cfTask.State -ne "Running")) {
-        try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+        try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null; $restoredTunnel = $true } catch {}
         $tunnelDrainedForUpdate = $false
       }
+      if ($restoredTunnel -and $script:hubUpdateLeaseHeld) {
+        if (-not (Wait-NomsodTunnelReady -TimeoutSeconds 20)) {
+          Write-UpdaterLog "WARN local tunnel did not report tunnelReady=true within 20s after restarting NomsodMCP-Cloudflared."
+        }
+      }
+      Release-NomsodHubUpdateLease -MaxAttempts 5
     }
     if ($role -in @("Agent", "Both")) {
       Remove-Item (Join-Path $Root "data\agent-runtime-state.json") -Force -ErrorAction SilentlyContinue
@@ -597,6 +835,10 @@ try {
       if (-not $repoDir -or -not (Test-Path (Join-Path $repoDir ".git"))) { return }
       if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return }
 
+      # Windows PowerShell 5.1 promotes informational git stderr (e.g. "From https://...")
+      # into terminating ErrorRecords under $ErrorActionPreference = "Stop".
+      $prevGitEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
       try {
         $branch = (& git -C $repoDir rev-parse --abbrev-ref HEAD 2>$null | Out-String).Trim()
         if ($branch -ne "main") {
@@ -625,6 +867,8 @@ try {
         }
       } catch {
         Write-UpdaterLog ("WARN dev repo sync error: {0}" -f $_.Exception.Message)
+      } finally {
+        $ErrorActionPreference = $prevGitEap
       }
     }
 
@@ -643,6 +887,9 @@ try {
   } finally {
     if ($tunnelDrainedForUpdate) {
       try { & schtasks.exe /Run /TN "NomsodMCP-Cloudflared" 1>$null 2>$null } catch {}
+    }
+    if (Get-Command Release-NomsodHubUpdateLease -ErrorAction SilentlyContinue) {
+      try { Release-NomsodHubUpdateLease -MaxAttempts 2 } catch {}
     }
     Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
   }
