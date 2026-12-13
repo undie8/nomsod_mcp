@@ -19,6 +19,7 @@ import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { CoordinationStore } from "./coordination-store.js";
 import { ClusterDashboard } from "./dashboard.js";
+import { createDeviceRoleSwitcher } from "./device-role-manager.js";
 import { createMiniFederationFromEnv, excludeMiniDevices } from "./mini-federation.js";
 import {
   createCoalescedShutdownRunner,
@@ -526,6 +527,18 @@ const dashboard = new ClusterDashboard({
     syncSshTargetKeys(params),
   listDevices: () => hub.listDevices(),
   listDeviceInventory: buildDeviceInventoryAcrossCluster,
+  switchDeviceRole: createDeviceRoleSwitcher({
+    listInventory: buildDeviceInventoryAcrossCluster,
+    execOnDevice: async (deviceId, command, timeoutMs, shell) =>
+      (await hub.request(
+        deviceId,
+        "shell.exec",
+        { command, timeoutMs, ...(shell ? { shell } : {}) },
+        timeoutMs + 10_000,
+      )) as { stdout?: string; stderr?: string; exitCode?: number | null },
+    setRegistryNodeRole: (id, role) => registry.setNodeRole(id, role),
+    getLocalDeviceId,
+  }),
   listJobs: async () => {
     const devices = hub.listDevices().filter(d => d.online);
     return Promise.all(

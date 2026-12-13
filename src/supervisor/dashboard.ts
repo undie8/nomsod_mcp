@@ -587,6 +587,7 @@ export class ClusterDashboard {
         supportEnabled: typeof this.deps.createSupportSession === "function",
         supportSessions,
         sshTargetsEnabled: typeof this.deps.saveSshTarget === "function",
+        roleSwitchEnabled: typeof this.deps.switchDeviceRole === "function",
         ...(this.deps.listSshTargets
           ? (() => {
               const s = this.deps.listSshTargets();

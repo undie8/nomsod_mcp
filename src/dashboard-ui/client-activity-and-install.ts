@@ -635,25 +635,46 @@ async function deleteSshTargetUi(idOrDeviceId, displayName, btnEl) {
 }
 
 function renderMiniInstallView(box) {
-  const miniBase = BOOT.miniPublicBaseUrl || "";
+  const miniBase = (BOOT.miniPublicBaseUrl || "").replace(/\\/+$/, "");
   const mcpUrl = getMcpEndpointUrl();
   const wrap = el("div", "links-wrap");
 
+  if (miniBase) {
+    const g0 = el("div", "link-group");
+    g0.appendChild(el("h3", "", "Quick Desktop Install (Sign in with Google)"));
+    const r0 = el("div", "link-rows");
+    const openDl = el("a", "btn-primary", "Open");
+    openDl.href = miniBase + "/download";
+    openDl.target = "_blank";
+    openDl.rel = "noopener noreferrer";
+    openDl.style.textDecoration = "none";
+    openDl.style.display = "inline-flex";
+    openDl.style.alignItems = "center";
+    openDl.style.padding = "5px 10px";
+    openDl.style.borderRadius = "7px";
+    openDl.style.fontSize = "12px";
+    r0.appendChild(makeLinkRow("Download Page (Windows & macOS)", miniBase + "/download", "Download Page URL", openDl));
+    r0.appendChild(makeLinkRow("Windows One-Click Setup (.cmd)", miniBase + "/install/NomsodMiniSetup.cmd", "Windows Setup URL"));
+    r0.appendChild(makeLinkRow("macOS One-Click Setup (.command)", miniBase + "/install/NomsodMiniSetup.command", "macOS Setup URL"));
+    g0.appendChild(r0);
+    wrap.appendChild(g0);
+  }
+
   const g1 = el("div", "link-group");
-  g1.appendChild(el("h3", "", "MCP Connection (Pinned Cluster)"));
+  g1.appendChild(el("h3", "", "MCP Connection (for Gemini)"));
   const r1 = el("div", "link-rows");
   if (mcpUrl) {
-    r1.appendChild(makeLinkRow("Explicit Cluster MCP Endpoint", mcpUrl, "Cluster MCP URL"));
+    r1.appendChild(makeLinkRow("Workspace MCP Endpoint", mcpUrl, "Workspace MCP URL"));
   }
   if (miniBase) {
-    r1.appendChild(makeLinkRow("Default Cluster Shortcut Endpoint", miniBase + "/mcp", "Default MCP URL"));
+    r1.appendChild(makeLinkRow("Default Workspace Shortcut", miniBase + "/mcp", "Default MCP URL"));
   }
   g1.appendChild(r1);
   wrap.appendChild(g1);
 
   if (BOOT.capabilities.canEnrollDevice) {
     const g2 = el("div", "link-group");
-    g2.appendChild(el("h3", "", "Enroll Mini Agent Computer (Single-Use 10-Min Token)"));
+    g2.appendChild(el("h3", "", "Headless / Linux Enroll (Single-Use 10-Min Token)"));
     const r2 = el("div", "link-rows");
     if (!BOOT.agentDownloadReady) {
       r2.appendChild(el(
@@ -717,7 +738,7 @@ function renderMiniInstallView(box) {
 
   if (BOOT.capabilities.canExportCluster) {
     const g3 = el("div", "link-group");
-    g3.appendChild(el("h3", "", "Cluster Archive Export"));
+    g3.appendChild(el("h3", "", "Workspace Archive Export"));
     const r3 = el("div", "link-rows");
     const row = el("div", "link-row stack-mobile");
     const info = el("div", "link-info");

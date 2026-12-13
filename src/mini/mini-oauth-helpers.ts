@@ -102,7 +102,13 @@ export function validateSafeNextPath(
   }
   if (surface === "mini-portal") {
     if (pathname === "/portal/login" || pathname === "/portal/logout") return fallback;
-    if (pathname !== "/portal" && !pathname.startsWith("/portal/")) return fallback;
+    if (
+      pathname !== "/portal" &&
+      !pathname.startsWith("/portal/") &&
+      pathname !== "/enroll/desktop/approve"
+    ) {
+      return fallback;
+    }
   } else {
     if (
       pathname === "/admin/login" ||

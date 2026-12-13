@@ -400,6 +400,36 @@ export async function handleDashboardActionRoute(
     return true;
   }
 
+  if (method === "POST" && url.pathname === "/dashboard/api/device/role") {
+    const session = requireActionGuard(req, res, url, deps);
+    if (!session) return true;
+    if (!deps.switchDeviceRole) {
+      sendJson(res, 501, { ok: false, error: "role_switch_unavailable" });
+      return true;
+    }
+    const body = await readJsonBodyOrRespond(req, res);
+    if (!body) return true;
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    const targetRole = body.targetRole === "both" || body.targetRole === "agent" ? body.targetRole : null;
+    const dryRun = body.dryRun === true;
+    if (!deviceId || !targetRole) {
+      sendJson(res, 400, { ok: false, error: "invalid_params", message: "deviceId and targetRole ('both' or 'agent') are required." });
+      return true;
+    }
+    try {
+      const result = await deps.switchDeviceRole({
+        deviceId,
+        targetRole,
+        dryRun,
+        actorEmail: session.email
+      });
+      sendJson(res, result.status, result);
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "role_switch_failed" });
+    }
+    return true;
+  }
+
   if (method === "POST" && url.pathname === "/dashboard/api/incidents/archive") {
     if (!requireActionGuard(req, res, url, deps)) return true;
     try {

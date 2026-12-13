@@ -131,7 +131,7 @@ export function renderClusterSwitcherStrip(opts: {
     })
     .join("");
 
-  return `<nav class="mini-strip" aria-label="Cluster navigation">
+  return `<nav class="mini-strip" aria-label="Workspace navigation">
     <div class="mini-strip-left">
       ${opts.breadcrumbHtml}
       <div class="mini-cluster-tabs">${pills}</div>
@@ -181,13 +181,13 @@ export function renderMiniAdminBarHtml(
 
   return `<section class="mini-bar" id="miniAdminBar" aria-label="Admin containment controls">
     <div class="mini-bar-meta">
-      <span class="mini-mono">${escapeHtml(user.email)}</span>
+      <!--email_off--><span class="mini-mono">${escapeHtml(user.email)}</span><!--/email_off-->
       <span class="${statusBadgeClass(effectiveStatus)}">${escapeHtml(effectiveStatus)}</span>
       <span class="${statusBadgeClass(dataAllowed ? cluster.accessMode : "disabled")}">access: ${escapeHtml(accessLabel)}</span>
       <span class="mini-mono">${escapeHtml(cluster.clusterId)}</span>
     </div>
     <div class="mini-bar-actions">
-      <button id="miniAdminNewClusterBtn" type="button" class="status-btn">+ Cluster</button>
+      <button id="miniAdminNewClusterBtn" type="button" class="status-btn">+ Workspace</button>
       <button id="miniAdminQuotasBtn" type="button" class="status-btn">Quotas</button>
       ${
         !isRevoked

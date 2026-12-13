@@ -320,7 +320,7 @@ ${DASHBOARD_STYLES}
     </div>
     <div class="head-right">
       ${opts?.extraHeaderHtml ?? ""}
-      <span class="email">${escapeHtml(email)}</span>
+      <!--email_off--><span class="email">${escapeHtml(email)}</span><!--/email_off-->
       <button id="cmdPaletteBtn" type="button" class="btn-ghost cmd-trigger" title="Command Palette (Ctrl/Cmd+K or /)" aria-label="Open Command Palette"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="cmd-kbd">⌘K</span></button>
       ${showWorkers ? `<a href="/workers" class="no-underline"><button type="button" class="btn-ghost">Workers</button></a>` : ""}
       <button id="refreshBtn" type="button" class="btn-ghost">Refresh</button>
@@ -449,7 +449,7 @@ ${DASHBOARD_STYLES}
     </div>
     <div class="head-right">
       ${opts.extraHeaderHtml ?? ""}
-      <span class="email">${escapeHtml(opts.email)}</span>
+      <!--email_off--><span class="email">${escapeHtml(opts.email)}</span><!--/email_off-->
       <form method="POST" action="${escapeHtml(opts.logoutUrl)}" class="logout-form">
         <button type="submit">Sign out</button>
       </form>

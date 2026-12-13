@@ -29,7 +29,7 @@ export const MINI_PORTAL_CLUSTER_BAR_SCRIPT = `
         await postJson(clusterBase + "/default", {});
         location.reload();
       } catch (err) {
-        showToast("Failed to set default cluster: " + err.message);
+        showToast("Failed to set default workspace: " + err.message);
         defaultBtn.disabled = false;
       }
     });

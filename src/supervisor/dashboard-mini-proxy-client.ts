@@ -115,6 +115,34 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     return a;
   }
 
+  function copyValue(text, label){
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){
+        showToast('Copied ' + label);
+      }).catch(function(){
+        showToast('Unable to copy ' + label);
+      });
+      return;
+    }
+    showToast(text);
+  }
+
+  function makeShareRow(label, href, copyLabel){
+    var row = el('div', 'mini-user-row');
+    var info = el('div', 'mini-user-info');
+    info.appendChild(el('div', 'mini-user-title', label));
+    info.appendChild(el('div', 'mini-user-meta mini-mono', href));
+    row.appendChild(info);
+    var actions = el('div', 'mini-user-actions');
+    var copyBtn = el('button', 'status-btn', copyLabel || 'Copy');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', function(){ copyValue(href, label); });
+    actions.appendChild(copyBtn);
+    actions.appendChild(makeExternalLink(href, 'Open'));
+    row.appendChild(actions);
+    return row;
+  }
+
   function adminClusterUrl(userId, clusterId){
     var base = (state.adminMiniPublicUrl || 'https://admin-mini.nomsod.net').replace(/\\/+$/, '');
     if(userId && clusterId) return base + '/u/' + encodeURIComponent(userId) + '/c/' + encodeURIComponent(clusterId);
@@ -156,21 +184,21 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     row.appendChild(info);
 
     var actions = el('div', 'mini-user-actions');
-    actions.appendChild(makeLocalLink('/mini/' + encodeURIComponent(user.userId) + '/' + encodeURIComponent(c.clusterId), 'Open Cluster'));
+    actions.appendChild(makeLocalLink('/mini/' + encodeURIComponent(user.userId) + '/' + encodeURIComponent(c.clusterId), 'Open Workspace'));
     if(c.status !== 'revoked'){
       var nextStatus = c.status === 'suspended' ? 'active' : 'suspended';
       var toggleBtn = el('button', 'status-btn', c.status === 'suspended' ? 'Resume' : 'Suspend');
       toggleBtn.type = 'button';
       toggleBtn.addEventListener('click', function(){
         openDialog({
-          title: (nextStatus === 'suspended' ? 'Suspend' : 'Resume') + ' cluster ' + c.slug,
-          message: 'Enter an optional operator reason for cluster ' + c.clusterId + '.',
+          title: (nextStatus === 'suspended' ? 'Suspend' : 'Resume') + ' workspace ' + c.slug,
+          message: 'Enter an optional operator reason for workspace ' + c.clusterId + '.',
           inputPlaceholder: 'Reason (optional)',
           confirmLabel: nextStatus === 'suspended' ? 'Suspend' : 'Resume'
         }).then(function(reason){
           if(reason === null) return;
           postJson('/mini/api/users/' + encodeURIComponent(user.userId) + '/clusters/' + encodeURIComponent(c.clusterId) + '/status', { status: nextStatus, reason: reason || undefined })
-            .then(function(){ showToast('Cluster updated'); return reloadFromApi(); })
+            .then(function(){ showToast('Workspace updated'); return reloadFromApi(); })
             .catch(function(e){ showToast(e.message); });
         });
       });
@@ -237,16 +265,16 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
       revBtn.type = 'button';
       revBtn.addEventListener('click', function(){
         openDialog({
-          title: 'Revoke cluster ' + c.slug,
-          message: 'Type the cluster ID (' + c.clusterId + ') to permanently revoke it.',
+          title: 'Revoke workspace ' + c.slug,
+          message: 'Type the workspace ID (' + c.clusterId + ') to permanently revoke it.',
           inputPlaceholder: c.clusterId,
           requireInput: true,
           matchText: c.clusterId,
-          confirmLabel: 'Revoke Cluster'
+          confirmLabel: 'Revoke Workspace'
         }).then(function(val){
           if(val === null) return;
           postJson('/mini/api/users/' + encodeURIComponent(user.userId) + '/clusters/' + encodeURIComponent(c.clusterId) + '/status', { status: 'revoked', reason: 'Revoked from Main lifecycle panel' })
-            .then(function(){ showToast('Cluster revoked'); return reloadFromApi(); })
+            .then(function(){ showToast('Workspace revoked'); return reloadFromApi(); })
             .catch(function(e){ showToast(e.message); });
         });
       });
@@ -272,19 +300,19 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
       actions.appendChild(makeLocalLink('/mini/' + encodeURIComponent(user.userId), 'Focus'));
     }
 
-    var addBtn = el('button', 'status-btn', '+ Cluster');
+    var addBtn = el('button', 'status-btn', '+ Workspace');
     addBtn.type = 'button';
     addBtn.addEventListener('click', function(){
       openDialog({
-        title: 'Create cluster for ' + user.email,
-        message: 'Enter a lowercase slug for the new cluster (e.g. work).',
+        title: 'Create workspace for ' + user.email,
+        message: 'Enter a lowercase slug for the new workspace (e.g. work).',
         inputPlaceholder: 'work',
         requireInput: true,
         confirmLabel: 'Create'
       }).then(function(slug){
         if(slug === null) return;
         postJson('/mini/api/users/' + encodeURIComponent(user.userId) + '/clusters', { slug: slug })
-          .then(function(){ showToast('Cluster created'); return reloadFromApi(); })
+          .then(function(){ showToast('Workspace created'); return reloadFromApi(); })
           .catch(function(e){ showToast(e.message); });
       });
     });
@@ -336,7 +364,7 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
       clusters = clusters.filter(function(c){ return c.clusterId === state.selectedClusterId; });
     }
     if(clusters.length === 0){
-      card.appendChild(el('div', 'mini-card-sub', 'No matching clusters.'));
+      card.appendChild(el('div', 'mini-card-sub', 'No matching workspaces.'));
     } else {
       clusters.forEach(function(c){ card.appendChild(renderClusterRow(user, c)); });
     }
@@ -348,7 +376,7 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     var head = el('div', 'mini-card-head');
     var wrap = el('div', '');
     wrap.appendChild(el('h2', 'mini-card-title', 'Invite Tenant User'));
-    wrap.appendChild(el('div', 'mini-card-sub', 'Create a tenant account and initial cluster. No email is sent automatically — share the Mini portal link or generate an enrollment token inside the cluster.'));
+    wrap.appendChild(el('div', 'mini-card-sub', 'Create a tenant account and initial workspace (default max 5 devices). Share the download link below — invited users install the app and sign in directly with Google.'));
     head.appendChild(wrap);
     card.appendChild(head);
 
@@ -368,7 +396,7 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     }
     var fEmail = field('proxyInviteEmail', 'Google Email', 'email', 'user@example.com');
     var fName = field('proxyInviteName', 'Display Name', 'text', 'Display name');
-    var fSlug = field('proxyInviteSlug', 'Initial Cluster Slug', 'text', 'home');
+    var fSlug = field('proxyInviteSlug', 'Initial Workspace Slug', 'text', 'home');
     var btnWrap = el('div', 'mini-field');
     var submit = el('button', 'btn-primary', 'Invite User');
     submit.type = 'submit';
@@ -393,6 +421,9 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
       }).catch(function(e){ showToast(e.message); });
     });
     card.appendChild(form);
+    var miniBase = (state.miniPublicBaseUrl || 'https://mini.nomsod.net').replace(/\\/+$/, '');
+    card.appendChild(makeShareRow('Setup Download Link', miniBase + '/download', 'Copy Link'));
+    card.appendChild(makeShareRow('Web Portal', miniBase + '/portal', 'Copy'));
     return card;
   }
 

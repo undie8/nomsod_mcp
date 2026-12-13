@@ -991,7 +991,7 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
     const miniIndexHtml = await miniIndexRes.text();
     expect(miniIndexHtml.split("<script")[0]).not.toContain("Open Mini Admin");
     expect(miniIndexHtml).not.toContain("Open 7-Tab Admin");
-    expect(miniIndexHtml).toContain("Open Cluster");
+    expect(miniIndexHtml).toContain("Open Workspace");
     expect(miniIndexHtml).not.toContain(xssName);
 
     const clusterPageRes = await fetch(`${main.baseUrl}/mini/${u}/${c}`, { headers: { cookie } });

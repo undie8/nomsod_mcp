@@ -132,6 +132,23 @@ export interface DashboardRepoSyncResult {
   results: Array<{ node: string; status: string; detail?: string }>;
 }
 
+export interface DashboardDeviceRoleResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  message: string;
+  deviceId?: string;
+  displayName?: string;
+  currentRole?: "both" | "agent";
+  targetRole?: "both" | "agent";
+  dryRun?: boolean;
+  changed?: boolean;
+  scheduled?: boolean;
+  installRoot?: string | null;
+  missingPrerequisites?: string[];
+  warnings?: string[];
+}
+
 export interface DashboardDeps {
   oauth: OAuthService;
   nodeName: string;
@@ -182,6 +199,12 @@ export interface DashboardDeps {
   workersProbeFn?: WorkersHealthProbeFn;
   workersProbeTimeoutMs?: number;
   listDeviceInventory?: () => Promise<DashboardDeviceInventoryItem[]>;
+  switchDeviceRole?: (params: {
+    deviceId: string;
+    targetRole: "both" | "agent";
+    dryRun?: boolean;
+    actorEmail: string;
+  }) => Promise<DashboardDeviceRoleResult>;
   isTunnelReady: () => boolean;
   isRuntimeAlive: () => boolean;
   getClusterReleaseStatus?: () => DashboardReleaseCockpit;

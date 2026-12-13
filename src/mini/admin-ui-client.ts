@@ -145,10 +145,10 @@ export const MINI_ADMIN_LAUNCHER_SCRIPT = `
       row.appendChild(info);
 
       const actions = mk("div", "mini-user-actions");
-      const newClusterBtn = mk("button", "status-btn", "+ Cluster");
+      const newClusterBtn = mk("button", "status-btn", "+ Workspace");
       newClusterBtn.type = "button";
       newClusterBtn.addEventListener("click", async () => {
-        const slug = await openMiniPromptDialog("Create Cluster", "Slug for " + u.email + " (lowercase letters, digits, hyphens):", "", "Create");
+        const slug = await openMiniPromptDialog("Create Workspace", "Slug for " + u.email + " (lowercase letters, digits, hyphens):", "", "Create");
         if (!slug || !slug.trim()) return;
         try {
           const out = await adminPost("/admin/api/users/" + encodeURIComponent(u.userId) + "/clusters", {
@@ -158,7 +158,7 @@ export const MINI_ADMIN_LAUNCHER_SCRIPT = `
             location.href = "/u/" + encodeURIComponent(u.userId) + "/c/" + encodeURIComponent(out.cluster.clusterId);
           }
         } catch (err) {
-          showMiniToast("Create cluster failed: " + err.message);
+          showMiniToast("Create workspace failed: " + err.message);
         }
       });
       actions.appendChild(newClusterBtn);
@@ -319,7 +319,7 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
       const next = meta.cluster.status === "suspended" ? "active" : "suspended";
       const label = next === "suspended" ? "Suspend" : "Resume";
       const reason = await showPromptDialog({
-        title: label + " Cluster",
+        title: label + " Workspace",
         message: "Optional reason for " + meta.cluster.slug + ":",
         defaultValue: "",
         confirmLabel: label
@@ -338,8 +338,8 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
   if (revokeClusterBtn) {
     revokeClusterBtn.addEventListener("click", async () => {
       const ok = await showConfirmDialog({
-        title: "Revoke Cluster",
-        message: "Permanently revoke cluster " + meta.cluster.slug + " and disconnect its devices?",
+        title: "Revoke Workspace",
+        message: "Permanently revoke workspace " + meta.cluster.slug + " and disconnect its devices?",
         confirmLabel: "Revoke"
       });
       if (!ok) return;
@@ -356,7 +356,7 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
   if (newClusterBtn) {
     newClusterBtn.addEventListener("click", async () => {
       const slug = await showPromptDialog({
-        title: "Create Cluster",
+        title: "Create Workspace",
         message: "Slug for " + meta.user.email + " (lowercase letters, digits, hyphens):",
         defaultValue: "",
         confirmLabel: "Create"
@@ -413,7 +413,7 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
         : { accessMode: "on-demand", ttlHours: Number(val.replace("on-demand:", "")) || 1 };
       const ok = await showConfirmDialog({
         title: "Downgrade Access Mode",
-        message: "Apply " + body.accessMode + "? Only the cluster owner can re-enable broader access.",
+        message: "Apply " + body.accessMode + "? Only the workspace owner can re-enable broader access.",
         confirmLabel: "Apply"
       });
       if (!ok) return;

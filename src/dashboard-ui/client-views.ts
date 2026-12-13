@@ -112,6 +112,23 @@ function renderDevicesView(box) {
 
         const right = el("div", "item-right");
         right.appendChild(el("span", "mono-meta", d.status === "revoked" ? "REVOKED" : (d.online ? "ONLINE" : "OFFLINE")));
+        if (
+          !isMini &&
+          lastData &&
+          lastData.roleSwitchEnabled &&
+          d.online &&
+          (d.category === "cluster" || d.category === "agent") &&
+          (d.platform === "win32" || d.platform === "darwin")
+        ) {
+          const targetRole = d.category === "cluster" ? "agent" : "both";
+          const roleBtn = el("button", "status-btn", targetRole === "agent" ? "Make Agent" : "Promote to Hub");
+          roleBtn.type = "button";
+          roleBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void openDeviceRoleSwitchModal(d, targetRole, roleBtn);
+          });
+          right.appendChild(roleBtn);
+        }
         if (d.category === "agent" && BOOT.capabilities.canRevokeDevice && d.status !== "revoked") {
           const rdvBtn = el("button", "status-btn status-btn-reopen", "Revoke");
           rdvBtn.type = "button";

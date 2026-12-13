@@ -902,6 +902,6 @@ describe("Slice S3b mini-admin & mini-portal end-to-end", () => {
     const emptyPortal = await rawRequest({ port, hostHeader: MINI_HOST, path: "/portal", headers: aliceHeaders });
     expect(emptyPortal.status).toBe(200);
     assertStrictMiniSecurity(emptyPortal, false);
-    expect(emptyPortal.body).toContain("No default cluster selected");
+    expect(emptyPortal.body).toContain("No default workspace selected");
   });
 });

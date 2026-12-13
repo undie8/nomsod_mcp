@@ -62,7 +62,7 @@ function renderPortalBarHtml(
     .map(h => `<option value="${h}"${h === 4 ? " selected" : ""}>${h}h</option>`)
     .join("");
 
-  return `<section class="mini-bar" id="miniPortalBar" aria-label="Cluster owner settings">
+  return `<section class="mini-bar" id="miniPortalBar" aria-label="Workspace owner settings">
     <div class="mini-bar-meta">
       <span class="${statusBadgeClass(effectiveStatus)}">${escapeHtml(effectiveStatus)}</span>
       <span class="${statusBadgeClass(adminAllowed ? cluster.accessMode : "disabled")}">admin access: ${escapeHtml(accessLabel)}</span>
@@ -130,7 +130,7 @@ export function createMiniPortalHandler(
           subtitle: "Personal Console",
           loginUrl: "/portal/login",
           nextPath: safeNext === "/portal" ? undefined : safeNext,
-          note: "Sign in with your invited Google account to manage your clusters.",
+          note: "Sign in with your invited Google account to manage your workspaces or connect a computer.",
           styleNonce: nonces.styleNonce
         });
         sendStrictMiniHtml(res, 200, html, { styleNonce: nonces.styleNonce });
@@ -171,7 +171,7 @@ export function createMiniPortalHandler(
                     `<a class="mini-cluster-pill" href="/portal/c/${encodeURIComponent(c.clusterId)}">${escapeHtml(c.slug)}</a>`
                 )
                 .join("")}</div>`
-            : `<p>Contact your administrator if you need a new cluster provisioned.</p>`;
+            : `<p>Contact your administrator if you need a new workspace provisioned.</p>`;
         const nonces = mintCspNonces();
         const html = renderMiniShellPage({
           title: "Nomsod Mini",
@@ -180,13 +180,14 @@ export function createMiniPortalHandler(
           email: user.email,
           homeHref: "/portal",
           logoutUrl: "/portal/logout",
+          extraHeaderHtml: `<a class="btn-link" href="/download">Download App</a>`,
           styleNonce: nonces.styleNonce,
           bodyHtml: `<div class="mini-empty-panel">
-            <h2>No default cluster selected</h2>
+            <h2>No default workspace selected</h2>
             <p>${
               available.length > 0
-                ? "Select one of your active clusters below to open it and optionally set it as your default."
-                : "You do not currently have an active cluster assigned to this account."
+                ? "Select one of your active workspaces below to open it and optionally set it as your default."
+                : "You do not currently have an active workspace assigned to this account."
             }</p>
             ${linksHtml}
           </div>`
@@ -248,7 +249,7 @@ export function createMiniPortalHandler(
           }
         });
         const switcherHtml = renderClusterSwitcherStrip({
-          breadcrumbHtml: `<span class="mini-crumb">Clusters</span><span class="mini-crumb-sep">/</span>`,
+          breadcrumbHtml: `<span class="mini-crumb">Workspaces</span><span class="mini-crumb-sep">/</span>`,
           clusters: owned,
           activeClusterId: clusterId,
           defaultClusterId: user.defaultClusterId,
@@ -265,6 +266,7 @@ export function createMiniPortalHandler(
           title: `${cluster.slug} — Nomsod Mini`,
           brandLabel: "Nomsod Mini",
           homeHref: "/portal",
+          extraHeaderHtml: `<a class="btn-link" href="/download">Download App</a>`,
           styleNonce: nonces.styleNonce,
           boot,
           topStripHtml: `${switcherHtml}${portalBarHtml}`,

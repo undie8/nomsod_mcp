@@ -149,7 +149,7 @@ export function createMiniAdminHandler(
             <div class="mini-card-head">
               <div>
                 <h2 class="mini-card-title">Invite Tenant User</h2>
-                <div class="mini-card-sub">Creates a single-owner account and initial cluster bound on first verified Google sign-in.</div>
+                <div class="mini-card-sub">Creates a single-owner account and initial workspace (default max 5 devices) bound on first verified Google sign-in. Share <a href="${escapeHtml(ctx.miniPublicUrl)}/download" target="_blank" rel="noopener noreferrer">${escapeHtml(ctx.miniPublicUrl)}/download</a> so invited users can install and sign in with Google.</div>
               </div>
             </div>
             <form id="miniInviteForm" class="mini-form-grid">
@@ -162,7 +162,7 @@ export function createMiniAdminHandler(
                 <input id="inviteName" class="mini-input" type="text" required placeholder="Alice" />
               </div>
               <div class="mini-field">
-                <label for="inviteSlug">Initial Cluster Slug</label>
+                <label for="inviteSlug">Initial Workspace Slug</label>
                 <input id="inviteSlug" class="mini-input" type="text" required placeholder="home" />
               </div>
               <div class="mini-field">
@@ -174,7 +174,7 @@ export function createMiniAdminHandler(
           <section class="mini-card">
             <div class="mini-card-head">
               <h2 class="mini-card-title">Tenant Users (${users.length})</h2>
-              <input id="miniUserFilter" class="mini-input" type="search" placeholder="Filter email, user, cluster..." />
+              <input id="miniUserFilter" class="mini-input" type="search" placeholder="Filter email, user, workspace..." />
             </div>
             <div id="miniUsersList" class="mini-launcher-grid"></div>
           </section>
@@ -189,7 +189,7 @@ export function createMiniAdminHandler(
           styleNonce: nonces.styleNonce,
           scriptNonce: nonces.scriptNonce,
           bodyHtml,
-          extraDataJson: { id: "nomsodMiniData", value: { users, adminEmail } },
+          extraDataJson: { id: "nomsodMiniData", value: { users, adminEmail, miniPublicUrl: ctx.miniPublicUrl } },
           scripts: [MINI_ADMIN_LAUNCHER_SCRIPT]
         });
         sendStrictMiniHtml(res, 200, html, nonces);
@@ -231,8 +231,8 @@ export function createMiniAdminHandler(
           logoutUrl: "/admin/logout",
           styleNonce: nonces.styleNonce,
           bodyHtml: `<div class="mini-empty-panel">
-            <h2>No clusters for ${escapeHtml(user.displayName)}</h2>
-            <p>${escapeHtml(user.email)} has no clusters yet.</p>
+            <h2>No workspaces for ${escapeHtml(user.displayName)}</h2>
+            <p><!--email_off-->${escapeHtml(user.email)}<!--/email_off--> has no workspaces yet.</p>
             <p><a class="btn-link" href="/">Back to Launcher</a></p>
           </div>`
         });

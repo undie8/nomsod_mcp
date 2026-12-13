@@ -810,6 +810,7 @@ export async function handleMainMiniProxy(
       id: "nomsodMiniProxyData",
       value: {
         configured: Boolean(federation),
+        miniPublicBaseUrl: (federation?.miniPublicUrl ?? "https://mini.nomsod.net").replace(/\/+$/, ""),
         adminMiniPublicUrl,
         selectedUserId: selectedUserId ?? null,
         selectedClusterId: selectedClusterId ?? null,

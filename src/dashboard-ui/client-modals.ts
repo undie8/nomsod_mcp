@@ -462,6 +462,100 @@ async function revokeMiniDevice(innerDeviceId, displayName, btnEl) {
   }
 }
 
+async function openDeviceRoleSwitchModal(d, targetRole, btnEl) {
+  const isPromote = targetRole === "both";
+  const label = d.displayName || d.deviceId;
+  const title = isPromote ? ("Promote " + label + " to Cluster Hub") : ("Switch " + label + " to Agent Only");
+  const subtitle = (d.platform || "unknown") + " · " + (isPromote ? "Agent → Cluster Hub (Both)" : "Cluster Hub (Both) → Agent only");
+  const prev = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Checking...";
+  }
+  let preflight = null;
+  let preflightStatus = 0;
+  try {
+    const res = await fetch(apiUrl("/device/role"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ deviceId: d.deviceId, targetRole, dryRun: true })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    preflightStatus = res.status;
+    preflight = await res.json().catch(() => ({}));
+  } catch {
+    showToast("Network error while checking prerequisites");
+    return;
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prev;
+    }
+  }
+  const nodes = [];
+  const missing = Array.isArray(preflight && preflight.missingPrerequisites) ? preflight.missingPrerequisites : [];
+  const warnings = Array.isArray(preflight && preflight.warnings) ? preflight.warnings : [];
+  const summarySec = el("div");
+  summarySec.appendChild(el("div", "sec-label", "Preflight Check"));
+  summarySec.appendChild(el("div", "sec-text", (preflight && preflight.message) || ("Status " + preflightStatus)));
+  nodes.push(summarySec);
+  if (preflight && preflight.installRoot) {
+    const rootSec = el("div");
+    rootSec.appendChild(el("div", "sec-label", "Install Location"));
+    rootSec.appendChild(el("div", "sec-text", preflight.installRoot));
+    nodes.push(rootSec);
+  }
+  if (missing.length) {
+    const mSec = el("div");
+    mSec.appendChild(el("div", "sec-label", "Missing Prerequisites"));
+    mSec.appendChild(el("div", "sec-text", missing.map(item => "• " + item).join("\\n")));
+    nodes.push(mSec);
+  }
+  if (warnings.length) {
+    const wSec = el("div");
+    wSec.appendChild(el("div", "sec-label", "What Will Happen"));
+    wSec.appendChild(el("div", "sec-text", warnings.map(item => "• " + item).join("\\n")));
+    nodes.push(wSec);
+  }
+  const modalActions = [];
+  const canApply = Boolean(preflight && preflight.ok && missing.length === 0 && !(preflight.changed === false && preflight.currentRole === targetRole));
+  if (canApply) {
+    const applyBtn = el("button", isPromote ? "status-btn" : "btn-danger", isPromote ? "Confirm Promote to Hub" : "Confirm Switch to Agent");
+    applyBtn.type = "button";
+    applyBtn.addEventListener("click", async () => {
+      applyBtn.disabled = true;
+      const oldText = applyBtn.textContent;
+      applyBtn.textContent = "Scheduling...";
+      try {
+        const res = await fetch(apiUrl("/device/role"), {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+          body: JSON.stringify({ deviceId: d.deviceId, targetRole, dryRun: false })
+        });
+        if (res.status === 401) { location.reload(); return; }
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok || !body.ok) {
+          showToast("Role switch failed: " + (body.message || body.error || res.status));
+          applyBtn.disabled = false;
+          applyBtn.textContent = oldText;
+          return;
+        }
+        showToast(body.message || ("Scheduled role switch for " + label));
+        closeModal();
+        setTimeout(() => { void loadOverview(); }, 2500);
+      } catch {
+        showToast("Network error while switching role");
+        applyBtn.disabled = false;
+        applyBtn.textContent = oldText;
+      }
+    });
+    modalActions.push(applyBtn);
+  }
+  openModal(title, subtitle, modalActions, nodes);
+}
+
 function openDeviceModal(d) {
   activeModalSessionId = null;
   const roleLabel = d.category === "cluster"
@@ -503,6 +597,22 @@ function openDeviceModal(d) {
     nodes.push(capSec);
   }
   const actions = [];
+  if (
+    BOOT.installMode !== "mini" &&
+    lastData &&
+    lastData.roleSwitchEnabled &&
+    d.online &&
+    (d.category === "cluster" || d.category === "agent") &&
+    (d.platform === "win32" || d.platform === "darwin")
+  ) {
+    const targetRole = d.category === "cluster" ? "agent" : "both";
+    const roleBtn = el("button", "status-btn", targetRole === "agent" ? "Make Agent" : "Promote to Hub");
+    roleBtn.type = "button";
+    roleBtn.addEventListener("click", () => {
+      void openDeviceRoleSwitchModal(d, targetRole, roleBtn);
+    });
+    actions.push(roleBtn);
+  }
   if (d.category === "support" && BOOT.capabilities.showSupportGuests) {
     const renameBtn = el("button", "status-btn", "Rename");
     renameBtn.type = "button";

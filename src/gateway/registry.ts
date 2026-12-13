@@ -162,13 +162,17 @@ export class DeviceRegistry {
   }
 
   async markClusterRole(deviceId: string): Promise<void> {
+    await this.setNodeRole(deviceId, "cluster");
+  }
+
+  async setNodeRole(deviceId: string, role: "cluster" | "agent"): Promise<void> {
     if (!deviceId) return;
     await this.load();
     const record = Object.hasOwn(this.data.devices, deviceId)
       ? this.data.devices[deviceId]
       : undefined;
-    if (!record || record.nodeRole === "cluster") return;
-    record.nodeRole = "cluster";
+    if (!record || record.nodeRole === role) return;
+    record.nodeRole = role;
     await this.persist();
   }
 }

@@ -15,6 +15,7 @@ import {
 } from "../shared/mini-types.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { MiniAuditHub } from "./audit-log.js";
+import { MiniDesktopEnrollService } from "./desktop-enroll.js";
 import {
   readMiniAgentBundleManifestSync,
   type MiniAgentBundleManifest
@@ -29,6 +30,11 @@ import {
 } from "./mini-oauth.js";
 import { MiniOAuthStore } from "./mini-oauth-store.js";
 import { constantTimeStringEqual, intersectMiniToolsets } from "./mini-policy.js";
+import {
+  renderMiniDownloadPage,
+  renderMiniPrivacyPage,
+  renderMiniTermsPage
+} from "./public-pages.js";
 import { assertNoWorkersEnvVars } from "./runtime-guard.js";
 import {
   AgentHelloSchema,
@@ -48,6 +54,7 @@ import { TenantHub } from "./tenant-hub.js";
 import { TenantManager } from "./tenant-manager.js";
 import { MiniRegistryError, TenantRegistry } from "./tenant-registry.js";
 import { sha256Hex } from "./tenant-registry-store.js";
+import { mintCspNonces, sendStrictMiniHtml } from "./ui-shared.js";
 
 export { isDisabledMiniRoute };
 
@@ -169,6 +176,7 @@ export class MiniServer {
   private readonly enrollIpLimiter = new FixedWindowRateLimiter(30);
   private readonly wsIpLimiter = new FixedWindowRateLimiter(60);
   private readonly wsTokenLimiter = new FixedWindowRateLimiter(30);
+  private readonly desktopEnroll: MiniDesktopEnrollService;
   private pingTimer: NodeJS.Timeout | undefined;
   private closed = false;
 
@@ -185,6 +193,7 @@ export class MiniServer {
     this.miniOrigin = miniUrl.origin;
     this.wsUrl = `${miniUrl.protocol === "https:" ? "wss:" : "ws:"}//${miniUrl.host}/agent`;
     this.now = options.now ?? (() => Date.now());
+    this.desktopEnroll = new MiniDesktopEnrollService({ wsUrl: this.wsUrl, now: this.now });
 
     this.wss = new WebSocketServer({
       noServer: true,
@@ -412,6 +421,9 @@ export class MiniServer {
       pathname.startsWith("/enroll/") ||
       pathname.startsWith("/install/") ||
       pathname.startsWith("/admin-rpc") ||
+      pathname === "/download" ||
+      pathname === "/privacy" ||
+      pathname === "/terms" ||
       pathname === "/agent"
     ) {
       sendJson(res, 404, { error: "not_found" });
@@ -469,6 +481,37 @@ export class MiniServer {
       return;
     }
 
+    if ((req.method === "GET" || req.method === "HEAD") && pathname === "/") {
+      res.writeHead(302, {
+        location: "/portal",
+        "cache-control": "no-store"
+      });
+      res.end();
+      return;
+    }
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      (pathname === "/download" || pathname === "/privacy" || pathname === "/terms")
+    ) {
+      const { styleNonce } = mintCspNonces();
+      const manifest = pathname === "/download" ? this.context.getAgentBundleManifest() : null;
+      const html =
+        pathname === "/download"
+          ? renderMiniDownloadPage({
+              miniPublicUrl: this.context.miniPublicUrl,
+              serverVersion: this.context.serverVersion,
+              agentVersion: manifest?.agentVersion,
+              nodeMinVersion: manifest?.nodeMinVersion,
+              agentDownloadReady: manifest !== null,
+              styleNonce
+            })
+          : pathname === "/privacy"
+            ? renderMiniPrivacyPage({ serverVersion: this.context.serverVersion, styleNonce })
+            : renderMiniTermsPage({ serverVersion: this.context.serverVersion, styleNonce });
+      sendStrictMiniHtml(res, 200, html, { styleNonce });
+      return;
+    }
+
     if (req.method === "GET" && pathname === "/.well-known/oauth-authorization-server") {
       sendJson(res, 200, buildAuthorizationServerMetadata(this.miniOrigin));
       return;
@@ -505,6 +548,10 @@ export class MiniServer {
     if (req.method === "POST" && pathname === "/enroll/bootstrap") {
       await this.handleEnrollBootstrap(req, res);
       return;
+    }
+    if (pathname.startsWith("/enroll/desktop/")) {
+      const handled = await this.desktopEnroll.handle(req, res, url, this.context);
+      if (handled) return;
     }
 
     if (pathname === "/mcp" || EXPLICIT_MCP_RE.test(pathname)) {
