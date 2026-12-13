@@ -15,6 +15,7 @@ COPY scripts/macos/NomsodMiniMenuBar.swift ./scripts/macos/NomsodMiniMenuBar.swi
 COPY assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
 COPY assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
 COPY assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
+COPY assets/nomsod-mini-transparent.ico ./assets/nomsod-mini-transparent.ico
 
 RUN npm run build \
  && npm run mini:build-agent \
@@ -39,6 +40,7 @@ COPY --from=builder --chown=10001:10001 /build/scripts/macos/NomsodMiniMenuBar.s
 COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
 COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
 COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
+COPY --from=builder --chown=10001:10001 /build/assets/nomsod-mini-transparent.ico ./assets/nomsod-mini-transparent.ico
 
 ENV NODE_ENV=production \
     NOMSOD_MINI_DATA_DIR=/data \

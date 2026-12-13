@@ -1057,7 +1057,7 @@ export function createMiniInstallHandler(
       await sendRegularFile(
         req,
         res,
-        path.join(repoRoot, "assets", "nomsod-mcp-transparent.ico"),
+        path.join(repoRoot, "assets", "nomsod-mini-transparent.ico"),
         "image/x-icon",
         "inline",
         "NomsodMiniControl.ico",
