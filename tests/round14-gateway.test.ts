@@ -164,7 +164,7 @@ describe("Round 14 Slice A — Gateway & OAuth fixes", () => {
             id: 1,
             method: "tools/call",
             params: {
-              name: "list_computers",
+              name: "runtime_status",
               arguments: {}
             }
           })
@@ -172,7 +172,7 @@ describe("Round 14 Slice A — Gateway & OAuth fixes", () => {
       );
       expect(response.status).toBe(200);
       expect(recorded).toHaveLength(1);
-      expect(recorded[0]!.tool).toBe("list_computers");
+      expect(recorded[0]!.tool).toBe("runtime_status");
       expect(recorded[0]!.ok).toBe(true);
       expect(recorded[0]!.args).toBeUndefined();
       expect(recorded[0]!.payloadBytes).toBe(0);

@@ -786,7 +786,7 @@ describe("4. Distribution, Scripts & Tool Registration", () => {
 
     // deviceIds()
     expect(mainSource).toMatch(
-      /const deviceIds = \(\) => hub\.listDevices\(\)\.filter\(d => !d\.isSupportGuest\)\.map\(device => device\.deviceId\);/
+      /const deviceIds = \(\) =>\s*excludeMiniDevices\(hub\.listDevices\(\)\)\s*\.filter\(d => !d\.isSupportGuest\)\s*\.map\(device => device\.deviceId\);/
     );
 
     // dashboard.listBackups()
@@ -927,7 +927,7 @@ describe("6. Security review regressions & hardening", () => {
   });
 
   it("dashboard uses renameSupportSessionUi and passes button element to revokeSupportSession", async () => {
-    const dashSource = readFileSync(path.resolve("src/supervisor/dashboard-html.ts"), "utf8");
+    const dashSource = readFileSync(path.resolve("src/dashboard-ui/html.ts"), "utf8");
     const scriptMatch = dashSource.match(/<script[^>]*>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
     const clientScript = scriptMatch![1].includes("DASHBOARD_CLIENT_SCRIPT")

@@ -1,4 +1,17 @@
 import { z } from "zod";
+import {
+  type ClassifiableDevice,
+  DEFAULT_FANOUT_CAP,
+  DEFAULT_FANOUT_CONCURRENCY,
+  DEFAULT_FANOUT_INCLUDE,
+  DEVICE_INCLUDE_FILTERS,
+  MAX_LIST_LIMIT,
+  MAX_LIST_OFFSET,
+  PING_INCLUDE_FILTERS,
+  filterAndSummarizeDevices,
+  mapWithConcurrency,
+  selectFanoutDevices
+} from "../../shared/device-visibility.js";
 import { readRecentAuditEntries, resolveToolAuditPath, type ToolAuditLogger } from "../audit-log.js";
 import { textResult, type ToolRegistrationContext } from "../tool-security.js";
 
@@ -19,11 +32,23 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
       {
         title: "List connected computers",
         description:
-          "List computers currently connected to Nomsod MCP. Device names are discovered at runtime and are never hardcoded."
+          "List computers connected to Nomsod MCP. By default (when include is omitted, including for requests like 'my computers' or 'all my devices'), returns full entries only for core cluster agents and SSH targets while hiding support guests and external mini nodes behind count summaries. Only pass include (e.g. ['support'] or ['mini']) or clusterId when the user explicitly asks to inspect those remote categories. Device names are discovered at runtime and are never hardcoded.",
+        inputSchema: z.object({
+          include: z.array(z.enum(DEVICE_INCLUDE_FILTERS)).max(5).optional(),
+          query: z.string().max(120).optional(),
+          clusterId: z.string().max(120).optional(),
+          limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
+          offset: z.number().int().min(0).max(MAX_LIST_OFFSET).optional()
+        })
       },
       readOnlyAnnotations
     ),
-    async () => textResult({ computers: await hub.listDevices() })
+    async rawArgs => {
+      const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+      const devices = await hub.listDevices();
+      const list = Array.isArray(devices) ? (devices as ClassifiableDevice[]) : [];
+      return textResult(filterAndSummarizeDevices(list, args));
+    }
   );
 
   server.registerTool(
@@ -32,15 +57,16 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
       {
         title: "Ping connected device",
         description:
-          "Measure live round-trip latency (latencyMs) to a connected computer's Agent Guardian (or all online computers when deviceId is omitted).",
+          "Measure live round-trip latency (latencyMs) to a connected computer's Agent Guardian. When deviceId is omitted, pings online core cluster agents only (up to 50 sorted by deviceId), excluding support guests, mini nodes, and agentless SSH targets unless opted in via include. Passing an explicit deviceId always pings that target directly.",
         inputSchema: z.object({
           deviceId: z.string().min(1).optional(),
-          timeoutMs: z.number().int().min(1000).max(30_000).optional()
+          timeoutMs: z.number().int().min(1000).max(30_000).optional(),
+          include: z.array(z.enum(PING_INCLUDE_FILTERS)).max(4).optional()
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, timeoutMs }) => {
+    async ({ deviceId, timeoutMs, include }) => {
       const pingTimeoutMs = timeoutMs ?? 10_000;
       const pingOne = async (targetId: string, displayName?: string) => {
         const startedAt = performance.now();
@@ -75,20 +101,26 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         return textResult(await pingOne(deviceId));
       }
 
-      const devices = (await hub.listDevices()) as Array<{
-        deviceId?: string;
-        displayName?: string;
-        online?: boolean;
-      }>;
-      const onlineDevices = Array.isArray(devices)
-        ? devices.filter(d => d && typeof d.deviceId === "string" && d.online !== false)
-        : [];
-      const results = await Promise.all(
-        onlineDevices.map(d => pingOne(d.deviceId!, d.displayName))
+      const devices = await hub.listDevices();
+      const list = Array.isArray(devices) ? (devices as ClassifiableDevice[]) : [];
+      const requestedInclude = include?.includes("all")
+        ? (["core", "support", "mini"] as const)
+        : (include ?? DEFAULT_FANOUT_INCLUDE);
+      const selection = selectFanoutDevices(list, {
+        include: requestedInclude,
+        cap: DEFAULT_FANOUT_CAP
+      });
+      const results = await mapWithConcurrency(
+        selection.selected,
+        DEFAULT_FANOUT_CONCURRENCY,
+        d => pingOne(d.deviceId, d.displayName)
       );
       return textResult({
         count: results.length,
-        results
+        results,
+        truncated: selection.truncated,
+        capSkippedCount: selection.capSkippedCount,
+        skippedByCategory: selection.skippedByCategory
       });
     }
   );
