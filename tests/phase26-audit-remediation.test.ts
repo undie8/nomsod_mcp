@@ -283,9 +283,9 @@ describe("Phase 26 — Audit Remediation & High-Value Regression Coverage", () =
     expect(loginRes.headers.get("content-security-policy")).toContain("script-src 'none'");
     expect(loginRes.headers.get("content-security-policy")).not.toContain("script-src 'unsafe-inline'");
 
-    // Authenticated dashboard: unique per-request nonce in CSP and <script nonce="...">
+    // Authenticated dashboard (/main): unique per-request nonce in CSP and <script nonce="...">
     authed = true;
-    const d1 = await fetch(`${base}/`);
+    const d1 = await fetch(`${base}/main`);
     const csp1 = d1.headers.get("content-security-policy") || "";
     const html1 = await d1.text();
     const m1 = csp1.match(/script-src 'self' 'nonce-([^']+)'/);
@@ -293,7 +293,7 @@ describe("Phase 26 — Audit Remediation & High-Value Regression Coverage", () =
     expect(csp1).not.toContain("script-src 'unsafe-inline'");
     expect(html1).toContain(`<script nonce="${m1![1]}">`);
 
-    const d2 = await fetch(`${base}/`);
+    const d2 = await fetch(`${base}/main`);
     const m2 = (d2.headers.get("content-security-policy") || "").match(/script-src 'self' 'nonce-([^']+)'/);
     expect(m2).not.toBeNull();
     expect(m2![1]).not.toBe(m1![1]);

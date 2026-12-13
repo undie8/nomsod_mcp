@@ -2,6 +2,17 @@ import http from "node:http";
 import { URL } from "node:url";
 import type { AgentHub } from "../gateway/agent-hub.js";
 import type { OAuthService } from "../gateway/oauth.js";
+import {
+  DEFAULT_FANOUT_CAP,
+  DEFAULT_FANOUT_CONCURRENCY,
+  DEFAULT_FANOUT_INCLUDE,
+  DEVICE_CATEGORIES,
+  classifyDevice,
+  isDeviceOnline,
+  mapWithConcurrency,
+  parseIncludeQueryParam,
+  selectFanoutDevices
+} from "../shared/device-visibility.js";
 import type { SupportSessionRecord } from "../shared/support-types.js";
 import { type ClusterMonitor, deviceSetHash } from "./cluster-consistency.js";
 import type { ClusterDashboard } from "./dashboard.js";
@@ -225,7 +236,16 @@ export function createPublicHttpServer(deps: PublicHttpServerDeps): http.Server 
           oauth.challenge(res);
           return;
         }
-        sendJson(res, 200, { devices: hub.listDevices() });
+        const parsedInclude = parseIncludeQueryParam(url.searchParams, DEVICE_CATEGORIES);
+        if (!parsedInclude.ok) {
+          sendJson(res, 400, { ok: false, error: "invalid_include", invalidTokens: parsedInclude.invalidTokens });
+          return;
+        }
+        const allDevices = hub.listDevices();
+        const devices = parsedInclude.explicit
+          ? allDevices.filter(d => parsedInclude.categories.has(classifyDevice(d)))
+          : allDevices;
+        sendJson(res, 200, { devices });
         return;
       }
 
@@ -234,9 +254,28 @@ export function createPublicHttpServer(deps: PublicHttpServerDeps): http.Server 
           oauth.challenge(res);
           return;
         }
-        const devices = hub.listDevices();
-        const results = await Promise.all(
-          devices.map(async d => {
+        const requestedDeviceId = (url.searchParams.get("deviceId") || "").trim();
+        const allLocal = hub.listDevices();
+        let devices: typeof allLocal;
+        if (requestedDeviceId) {
+          devices = allLocal.filter(
+            d => d.deviceId === requestedDeviceId && isDeviceOnline(d) && classifyDevice(d) !== "ssh"
+          );
+        } else {
+          const parsedInclude = parseIncludeQueryParam(url.searchParams, DEFAULT_FANOUT_INCLUDE);
+          if (!parsedInclude.ok) {
+            sendJson(res, 400, { ok: false, error: "invalid_include", invalidTokens: parsedInclude.invalidTokens });
+            return;
+          }
+          const includeList = Array.from(parsedInclude.categories).filter(cat => cat !== "ssh");
+          devices = includeList.length > 0
+            ? selectFanoutDevices(allLocal, { include: includeList, cap: DEFAULT_FANOUT_CAP }).selected
+            : [];
+        }
+        const results = await mapWithConcurrency(
+          devices,
+          DEFAULT_FANOUT_CONCURRENCY,
+          async d => {
             try {
               const jobRes = (await hub.request(d.deviceId, "job.list", undefined, 3000)) as {
                 jobs?: unknown[];
@@ -245,7 +284,7 @@ export function createPublicHttpServer(deps: PublicHttpServerDeps): http.Server 
             } catch {
               return { deviceId: d.deviceId, hostname: d.hostname, jobs: [] };
             }
-          })
+          }
         );
         sendJson(res, 200, { ok: true, devicesCount: devices.length, devices: results });
         return;

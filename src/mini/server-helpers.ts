@@ -1,0 +1,136 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import type { RawData } from "ws";
+import { z } from "zod";
+import { applyMiniSecurityHeaders } from "./mini-oauth-helpers.js";
+
+const RATE_WINDOW_MS = 60_000;
+
+const DISABLED_MINI_ROUTE_RES: readonly RegExp[] = [
+  /^\/workers(?:\/|$)/i,
+  /(?:^|\/)(?:ssh-mesh|ssh-targets)(?:\/|$)/i,
+  /(?:^|\/)support(?:\/|$)/i,
+  /(?:^|\/)cluster\/sync-repos(?:\/|$)/i,
+  /(?:^|\/)incidents\/archive(?:\/|$)/i
+];
+
+export const AgentHelloSchema = z
+  .object({
+    type: z.literal("hello"),
+    token: z.string().min(8).max(256).optional(),
+    agentVersion: z.string().min(1).max(64),
+    protocolVersion: z.number().int().min(1).max(100)
+  })
+  .strict();
+
+export class FixedWindowRateLimiter {
+  private readonly maxPerWindow: number;
+  private readonly windowMs: number;
+  private readonly buckets = new Map<string, { count: number; resetAtMs: number }>();
+
+  constructor(maxPerWindow: number, windowMs = RATE_WINDOW_MS) {
+    this.maxPerWindow = maxPerWindow;
+    this.windowMs = windowMs;
+  }
+
+  allow(key: string, nowMs: number): boolean {
+    if (this.buckets.size > 4_096) {
+      for (const [k, v] of this.buckets.entries()) {
+        if (nowMs >= v.resetAtMs) this.buckets.delete(k);
+      }
+    }
+    const existing = this.buckets.get(key);
+    if (!existing || nowMs >= existing.resetAtMs) {
+      this.buckets.set(key, { count: 1, resetAtMs: nowMs + this.windowMs });
+      return true;
+    }
+    if (existing.count >= this.maxPerWindow) return false;
+    existing.count += 1;
+    return true;
+  }
+}
+
+export function sendMiniJson(
+  res: ServerResponse,
+  status: number,
+  body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
+): void {
+  applyMiniSecurityHeaders(res);
+  res.setHeader("content-type", "application/json; charset=utf-8");
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+  res.statusCode = status;
+  res.end(JSON.stringify(body));
+}
+
+export function writeRawUpgradeReject(
+  socket: Duplex,
+  status: number,
+  reasonPhrase: string,
+  extraHeaders?: Record<string, string>
+): void {
+  const lines = [
+    `HTTP/1.1 ${status} ${reasonPhrase}`,
+    "Connection: close",
+    "Cache-Control: private, no-store",
+    "X-Content-Type-Options: nosniff"
+  ];
+  for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+    lines.push(`${k}: ${v}`);
+  }
+  lines.push("", "");
+  try {
+    socket.write(lines.join("\r\n"));
+  } finally {
+    socket.destroy();
+  }
+}
+
+export function parseRequestHostname(hostHeader: string | undefined): string {
+  if (!hostHeader) return "";
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    return end > 0 ? trimmed.slice(0, end + 1) : "";
+  }
+  const colon = trimmed.indexOf(":");
+  return colon > 0 ? trimmed.slice(0, colon) : trimmed;
+}
+
+export function isDisabledMiniRoute(pathname: string): boolean {
+  return DISABLED_MINI_ROUTE_RES.some(re => re.test(pathname));
+}
+
+export async function readJsonLimited(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new Error("payload_too_large");
+    }
+    chunks.push(buf);
+  }
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+}
+
+export function rawDataByteLength(data: RawData): number {
+  if (Buffer.isBuffer(data)) return data.byteLength;
+  if (Array.isArray(data)) return data.reduce((sum, buf) => sum + buf.byteLength, 0);
+  return data.byteLength;
+}
+
+export function rawDataToString(data: RawData): string {
+  if (Buffer.isBuffer(data)) return data.toString("utf8");
+  if (Array.isArray(data)) return Buffer.concat(data).toString("utf8");
+  return Buffer.from(data).toString("utf8");
+}
+
+export function getClientIp(req: IncomingMessage): string {
+  return req.socket.remoteAddress ?? "unknown";
+}

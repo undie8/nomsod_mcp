@@ -1,3 +1,4 @@
+import type { DeviceCategory } from "./device-visibility.js";
 import type { SshMeshNodeRecord } from "./ssh-mesh-types.js";
 
 export type DevicePlatform = "win32" | "darwin" | "linux" | string;
@@ -16,6 +17,13 @@ export interface DeviceDescriptor {
   supportSessionId?: string;
   expiresAtMs?: number | null;
   sessionType?: "interactive" | "service_session0";
+  deviceKind?: DeviceCategory;
+  isSshTarget?: boolean;
+  isMiniNode?: boolean;
+  miniClusterId?: string;
+  miniClusterSlug?: string;
+  miniAccessMode?: "managed" | "on-demand" | "disabled";
+  nodeRole?: "both" | "agent";
 }
 
 export type AgentHello = {
@@ -25,6 +33,27 @@ export type AgentHello = {
   pairingToken?: string;
   supportRedeemToken?: string;
   supportToken?: string;
+  agentVersion?: string;
+  protocolVersion?: number;
+};
+
+/** Strict initial WS frame accepted by Nomsod Mini `WS /agent`. */
+export type MiniAgentHello = {
+  type: "hello";
+  token?: string;
+  agentVersion: string;
+  protocolVersion: number;
+};
+
+/** Handshake acknowledgment frame emitted by Nomsod Mini `WS /agent`. */
+export type GatewayWelcome = {
+  type: "welcome";
+  wireDeviceId: string;
+  clusterId?: string;
+  innerDeviceId?: string;
+  outdated?: boolean;
+  serverVersion?: string;
+  protocolVersion?: number;
 };
 
 export type GatewayPaired = {
@@ -78,11 +107,12 @@ export type GatewaySshMeshState = {
   nodes: SshMeshNodeRecord[];
 };
 
-export type AgentToGateway = AgentHello | Heartbeat | AgentResponse | AgentSshMeshPublish;
+export type AgentToGateway = AgentHello | MiniAgentHello | Heartbeat | AgentResponse | AgentSshMeshPublish;
 export type GatewayToAgent =
   | GatewayHub
   | GatewayPaired
   | GatewayReady
+  | GatewayWelcome
   | Heartbeat
   | AgentRequest
   | GatewaySshMeshState;

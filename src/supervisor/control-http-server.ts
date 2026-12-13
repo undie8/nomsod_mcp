@@ -1,6 +1,17 @@
 import http from "node:http";
 import { URL } from "node:url";
 import type { AgentHub } from "../gateway/agent-hub.js";
+import {
+  DEFAULT_FANOUT_CAP,
+  DEFAULT_FANOUT_CONCURRENCY,
+  DEFAULT_FANOUT_INCLUDE,
+  DEVICE_CATEGORIES,
+  classifyDevice,
+  isDeviceOnline,
+  mapWithConcurrency,
+  parseIncludeQueryParam,
+  selectFanoutDevices
+} from "../shared/device-visibility.js";
 import type { SshTargetSaveParams } from "../shared/ssh-target-types.js";
 import type { SupportSessionCreateResult } from "../shared/support-types.js";
 import { isUpstreamToolAllowed, type UpstreamFileBase64Field } from "../shared/upstream-mcp-types.js";
@@ -132,6 +143,11 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
 
     try {
       if (req.method === "GET" && url.pathname === "/devices") {
+        const parsedInclude = parseIncludeQueryParam(url.searchParams, DEVICE_CATEGORIES);
+        if (!parsedInclude.ok) {
+          sendJson(res, 400, { ok: false, error: "invalid_include", invalidTokens: parsedInclude.invalidTokens });
+          return;
+        }
         const localDevices: SupportLiveDevice[] = hub.listDevices().map(d =>
           d.isSupportGuest ? { ...d, hostNode: nodeName } : d
         );
@@ -150,21 +166,43 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
             merged.push(sshDev as unknown as SupportLiveDevice);
           }
         }
-        sendJson(res, 200, { devices: merged });
+        const devices = parsedInclude.explicit
+          ? merged.filter(d => parsedInclude.categories.has(classifyDevice(d)))
+          : merged;
+        sendJson(res, 200, { devices });
         return;
       }
 
       if (req.method === "GET" && url.pathname === "/jobs") {
-        const devices = hub.listDevices().filter(d => d.online);
-        const results = await Promise.all(
-          devices.map(async d => {
+        const requestedDeviceId = (url.searchParams.get("deviceId") || "").trim();
+        const allLocal = hub.listDevices();
+        let devices: typeof allLocal;
+        if (requestedDeviceId) {
+          devices = allLocal.filter(
+            d => d.deviceId === requestedDeviceId && isDeviceOnline(d) && classifyDevice(d) !== "ssh"
+          );
+        } else {
+          const parsedInclude = parseIncludeQueryParam(url.searchParams, DEFAULT_FANOUT_INCLUDE);
+          if (!parsedInclude.ok) {
+            sendJson(res, 400, { ok: false, error: "invalid_include", invalidTokens: parsedInclude.invalidTokens });
+            return;
+          }
+          const includeList = Array.from(parsedInclude.categories).filter(cat => cat !== "ssh");
+          devices = includeList.length > 0
+            ? selectFanoutDevices(allLocal, { include: includeList, cap: DEFAULT_FANOUT_CAP }).selected
+            : [];
+        }
+        const results = await mapWithConcurrency(
+          devices,
+          DEFAULT_FANOUT_CONCURRENCY,
+          async d => {
             try {
               const resJobs = (await hub.request(d.deviceId, "job.list", undefined, 3000)) as { jobs?: unknown[] };
               return { deviceId: d.deviceId, hostname: d.hostname, jobs: resJobs?.jobs || [] };
             } catch {
               return { deviceId: d.deviceId, hostname: d.hostname, jobs: [] };
             }
-          })
+          }
         );
         sendJson(res, 200, { ok: true, devicesCount: devices.length, devices: results });
         return;

@@ -16,6 +16,13 @@ import {
   sendJson
 } from "./dashboard-html.js";
 import { handleDashboardActionRoute } from "./dashboard-actions.js";
+import {
+  WorkersLauncherProbeCache,
+  renderMainHomeLauncherHtml,
+  sanitizeMainNextPath
+} from "./dashboard-launcher.js";
+import { handleMainMiniProxy } from "./dashboard-mini-proxy.js";
+import { excludeMiniDevices } from "./mini-federation.js";
 import type {
   DashboardBackupEntry,
   DashboardDeps,
@@ -114,8 +121,60 @@ function probeWorkersTargetHealth(targetUrl: string, workersToken: string, timeo
 
 export class ClusterDashboard {
   private workersRouteCache: { key: string; expiresAt: number; orderedUrls: string[] } | null = null;
+  private readonly workersLauncherCache: WorkersLauncherProbeCache;
 
-  constructor(private readonly deps: DashboardDeps) {}
+  constructor(private readonly deps: DashboardDeps) {
+    this.workersLauncherCache = new WorkersLauncherProbeCache({
+      probeFn: deps.workersProbeFn,
+      timeoutMs: deps.workersProbeTimeoutMs
+    });
+  }
+
+  private resolveWorkersCandidatesAndToken(): {
+    candidateTargets: string[];
+    workersToken: string;
+    explicitPrimaryUrl: string;
+  } {
+    let workersToken = (process.env.NOMSOD_WORKERS_TOKEN || "").trim();
+    if (!workersToken) {
+      const home = os.homedir();
+      const base =
+        process.platform === "win32"
+          ? path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Nomsod MCP")
+          : process.platform === "darwin"
+            ? path.join(home, "Library", "Application Support", "Nomsod MCP")
+            : path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "nomsod-mcp");
+      const tokFile = path.join(base, "data", "gemini-workers", ".dashboard-token");
+      try {
+        if (fs.existsSync(tokFile)) workersToken = fs.readFileSync(tokFile, "utf8").trim();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof this.deps.workersTargets === "function") {
+      const candidateTargets = this.deps.workersTargets().filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+      return { candidateTargets, workersToken, explicitPrimaryUrl: "" };
+    }
+    const workersPort = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOMSOD_WORKERS_UI_PORT || 8771) || 8771;
+    const localWorkersUrl = `http://127.0.0.1:${workersPort}`;
+    const coreDevices = typeof this.deps.listDevices === "function" ? excludeMiniDevices(this.deps.listDevices()) : [];
+    const onlineDeviceIds = new Set(coreDevices.filter(d => d.online).map(d => d.deviceId));
+    const discoveredPeerWorkersUrls =
+      typeof this.deps.sshMeshStore?.listDedupedNodes === "function"
+        ? this.deps.sshMeshStore
+            .listDedupedNodes(false)
+            .filter(node => Boolean(node.tailscaleIp) && onlineDeviceIds.has(node.deviceId))
+            .map(node => `http://${node.tailscaleIp}:${workersPort}`)
+        : [];
+    const explicitPrimaryUrl = (process.env.NOMSOD_WORKERS_DASHBOARD_URL || "").trim();
+    const candidateTargets = [
+      explicitPrimaryUrl || localWorkersUrl,
+      process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "",
+      localWorkersUrl,
+      ...discoveredPeerWorkersUrls
+    ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+    return { candidateTargets, workersToken, explicitPrimaryUrl };
+  }
 
   private async resolveRankedWorkersTargets(candidates: string[], workersToken: string): Promise<string[]> {
     if (candidates.length <= 1) return candidates;
@@ -157,20 +216,121 @@ export class ClusterDashboard {
   async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const method = (req.method || "GET").toUpperCase();
 
-    if (method === "GET" && (url.pathname === "/" || url.pathname === "/dashboard")) {
+    if (method === "GET" && url.pathname === "/") {
       const session = this.deps.oauth.verifyDashboardSession(req);
       if (!session) {
-        sendHtml(res, 200, renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled()));
+        const safeNext = sanitizeMainNextPath(url.searchParams.get("next"));
+        sendHtml(
+          res,
+          200,
+          renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled(), {
+            nextPath: safeNext === "/" ? undefined : safeNext
+          })
+        );
+        return true;
+      }
+      const coreDevices = excludeMiniDevices(this.deps.listDevices());
+      const styleNonce = randomBytes(16).toString("base64");
+      const scriptNonce = randomBytes(16).toString("base64");
+      const adminMiniPublicUrl = (
+        this.deps.miniFederation?.adminMiniPublicUrl ??
+        this.deps.adminMiniPublicUrl ??
+        "https://admin-mini.nomsod.net"
+      )
+        .trim()
+        .replace(/\/+$/, "");
+      sendHtml(
+        res,
+        200,
+        renderMainHomeLauncherHtml({
+          version: this.deps.version,
+          email: session.email,
+          nodeName: this.deps.nodeName,
+          clusterId: this.deps.clusterId,
+          coreTotalDevices: coreDevices.length,
+          coreOnlineDevices: coreDevices.filter(d => d.online).length,
+          tunnelReady: this.deps.isTunnelReady(),
+          runtimeAlive: this.deps.isRuntimeAlive(),
+          miniConfigured: Boolean(this.deps.miniFederation),
+          adminMiniPublicUrl,
+          styleNonce,
+          scriptNonce
+        }),
+        undefined,
+        scriptNonce,
+        styleNonce
+      );
+      return true;
+    }
+
+    if (method === "GET" && (url.pathname === "/main" || url.pathname === "/dashboard")) {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        const safeNext = sanitizeMainNextPath(`${url.pathname}${url.search}`);
+        sendHtml(
+          res,
+          200,
+          renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled(), {
+            nextPath: safeNext === "/" ? undefined : safeNext
+          })
+        );
         return true;
       }
       const scriptNonce = randomBytes(16).toString("base64");
       sendHtml(
         res,
         200,
-        renderDashboardPage(this.deps.version, session.email, scriptNonce),
+        renderDashboardPage(this.deps.version, session.email, scriptNonce, {
+          homeHref: "/",
+          extraHeaderHtml: `<a class="btn-link" href="/">Home</a><a class="btn-link" href="/mini">Mini</a>`
+        }),
         undefined,
         scriptNonce
       );
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/launcher/workers") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      const { candidateTargets, workersToken } = this.resolveWorkersCandidatesAndToken();
+      const status = await this.workersLauncherCache.probe(candidateTargets, workersToken);
+      sendJson(res, 200, status);
+      return true;
+    }
+
+    if (method === "GET" && url.pathname === "/dashboard/api/launcher/mini") {
+      const session = this.deps.oauth.verifyDashboardSession(req);
+      if (!session) {
+        sendJson(res, 401, { error: "unauthorized" });
+        return true;
+      }
+      if (!this.deps.miniFederation) {
+        const adminMiniPublicUrl = (this.deps.adminMiniPublicUrl ?? "https://admin-mini.nomsod.net")
+          .trim()
+          .replace(/\/+$/, "");
+        sendJson(res, 200, {
+          state: "unconfigured",
+          adminMiniPublicUrl,
+          userCount: 0,
+          clusterCount: 0,
+          onlineClusterCount: 0,
+          deviceCount: 0,
+          onlineDeviceCount: 0,
+          checkedAtMs: Date.now()
+        });
+        return true;
+      }
+      const force = url.searchParams.get("refresh") === "1";
+      const status = await this.deps.miniFederation.getLauncherStatus(session.email, { force });
+      sendJson(res, 200, status);
+      return true;
+    }
+
+    if (await handleMainMiniProxy(req, res, url, method, this.deps)) {
       return true;
     }
 
@@ -181,7 +341,14 @@ export class ClusterDashboard {
         if (isApi) {
           sendJson(res, 401, { error: "unauthorized" });
         } else {
-          sendHtml(res, 200, renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled()));
+          const safeNext = sanitizeMainNextPath(`${url.pathname}${url.search}`);
+          sendHtml(
+            res,
+            200,
+            renderLoginPage(this.deps.version, this.deps.oauth.isGoogleAuthEnabled(), {
+              nextPath: safeNext === "/" ? undefined : safeNext
+            })
+          );
         }
         return true;
       }
@@ -192,50 +359,7 @@ export class ClusterDashboard {
         }
       }
 
-      const workersPort = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOMSOD_WORKERS_UI_PORT || 8771) || 8771;
-      const localWorkersUrl = `http://127.0.0.1:${workersPort}`;
-      const onlineDeviceIds = new Set(
-        typeof this.deps.listDevices === "function"
-          ? this.deps
-              .listDevices()
-              .filter(d => d.online)
-              .map(d => d.deviceId)
-          : []
-      );
-      const discoveredPeerWorkersUrls =
-        typeof this.deps.sshMeshStore?.listDedupedNodes === "function"
-          ? this.deps.sshMeshStore
-              .listDedupedNodes(false)
-              .filter(node => Boolean(node.tailscaleIp) && onlineDeviceIds.has(node.deviceId))
-              .map(node => `http://${node.tailscaleIp}:${workersPort}`)
-          : [];
-
-      const candidateTargets = [
-        process.env.NOMSOD_WORKERS_DASHBOARD_URL || localWorkersUrl,
-        process.env.NOMSOD_WORKERS_DASHBOARD_FALLBACK_URL || "",
-        localWorkersUrl,
-        ...discoveredPeerWorkersUrls
-      ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
-
-      // Resolve shared token for Tailscale auth (env or local data dir)
-      let workersToken = (process.env.NOMSOD_WORKERS_TOKEN || "").trim();
-      if (!workersToken) {
-        const home = os.homedir();
-        const base =
-          process.platform === "win32"
-            ? path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Nomsod MCP")
-            : process.platform === "darwin"
-              ? path.join(home, "Library", "Application Support", "Nomsod MCP")
-              : path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "nomsod-mcp");
-        const tokFile = path.join(base, "data", "gemini-workers", ".dashboard-token");
-        try {
-          if (fs.existsSync(tokFile)) workersToken = fs.readFileSync(tokFile, "utf8").trim();
-        } catch {
-          // ignore
-        }
-      }
-
-      const explicitPrimaryUrl = (process.env.NOMSOD_WORKERS_DASHBOARD_URL || "").trim();
+      const { candidateTargets, workersToken, explicitPrimaryUrl } = this.resolveWorkersCandidatesAndToken();
       const targets = explicitPrimaryUrl
         ? [
             explicitPrimaryUrl,
@@ -349,7 +473,8 @@ export class ClusterDashboard {
     }
 
     if (method === "GET" && url.pathname === "/dashboard/login") {
-      this.deps.oauth.startDashboardGoogleLogin(res);
+      const safeNext = sanitizeMainNextPath(url.searchParams.get("next"));
+      this.deps.oauth.startDashboardGoogleLogin(res, safeNext === "/" ? undefined : safeNext);
       return true;
     }
 
@@ -376,7 +501,7 @@ export class ClusterDashboard {
       }
 
       const query = (url.searchParams.get("q") || "").trim() || undefined;
-      const devices = this.deps.listDevices();
+      const devices = excludeMiniDevices(this.deps.listDevices());
       const onlineDevices = devices.filter(d => d.online);
       const profileSt = this.deps.profileStore.status();
       const sessionsSt = this.deps.sessionStore.status();
@@ -423,7 +548,7 @@ export class ClusterDashboard {
         this.deps.listDeviceInventory ? this.deps.listDeviceInventory() : Promise.resolve(null)
       ]);
 
-      const fallbackInventory: DashboardDeviceInventoryItem[] = deviceInventory ?? [
+      const fallbackInventory: DashboardDeviceInventoryItem[] = (deviceInventory ? excludeMiniDevices(deviceInventory) : null) ?? [
         ...devices.map(d => ({
           deviceId: d.deviceId,
           displayName: d.displayName,

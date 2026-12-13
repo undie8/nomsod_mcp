@@ -1,11 +1,20 @@
+import { existsSync } from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import WebSocket from "ws";
 import { buildDescriptor, loadIdentity, saveIdentity } from "../shared/identity.js";
 import type { AgentRequest, AgentToGateway, DeviceDescriptor, GatewayToAgent } from "../shared/protocol.js";
+import { ReleaseManager } from "../shared/release-manager.js";
 import { getNomsodVersion } from "../shared/version.js";
 import { AgentWorkerManager } from "./worker-manager.js";
 import { JobManager } from "./job-manager.js";
-import { ConnectionLiveness, ReconnectScheduler, fallbackProbeBackoffMs } from "./connection-recovery.js";
+import {
+  AGENT_PROTOCOL_VERSION,
+  ConnectionLiveness,
+  ReconnectScheduler,
+  classifyGatewayCloseCode,
+  fallbackProbeBackoffMs
+} from "./connection-recovery.js";
 import {
   decideFallbackProbe,
   isFallbackGatewayUrl,
@@ -29,6 +38,7 @@ import {
 import { startAgentHealthServer } from "./agent-health-server.js";
 import { WorkersExtensionManager } from "./workers-extension-manager.js";
 
+const miniMode = process.env.NOMSOD_MINI_MODE === "1" || process.env.NOMSOD_MINI_MODE === "true";
 const root = process.cwd();
 const version = getNomsodVersion(root);
 const clusterId = resolveClusterId();
@@ -44,7 +54,9 @@ const configuredGatewayUrls = (process.env.NOMSOD_GATEWAY_WS_LIST || legacyGatew
 const agentControlKey = loadOrCreateAgentControlKey(root);
 const installRole = readInstallRole(root);
 const gatewayUrls = new Set<string>(
-  resolveInitialGatewayUrls(localGatewayUrl, configuredGatewayUrls, installRole)
+  miniMode
+    ? configuredGatewayUrls
+    : resolveInitialGatewayUrls(localGatewayUrl, configuredGatewayUrls, installRole)
 );
 const pairingToken = process.env.NOMSOD_PAIRING_TOKEN || "";
 const heartbeatMs = Number(process.env.NOMSOD_HEARTBEAT_MS || 15_000);
@@ -63,6 +75,7 @@ const resilientLookup = createAgentResilientLookup(dnsServers);
 let stopping = false;
 let healthServer: http.Server | undefined;
 const connectedGateways = new Set<string>();
+const haltedGateways = new Map<string, { code: number; reason: string }>();
 const sockets = new Set<WebSocket>();
 const socketByGatewayUrl = new Map<string, WebSocket>();
 const hubIdByGatewayUrl = new Map<string, string>();
@@ -86,7 +99,7 @@ let activeDescriptor: DeviceDescriptor | null = null;
 let lastLocalSshNode: SshMeshNodeRecord | null = null;
 let lastLocalSshFingerprint = "";
 let warnedWindowsAdminSshd = false;
-const sshMeshEnabled = isSshMeshEnabled();
+const sshMeshEnabled = !miniMode && isSshMeshEnabled();
 const sshMeshSummary: AgentSshMeshSummary = {
   enabled: sshMeshEnabled,
   alias: null,
@@ -104,10 +117,17 @@ async function discoverTailscaleGatewayUrls(): Promise<string[]> {
   return (await discoverTailscalePeerAddresses()).map(address => "ws://" + address + ":" + peerPort + "/agent");
 }
 
+const bundledWorkerExists = existsSync(path.join(root, "worker-bundle.mjs"));
 const workerManager = new AgentWorkerManager(
   root,
   workerPorts,
-  undefined,
+  bundledWorkerExists
+    ? new ReleaseManager(root, {
+        releasesDirName: "agent-releases",
+        stateFileName: "agent-runtime-state.json",
+        entryRelativePath: "worker-bundle.mjs"
+      })
+    : undefined,
   Number(process.env.NOMSOD_AGENT_DRAIN_TIMEOUT_MS || 300_000)
 );
 
@@ -117,12 +137,31 @@ const workersExtensionManager = new WorkersExtensionManager({
   discoverPeerIps: discoverTailscalePeerAddresses
 });
 
+function parseHttpCloseHeader(value: string | string[] | undefined): number | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1_000 && parsed <= 4_999 ? parsed : undefined;
+}
+
+function parseRetryAfterMs(value: string | string[] | undefined): number | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (!raw) return undefined;
+  const seconds = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+  return Math.min(seconds * 1_000, 300_000);
+}
+
 async function run(): Promise<void> {
-  void consumeLockAfterLogonFlag(root).then(locked => {
-    if (locked) console.log("[agent-guardian] locked interactive workstation per one-shot auto-logon flag");
-  });
+  if (!miniMode) {
+    void consumeLockAfterLogonFlag(root).then(locked => {
+      if (locked) console.log("[agent-guardian] locked interactive workstation per one-shot auto-logon flag");
+    });
+  }
   await workerManager.initialize();
-  workersExtensionManager.start();
+  if (!miniMode) {
+    workersExtensionManager.start();
+  }
   healthServer = await startAgentHealthServer({
     root,
     version,
@@ -197,16 +236,19 @@ async function run(): Promise<void> {
   }
 
   const connect = (gatewayUrl: string) => {
-    if (stopping || !gatewayUrls.has(gatewayUrl) || reconnectScheduler?.hasPending(gatewayUrl)
+    if (stopping || !gatewayUrls.has(gatewayUrl) || haltedGateways.has(gatewayUrl)
+      || reconnectScheduler?.hasPending(gatewayUrl)
       || fallbackProbeScheduler?.hasPending(gatewayUrl)
       || connectingGateways.has(gatewayUrl) || connectedGateways.has(gatewayUrl)) return;
-    if (isFallbackGatewayUrl(gatewayUrl) && shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) return;
+    if (!miniMode && isFallbackGatewayUrl(gatewayUrl) && shouldParkFallbackGateway(gatewayUrl, connectedGateways, hubIdByGatewayUrl)) return;
     connectingGateways.add(gatewayUrl);
 
+    const activeToken = identity.deviceToken || (miniMode ? process.env.NOMSOD_DEVICE_TOKEN?.trim() : undefined);
     const ws = new WebSocket(gatewayUrl, {
       handshakeTimeout: 15_000,
       perMessageDeflate: false,
-      lookup: resilientLookup as never
+      lookup: resilientLookup as never,
+      ...(miniMode && activeToken ? { headers: { Authorization: `Bearer ${activeToken}` } } : {})
     });
     sockets.add(ws);
     socketByGatewayUrl.set(gatewayUrl, ws);
@@ -217,7 +259,8 @@ async function run(): Promise<void> {
     let staleTimer: NodeJS.Timeout | undefined;
     let probeTimer: NodeJS.Timeout | undefined;
     let helloSent = false;
-    const isFallback = isFallbackGatewayUrl(gatewayUrl);
+    let disconnected = false;
+    const isFallback = !miniMode && isFallbackGatewayUrl(gatewayUrl);
 
     const send = (message: AgentToGateway) => {
       if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
@@ -229,14 +272,74 @@ async function run(): Promise<void> {
       if (probeTimer) clearTimeout(probeTimer);
     };
 
+    const handleDisconnect = (code: number, reasonText: string, retryAfterMs?: number) => {
+      if (disconnected) return;
+      disconnected = true;
+      connectingGateways.delete(gatewayUrl);
+      connectedGateways.delete(gatewayUrl);
+      hubIdByGatewayUrl.delete(gatewayUrl);
+      sockets.delete(ws);
+      if (socketByGatewayUrl.get(gatewayUrl) === ws) socketByGatewayUrl.delete(gatewayUrl);
+      cleanupTimers();
+      if (stopping || !gatewayUrls.has(gatewayUrl)) return;
+
+      const disposition = classifyGatewayCloseCode(code, reconnectScheduler?.getAttempt(gatewayUrl) ?? 0);
+      if (disposition.action === "halt") {
+        haltedGateways.set(gatewayUrl, { code: disposition.code, reason: disposition.reason });
+        reconnectScheduler?.reset(gatewayUrl);
+        fallbackProbeScheduler?.reset(gatewayUrl);
+        console.error(
+          `[agent-guardian] permanently halting reconnects to ${gatewayUrl} code=${disposition.code} reason=${reasonText || disposition.reason}; re-enroll or update the agent`
+        );
+        return;
+      }
+
+      if (!miniMode) {
+        if (!isFallback) {
+          resetFallbackProbes();
+        }
+        scheduleFallbackConnections(250);
+
+        if (isFallback && parkedSockets.has(ws)) {
+          reconnectScheduler?.reset(gatewayUrl);
+          fallbackProbeScheduler?.schedule(gatewayUrl);
+          return;
+        }
+      }
+
+      const useClassifiedDelay = miniMode || disposition.tier === "suspended";
+      const delayOverride = useClassifiedDelay
+        ? retryAfterMs !== undefined
+          ? Math.max(disposition.delayMs, retryAfterMs)
+          : disposition.delayMs
+        : retryAfterMs;
+      const delay = reconnectScheduler?.schedule(gatewayUrl, delayOverride);
+      if (delay !== undefined) {
+        console.warn(
+          `[agent-guardian] disconnected ${gatewayUrl} code=${code} reason=${reasonText || "-"}; reconnect in ${delay}ms`
+        );
+      }
+    };
+
     const sendHello = () => {
       if (helloSent || ws.readyState !== WebSocket.OPEN) return;
       helloSent = true;
+      if (miniMode) {
+        send({
+          type: "hello",
+          ...(activeToken ? { token: activeToken } : {}),
+          agentVersion: version,
+          protocolVersion: AGENT_PROTOCOL_VERSION
+        });
+        return;
+      }
       send({
         type: "hello",
         device: descriptor,
         deviceToken: identity.deviceToken,
-        pairingToken: pairingToken || undefined
+        pairingToken: pairingToken || undefined,
+        agentVersion: version,
+        protocolVersion: AGENT_PROTOCOL_VERSION
       });
     };
 
@@ -319,6 +422,21 @@ async function run(): Promise<void> {
         return;
       }
 
+      if (message.type === "welcome") {
+        connectingGateways.delete(gatewayUrl);
+        connectedGateways.add(gatewayUrl);
+        reconnectScheduler?.reset(gatewayUrl);
+        console.log(
+          `[agent-guardian] connected to Mini gateway: ${gatewayUrl} (wireDeviceId=${message.wireDeviceId})`
+        );
+        if (message.outdated) {
+          console.warn(
+            `[agent-guardian] agent version ${version} is outdated; download the latest bundle from your Mini portal`
+          );
+        }
+        return;
+      }
+
       if (message.type === "ready") {
         connectingGateways.delete(gatewayUrl);
         connectedGateways.add(gatewayUrl);
@@ -379,36 +497,22 @@ async function run(): Promise<void> {
 
     ws.on("pong", () => liveness.received());
 
+    ws.on("unexpected-response", (_req, res) => {
+      const statusCode = res.statusCode ?? 0;
+      const closeCode = parseHttpCloseHeader(res.headers["x-nomsod-close-code"]);
+      const retryAfterMs = parseRetryAfterMs(res.headers["retry-after"]);
+      res.resume();
+      try { res.destroy(); } catch {}
+      const effectiveCode = closeCode ?? (statusCode === 401 || statusCode === 403 ? 4008 : 1006);
+      handleDisconnect(effectiveCode, `http_${statusCode}`, retryAfterMs);
+    });
+
     ws.on("error", error => {
       console.warn(`[agent-guardian] websocket error ${gatewayUrl}:`, error.message);
     });
 
     ws.on("close", (code, reason) => {
-      connectingGateways.delete(gatewayUrl);
-      connectedGateways.delete(gatewayUrl);
-      hubIdByGatewayUrl.delete(gatewayUrl);
-      sockets.delete(ws);
-      if (socketByGatewayUrl.get(gatewayUrl) === ws) socketByGatewayUrl.delete(gatewayUrl);
-      cleanupTimers();
-      if (stopping || !gatewayUrls.has(gatewayUrl)) return;
-
-      if (!isFallback) {
-        resetFallbackProbes();
-      }
-      scheduleFallbackConnections(250);
-
-      if (isFallback && parkedSockets.has(ws)) {
-        reconnectScheduler?.reset(gatewayUrl);
-        fallbackProbeScheduler?.schedule(gatewayUrl);
-        return;
-      }
-
-      const delay = reconnectScheduler?.schedule(gatewayUrl);
-      if (delay !== undefined) {
-        console.warn(
-          `[agent-guardian] disconnected ${gatewayUrl} code=${code} reason=${reason.toString() || "-"}; reconnect in ${delay}ms`
-        );
-      }
+      handleDisconnect(code, reason.toString());
     });
   };
 
@@ -483,25 +587,29 @@ async function run(): Promise<void> {
         }
       }
       for (const url of gatewayUrls) connect(url);
-      scheduleFallbackConnections(100);
+      if (!miniMode) {
+        scheduleFallbackConnections(100);
+      }
     }
   }, sleepCheckIntervalMs);
   sleepDetectorTimer.unref();
 
   for (const gatewayUrl of gatewayUrls) {
-    if (!isFallbackGatewayUrl(gatewayUrl)) connect(gatewayUrl);
+    if (miniMode || !isFallbackGatewayUrl(gatewayUrl)) connect(gatewayUrl);
   }
 
-  scheduleFallbackConnections();
-  void discoverAndConnectPeers().catch(error => {
-    console.warn("[agent-guardian] initial peer discovery error:", error instanceof Error ? error.message : String(error));
-  });
-  peerDiscoveryTimer = setInterval(() => {
+  if (!miniMode) {
+    scheduleFallbackConnections();
     void discoverAndConnectPeers().catch(error => {
-      console.warn("[agent-guardian] periodic peer discovery error:", error instanceof Error ? error.message : String(error));
+      console.warn("[agent-guardian] initial peer discovery error:", error instanceof Error ? error.message : String(error));
     });
-  }, 30_000);
-  peerDiscoveryTimer.unref();
+    peerDiscoveryTimer = setInterval(() => {
+      void discoverAndConnectPeers().catch(error => {
+        console.warn("[agent-guardian] periodic peer discovery error:", error instanceof Error ? error.message : String(error));
+      });
+    }, 30_000);
+    peerDiscoveryTimer.unref();
+  }
 
   if (sshMeshEnabled) {
     void refreshAndBroadcastLocalSshMesh(false);
@@ -611,7 +719,7 @@ async function shutdown(): Promise<void> {
   await Promise.all([
     jobManager.cancelAll(),
     workerManager.shutdown(),
-    workersExtensionManager.stop(),
+    ...(miniMode ? [] : [workersExtensionManager.stop()]),
     new Promise<void>(resolve => {
       if (!healthServer) {
         resolve();

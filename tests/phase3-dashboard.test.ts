@@ -264,7 +264,7 @@ describe("Phase 3 — Dashboard UX, Command Palette, Release Cockpit & All /dash
     };
 
     // 1. Authenticated HTML contains Command Palette, custom dialog, smart polling, and NO native prompt/confirm
-    const html = await (await fetch(`${baseUrl}/`, { headers: { cookie: dashCookie } })).text();
+    const html = await (await fetch(`${baseUrl}/main`, { headers: { cookie: dashCookie } })).text();
     expect(html).toContain("cmdBackdrop");
     expect(html).toContain("dialogBackdrop");
     expect(html).toContain("document.hidden");

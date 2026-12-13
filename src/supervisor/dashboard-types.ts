@@ -1,4 +1,5 @@
 import type { OAuthService } from "../gateway/oauth.js";
+import type { DeviceCategory } from "../shared/device-visibility.js";
 import type {
   SshTargetKeySyncSummary,
   SshTargetProbeResult,
@@ -7,6 +8,8 @@ import type {
   SshTargetSetupCommands
 } from "../shared/ssh-target-types.js";
 import type { ClusterSecretsStore } from "./cluster-secrets-store.js";
+import type { WorkersHealthProbeFn } from "./dashboard-launcher.js";
+import type { MiniFederationService } from "./mini-federation.js";
 import type { ClusterMemoryStore } from "./memory-store.js";
 import type { ClusterProfileStore } from "./profile-store.js";
 import type { ClusterRelayStore } from "./relay-store.js";
@@ -170,7 +173,14 @@ export interface DashboardDeps {
     online: boolean;
     capabilities?: string[];
     lastSeenAt?: string;
+    deviceKind?: DeviceCategory;
+    isMiniNode?: boolean;
   }>;
+  miniFederation?: MiniFederationService;
+  adminMiniPublicUrl?: string;
+  workersTargets?: () => string[];
+  workersProbeFn?: WorkersHealthProbeFn;
+  workersProbeTimeoutMs?: number;
   listDeviceInventory?: () => Promise<DashboardDeviceInventoryItem[]>;
   isTunnelReady: () => boolean;
   isRuntimeAlive: () => boolean;

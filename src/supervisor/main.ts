@@ -19,6 +19,7 @@ import { ClusterSessionStore } from "./session-store.js";
 import { ClusterMemoryStore } from "./memory-store.js";
 import { CoordinationStore } from "./coordination-store.js";
 import { ClusterDashboard } from "./dashboard.js";
+import { createMiniFederationFromEnv, excludeMiniDevices } from "./mini-federation.js";
 import {
   createCoalescedShutdownRunner,
   executeSupervisorShutdown,
@@ -597,7 +598,9 @@ const dashboard = new ClusterDashboard({
   sshTargetStore,
   upstreamMcpStore,
   relayStore,
-  clusterSecretsStore
+  clusterSecretsStore,
+  miniFederation: createMiniFederationFromEnv(process.env) ?? undefined,
+  adminMiniPublicUrl: process.env.NOMSOD_MINI_ADMIN_URL?.trim() || undefined
 });
 const runtimeManager = new RuntimeManager(
   root,
@@ -610,7 +613,10 @@ const runtimeManager = new RuntimeManager(
 
 await runtimeManager.initialize();
 
-const deviceIds = () => hub.listDevices().filter(d => !d.isSupportGuest).map(device => device.deviceId);
+const deviceIds = () =>
+  excludeMiniDevices(hub.listDevices())
+    .filter(d => !d.isSupportGuest)
+    .map(device => device.deviceId);
 const clusterMonitor = new ClusterMonitor({
   resolvePeers: resolveDistributionPeers,
   localDeviceIds: deviceIds,

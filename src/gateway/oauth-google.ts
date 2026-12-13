@@ -389,8 +389,18 @@ export async function handleGoogleCallback(
     }
     const dashToken = signClusterToken("ndsh1", { email: claimResult.email }, key, 12 * 3600);
     const dashCookie = ctx.buildDashboardCookie(dashToken, 12 * 3600);
+    const rawNext = typeof stateRecord.state === "string" ? stateRecord.state : "";
+    const redirectLocation =
+      rawNext.startsWith("/") &&
+      !rawNext.startsWith("//") &&
+      !rawNext.includes("\\") &&
+      !/[\u0000-\u001f\u007f]/.test(rawNext) &&
+      /^\/(?:main|dashboard|mini(?:\/.*)?|workers(?:\/.*)?)(?:\?.*)?$/.test(rawNext) &&
+      rawNext.length <= 512
+        ? rawNext
+        : "/";
     res.writeHead(302, {
-      location: "/",
+      location: redirectLocation,
       "cache-control": "no-store",
       "set-cookie": [clearCookie, dashCookie]
     });

@@ -301,7 +301,7 @@ export class OAuthService {
     return { email };
   }
 
-  startDashboardGoogleLogin(res: ServerResponse): void {
+  startDashboardGoogleLogin(res: ServerResponse, nextPath?: string): void {
     if (!this.googleAuth) {
       res.writeHead(503, {
         "content-type": "text/plain; charset=utf-8",
@@ -312,11 +312,21 @@ export class OAuthService {
     }
     const oidcNonce = randomBytes(16).toString("base64url");
     const browserBind = randomBytes(16).toString("base64url");
+    const safeNext =
+      typeof nextPath === "string" &&
+      nextPath.startsWith("/") &&
+      !nextPath.startsWith("//") &&
+      !nextPath.includes("\\") &&
+      !/[\u0000-\u001f\u007f]/.test(nextPath) &&
+      /^\/(?:main|dashboard|mini(?:\/.*)?|workers(?:\/.*)?)(?:\?.*)?$/.test(nextPath) &&
+      nextPath.length <= 512
+        ? nextPath
+        : "";
     const gState = this.store.issueGoogleAuthState({
       flow: "dashboard",
       clientId: "nomsod-dashboard",
       redirectUri: `${this.publicBase}/`,
-      state: "",
+      state: safeNext,
       codeChallenge: "",
       scope: "dashboard",
       resource: `${this.publicBase}/`,

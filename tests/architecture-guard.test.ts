@@ -142,8 +142,34 @@ describe("Architecture guardrails (AGENTS.md)", () => {
         if (layer === "shared" && targetLayer !== "shared") {
           violations.push(`${rel} -> ${targetRel} (shared/ must be a leaf layer)`);
         }
-        if (layer === "agent" && (targetLayer === "supervisor" || targetLayer === "gateway" || targetLayer === "bootstrap")) {
+        if (layer === "dashboard-ui" && targetLayer !== "dashboard-ui" && targetLayer !== "shared") {
+          violations.push(`${rel} -> ${targetRel} (dashboard-ui/ may only import shared/)`);
+        }
+        if (
+          layer === "agent" &&
+          (targetLayer === "mini" ||
+            targetLayer === "dashboard-ui" ||
+            targetLayer === "supervisor" ||
+            targetLayer === "gateway" ||
+            targetLayer === "bootstrap")
+        ) {
           violations.push(`${rel} -> ${targetRel} (agent/ must not import ${targetLayer}/)`);
+        }
+        if (layer === "mini") {
+          if (targetLayer === "bootstrap") {
+            violations.push(`${rel} -> ${targetRel} (mini/ must not import bootstrap/)`);
+          }
+          if (
+            targetRel.startsWith("supervisor/dashboard") ||
+            targetRel.startsWith("supervisor/control-http-server") ||
+            targetRel.startsWith("supervisor/public-http-server") ||
+            targetRel.includes("workers")
+          ) {
+            violations.push(`${rel} -> ${targetRel} (mini/ must not import Main dashboard/HTTP/workers modules)`);
+          }
+        }
+        if (layer === "supervisor" && targetLayer === "mini") {
+          violations.push(`${rel} -> ${targetRel} (supervisor/ must not import mini/ runtime internals)`);
         }
         if ((layer === "supervisor" || layer === "gateway") && targetLayer === "bootstrap") {
           violations.push(`${rel} -> ${targetRel} (${layer}/ must not import bootstrap/)`);

@@ -1,0 +1,111 @@
+# Nomsod Mini standalone deployment stack for Synology DS920+ (kernel 4.4.302+ x86_64, Docker 24.0.2).
+# Verified host cgroup gaps:
+#   - CpuCfsQuota=false -> NEVER set `cpus:`; use `cpuset` + `cpu_shares` instead.
+#   - PidsLimit=false   -> NEVER set `pids_limit:`; use `ulimits.nproc` with DISTINCT UIDs per container.
+# Zero host ports are published; all ingress flows through the dedicated Cloudflare Tunnel sidecar.
+
+services:
+  nomsod-mini:
+    image: nomsod-mini:local
+    build:
+      context: ../..
+      dockerfile: deploy/nomsod-mini/Dockerfile
+    container_name: nomsod-mini
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpuset: "3"
+    cpu_shares: 256
+    mem_limit: 512m
+    memswap_limit: 512m
+    ulimits:
+      nproc:
+        soft: 64
+        hard: 64
+      nofile:
+        soft: 1024
+        hard: 2048
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    env_file:
+      - ./.env
+    environment:
+      NODE_ENV: production
+      NOMSOD_MINI_DATA_DIR: /data
+      NOMSOD_MINI_AGENT_BUNDLE_DIR: /app/dist/mini-agent
+      NOMSOD_MINI_BIND_HOST: 0.0.0.0
+      NOMSOD_MINI_PORT: "3220"
+      NODE_OPTIONS: --max-old-space-size=256
+      MALLOC_ARENA_MAX: "2"
+      UV_USE_IO_URING: "0"
+    volumes:
+      - /volume1/docker/nomsod-mini/data:/data:rw
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3220/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - nomsod_mini_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  nomsod-mini-tunnel:
+    # Pinned to cloudflared 2026.12.0 (built 2026-12-03-15:07 UTC), verified cached & runnable on KKSM2.
+    image: cloudflare/cloudflared@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    container_name: nomsod-mini-tunnel
+    restart: unless-stopped
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+    # Distinct UID from nomsod-mini (10001) so kernel per-UID RLIMIT_NPROC pools stay isolated.
+    user: "10002:10002"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpuset: "3"
+    cpu_shares: 128
+    mem_limit: 128m
+    memswap_limit: 128m
+    ulimits:
+      nproc:
+        soft: 64
+        hard: 64
+      nofile:
+        soft: 1024
+        hard: 2048
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?CF_TUNNEL_TOKEN is required}
+    depends_on:
+      nomsod-mini:
+        condition: service_healthy
+    networks:
+      - nomsod_mini_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  nomsod_mini_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-nomsod-mini

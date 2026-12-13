@@ -59,7 +59,7 @@ describe("Phase 32 upgrades (v0.4.142)", () => {
     expect(controlRoutes).toContain("ALLOWED_RELAY_EVENTS");
 
     const activityUi = fs.readFileSync(
-      path.resolve("src/supervisor/dashboard-client-activity-and-install.ts"),
+      path.resolve("src/dashboard-ui/client-activity-and-install.ts"),
       "utf8"
     );
     expect(activityUi).toContain("activityReqId");
