@@ -82,6 +82,7 @@ export async function executeBrowserWaitFor(
   ctx: BrowserPageActionsContext
 ): Promise<BrowserWaitResult> {
   await ctx.ensureBrowser();
+  ctx.assertNoActiveDialog();
   const timeout = Math.min(Math.max(params.timeoutMs || 10000, 200), 30000);
   const started = Date.now();
 
@@ -144,6 +145,7 @@ export async function executeBrowserWaitFor(
 
   const needsDomCheck = hasSelectorOrTarget || hasText || hasTextGone || hasUrlContains;
   while (Date.now() - started < timeout) {
+    ctx.assertNoActiveDialog();
     let domOk = true;
     if (needsDomCheck) {
       const result = await ctx.send("Runtime.evaluate", { expression, returnByValue: true }, 5000);
@@ -250,7 +252,11 @@ export async function executeBrowserSelectOption(
       const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
       const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
       let el = __nomsodFindElement(primarySpec);
-      if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+      if (!el && fallbackSpec) {
+        const healed = __nomsodFindUniqueFallback(fallbackSpec, ${JSON.stringify(spec.rawLabel)});
+        if (healed.error) return { ok: false, error: healed.error };
+        el = healed.el;
+      }
       if (!el || el.tagName.toLowerCase() !== 'select') {
         return { ok: false, error: 'Select element not found: ' + ${JSON.stringify(spec.rawLabel)} };
       }
@@ -302,6 +308,7 @@ export async function executeBrowserUploadFiles(
 ): Promise<BrowserUploadFilesResult> {
   const files = await validateUploadFiles(params.files);
   await ctx.ensureBrowser();
+  ctx.assertNoActiveDialog();
 
   // Atomic file-chooser interception mode for SPA proxy upload buttons (always disarmed in finally)
   if (params.triggerSelector || params.triggerTarget) {

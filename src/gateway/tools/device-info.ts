@@ -21,9 +21,6 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
     hub,
     securedToolConfig,
     readOnlyAnnotations,
-    writeAnnotations,
-    destructiveAnnotations,
-    tryCreatePreviewLink,
     forbidDefaultAuditFallback,
     productName
   } = ctx;
@@ -37,11 +34,11 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         description:
           `List computers connected to ${brand}. By default (when include is omitted, including for requests like 'my computers' or 'all my devices'), returns full entries only for core cluster agents and SSH targets while hiding support guests and external mini nodes behind count summaries. Only pass include (e.g. ['support'] or ['mini']) or clusterId when the user explicitly asks to inspect those remote categories. Device names are discovered at runtime and are never hardcoded.`,
         inputSchema: z.object({
-          include: z.array(z.enum(DEVICE_INCLUDE_FILTERS)).max(5).optional(),
-          query: z.string().max(120).optional(),
-          clusterId: z.string().max(120).optional(),
-          limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
-          offset: z.number().int().min(0).max(MAX_LIST_OFFSET).optional()
+          include: z.array(z.enum(DEVICE_INCLUDE_FILTERS)).max(5).optional().describe("Optional device categories to expand (e.g. 'core', 'ssh', 'support', 'mini', 'all')."),
+          query: z.string().max(120).optional().describe("Case-insensitive substring filter matching deviceId, displayName, or hostname (max 120 chars)."),
+          clusterId: z.string().max(120).optional().describe("Optional logical cluster ID filter (max 120 chars)."),
+          limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional().describe(`Maximum number of devices to return (1-${MAX_LIST_LIMIT}).`),
+          offset: z.number().int().min(0).max(MAX_LIST_OFFSET).optional().describe(`Pagination offset into the matched device list (0-${MAX_LIST_OFFSET}).`)
         })
       },
       readOnlyAnnotations
@@ -62,9 +59,9 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         description:
           "Measure live round-trip latency (latencyMs) to a connected computer's Agent Guardian. When deviceId is omitted, pings online core cluster agents only (up to 50 sorted by deviceId), excluding support guests, mini nodes, and agentless SSH targets unless opted in via include. Passing an explicit deviceId always pings that target directly.",
         inputSchema: z.object({
-          deviceId: z.string().min(1).optional(),
-          timeoutMs: z.number().int().min(1000).max(30_000).optional(),
-          include: z.array(z.enum(PING_INCLUDE_FILTERS)).max(4).optional()
+          deviceId: z.string().min(1).optional().describe("Target device ID; omit to fan-out ping online core cluster agents."),
+          timeoutMs: z.number().int().min(1000).max(30_000).optional().describe("Per-device ping timeout in milliseconds (1000-30000, default 10000)."),
+          include: z.array(z.enum(PING_INCLUDE_FILTERS)).max(4).optional().describe("Optional device categories to include in fan-out ping when deviceId is omitted.")
         })
       },
       readOnlyAnnotations
@@ -136,12 +133,12 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         description:
           "Read recent tool execution entries from the gateway's redacted JSONL audit log (read-only). Supports filtering by tool, deviceId, reqId, or errorsOnly.",
         inputSchema: z.object({
-          limit: z.number().int().min(1).max(100).optional(),
-          errorsOnly: z.boolean().optional(),
-          tool: z.string().min(1).max(120).optional(),
-          deviceId: z.string().min(1).max(128).optional(),
-          reqId: z.string().min(1).max(128).optional(),
-          includeArgs: z.boolean().optional()
+          limit: z.number().int().min(1).max(100).optional().describe("Maximum audit entries to return (1-100, default 25)."),
+          errorsOnly: z.boolean().optional().describe("If true, return only failed tool invocations."),
+          tool: z.string().min(1).max(120).optional().describe("Filter by exact MCP tool name (max 120 chars)."),
+          deviceId: z.string().min(1).max(128).optional().describe("Filter by target deviceId (max 128 chars)."),
+          reqId: z.string().min(1).max(128).optional().describe("Filter by MCP request correlation ID (max 128 chars)."),
+          includeArgs: z.boolean().optional().describe("If true, include redacted tool arguments in each entry (default false).")
         })
       },
       readOnlyAnnotations
@@ -181,7 +178,7 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         title: "Get computer system information",
         description: "Read system information from a connected computer.",
         inputSchema: z.object({
-          deviceId: z.string().min(1)
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers.")
         })
       },
       readOnlyAnnotations
@@ -197,10 +194,10 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
         description:
           "List running processes on a connected computer (read-only), sorted by memory or CPU usage. Excludes raw command-line arguments to protect secrets.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          sortBy: z.enum(["memory", "cpu"]).optional(),
-          limit: z.number().int().min(1).max(100).optional(),
-          filter: z.string().min(1).max(120).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          sortBy: z.enum(["memory", "cpu"]).optional().describe("Sort order for process list ('memory' or 'cpu')."),
+          limit: z.number().int().min(1).max(100).optional().describe("Maximum number of processes to return (1-100)."),
+          filter: z.string().min(1).max(120).optional().describe("Case-insensitive substring filter on process name (max 120 chars).")
         })
       },
       readOnlyAnnotations

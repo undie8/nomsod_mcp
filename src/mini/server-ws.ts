@@ -222,6 +222,23 @@ function attachMiniPreAuthSocket(
           lease.release();
           return;
         }
+        const postAcquireCheck = evaluateDeviceTokenPreCheck(deps.context, deps.now, token);
+        if (!postAcquireCheck.ok) {
+          lease.release();
+          ws.close(postAcquireCheck.closeCode, postAcquireCheck.reason);
+          return;
+        }
+        const liveDevice = deps.context.registry.findDeviceByToken(token);
+        if (
+          !liveDevice ||
+          liveDevice.status !== "active" ||
+          liveDevice.clusterId !== device.clusterId ||
+          liveDevice.innerDeviceId !== device.innerDeviceId
+        ) {
+          lease.release();
+          ws.close(MINI_WS_CLOSE_CODES.DEVICE_REVOKED, "device_revoked");
+          return;
+        }
         const regResult = deps.context.hub.registerDeviceSocket({
           clusterId: device.clusterId,
           innerDeviceId: device.innerDeviceId,

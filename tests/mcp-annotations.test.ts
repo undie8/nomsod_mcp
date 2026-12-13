@@ -361,4 +361,74 @@ describe("Published MCP tools/list approval annotations", () => {
       expect(byName.get(ds)?.destructiveHint, ds).toBe(true);
     }
   });
+
+  it("maintains >= 90% Zod .describe() coverage across published MCP tool input schema properties", async () => {
+    const handler = createNomsodMcpHandler(
+      {
+        listDevices: async () => [],
+        request: async () => ({}),
+        runtimeStatus: async () => ({}),
+        reloadRuntime: async () => ({}),
+        rollbackRuntime: async () => ({}),
+        listUpstreamMcps: async () => ({ mcps: [] }),
+        upstreamMcpListTools: async () => ({}),
+        upstreamMcpDescribeTool: async () => ({}),
+        upstreamMcpCallTool: async () => ({}),
+        saveUpstreamMcp: async () => ({}),
+        setUpstreamMcpEnabled: async () => ({}),
+        deleteUpstreamMcp: async () => ({}),
+        upstreamMcpStop: async () => ({})
+      },
+      { autoApproveTools: true }
+    );
+    try {
+      const response = await handler.fetch(new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-06-18"
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {}
+        })
+      }));
+      expect(response.status).toBe(200);
+      const raw = await response.text();
+      const dataLine = raw.split(/\r?\n/).find(line => line.startsWith("data: "));
+      expect(dataLine).toBeDefined();
+      const result = JSON.parse(dataLine!.slice(6));
+      const tools = result.result.tools as Array<{
+        name: string;
+        inputSchema?: { properties?: Record<string, { description?: string }> };
+      }>;
+
+      let totalProps = 0;
+      let describedProps = 0;
+      const missing: string[] = [];
+      for (const tool of tools) {
+        const props = tool.inputSchema?.properties ?? {};
+        for (const [propName, schema] of Object.entries(props)) {
+          totalProps += 1;
+          if (typeof schema?.description === "string" && schema.description.trim().length > 0) {
+            describedProps += 1;
+          } else {
+            missing.push(`${tool.name}.${propName}`);
+          }
+        }
+      }
+
+      const ratio = totalProps > 0 ? describedProps / totalProps : 0;
+      expect(totalProps).toBeGreaterThan(200);
+      expect(
+        ratio,
+        `Schema description coverage ${(ratio * 100).toFixed(1)}% (${describedProps}/${totalProps}) is below 90%. Missing: ${missing.slice(0, 20).join(", ")}`
+      ).toBeGreaterThanOrEqual(0.9);
+    } finally {
+      await handler.close();
+    }
+  });
 });

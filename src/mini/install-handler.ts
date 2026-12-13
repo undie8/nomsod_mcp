@@ -1,4 +1,5 @@
-import { createReadStream, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, lstatSync, readFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
@@ -52,8 +53,9 @@ export interface MiniInstallHandlerOptions {
 }
 
 /**
- * Synchronously validates `manifest.json` and verifies `agent-bundle.tgz` exists with the
- * declared byte length inside `bundleDir`. Fails closed (`null`) if absent, symlinked, or invalid.
+ * Synchronously validates `manifest.json` and verifies `agent-bundle.tgz` exists as a regular
+ * non-symlink file with the declared byte length and SHA-256 digest inside `bundleDir`.
+ * Fails closed (`null`) if absent, symlinked, tampered, or invalid.
  */
 export function readMiniAgentBundleManifestSync(
   bundleDir: string | undefined
@@ -63,11 +65,23 @@ export function readMiniAgentBundleManifestSync(
   const manifestPath = path.join(resolvedDir, MINI_AGENT_MANIFEST_FILENAME);
   const bundlePath = path.join(resolvedDir, MINI_AGENT_BUNDLE_FILENAME);
   try {
+    const manifestStat = lstatSync(manifestPath);
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+      return null;
+    }
     const raw = readFileSync(manifestPath, "utf8");
     const parsed = MiniAgentBundleManifestSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) return null;
-    const bundleStat = statSync(bundlePath);
-    if (!bundleStat.isFile() || bundleStat.size !== parsed.data.sizeBytes) {
+    const bundleStat = lstatSync(bundlePath);
+    if (
+      bundleStat.isSymbolicLink() ||
+      !bundleStat.isFile() ||
+      bundleStat.size !== parsed.data.sizeBytes
+    ) {
+      return null;
+    }
+    const actualSha = createHash("sha256").update(readFileSync(bundlePath)).digest("hex");
+    if (actualSha !== parsed.data.sha256) {
       return null;
     }
     return parsed.data;

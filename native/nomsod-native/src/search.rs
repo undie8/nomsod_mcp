@@ -202,9 +202,27 @@ pub fn find_column_utf16(
         let byte_idx = line.find(query)?;
         return Some(line[..byte_idx].encode_utf16().count() + 1);
     }
+    if line.is_ascii() {
+        let line_lower = line.to_ascii_lowercase();
+        let byte_idx = line_lower.find(query_lower)?;
+        return Some(byte_idx + 1);
+    }
     let line_lower = line.to_lowercase();
-    let byte_idx = line_lower.find(query_lower)?;
-    Some(line_lower[..byte_idx].encode_utf16().count() + 1)
+    let match_lower_byte = line_lower.find(query_lower)?;
+    let mut orig_utf16_col = 0usize;
+    let mut lower_bytes = 0usize;
+    for ch in line.chars() {
+        if lower_bytes >= match_lower_byte {
+            break;
+        }
+        let ch_lower_len: usize = ch.to_lowercase().map(|c| c.len_utf8()).sum();
+        if lower_bytes + ch_lower_len > match_lower_byte {
+            break;
+        }
+        lower_bytes += ch_lower_len;
+        orig_utf16_col += ch.len_utf16();
+    }
+    Some(orig_utf16_col + 1)
 }
 
 struct ScanContext<'a> {

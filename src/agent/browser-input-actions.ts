@@ -140,8 +140,14 @@ export async function executeBrowserClick(
         let el = __nomsodFindElement(primarySpec);
         let healedRef = false;
         if (!el && fallbackSpec) {
-          el = __nomsodFindElement(fallbackSpec);
-          if (el) healedRef = true;
+          const healed = __nomsodFindUniqueFallback(fallbackSpec, ${JSON.stringify(spec.rawLabel)});
+          if (healed.error) {
+            return { success: false, error: healed.error };
+          }
+          if (healed.el) {
+            el = healed.el;
+            healedRef = true;
+          }
         }
         if (!el) {
           return {
@@ -323,6 +329,9 @@ export async function executeBrowserHover(
   const expression = buildHoverPointExpression({ spec, fallbackSemantic });
   const result = await ctx.send("Runtime.evaluate", { expression, returnByValue: true });
   const point = asCdpRecord(result?.result?.value);
+  if (typeof point.error === "string" && point.error) {
+    throw new Error(point.error);
+  }
   if (typeof point.x !== "number" || typeof point.y !== "number") {
     throw new Error("Hover target missing or hidden: " + spec.rawLabel);
   }

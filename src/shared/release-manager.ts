@@ -162,15 +162,6 @@ export class ReleaseManager {
     });
   }
 
-  private async hasPrebuiltEntry(): Promise<boolean> {
-    try {
-      await fs.access(path.join(this.root, this.builtEntryRelativePath));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   async runTypecheck(timeoutMs = 240_000): Promise<CommandResult> {
     if (this.isPrebuiltBundle) {
       const bundlePath = path.join(this.root, this.entryRelativePath);
@@ -185,17 +176,12 @@ export class ReleaseManager {
     const tscCli = path.join(this.root, "node_modules", "typescript", "bin", "tsc");
     const project = path.join(this.root, "tsconfig.json");
 
-    const result = await this.runProcess(
+    return this.runProcess(
       process.execPath,
       [tscCli, "--noEmit", "-p", project],
       this.root,
       timeoutMs
     );
-    if (!result.ok && result.timedOut && (await this.hasPrebuiltEntry())) {
-      console.warn(`[release-manager] typecheck timed out after ${timeoutMs}ms; proceeding with prebuilt dist`);
-      return { ok: true, stdout: result.stdout, stderr: result.stderr, timedOut: true };
-    }
-    return result;
   }
 
   private async buildSnapshot(dir: string, timeoutMs = 240_000): Promise<void> {
@@ -211,18 +197,14 @@ export class ReleaseManager {
     );
 
     if (!built.ok) {
-      if (built.timedOut && (await this.hasPrebuiltEntry())) {
-        console.warn(`[release-manager] snapshot build timed out after ${timeoutMs}ms; copying prebuilt dist`);
-        await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
-        await fs.cp(path.join(this.root, "dist"), outDir, { recursive: true, force: true });
-      } else {
-        throw new Error(
-          "Release snapshot build failed:\n" +
-          built.stdout.slice(-4_000) +
-          "\n" +
-          built.stderr.slice(-8_000)
-        );
-      }
+      throw new Error(
+        (built.timedOut
+          ? `Release snapshot build timed out after ${timeoutMs}ms:\n`
+          : "Release snapshot build failed:\n") +
+        built.stdout.slice(-4_000) +
+        "\n" +
+        built.stderr.slice(-8_000)
+      );
     }
 
     const builtMain = path.join(dir, this.builtEntryRelativePath);

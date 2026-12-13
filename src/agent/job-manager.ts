@@ -53,22 +53,64 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 export class JobManager {
   private jobs = new Map<string, InternalJob>();
   private maxBufferLines: number;
+  private maxRunningJobs: number;
+  private startingJobs = 0;
   private maxBufferBytes = 256 * 1024; // 256KB
   private ttlMs = 60 * 60 * 1000; // 1 hour
   private maxCompletedJobs = 200;
 
-  constructor(options?: { maxBufferLines?: number }) {
+  constructor(options?: { maxBufferLines?: number; maxRunningJobs?: number }) {
     this.maxBufferLines = options?.maxBufferLines && options.maxBufferLines > 0
       ? Math.trunc(options.maxBufferLines)
       : 1000;
+    this.maxRunningJobs = options?.maxRunningJobs && options.maxRunningJobs > 0
+      ? Math.trunc(options.maxRunningJobs)
+      : 32;
     // Periodically clean up old jobs
     setInterval(() => this.pruneJobs(), 5 * 60 * 1000).unref();
+  }
+
+  private countRunningJobs(): number {
+    let running = 0;
+    for (const job of this.jobs.values()) {
+      if (job.status === "running") running += 1;
+    }
+    return running;
+  }
+
+  private waitForProcessExit(proc: ChildProcess | undefined, timeoutMs: number): Promise<boolean> {
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    if (timeoutMs <= 0) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const done = (exited: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.off("exit", onExit);
+        proc.off("close", onExit);
+        resolve(exited);
+      };
+      const onExit = () => done(true);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref();
+      proc.once("exit", onExit);
+      proc.once("close", onExit);
+    });
   }
 
   public async start(
     params: StartJobParams,
     internalOptions?: { captureFullOutput?: boolean }
   ): Promise<StartJobResult> {
+    if (this.countRunningJobs() + this.startingJobs >= this.maxRunningJobs) {
+      throw new Error(`Maximum concurrent running jobs (${this.maxRunningJobs}) reached`);
+    }
+    this.startingJobs += 1;
     const jobId = `job_${crypto.randomUUID()}`;
     const startedAt = Date.now();
     const command = params.command;
@@ -77,32 +119,39 @@ export class JobManager {
     const captureFullOutput = internalOptions?.captureFullOutput === true;
 
     const isWin = process.platform === "win32";
-    const invocation = await prepareShellInvocation({
-      command,
-      requestedShell: shellParam,
-      asyncMode: true
-    });
-    const shell = invocation.executable;
-    const spawnArgs = invocation.args;
-
+    let invocation: Awaited<ReturnType<typeof prepareShellInvocation>>;
     let child: ChildProcess;
     try {
-      child = spawn(shell, spawnArgs, {
-        cwd,
-        detached: !isWin,
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
-        stdio: ["pipe", "pipe", "pipe"],
-        env: buildScrubbedShellEnv(process.env, {
-          NO_COLOR: "1",
-          LANG: "en_US.UTF-8",
-          LC_ALL: "en_US.UTF-8"
-        })
+      invocation = await prepareShellInvocation({
+        command,
+        requestedShell: shellParam,
+        asyncMode: true
       });
+      const shell = invocation.executable;
+      const spawnArgs = invocation.args;
+
+      try {
+        child = spawn(shell, spawnArgs, {
+          cwd,
+          detached: !isWin,
+          windowsHide: true,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: buildScrubbedShellEnv(process.env, {
+            NO_COLOR: "1",
+            LANG: "en_US.UTF-8",
+            LC_ALL: "en_US.UTF-8"
+          })
+        });
+      } catch (err) {
+        await invocation.cleanup().catch(() => undefined);
+        throw err;
+      }
     } catch (err) {
-      await invocation.cleanup().catch(() => undefined);
+      this.startingJobs = Math.max(0, this.startingJobs - 1);
       throw err;
     }
+    const shell = invocation.executable;
 
     // Guard against unhandled EPIPE / ERR_STREAM_DESTROYED if child exits while stdin is open
     child.stdin?.on("error", () => {});
@@ -214,6 +263,7 @@ export class JobManager {
     });
 
     this.jobs.set(jobId, internalJob);
+    this.startingJobs = Math.max(0, this.startingJobs - 1);
 
     return {
       jobId,
@@ -395,7 +445,7 @@ export class JobManager {
 
   public async cancel(
     jobId: string,
-    options?: { finalStatus?: "cancelled" | "failed"; reason?: string }
+    options?: { finalStatus?: "cancelled" | "failed"; reason?: string; waitForExitMs?: number }
   ): Promise<CancelJobResult> {
     const job = this.jobs.get(jobId);
     if (!job) {
@@ -424,16 +474,51 @@ export class JobManager {
 
     const pid = job.pid;
     const proc = job.process;
+    const waitForExitMs =
+      typeof options?.waitForExitMs === "number" && Number.isFinite(options.waitForExitMs) && options.waitForExitMs > 0
+        ? Math.trunc(options.waitForExitMs)
+        : 0;
+
+    const escalatePosixSigkill = () => {
+      let groupAlive = false;
+      try {
+        process.kill(-pid, 0);
+        groupAlive = true;
+      } catch (err: unknown) {
+        groupAlive = (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+      }
+      if (groupAlive) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch (err: unknown) {
+          if (
+            (err as NodeJS.ErrnoException)?.code !== "ESRCH" &&
+            (!proc || (proc.exitCode === null && proc.signalCode === null))
+          ) {
+            try { process.kill(pid, "SIGKILL"); } catch {}
+          }
+        }
+      }
+      try { proc?.stdout?.destroy(); } catch {}
+      try { proc?.stderr?.destroy(); } catch {}
+    };
+
     try {
       if (process.platform === "win32") {
         try {
           await execFileAsync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, timeout: 5_000 });
         } finally {
-          const stdioTimer = setTimeout(() => {
+          if (waitForExitMs > 0) {
+            await this.waitForProcessExit(proc, Math.min(waitForExitMs, 1_000));
             try { proc?.stdout?.destroy(); } catch {}
             try { proc?.stderr?.destroy(); } catch {}
-          }, 250);
-          stdioTimer.unref();
+          } else {
+            const stdioTimer = setTimeout(() => {
+              try { proc?.stdout?.destroy(); } catch {}
+              try { proc?.stderr?.destroy(); } catch {}
+            }, 250);
+            stdioTimer.unref();
+          }
         }
       } else {
         try {
@@ -441,30 +526,17 @@ export class JobManager {
         } catch {
           try { process.kill(pid, "SIGTERM"); } catch {}
         }
-        const killTimer = setTimeout(() => {
-          let groupAlive = false;
-          try {
-            process.kill(-pid, 0);
-            groupAlive = true;
-          } catch (err: unknown) {
-            groupAlive = (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+        if (waitForExitMs > 0) {
+          const graceMs = Math.min(2_000, Math.max(50, Math.floor(waitForExitMs * 0.7)));
+          const exited = await this.waitForProcessExit(proc, graceMs);
+          escalatePosixSigkill();
+          if (!exited) {
+            await this.waitForProcessExit(proc, Math.max(200, waitForExitMs - graceMs));
           }
-          if (groupAlive) {
-            try {
-              process.kill(-pid, "SIGKILL");
-            } catch (err: unknown) {
-              if (
-                (err as NodeJS.ErrnoException)?.code !== "ESRCH" &&
-                (!proc || (proc.exitCode === null && proc.signalCode === null))
-              ) {
-                try { process.kill(pid, "SIGKILL"); } catch {}
-              }
-            }
-          }
-          try { proc?.stdout?.destroy(); } catch {}
-          try { proc?.stderr?.destroy(); } catch {}
-        }, 2_000);
-        killTimer.unref();
+        } else {
+          const killTimer = setTimeout(escalatePosixSigkill, 2_000);
+          killTimer.unref();
+        }
       }
     } catch {
       // Ignore if process already exited
@@ -490,12 +562,12 @@ export class JobManager {
     };
   }
 
-  public async cancelAll(): Promise<void> {
+  public async cancelAll(waitForExitMs = 2_500): Promise<void> {
     const runningIds: string[] = [];
     for (const [id, job] of this.jobs.entries()) {
       if (job.status === "running") runningIds.push(id);
     }
-    await Promise.all(runningIds.map(id => this.cancel(id).catch(() => {})));
+    await Promise.all(runningIds.map(id => this.cancel(id, { waitForExitMs }).catch(() => {})));
   }
 
   public async sendInput(

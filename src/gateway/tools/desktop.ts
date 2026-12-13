@@ -98,20 +98,20 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Unified Nomsod desktop click. Pass pid + elementToken (from desktop_inspect_window) or pid (+ optional windowId) + (x, y) for background-first clicks without stealing user focus; set targetKind='desktop' with (x, y) for desktop-level clicks; or pass (x, y) alone for direct foreground screen clicks. Works across Windows and macOS.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          elementToken: z.string().min(1).max(128).optional(),
-          pid: z.number().int().positive().optional(),
-          windowId: z.number().int().optional(),
-          targetKind: z.enum(["window", "desktop"]).optional(),
-          x: z.number().optional(),
-          y: z.number().optional(),
-          coordinateSpace: z.enum(["desktop", "image"]).optional(),
-          action: z.enum(["click", "double_click", "right_click"]).optional(),
-          button: z.enum(["left", "right", "middle"]).optional(),
-          double: z.boolean().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          engine: z.enum(["auto", "background", "legacy"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          elementToken: z.string().min(1).max(128).optional().describe("Accessibility element_token from desktop_inspect_window for background click."),
+          pid: z.number().int().positive().optional().describe("Target application process ID for background window click."),
+          windowId: z.number().int().optional().describe("Optional window ID/HWND within pid."),
+          targetKind: z.enum(["window", "desktop"]).optional().describe("Click target scope: 'window' (default with pid) or 'desktop'."),
+          x: z.number().optional().describe("X coordinate in desktop or image pixels."),
+          y: z.number().optional().describe("Y coordinate in desktop or image pixels."),
+          coordinateSpace: z.enum(["desktop", "image"]).optional().describe("Coordinate space for (x, y): 'desktop' or 'image'."),
+          action: z.enum(["click", "double_click", "right_click"]).optional().describe("Background click variant ('click', 'double_click', or 'right_click')."),
+          button: z.enum(["left", "right", "middle"]).optional().describe("Mouse button ('left', 'right', or 'middle')."),
+          double: z.boolean().optional().describe("If true, perform a double-click in foreground mode."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          engine: z.enum(["auto", "background", "legacy"]).optional().describe("Desktop engine override ('auto', 'background', or 'legacy')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -196,15 +196,15 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Move mouse cursor to (x, y). Pass pid/windowId for background-first agent cursor movement without stealing user focus, or (x, y) alone for foreground screen coordinates.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          x: z.number(),
-          y: z.number(),
-          coordinateSpace: z.enum(["desktop", "image"]).optional(),
-          pid: z.number().int().positive().optional(),
-          windowId: z.number().int().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          engine: z.enum(["auto", "background", "legacy"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          x: z.number().describe("Target X coordinate in desktop or image pixels."),
+          y: z.number().describe("Target Y coordinate in desktop or image pixels."),
+          coordinateSpace: z.enum(["desktop", "image"]).optional().describe("Coordinate space for (x, y): 'desktop' or 'image'."),
+          pid: z.number().int().positive().optional().describe("Optional target application process ID for background cursor move."),
+          windowId: z.number().int().optional().describe("Optional window ID/HWND within pid."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          engine: z.enum(["auto", "background", "legacy"]).optional().describe("Desktop engine override ('auto', 'background', or 'legacy')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -231,7 +231,7 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Retrieve current screen coordinates (x, y) of the mouse cursor on the target computer.",
         inputSchema: z.object({
-          deviceId: z.string().min(1)
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers.")
         })
       },
       readOnlyAnnotations
@@ -250,15 +250,15 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Type text using background-first engine when elementToken or pid/windowId is provided (without stealing user focus), or layout-independent foreground Unicode input when no target is given. Works on Windows and macOS.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          text: z.string(),
-          delayMs: z.number().int().min(0).max(2000).optional(),
-          elementToken: z.string().min(1).max(128).optional(),
-          pid: z.number().int().positive().optional(),
-          windowId: z.number().int().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          engine: z.enum(["auto", "background", "legacy"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          text: z.string().describe("Unicode text string to type."),
+          delayMs: z.number().int().min(0).max(2000).optional().describe("Per-character typing delay in milliseconds (0-2000)."),
+          elementToken: z.string().min(1).max(128).optional().describe("Optional accessibility element_token for background typing."),
+          pid: z.number().int().positive().optional().describe("Optional target process ID for background typing."),
+          windowId: z.number().int().optional().describe("Optional window ID/HWND within pid."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          engine: z.enum(["auto", "background", "legacy"]).optional().describe("Desktop engine override ('auto', 'background', or 'legacy')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -285,15 +285,15 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Press a keyboard key or hotkey with modifiers (e.g. key='enter', 'tab', 'escape', or key='c' with modifiers=['ctrl']). Pass elementToken or pid/windowId for background-first delivery without stealing focus; omit them for foreground delivery.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          key: z.string().min(1),
-          modifiers: z.array(z.enum(["ctrl", "alt", "shift", "cmd", "meta"])).optional(),
-          elementToken: z.string().min(1).max(128).optional(),
-          pid: z.number().int().positive().optional(),
-          windowId: z.number().int().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          engine: z.enum(["auto", "background", "legacy"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          key: z.string().min(1).describe("Key name to press (e.g. 'enter', 'tab', 'escape', 'c')."),
+          modifiers: z.array(z.enum(["ctrl", "alt", "shift", "cmd", "meta"])).optional().describe("Optional modifier keys held during the key press."),
+          elementToken: z.string().min(1).max(128).optional().describe("Optional accessibility element_token for background key delivery."),
+          pid: z.number().int().positive().optional().describe("Optional target process ID for background key delivery."),
+          windowId: z.number().int().optional().describe("Optional window ID/HWND within pid."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          engine: z.enum(["auto", "background", "legacy"]).optional().describe("Desktop engine override ('auto', 'background', or 'legacy')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -320,14 +320,14 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "List top-level application windows (including minimized, hidden, and other-Space windows when the background engine is available) with title, processName, pid, windowId/id, and bounds. Automatically falls back to the legacy foreground helper when needed.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          filter: z.string().optional(),
-          app: z.string().min(1).max(200).optional(),
-          pid: z.number().int().positive().optional(),
-          onScreenOnly: z.boolean().optional(),
-          includeApps: z.boolean().optional(),
-          engine: z.enum(["auto", "background", "legacy"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          filter: z.string().optional().describe("Optional case-insensitive substring filter on window title or process."),
+          app: z.string().min(1).max(200).optional().describe("Optional application name filter (max 200 chars)."),
+          pid: z.number().int().positive().optional().describe("Optional process ID filter."),
+          onScreenOnly: z.boolean().optional().describe("If true, exclude minimized or off-screen windows."),
+          includeApps: z.boolean().optional().describe("If true, include running application summaries alongside windows."),
+          engine: z.enum(["auto", "background", "legacy"]).optional().describe("Desktop engine override ('auto', 'background', or 'legacy')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       readOnlyAnnotations
@@ -351,10 +351,10 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Activate and focus a window by its window ID/HWND, title substring, or process name so subsequent mouse and keyboard inputs target the correct application.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          id: z.union([z.number(), z.string()]).optional(),
-          title: z.string().optional(),
-          processName: z.string().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          id: z.union([z.number(), z.string()]).optional().describe("Window ID or HWND from desktop_list_windows."),
+          title: z.string().optional().describe("Case-insensitive window title substring to match."),
+          processName: z.string().optional().describe("Application process name to match.")
         })
       },
       writeAnnotations
@@ -373,9 +373,9 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Check whether Nomsod's background desktop automation engine is installed, connected, and authorized (accessibility & screen recording permissions) on the target computer. Optionally include healthReport diagnostics or all supported low-level action names.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          includeHealthReport: z.boolean().optional(),
-          includeActions: z.boolean().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          includeHealthReport: z.boolean().optional().describe("If true, include detailed engine health diagnostics."),
+          includeActions: z.boolean().optional().describe("If true, return the full list of supported low-level desktop_action names.")
         })
       },
       readOnlyAnnotations
@@ -399,19 +399,19 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Capture a background window snapshot containing its accessibility tree (with fresh element_token identifiers) and optional screenshot without bringing the window to the front. Pass includeScreenshot=false for fast tree-only refreshes, or annotate=true to draw numbered Set-of-Mark bounding boxes on interactive UI elements.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          pid: z.number().int().positive(),
-          windowId: z.number().int(),
-          includeScreenshot: z.boolean().optional(),
-          includeAccessibilityTree: z.boolean().optional(),
-          annotate: z.boolean().optional(),
-          treeFormat: z.string().min(1).max(40).optional(),
-          query: z.string().min(1).max(200).optional(),
-          since: z.string().min(1).max(64).nullable().optional(),
-          maxElements: z.number().int().min(1).max(2000).optional(),
-          maxDepth: z.number().int().min(1).max(50).optional(),
-          maxImageDimension: z.number().int().min(64).max(4096).optional(),
-          session: z.string().min(1).max(64).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          pid: z.number().int().positive().describe("Target application process ID from desktop_list_windows."),
+          windowId: z.number().int().describe("Target window ID/HWND from desktop_list_windows."),
+          includeScreenshot: z.boolean().optional().describe("If true, attach a window screenshot (set false for tree-only refresh)."),
+          includeAccessibilityTree: z.boolean().optional().describe("If true, include accessibility tree with element_token IDs."),
+          annotate: z.boolean().optional().describe("If true, overlay numbered Set-of-Mark boxes on interactive elements."),
+          treeFormat: z.string().min(1).max(40).optional().describe("Optional tree serialization format (e.g. 'compact', 'json')."),
+          query: z.string().min(1).max(200).optional().describe("Optional text filter across accessibility elements (max 200 chars)."),
+          since: z.string().min(1).max(64).nullable().optional().describe("Optional prior snapshot revision/token for delta diffing."),
+          maxElements: z.number().int().min(1).max(2000).optional().describe("Maximum accessibility elements to return (1-2000)."),
+          maxDepth: z.number().int().min(1).max(50).optional().describe("Maximum accessibility tree depth (1-50)."),
+          maxImageDimension: z.number().int().min(64).max(4096).optional().describe("Max screenshot edge in pixels (64-4096)."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars)."),
           ...previewLinkInputFields
         })
       },
@@ -473,14 +473,14 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Deterministically verify 1 to 8 bounded accessibility/window predicates (logical AND) against a target window without changing UI state. Each item in `expect` is e.g. { element: { selector: { role, label_contains }, exists: true } } or { window: { exists: true } }.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          pid: z.number().int().positive(),
-          windowId: z.number().int(),
-          expect: z.array(z.record(z.string(), z.unknown())).min(1).max(8),
-          includeScreenshot: z.boolean().optional(),
-          stableSamples: z.number().int().min(1).max(5).optional(),
-          timeoutMs: z.number().int().min(0).max(10_000).optional(),
-          session: z.string().min(1).max(64).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          pid: z.number().int().positive().describe("Target application process ID from desktop_list_windows."),
+          windowId: z.number().int().describe("Target window ID/HWND from desktop_list_windows."),
+          expect: z.array(z.record(z.string(), z.unknown())).min(1).max(8).describe("1-8 accessibility/window predicate objects evaluated with logical AND."),
+          includeScreenshot: z.boolean().optional().describe("If true, attach a verification screenshot."),
+          stableSamples: z.number().int().min(1).max(5).optional().describe("Consecutive passing samples required to confirm stability (1-5)."),
+          timeoutMs: z.number().int().min(0).max(10_000).optional().describe("Predicate polling timeout in milliseconds (0-10000)."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars)."),
           ...previewLinkInputFields
         })
       },
@@ -521,13 +521,13 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Write a value directly into a control identified by elementToken (from desktop_inspect_window) using OS accessibility APIs in the background, without moving the pointer or disturbing the keyboard layout.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          pid: z.number().int().positive(),
-          elementToken: z.string().min(1).max(128),
-          value: z.string(),
-          windowId: z.number().int().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          pid: z.number().int().positive().describe("Target application process ID."),
+          elementToken: z.string().min(1).max(128).describe("Accessibility element_token from desktop_inspect_window."),
+          value: z.string().describe("String value to write directly into the UI control."),
+          windowId: z.number().int().optional().describe("Optional window ID/HWND within pid."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -551,12 +551,12 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Resolve and trigger an exact native application menu path (e.g. [\"File\", \"New Card\"]) through accessibility APIs in the background.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          pid: z.number().int().positive(),
-          windowId: z.number().int().positive(),
-          path: z.array(z.string().min(1).max(200)).min(1).max(16),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          session: z.string().min(1).max(64).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          pid: z.number().int().positive().describe("Target application process ID."),
+          windowId: z.number().int().positive().describe("Target window ID/HWND."),
+          path: z.array(z.string().min(1).max(200)).min(1).max(16).describe("Ordered menu path segments (1-16 items, e.g. ['File', 'Save'])."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars).")
         })
       },
       writeAnnotations
@@ -580,18 +580,18 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Execute 1 to 64 ordered background desktop actions in a single call, stopping at the first failure. Supports role/name targeting without a prior read, optional wait_for/expect checks, and an end-of-batch observe snapshot (e.g. {} for diff since latest).",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          steps: z.array(z.record(z.string(), z.unknown())).min(1).max(64),
-          app: z.string().min(1).max(200).optional(),
-          window: z.string().min(1).max(200).optional(),
-          pid: z.number().int().positive().optional(),
-          windowId: z.number().int().optional(),
-          deliveryMode: z.enum(["background", "foreground"]).optional(),
-          foregroundFallback: z.boolean().optional(),
-          delayMs: z.number().int().min(0).max(2000).optional(),
-          observe: z.record(z.string(), z.unknown()).optional(),
-          session: z.string().min(1).max(64).optional(),
-          timeoutMs: z.number().int().min(1000).max(240_000).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          steps: z.array(z.record(z.string(), z.unknown())).min(1).max(64).describe("1-64 ordered desktop action step objects executed sequentially."),
+          app: z.string().min(1).max(200).optional().describe("Optional default target application name (max 200 chars)."),
+          window: z.string().min(1).max(200).optional().describe("Optional default target window title substring (max 200 chars)."),
+          pid: z.number().int().positive().optional().describe("Optional default target process ID."),
+          windowId: z.number().int().optional().describe("Optional default target window ID/HWND."),
+          deliveryMode: z.enum(["background", "foreground"]).optional().describe("Input delivery preference ('background' or 'foreground')."),
+          foregroundFallback: z.boolean().optional().describe("If true, allow falling back to foreground input when background fails."),
+          delayMs: z.number().int().min(0).max(2000).optional().describe("Delay between steps in milliseconds (0-2000)."),
+          observe: z.record(z.string(), z.unknown()).optional().describe("Optional end-of-batch observation config (e.g. {} for diff snapshot)."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars)."),
+          timeoutMs: z.number().int().min(1000).max(240_000).optional().describe("Batch execution timeout in milliseconds (1000-240000, default 150000)."),
           ...previewLinkInputFields
         })
       },
@@ -649,11 +649,11 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Run an async JavaScript body inside an isolated QuickJS sandbox (no filesystem, network, process, timers, or env; drives UI via the built-in `cua` API) for loops, conditions, and checks between background desktop actions in one call. Max 64 KiB script, 120s timeout, 500 calls.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          script: z.string().min(1).max(65_536),
-          timeoutMs: z.number().int().min(1000).max(120_000).optional(),
-          maxCalls: z.number().int().min(1).max(500).optional(),
-          session: z.string().min(1).max(64).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          script: z.string().min(1).max(65_536).describe("Async JavaScript body using the built-in `cua` API (max 64 KiB)."),
+          timeoutMs: z.number().int().min(1000).max(120_000).optional().describe("Script execution timeout in milliseconds (1000-120000, default 30000)."),
+          maxCalls: z.number().int().min(1).max(500).optional().describe("Maximum `cua` bridge calls allowed during script run (1-500)."),
+          session: z.string().min(1).max(64).optional().describe("Optional desktop automation session ID (1-64 chars)."),
           ...previewLinkInputFields
         })
       },
@@ -695,10 +695,10 @@ export function registerDesktopTools(ctx: ToolRegistrationContext): void {
         description:
           "Direct passthrough to any action supported by Nomsod's native background desktop engine (e.g. launch_app, kill_app, bring_to_front, set_window_frame, type_text, press_key, hotkey, scroll, drag, clipboard_read, clipboard_write, agent_display, start_recording, get_guide). Use desktop_status with includeActions=true to discover all available actions.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          action: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
-          arguments: z.record(z.string(), z.unknown()).optional(),
-          timeoutMs: z.number().int().min(1000).max(240_000).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          action: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).describe("Low-level engine action name in snake_case (from desktop_status includeActions=true)."),
+          arguments: z.record(z.string(), z.unknown()).optional().describe("Action-specific JSON argument object."),
+          timeoutMs: z.number().int().min(1000).max(240_000).optional().describe("Action execution timeout in milliseconds (1000-240000, default 60000)."),
           ...previewLinkInputFields
         })
       },

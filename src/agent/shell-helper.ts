@@ -20,16 +20,34 @@ export const DEFAULT_MAX_SHELL_OUTPUT_CHARS = 65_536;
 export const MIN_SHELL_OUTPUT_CHARS = 1_024;
 export const MAX_SHELL_OUTPUT_CHARS = 262_144;
 
-const SENSITIVE_NOMSOD_ENV_KEY_RE =
-  /^NOMSOD_.*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL)S?(?:_(?:B64|BASE64|HEX|PEM|JSON|RAW|VALUE|HASH|V\d+|\d+))?$/i;
+/**
+ * Explicit allowlist of benign non-secret NOMSOD_* environment variables that
+ * child shell commands may inherit. All other NOMSOD_* variables are stripped
+ * by default (fail-closed) so internal tokens, keys, cookies, or future secrets
+ * cannot leak into shell.exec or job.start child processes.
+ */
+export const ALLOWED_BENIGN_NOMSOD_ENV_KEYS = new Set<string>([
+  "NOMSOD_GATEWAY_PORT",
+  "NOMSOD_PEER_PORT",
+  "NOMSOD_CONTROL_PORT",
+  "NOMSOD_PUBLIC_BASE_URL",
+  "NOMSOD_CLUSTER_ID",
+  "NOMSOD_DEVICE_NAME",
+  "NOMSOD_NODE_NAME",
+  "NOMSOD_LOG_LEVEL",
+  "NOMSOD_ROOT_DIR"
+]);
 
 /**
- * Identifies Nomsod's own internal authentication/control secrets that should
- * never leak into child shell commands spawned by shell.exec or job.start.
- * Preserves user-owned dev credentials (e.g. AWS_*, GITHUB_TOKEN) and non-secret NOMSOD_* vars.
+ * Identifies Nomsod's own internal environment variables that should never leak
+ * into child shell commands spawned by shell.exec or job.start.
+ * Uses an explicit benign allowlist for NOMSOD_* while preserving user-owned
+ * non-NOMSOD variables (e.g. PATH, AWS_*, GITHUB_TOKEN).
  */
 export function isSensitiveNomsodEnvKey(key: string): boolean {
-  return SENSITIVE_NOMSOD_ENV_KEY_RE.test(key.trim());
+  const normalized = key.trim().toUpperCase();
+  if (!normalized.startsWith("NOMSOD_")) return false;
+  return !ALLOWED_BENIGN_NOMSOD_ENV_KEYS.has(normalized);
 }
 
 export function buildScrubbedShellEnv(

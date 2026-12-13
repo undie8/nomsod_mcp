@@ -1,11 +1,47 @@
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIP } from "node:net";
+import path from "node:path";
 import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
 import type { RawData } from "ws";
 import { z } from "zod";
+import { createToolAuditLogger } from "../gateway/audit-log.js";
+import { CoordinationStore } from "../supervisor/coordination-store.js";
+import { ClusterMemoryStore } from "../supervisor/memory-store.js";
+import { ClusterProfileStore } from "../supervisor/profile-store.js";
+import { ClusterSessionStore } from "../supervisor/session-store.js";
+import { ClusterUpstreamMcpStore } from "../supervisor/upstream-mcp-store.js";
 import { applyMiniSecurityHeaders } from "./mini-oauth-helpers.js";
+import type { StorageQuotaLedger } from "./storage-quota.js";
 
 const RATE_WINDOW_MS = 60_000;
+export const MAX_RATE_LIMIT_BUCKETS = 16_384;
+const RATE_LIMIT_SWEEP_INTERVAL_MS = 5_000;
+
+const MINI_ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "assets");
+const miniIconCache = new Map<string, Buffer | null>();
+
+export function readMiniIconAsset(filename: string): Buffer | null {
+  if (miniIconCache.has(filename)) {
+    return miniIconCache.get(filename) ?? null;
+  }
+  const candidates = [
+    path.join(MINI_ASSETS_DIR, filename),
+    path.resolve(process.cwd(), "assets", filename)
+  ];
+  for (const candidate of candidates) {
+    try {
+      const buf = fs.readFileSync(candidate);
+      miniIconCache.set(filename, buf);
+      return buf;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  miniIconCache.set(filename, null);
+  return null;
+}
 
 const DISABLED_MINI_ROUTE_RES: readonly RegExp[] = [
   /^\/workers(?:\/|$)/i,
@@ -27,27 +63,58 @@ export const AgentHelloSchema = z
 export class FixedWindowRateLimiter {
   private readonly maxPerWindow: number;
   private readonly windowMs: number;
+  private readonly maxBuckets: number;
   private readonly buckets = new Map<string, { count: number; resetAtMs: number }>();
+  private lastSweepAtMs = 0;
 
-  constructor(maxPerWindow: number, windowMs = RATE_WINDOW_MS) {
+  constructor(
+    maxPerWindow: number,
+    windowMs = RATE_WINDOW_MS,
+    maxBuckets = MAX_RATE_LIMIT_BUCKETS
+  ) {
     this.maxPerWindow = maxPerWindow;
     this.windowMs = windowMs;
+    this.maxBuckets = Math.max(1, Math.trunc(maxBuckets));
+  }
+
+  get size(): number {
+    return this.buckets.size;
   }
 
   allow(key: string, nowMs: number): boolean {
-    if (this.buckets.size > 4_096) {
-      for (const [k, v] of this.buckets.entries()) {
-        if (nowMs >= v.resetAtMs) this.buckets.delete(k);
-      }
+    if (
+      this.buckets.size > 4_096 &&
+      nowMs - this.lastSweepAtMs >= RATE_LIMIT_SWEEP_INTERVAL_MS
+    ) {
+      this.sweepExpired(nowMs);
     }
     const existing = this.buckets.get(key);
     if (!existing || nowMs >= existing.resetAtMs) {
+      if (existing) {
+        this.buckets.delete(key);
+      } else if (this.buckets.size >= this.maxBuckets) {
+        if (nowMs - this.lastSweepAtMs >= RATE_LIMIT_SWEEP_INTERVAL_MS) {
+          this.sweepExpired(nowMs);
+        }
+        while (this.buckets.size >= this.maxBuckets) {
+          const oldest = this.buckets.keys().next().value;
+          if (oldest === undefined) break;
+          this.buckets.delete(oldest);
+        }
+      }
       this.buckets.set(key, { count: 1, resetAtMs: nowMs + this.windowMs });
       return true;
     }
     if (existing.count >= this.maxPerWindow) return false;
     existing.count += 1;
     return true;
+  }
+
+  private sweepExpired(nowMs: number): void {
+    this.lastSweepAtMs = nowMs;
+    for (const [k, v] of this.buckets.entries()) {
+      if (nowMs >= v.resetAtMs) this.buckets.delete(k);
+    }
   }
 }
 
@@ -157,4 +224,80 @@ export function getClientIp(req: IncomingMessage): string {
     }
   }
   return remote;
+}
+
+export async function openMiniTenantBundle(
+  clusterId: string,
+  rootDir: string,
+  quotaLedger: StorageQuotaLedger,
+  now: () => number
+) {
+  await quotaLedger.hydrateCluster(clusterId, { cleanupOrphanTmp: true });
+  const silentLog = (): void => undefined;
+  const profileStore = new ClusterProfileStore({
+    rootDir,
+    nodeName: clusterId,
+    clusterId,
+    profileDir: path.join(rootDir, "profile"),
+    now,
+    log: silentLog
+  });
+  const sessionStore = new ClusterSessionStore({
+    rootDir,
+    nodeName: clusterId,
+    clusterId,
+    sessionsDir: path.join(rootDir, "sessions"),
+    now,
+    log: silentLog
+  });
+  const memoryStore = new ClusterMemoryStore({
+    rootDir,
+    nodeName: clusterId,
+    clusterId,
+    memoriesDir: path.join(rootDir, "memories"),
+    now,
+    log: silentLog
+  });
+  const upstreamMcpStore = new ClusterUpstreamMcpStore({
+    rootDir,
+    nodeName: clusterId,
+    clusterId,
+    storeDir: path.join(rootDir, "upstreams"),
+    allowLiteralHeaders: true,
+    now,
+    log: silentLog
+  });
+  const coordinationStore = new CoordinationStore({
+    stateDir: path.join(rootDir, "coordination"),
+    now
+  });
+  const auditLogger = createToolAuditLogger({
+    filePath: path.join(rootDir, "audit", "activity.jsonl")
+  });
+  return {
+    clusterId,
+    rootDir,
+    profileStore,
+    sessionStore,
+    memoryStore,
+    upstreamMcpStore,
+    coordinationStore,
+    auditLogger
+  };
+}
+
+export async function closeMiniTenantBundle(bundle: {
+  profileStore: { stop(): Promise<void> };
+  sessionStore: { stop(): Promise<void> };
+  memoryStore: { stop(): Promise<void> };
+  upstreamMcpStore: { stop(): Promise<void> };
+  auditLogger: { flush(): Promise<void> };
+}): Promise<void> {
+  await Promise.allSettled([
+    bundle.profileStore.stop(),
+    bundle.sessionStore.stop(),
+    bundle.memoryStore.stop(),
+    bundle.upstreamMcpStore.stop(),
+    bundle.auditLogger.flush()
+  ]);
 }

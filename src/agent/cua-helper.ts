@@ -1,5 +1,4 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import readline from "node:readline";
 import { promisify } from "node:util";
 import { buildWinBatchCommandLine } from "./upstream-mcp-client.js";
 import type {
@@ -53,6 +52,7 @@ export {
 } from "./cua-utils.js";
 
 const execFileAsync = promisify(execFile);
+const DEFAULT_MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
 
 interface PendingRequest {
   method: string;
@@ -72,11 +72,13 @@ export interface CuaDriverManagerOptions {
   arch?: string;
   enabled?: boolean;
   connectTimeoutMs?: number;
+  maxStdoutLineBytes?: number;
 }
 
 export class CuaDriverManager {
   private child: ChildProcessWithoutNullStreams | null = null;
-  private rl: readline.Interface | null = null;
+  private stdoutChunks: Buffer[] = [];
+  private stdoutBufferedBytes = 0;
   private connectPromise: Promise<void> | null = null;
   private closing = false;
   private nextId = 1;
@@ -171,13 +173,18 @@ export class CuaDriverManager {
     }
   }
 
+  private getMaxStdoutLineBytes(): number {
+    const raw = this.options.maxStdoutLineBytes;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return Math.trunc(raw);
+    }
+    return DEFAULT_MAX_STDOUT_LINE_BYTES;
+  }
+
   private resetProcessState(exitMessage?: string): void {
     this.clearIdleTimer();
-    if (this.rl) {
-      this.rl.removeAllListeners();
-      try { this.rl.close(); } catch {}
-      this.rl = null;
-    }
+    this.stdoutChunks = [];
+    this.stdoutBufferedBytes = 0;
     if (this.child) {
       this.child.removeAllListeners();
       this.child.on("error", () => {});
@@ -191,6 +198,55 @@ export class CuaDriverManager {
     if (exitMessage && this.pending.size > 0) {
       this.rejectAllPending(new Error(exitMessage));
     }
+  }
+
+  private handleStdoutData(child: ChildProcessWithoutNullStreams, rawChunk: Buffer | string): void {
+    if (this.child !== child) return;
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+    const maxLineBytes = this.getMaxStdoutLineBytes();
+    let offset = 0;
+
+    while (offset < chunk.length) {
+      if (this.child !== child) return;
+      const newlineIdx = chunk.indexOf(0x0a, offset);
+      if (newlineIdx === -1) {
+        const tail = offset === 0 ? chunk : chunk.subarray(offset);
+        if (this.stdoutBufferedBytes + tail.length > maxLineBytes) {
+          this.handleStdoutOverflow(child, maxLineBytes);
+          return;
+        }
+        this.stdoutChunks.push(tail);
+        this.stdoutBufferedBytes += tail.length;
+        return;
+      }
+
+      const segment = chunk.subarray(offset, newlineIdx);
+      offset = newlineIdx + 1;
+      const lineBytes = this.stdoutBufferedBytes + segment.length;
+      if (lineBytes > maxLineBytes) {
+        this.handleStdoutOverflow(child, maxLineBytes);
+        return;
+      }
+
+      const combined =
+        this.stdoutChunks.length === 0
+          ? segment
+          : Buffer.concat([...this.stdoutChunks, segment], lineBytes);
+      this.stdoutChunks = [];
+      this.stdoutBufferedBytes = 0;
+
+      const trimmedEnd =
+        combined.length > 0 && combined[combined.length - 1] === 0x0d
+          ? combined.subarray(0, combined.length - 1)
+          : combined;
+      this.handleStdoutLine(trimmedEnd.toString("utf8"));
+    }
+  }
+
+  private handleStdoutOverflow(child: ChildProcessWithoutNullStreams, maxLineBytes: number): void {
+    const reason = `Cua Driver stdout frame exceeded maximum line size (${maxLineBytes} bytes); restarting process.`;
+    this.resetProcessState(reason);
+    void terminateCuaChildProcess(child).catch(() => {});
   }
 
   private formatStderrSuffix(): string {
@@ -317,15 +373,11 @@ export class CuaDriverManager {
           });
 
       this.child = child;
+      this.stdoutChunks = [];
+      this.stdoutBufferedBytes = 0;
       child.stderr.on("data", chunk => this.appendStderr(chunk));
       child.stdin.on("error", () => {});
-
-      const rl = readline.createInterface({
-        input: child.stdout,
-        crlfDelay: Infinity
-      });
-      this.rl = rl;
-      rl.on("line", line => this.handleStdoutLine(line));
+      child.stdout.on("data", chunk => this.handleStdoutData(child, chunk));
 
       child.once("error", err => {
         this.resetProcessState(`Failed to run cua-driver (${binary}): ${err.message}${this.formatStderrSuffix()}`);

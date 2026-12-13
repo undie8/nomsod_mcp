@@ -31,6 +31,7 @@ export interface GoogleAuthStateRecord {
   resource: string;
   oidcNonce: string;
   browserBind: string;
+  googleCodeVerifier?: string;
   expiresAt: number;
 }
 
@@ -50,7 +51,6 @@ interface OAuthStoreFile {
 }
 
 const MAX_DYNAMIC_CLIENTS = 256;
-const MAX_REVOKED_CLUSTER_TOKENS = 4096;
 const MAX_REVOKED_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const MAX_NON_CLUSTER_EPHEMERAL = 4096;
 
@@ -148,6 +148,7 @@ function loadOrCreateGeminiClientSecret(
 export class OAuthStore {
   private data: OAuthStoreFile = { clients: Object.create(null), accessTokens: {}, refreshTokens: {} };
   private loaded = false;
+  private loadError = false;
   private loadPromise: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
@@ -179,27 +180,63 @@ export class OAuthStore {
     return createHash("sha256").update(token).digest("hex");
   }
 
+  hasLoadError(): boolean {
+    return this.loadError;
+  }
+
+  private parseRevokedClusterTokens(raw: unknown): Record<string, number> {
+    if (raw === undefined) return {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("OAuthStore revokedClusterTokens must be a JSON object");
+    }
+    const clean: Record<string, number> = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(`OAuthStore revokedClusterTokens entry "${key}" must be a finite number`);
+      }
+      clean[key] = value;
+    }
+    return clean;
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
       try {
-        const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as OAuthStoreFile;
+        const raw = await fs.readFile(this.file, "utf8");
+        const parsed = JSON.parse(raw) as OAuthStoreFile;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("OAuthStore file root must be a JSON object");
+        }
         const cleanClients: Record<string, OAuthClientRecord> = Object.create(null);
-        if (parsed?.clients && typeof parsed.clients === "object") {
+        if (parsed.clients && typeof parsed.clients === "object" && !Array.isArray(parsed.clients)) {
           for (const [key, val] of Object.entries(parsed.clients)) {
             if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
             cleanClients[key] = val;
           }
         }
+        const revokedClusterTokens = this.parseRevokedClusterTokens(parsed.revokedClusterTokens);
         this.data = {
           clients: cleanClients,
           accessTokens: parsed.accessTokens || {},
           refreshTokens: parsed.refreshTokens || {},
-          revokedClusterTokens: parsed.revokedClusterTokens || {}
+          revokedClusterTokens
         };
-      } catch {
+        this.loadError = false;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
         this.data = { clients: Object.create(null), accessTokens: {}, refreshTokens: {}, revokedClusterTokens: {} };
+        if (code === "ENOENT") {
+          this.loadError = false;
+        } else {
+          this.loadError = true;
+          console.error(
+            `[oauth-store] failed to load ${this.file}; entering fail-closed mode:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
       this.prune();
       this.loaded = true;
@@ -214,22 +251,37 @@ export class OAuthStore {
     try {
       if (existsSync(this.file)) {
         const parsed = JSON.parse(readFileSync(this.file, "utf8")) as OAuthStoreFile;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("OAuthStore file root must be a JSON object");
+        }
         const cleanClients: Record<string, OAuthClientRecord> = Object.create(null);
-        if (parsed?.clients && typeof parsed.clients === "object") {
+        if (parsed.clients && typeof parsed.clients === "object" && !Array.isArray(parsed.clients)) {
           for (const [key, val] of Object.entries(parsed.clients)) {
             if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
             cleanClients[key] = val;
           }
         }
+        const revokedClusterTokens = this.parseRevokedClusterTokens(parsed.revokedClusterTokens);
         this.data = {
           clients: cleanClients,
           accessTokens: parsed.accessTokens || {},
           refreshTokens: parsed.refreshTokens || {},
-          revokedClusterTokens: parsed.revokedClusterTokens || {}
+          revokedClusterTokens
         };
       }
-    } catch {
-      // Keep initialized default store on unreadable file
+      this.loadError = false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      this.data = { clients: Object.create(null), accessTokens: {}, refreshTokens: {}, revokedClusterTokens: {} };
+      if (code === "ENOENT") {
+        this.loadError = false;
+      } else {
+        this.loadError = true;
+        console.error(
+          `[oauth-store] failed to load ${this.file} synchronously; entering fail-closed mode:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
     this.prune();
     this.loaded = true;
@@ -238,6 +290,7 @@ export class OAuthStore {
   isRevokedTokenSync(tokenKey: string, now = Date.now()): boolean {
     if (!tokenKey) return false;
     this.ensureLoadedSync();
+    if (this.loadError) return true;
     const exp = this.data.revokedClusterTokens?.[tokenKey];
     if (typeof exp !== "number") return false;
     if (exp > now) return true;
@@ -347,18 +400,13 @@ export class OAuthStore {
           delete this.data.revokedClusterTokens[key];
         }
       }
-      const revokedEntries = Object.entries(this.data.revokedClusterTokens);
-      if (revokedEntries.length > MAX_REVOKED_CLUSTER_TOKENS) {
-        revokedEntries.sort((a, b) => a[1] - b[1]);
-        const excess = revokedEntries.length - MAX_REVOKED_CLUSTER_TOKENS;
-        for (let i = 0; i < excess; i += 1) {
-          delete this.data.revokedClusterTokens[revokedEntries[i]![0]];
-        }
-      }
     }
   }
 
   private async persist(): Promise<void> {
+    if (this.loadError) {
+      throw new Error("Refusing to persist OAuthStore while in fail-closed loadError state");
+    }
     this.prune();
     const snapshot = JSON.stringify(this.data, null, 2);
     const nextWrite = this.writeChain
@@ -539,6 +587,7 @@ export class OAuthStore {
     validate?: (record: AuthCodeRecord) => boolean
   ): Promise<AuthCodeRecord | undefined> {
     await this.load();
+    if (this.loadError) return undefined;
 
     if (this.clusterKey && code.startsWith("nac2.")) {
       const record = verifyClusterToken<AuthCodeRecord>(code, "nac2", this.clusterKey);
@@ -783,6 +832,7 @@ export class OAuthStore {
   async peekRefreshTokenClientId(refreshToken: string): Promise<string | undefined> {
     if (!refreshToken) return undefined;
     await this.load();
+    if (this.loadError) return undefined;
     if (this.clusterKey && refreshToken.startsWith("nmr2.")) {
       const record = verifyClusterToken<ClusterTokenPayload>(refreshToken, "nmr2", this.clusterKey);
       if (!record || record.expiresAt <= Date.now()) return undefined;
@@ -801,6 +851,7 @@ export class OAuthStore {
     resource: string;
   } | undefined> {
     await this.load();
+    if (this.loadError) return undefined;
 
     if (this.clusterKey && refreshToken.startsWith("nmr2.")) {
       const record = verifyClusterToken<ClusterTokenPayload>(refreshToken, "nmr2", this.clusterKey);
@@ -858,6 +909,7 @@ export class OAuthStore {
     requiredScopes: string[] = []
   ): Promise<TokenRecord | undefined> {
     await this.load();
+    if (this.loadError) return undefined;
 
     let record: TokenRecord | undefined;
     const now = Date.now();

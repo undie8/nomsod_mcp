@@ -89,34 +89,42 @@ export async function runDoctor(options = {}) {
     push("node-version", "fail", `Node.js v${process.versions.node} is below required >= 22.0.0`);
   }
 
-  // 2. Version parity: VERSION == package.json == package-lock.json == Cargo.toml
+  // 2. Version parity: VERSION == package.json == package-lock.json == Cargo.toml == Cargo.lock
   try {
     const verFile = readFileSync(path.join(repoRoot, "VERSION"), "utf8").trim();
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
     const lockPath = path.join(repoRoot, "package-lock.json");
     const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : null;
     const cargoPath = path.join(repoRoot, "native", "nomsod-native", "Cargo.toml");
-    const cargoMatch = existsSync(cargoPath)
+    const hasCargoToml = existsSync(cargoPath);
+    const cargoMatch = hasCargoToml
       ? readFileSync(cargoPath, "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)
+      : null;
+    const cargoLockPath = path.join(repoRoot, "native", "nomsod-native", "Cargo.lock");
+    const hasCargoLock = existsSync(cargoLockPath);
+    const cargoLockMatch = hasCargoLock
+      ? readFileSync(cargoLockPath, "utf8").match(/name\s*=\s*"nomsod-native"\r?\nversion\s*=\s*"([^"]+)"/)
       : null;
     const pkgVer = String(pkg.version || "").trim();
     const lockVer = lock ? String(lock.version || "").trim() : verFile;
     const lockRootVer = lock?.packages?.[""]?.version ? String(lock.packages[""].version).trim() : lockVer;
-    const cargoVer = cargoMatch ? cargoMatch[1].trim() : verFile;
+    const cargoVer = hasCargoToml ? (cargoMatch ? cargoMatch[1].trim() : "") : verFile;
+    const cargoLockVer = hasCargoLock ? (cargoLockMatch ? cargoLockMatch[1].trim() : "") : verFile;
 
     if (
       verFile &&
       verFile === pkgVer &&
       verFile === lockVer &&
       verFile === lockRootVer &&
-      verFile === cargoVer
+      verFile === cargoVer &&
+      verFile === cargoLockVer
     ) {
-      push("version-parity", "pass", `VERSION, package.json, package-lock.json, and Cargo.toml all match (${verFile})`);
+      push("version-parity", "pass", `VERSION, package.json, package-lock.json, Cargo.toml, and Cargo.lock all match (${verFile})`);
     } else {
       push(
         "version-parity",
         "fail",
-        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}, Cargo.toml=${cargoVer}`
+        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}, Cargo.toml=${cargoVer}, Cargo.lock=${cargoLockVer}`
       );
     }
   } catch (err) {

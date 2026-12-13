@@ -10,9 +10,6 @@ function parseArgs(argv) {
       i++;
     }
   }
-  if (!sotDir && fs.existsSync("D:\\Projects\\ai-config")) {
-    sotDir = "D:\\Projects\\ai-config";
-  }
   return { sotDir };
 }
 
@@ -38,8 +35,12 @@ function main() {
     process.exit(1);
   }
 
-  if (!sotDir || !fs.existsSync(sotDir)) {
-    console.log("[check-sot-drift] External SOT directory not present on this machine; skipping cross-repo comparison.");
+  if (!sotDir) {
+    console.log("[check-sot-drift] AI_CONFIG_DIR / --sot-dir not set; skipping cross-repo comparison.");
+    process.exit(0);
+  }
+  if (!fs.existsSync(sotDir)) {
+    console.log(`[check-sot-drift] External SOT directory not found (${sotDir}); skipping cross-repo comparison.`);
     process.exit(0);
   }
 

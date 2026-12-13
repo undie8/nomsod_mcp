@@ -33,6 +33,7 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
   deviceId: string;
   ws: WebSocket;
+  cleanup?: () => void;
 }
 
 function safeTokenEqual(a: string, b: string): boolean {
@@ -44,6 +45,9 @@ function safeTokenEqual(a: string, b: string): boolean {
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PRE_AUTH_HELLO_BYTES = 64 * 1024;
 const MAX_UNAUTHENTICATED_WS = 32;
+const MAX_PENDING_PER_DEVICE = 32;
+const MAX_PENDING_GLOBAL = 512;
+const MAX_WS_BUFFERED_AMOUNT_BYTES = 4 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const BLOCKED_SUPPORT_GUEST_METHODS = new Set([
   "agent.reload_runtime",
@@ -104,6 +108,7 @@ export class AgentHub {
     }
     for (const [requestId, pending] of this.pending) {
       clearTimeout(pending.timer);
+      pending.cleanup?.();
       this.pending.delete(requestId);
       pending.reject(new Error("AgentHub shutting down"));
     }
@@ -217,6 +222,7 @@ export class AgentHub {
     for (const [requestId, pending] of this.pending) {
       if (pending.deviceId !== deviceId || pending.ws !== targetWs) continue;
       clearTimeout(pending.timer);
+      pending.cleanup?.();
       this.pending.delete(requestId);
       pending.reject(new Error(`Support guest session ended: ${deviceId}`));
     }
@@ -271,7 +277,16 @@ export class AgentHub {
     connected.expiryTimer = timer;
   }
 
-  async request(deviceId: string, method: string, params?: unknown, timeoutMs = this.requestTimeoutMs): Promise<unknown> {
+  async request(
+    deviceId: string,
+    method: string,
+    params?: unknown,
+    timeoutMs = this.requestTimeoutMs,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Agent request aborted");
+    }
     const device = this.devices.get(deviceId);
     if (!device || device.ws.readyState !== WebSocket.OPEN) {
       throw new Error(`Device is offline or unknown: ${deviceId}`);
@@ -284,21 +299,56 @@ export class AgentHub {
     ) {
       throw new Error(`Method "${method}" is not permitted on support guest device: ${deviceId}`);
     }
+    if (this.pending.size >= MAX_PENDING_GLOBAL) {
+      throw new Error(`AgentHub global pending RPC limit (${MAX_PENDING_GLOBAL}) exceeded`);
+    }
+    let devicePending = 0;
+    for (const entry of this.pending.values()) {
+      if (entry.deviceId === deviceId) devicePending += 1;
+    }
+    if (devicePending >= MAX_PENDING_PER_DEVICE) {
+      throw new Error(`Device pending RPC limit (${MAX_PENDING_PER_DEVICE}) exceeded for ${deviceId}`);
+    }
+    if (device.ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT_BYTES) {
+      throw new Error(`Device WebSocket backpressure limit (${MAX_WS_BUFFERED_AMOUNT_BYTES} bytes) exceeded for ${deviceId}`);
+    }
 
     const requestId = randomUUID();
     const message: GatewayToAgent = { type: "request", requestId, method, params };
 
     return new Promise((resolve, reject) => {
+      const cleanup = signal
+        ? () => {
+            signal.removeEventListener("abort", onAbort);
+          }
+        : undefined;
+
+      const onAbort = () => {
+        const entry = this.pending.get(requestId);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(requestId);
+        cleanup?.();
+        reject(signal?.reason instanceof Error ? signal.reason : new Error("Agent request aborted"));
+      };
+
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
+        cleanup?.();
         reject(new Error(`Agent request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      timer.unref();
 
-      this.pending.set(requestId, { resolve, reject, timer, deviceId, ws: device.ws });
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.pending.set(requestId, { resolve, reject, timer, deviceId, ws: device.ws, cleanup });
       try {
         device.ws.send(JSON.stringify(message));
       } catch (error) {
         clearTimeout(timer);
+        cleanup?.();
         this.pending.delete(requestId);
         reject(error);
       }
@@ -493,6 +543,7 @@ export class AgentHub {
             for (const [requestId, pending] of this.pending) {
               if (pending.deviceId !== effectiveDevice.deviceId || pending.ws !== old.ws) continue;
               clearTimeout(pending.timer);
+              pending.cleanup?.();
               this.pending.delete(requestId);
               pending.reject(
                 new Error(`Device disconnected (superseded by reconnect): ${effectiveDevice.deviceId}`)
@@ -572,6 +623,7 @@ export class AgentHub {
           for (const [requestId, pending] of this.pending) {
             if (pending.deviceId !== device.deviceId || pending.ws !== old.ws) continue;
             clearTimeout(pending.timer);
+            pending.cleanup?.();
             this.pending.delete(requestId);
             pending.reject(new Error(`Device disconnected (superseded by reconnect): ${device.deviceId}`));
           }
@@ -628,6 +680,7 @@ export class AgentHub {
             return;
           }
           clearTimeout(pending.timer);
+          pending.cleanup?.();
           this.pending.delete(response.requestId);
           if (response.error) pending.reject(new Error(response.error.message));
           else pending.resolve(response.result);
@@ -666,6 +719,7 @@ export class AgentHub {
         const pending = this.pending.get(response.requestId);
         if (!pending || pending.deviceId !== authenticatedDeviceId) return;
         clearTimeout(pending.timer);
+        pending.cleanup?.();
         this.pending.delete(response.requestId);
         if (response.error) pending.reject(new Error(response.error.message));
         else pending.resolve(response.result);
@@ -702,23 +756,41 @@ export class AgentHub {
       for (const [requestId, pending] of this.pending) {
         if (pending.deviceId !== authenticatedDeviceId || pending.ws !== ws) continue;
         clearTimeout(pending.timer);
+        pending.cleanup?.();
         this.pending.delete(requestId);
         pending.reject(new Error(`Device disconnected during request: ${authenticatedDeviceId}`));
       }
     });
   }
 
+  private evictDevice(deviceId: string, device: ConnectedDevice, reason: string): void {
+    if (device.expiryTimer) {
+      clearTimeout(device.expiryTimer);
+      device.expiryTimer = undefined;
+    }
+    try { device.ws.terminate(); } catch {}
+    if (this.devices.get(deviceId)?.ws === device.ws) {
+      this.devices.delete(deviceId);
+    }
+    for (const [requestId, pending] of this.pending) {
+      if (pending.deviceId !== deviceId || pending.ws !== device.ws) continue;
+      clearTimeout(pending.timer);
+      pending.cleanup?.();
+      this.pending.delete(requestId);
+      pending.reject(new Error(reason));
+    }
+  }
+
   private sweep(): void {
     const now = Date.now();
     for (const [deviceId, device] of this.devices) {
+      if (device.ws.readyState === WebSocket.CLOSING || device.ws.readyState === WebSocket.CLOSED) {
+        this.evictDevice(deviceId, device, `Device socket stuck closing: ${deviceId}`);
+        continue;
+      }
       if (device.ws.readyState !== WebSocket.OPEN) continue;
       if (now - device.lastSeen > 45_000) {
-        if (device.expiryTimer) {
-          clearTimeout(device.expiryTimer);
-          device.expiryTimer = undefined;
-        }
-        device.ws.terminate();
-        this.devices.delete(deviceId);
+        this.evictDevice(deviceId, device, `Device heartbeat timed out: ${deviceId}`);
         continue;
       }
       try { device.ws.ping(); } catch {}

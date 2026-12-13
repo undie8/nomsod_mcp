@@ -166,6 +166,12 @@ function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: s
   }
 }
 
+function normalizeWindowsDriveCandidate(targetPath: string): string {
+  const drive = targetPath.slice(0, 2);
+  const rest = targetPath.slice(2).replace(/\\/g, "/");
+  return `${drive}${path.posix.normalize(rest.startsWith("/") ? rest : `/${rest}`)}`;
+}
+
 /**
  * Guards file write/restore operations against OS-protected sensitive system paths
  * (checking both lexical and resolved real/ancestor paths) without blocking
@@ -174,6 +180,8 @@ function checkSingleSystemPathCandidate(candidatePath: string, originalTarget: s
 export function assertSafeSystemWritePath(targetPath: string): void {
   if (/^(\\\\|\/\/)/.test(targetPath)) {
     checkSingleSystemPathCandidate(targetPath, targetPath);
+  } else if (/^[a-zA-Z]:[\\/]/.test(targetPath)) {
+    checkSingleSystemPathCandidate(normalizeWindowsDriveCandidate(targetPath), targetPath);
   } else if (targetPath.startsWith("/")) {
     checkSingleSystemPathCandidate(path.posix.normalize(targetPath), targetPath);
   }
@@ -219,6 +227,8 @@ function checkSingleTextWriteCandidate(candidatePath: string, originalTarget: st
 export function assertSafeTextWriteTarget(targetPath: string): void {
   if (/^(\\\\|\/\/)/.test(targetPath)) {
     checkSingleTextWriteCandidate(targetPath, targetPath);
+  } else if (/^[a-zA-Z]:[\\/]/.test(targetPath)) {
+    checkSingleTextWriteCandidate(normalizeWindowsDriveCandidate(targetPath), targetPath);
   } else if (targetPath.startsWith("/")) {
     checkSingleTextWriteCandidate(path.posix.normalize(targetPath), targetPath);
   }

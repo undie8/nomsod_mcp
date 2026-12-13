@@ -34,6 +34,22 @@ const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_REMOTE_MANIFEST_ENTRIES = 2_000;
 const MAX_SYNC_BATCH_FILES = 200;
 const MAX_SYNC_BUFFER_BYTES = 16 * 1024 * 1024;
+const POST_MERGE_NOTIFY_DEBOUNCE_MS = 100;
+const memoryMergeNotifyTimers = new Map<string, NodeJS.Timeout>();
+
+function scheduleDebouncedMemoryMergeNotify(ctx: MemoryPeerSyncContext): void {
+  if (ctx.isStopped() || !ctx.clusterKey) return;
+  const key = ctx.memoriesDir;
+  const prev = memoryMergeNotifyTimers.get(key);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    memoryMergeNotifyTimers.delete(key);
+    if (ctx.isStopped()) return;
+    void notifyMemoryPeers(ctx).catch(() => {});
+  }, POST_MERGE_NOTIFY_DEBOUNCE_MS);
+  timer.unref();
+  memoryMergeNotifyTimers.set(key, timer);
+}
 
 export interface MemoryPeerSyncContext {
   readonly memoriesDir: string;
@@ -214,6 +230,7 @@ export async function pullMemoriesFromPeer(
   });
 
   let applied = 0;
+  let synthesizedMerge = false;
   let totalFetchedBytes = 0;
   const fetchedPayloads: Array<{ id: string; entry: MemoryManifestEntry; raw: string; sha: string }> = [];
 
@@ -270,7 +287,10 @@ export async function pullMemoriesFromPeer(
         const itemsMap = parsedBatch?.items && typeof parsedBatch.items === "object" ? parsedBatch.items : {};
         for (const item of chunk) {
           const raw = Object.hasOwn(itemsMap, item.id) ? itemsMap[item.id] : undefined;
-          if (typeof raw !== "string") continue;
+          if (typeof raw !== "string") {
+            remainingForSingle.push(item);
+            continue;
+          }
           const rawBytes = Buffer.byteLength(raw, "utf8");
           if (rawBytes > ctx.maxFileBytes) {
             ctx.log("warn", `memory batch sync "${item.id}" from ${peerBase} skipped: ${rawBytes} bytes exceeds maxFileBytes (${ctx.maxFileBytes}).`);
@@ -405,6 +425,7 @@ export async function pullMemoriesFromPeer(
             let finalUpdatedAtMs = p.entry.updatedAtMs;
             let finalOriginNode = p.entry.originNode;
             let parsedRec = ctx.parseMemoryJson(p.raw, p.id);
+            let didMerge = false;
             if (parsedRec && local && !local.deleted && local.sha256 !== p.sha && ctx.maxRevisions > 0) {
               const existingLocal = await ctx.readMemoryRecord(p.id).catch(() => null);
               if (existingLocal) {
@@ -455,11 +476,13 @@ export async function pullMemoriesFromPeer(
                     finalSha = sha256Utf8(serialized);
                     finalUpdatedAtMs = mergedAtMs;
                     finalOriginNode = ctx.nodeName;
+                    didMerge = true;
                   }
                 }
               }
             }
             await atomicWriteUtf8(targetPath, finalRaw);
+            if (didMerge) synthesizedMerge = true;
             const syncedStat = await fs.lstat(targetPath).catch(() => null);
             if (parsedRec) {
               ctx.setCachedRecord(
@@ -497,6 +520,10 @@ export async function pullMemoriesFromPeer(
         }
       }
     });
+  }
+
+  if (synthesizedMerge && !ctx.isStopped()) {
+    scheduleDebouncedMemoryMergeNotify(ctx);
   }
 
   return { reached: true, applied };

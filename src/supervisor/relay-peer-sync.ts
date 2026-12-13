@@ -104,6 +104,9 @@ export async function pullRelaysFromPeer(
     return { reached: false, applied: 0 };
   }
 
+  const localSnapshot = await ctx.mutex.runExclusive(async () => ({
+    ...ctx.getManifest().entries
+  }));
   const manifest = ctx.getManifest();
   let applied = 0;
   const remoteEntries = Object.entries(remote.entries).slice(0, ctx.maxManifestEntries);
@@ -138,8 +141,8 @@ export async function pullRelaysFromPeer(
       ...(rEntry.deleted ? { deleted: true } : {})
     };
 
-    const local = Object.hasOwn(manifest.entries, id)
-      ? manifest.entries[id]
+    const local = Object.hasOwn(localSnapshot, id)
+      ? localSnapshot[id]
       : undefined;
     if (!isRemoteManifestEntryNewer(local, normalizedRemote)) continue;
 
@@ -170,6 +173,7 @@ export async function pullRelaysFromPeer(
           deleted: true
         };
         manifest.updatedAtMs = Math.max(manifest.updatedAtMs, normalizedRemote.updatedAtMs);
+        await ctx.saveManifestLocked();
         return true;
       });
       if (didApply) applied += 1;
@@ -217,6 +221,7 @@ export async function pullRelaysFromPeer(
           originNode: normalizedRemote.originNode
         };
         manifest.updatedAtMs = Math.max(manifest.updatedAtMs, normalizedRemote.updatedAtMs);
+        await ctx.saveManifestLocked();
         return true;
       });
       if (didApply) applied += 1;
@@ -229,7 +234,6 @@ export async function pullRelaysFromPeer(
 
   if (applied > 0) {
     await ctx.mutex.runExclusive(async () => {
-      await ctx.saveManifestLocked();
       await ctx.reconcileLocalFilesLocked();
     });
   }
@@ -267,7 +271,10 @@ export async function serveRelayPeerHttp(
       res.end(JSON.stringify({ error: "unauthorized" }));
       return true;
     }
-    sendSignedJson(200, JSON.stringify(ctx.getManifest()), auth.reqNonce);
+    const manifestJson = ctx.mutex
+      ? await ctx.mutex.runExclusive(async () => JSON.stringify(ctx.getManifest()))
+      : JSON.stringify(ctx.getManifest());
+    sendSignedJson(200, manifestJson, auth.reqNonce);
     return true;
   }
 

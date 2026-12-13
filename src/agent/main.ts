@@ -74,11 +74,14 @@ const dnsServers = (process.env.NOMSOD_DNS_SERVERS || "1.1.1.1,8.8.8.8")
   .filter(Boolean);
 const resilientLookup = createAgentResilientLookup(dnsServers);
 
+const MAX_INFLIGHT_WS_REQUESTS = 32;
+let inFlightWsRequests = 0;
 let stopping = false;
 let healthServer: http.Server | undefined;
 const connectedGateways = new Set<string>();
 const haltedGateways = new Map<string, { code: number; reason: string }>();
 const sockets = new Set<WebSocket>();
+const socketAbortControllers = new WeakMap<WebSocket, AbortController>();
 const socketByGatewayUrl = new Map<string, WebSocket>();
 const hubIdByGatewayUrl = new Map<string, string>();
 const discoveredPeerUrls = new Set<string>();
@@ -257,6 +260,8 @@ async function run(): Promise<void> {
 
     const liveness = new ConnectionLiveness(staleMs);
     livenessBySocket.set(ws, liveness);
+    const wsAbortController = new AbortController();
+    socketAbortControllers.set(ws, wsAbortController);
     let heartbeatTimer: NodeJS.Timeout | undefined;
     let staleTimer: NodeJS.Timeout | undefined;
     let probeTimer: NodeJS.Timeout | undefined;
@@ -277,6 +282,9 @@ async function run(): Promise<void> {
     const handleDisconnect = (code: number, reasonText: string, retryAfterMs?: number) => {
       if (disconnected) return;
       disconnected = true;
+      if (!wsAbortController.signal.aborted) {
+        wsAbortController.abort(new Error(`WebSocket disconnected (code=${code})`));
+      }
       connectingGateways.delete(gatewayUrl);
       connectedGateways.delete(gatewayUrl);
       hubIdByGatewayUrl.delete(gatewayUrl);
@@ -472,15 +480,29 @@ async function run(): Promise<void> {
 
       if (message.type === "request") {
         const request = message as AgentRequest;
+        if (wsAbortController.signal.aborted) return;
+        if (inFlightWsRequests >= MAX_INFLIGHT_WS_REQUESTS) {
+          send({
+            type: "response",
+            requestId: request.requestId,
+            error: {
+              message: `Agent busy: concurrent request limit (${MAX_INFLIGHT_WS_REQUESTS}) exceeded`
+            }
+          });
+          return;
+        }
 
+        inFlightWsRequests += 1;
         try {
           const result = await handleAgentRequest(request, { workerManager, jobManager });
+          if (wsAbortController.signal.aborted) return;
           send({
             type: "response",
             requestId: request.requestId,
             result
           });
         } catch (error) {
+          if (wsAbortController.signal.aborted) return;
           send({
             type: "response",
             requestId: request.requestId,
@@ -488,6 +510,8 @@ async function run(): Promise<void> {
               message: error instanceof Error ? error.message : String(error)
             }
           });
+        } finally {
+          inFlightWsRequests = Math.max(0, inFlightWsRequests - 1);
         }
       }
     });
@@ -713,13 +737,17 @@ async function shutdown(): Promise<void> {
   fallbackProbeScheduler?.clear();
 
   for (const ws of sockets) {
+    const controller = socketAbortControllers.get(ws);
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error("agent shutdown"));
+    }
     try { ws.close(1001, "agent shutdown"); } catch {}
   }
   sockets.clear();
   socketByGatewayUrl.clear();
 
   await Promise.all([
-    jobManager.cancelAll(),
+    jobManager.cancelAll(2_500),
     workerManager.shutdown(),
     ...(miniMode ? [] : [workersExtensionManager.stop()]),
     new Promise<void>(resolve => {

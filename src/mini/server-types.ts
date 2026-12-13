@@ -49,6 +49,8 @@ export interface MiniServerOptions {
   agentBundleDir?: string;
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
+  maxMcpSessions?: number;
+  mcpSessionIdleTtlMs?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
   env?: Readonly<Record<string, string | undefined>>;

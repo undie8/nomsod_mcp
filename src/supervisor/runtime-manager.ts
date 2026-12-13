@@ -267,6 +267,12 @@ export class RuntimeManager {
     });
   }
 
+  private disconnectIpc(proc: ChildProcess): void {
+    if (proc.connected && typeof proc.disconnect === "function") {
+      try { proc.disconnect(); } catch {}
+    }
+  }
+
   private async clearDrainingOnPort(port: number): Promise<void> {
     const victims = [...this.draining.values()].filter(rt => rt.port === port);
     if (victims.length === 0) return;
@@ -280,6 +286,7 @@ export class RuntimeManager {
         }
         if (!rt.stopping) {
           rt.stopping = true;
+          this.disconnectIpc(rt.process);
           try { rt.process.kill("SIGTERM"); } catch {}
         }
         const exited = await this.waitForExit(rt, 2_000);
@@ -339,6 +346,7 @@ export class RuntimeManager {
         killTimer.unref?.();
 
         try {
+          this.disconnectIpc(runtime.process);
           runtime.process.kill("SIGTERM");
         } catch {
           runtime.process.off("exit", cleanupOnExit);
@@ -388,6 +396,7 @@ export class RuntimeManager {
         runtime.plannedStop = true;
         this.candidates.delete(runtime);
         try { runtime.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(runtime, 2_000);
         throw new Error("No healthy runtime could be started.");
       }
     }
@@ -396,6 +405,7 @@ export class RuntimeManager {
     if (this.shuttingDown) {
       runtime.plannedStop = true;
       try { runtime.process.kill("SIGKILL"); } catch {}
+      await this.waitForExit(runtime, 2_000);
       return;
     }
     this.active = runtime;
@@ -493,6 +503,7 @@ export class RuntimeManager {
         candidate.plannedStop = true;
         this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
 
         return {
           ok: false,
@@ -507,6 +518,7 @@ export class RuntimeManager {
         candidate.plannedStop = true;
         this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
         return {
           ok: false,
           switched: false,
@@ -515,16 +527,39 @@ export class RuntimeManager {
         };
       }
 
-      this.candidates.delete(candidate);
       const previous = this.active;
+      try {
+        await this.releaseManager.markLastGood(candidateRelease, previous);
+      } catch (err) {
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
+        throw err;
+      }
+
+      if (this.shuttingDown || candidate.process.exitCode !== null || candidate.process.killed) {
+        if (previous) {
+          await this.releaseManager.markLastGood(previous).catch(() => {});
+        }
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
+        return {
+          ok: false,
+          switched: false,
+          stage: this.shuttingDown ? "shutting-down" : "candidate-exited",
+          candidate: candidateRelease.id,
+          active: this.summary(this.active)
+        };
+      }
+
+      this.candidates.delete(candidate);
       this.active = candidate;
       this.lastGoodRelease = candidateRelease;
       this.lastGoodPort = candidate.port;
-      try {
-        await this.releaseManager.markLastGood(candidateRelease, previous);
-      } finally {
-        if (previous) this.drainAndStop(previous);
-      }
+      if (previous) this.drainAndStop(previous);
 
       console.log(`[supervisor] cut-over complete: ${previous?.id || "none"} -> ${candidate.id}`);
 
@@ -630,6 +665,7 @@ export class RuntimeManager {
         candidate.plannedStop = true;
         this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
 
         return {
           ok: false,
@@ -644,6 +680,7 @@ export class RuntimeManager {
         candidate.plannedStop = true;
         this.candidates.delete(candidate);
         try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
         return {
           ok: false,
           switched: false,
@@ -652,16 +689,39 @@ export class RuntimeManager {
         };
       }
 
-      this.candidates.delete(candidate);
       const previous = this.active;
+      try {
+        await this.releaseManager.markLastGood(target, previous);
+      } catch (err) {
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
+        throw err;
+      }
+
+      if (this.shuttingDown || candidate.process.exitCode !== null || candidate.process.killed) {
+        if (previous) {
+          await this.releaseManager.markLastGood(previous).catch(() => {});
+        }
+        candidate.plannedStop = true;
+        this.candidates.delete(candidate);
+        try { candidate.process.kill("SIGKILL"); } catch {}
+        await this.waitForExit(candidate, 2_000);
+        return {
+          ok: false,
+          switched: false,
+          stage: this.shuttingDown ? "shutting-down" : "rollback-exited",
+          target: target.id,
+          active: this.summary(this.active)
+        };
+      }
+
+      this.candidates.delete(candidate);
       this.active = candidate;
       this.lastGoodRelease = target;
       this.lastGoodPort = candidate.port;
-      try {
-        await this.releaseManager.markLastGood(target, previous);
-      } finally {
-        if (previous) this.drainAndStop(previous);
-      }
+      if (previous) this.drainAndStop(previous);
 
       console.log(`[supervisor] rollback complete: ${previous?.id || "none"} -> ${candidate.id}`);
 
@@ -896,6 +956,7 @@ export class RuntimeManager {
         runtime.process.once("exit", done);
         if (!runtime.stopping) {
           runtime.stopping = true;
+          this.disconnectIpc(runtime.process);
           try { runtime.process.kill("SIGTERM"); } catch { done(); }
         }
       });

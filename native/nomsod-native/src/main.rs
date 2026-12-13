@@ -126,6 +126,25 @@ mod tests {
     }
 
     #[test]
+    fn find_column_utf16_handles_expanding_lowercase_chars() {
+        // Turkish capital dotted I ('İ', U+0130, 1 UTF-16 unit) expands to "i\u{307}" (2 UTF-16 units)
+        // when lowercased; column of "foo" in "İ foo" must still be 3 (not 4).
+        assert_eq!(
+            find_column_utf16("İ foo", "foo", "foo", false),
+            Some(3)
+        );
+        assert_eq!(
+            find_column_utf16("İİİ TARGET", "target", "target", false),
+            Some(5)
+        );
+        // Combined surrogate pair ('🚀' = 2 UTF-16 units) + expanding 'İ' (1 UTF-16 unit) + ' ' (1) => col 5
+        assert_eq!(
+            find_column_utf16("🚀İ foo", "foo", "foo", false),
+            Some(5)
+        );
+    }
+
+    #[test]
     fn collect_and_scan_skips_ignored_dirs_binary_and_large_files() {
         let dir = make_temp_dir("scan");
         fs::create_dir_all(dir.join("node_modules")).unwrap();

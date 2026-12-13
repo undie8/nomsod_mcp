@@ -12,6 +12,7 @@ interface ManagedWorker extends RuntimeRelease {
   process: ChildProcess;
   inFlight: number;
   draining: boolean;
+  stopping: boolean;
   plannedStop: boolean;
 }
 
@@ -91,6 +92,7 @@ export class AgentWorkerManager {
       process: processHandle,
       inFlight: 0,
       draining: false,
+      stopping: false,
       plannedStop: false
     };
 
@@ -263,6 +265,12 @@ export class AgentWorkerManager {
 
     await Promise.all(
       victims.map(async w => {
+        if (w.stopping) {
+          await this.waitForWorkerExit(w, 5_000);
+          this.draining.delete(w.id);
+          return;
+        }
+        w.stopping = true;
         w.plannedStop = true;
         this.draining.delete(w.id);
         if (w.process.exitCode !== null || w.process.signalCode !== null) return;
@@ -277,17 +285,36 @@ export class AgentWorkerManager {
   }
 
   private drainAndStop(worker: ManagedWorker): void {
+    if (worker.draining || worker.stopping) return;
     worker.draining = true;
     this.draining.set(worker.id, worker);
     const deadline = Date.now() + this.drainTimeoutMs;
+    let pollTimer: NodeJS.Timeout | null = null;
+
+    const clearPollTimer = () => {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const onEarlyExit = () => {
+      clearPollTimer();
+      this.draining.delete(worker.id);
+    };
+    worker.process.once("exit", onEarlyExit);
 
     const check = () => {
+      pollTimer = null;
+      if (worker.stopping || worker.process.exitCode !== null || worker.process.signalCode !== null) {
+        worker.process.off("exit", onEarlyExit);
+        this.draining.delete(worker.id);
+        return;
+      }
       if (worker.inFlight <= 0 || Date.now() >= deadline || this.shuttingDown) {
+        worker.stopping = true;
         worker.plannedStop = true;
-        if (worker.process.exitCode !== null || worker.process.signalCode !== null) {
-          this.draining.delete(worker.id);
-          return;
-        }
+        worker.process.off("exit", onEarlyExit);
         const cleanup = () => {
           clearTimeout(killTimer);
           this.draining.delete(worker.id);
@@ -304,10 +331,12 @@ export class AgentWorkerManager {
         return;
       }
 
-      setTimeout(check, 500).unref();
+      pollTimer = setTimeout(check, 500);
+      pollTimer.unref();
     };
 
-    setTimeout(check, 500).unref();
+    pollTimer = setTimeout(check, 500);
+    pollTimer.unref();
   }
 
   async initialize(): Promise<void> {
@@ -450,9 +479,35 @@ export class AgentWorkerManager {
       }
 
       const previous = this.active;
-      this.active = candidate;
-      await this.releaseManager.markLastGood(candidateRelease, previous);
+      this.startingWorkers.add(candidate);
+      try {
+        await this.releaseManager.markLastGood(candidateRelease, previous);
+      } catch (err) {
+        candidate.plannedStop = true;
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
+        throw err;
+      } finally {
+        this.startingWorkers.delete(candidate);
+      }
 
+      if (this.shuttingDown || candidate.process.exitCode !== null || candidate.process.killed) {
+        if (previous) {
+          await this.releaseManager.markLastGood(previous).catch(() => {});
+        }
+        candidate.plannedStop = true;
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
+        return {
+          ok: false,
+          switched: false,
+          stage: this.shuttingDown ? "shutting-down" : "candidate-exited",
+          candidate: candidateRelease.id,
+          active: this.summary(this.active)
+        };
+      }
+
+      this.active = candidate;
       if (previous) this.drainAndStop(previous);
 
       return {
@@ -513,9 +568,35 @@ export class AgentWorkerManager {
       }
 
       const previous = this.active;
-      this.active = candidate;
-      await this.releaseManager.markLastGood(target, previous);
+      this.startingWorkers.add(candidate);
+      try {
+        await this.releaseManager.markLastGood(target, previous);
+      } catch (err) {
+        candidate.plannedStop = true;
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
+        throw err;
+      } finally {
+        this.startingWorkers.delete(candidate);
+      }
 
+      if (this.shuttingDown || candidate.process.exitCode !== null || candidate.process.killed) {
+        if (previous) {
+          await this.releaseManager.markLastGood(previous).catch(() => {});
+        }
+        candidate.plannedStop = true;
+        await this.forceKillWorkerTree(candidate);
+        await this.waitForWorkerExit(candidate, 2_000);
+        return {
+          ok: false,
+          switched: false,
+          stage: this.shuttingDown ? "shutting-down" : "rollback-exited",
+          target: target.id,
+          active: this.summary(this.active)
+        };
+      }
+
+      this.active = candidate;
       if (previous) this.drainAndStop(previous);
 
       return {

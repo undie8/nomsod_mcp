@@ -1,4 +1,3 @@
-import { promises as fs } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { URL } from "node:url";
@@ -24,7 +23,8 @@ import {
 } from "./cluster-sync-utils.js";
 
 const MAX_NODES = 128;
-const MAX_STATE_BYTES = 512 * 1024;
+const MAX_REVOKED_NODES = 1_024;
+const MAX_STATE_BYTES = 2 * 1024 * 1024;
 const PEER_STATE_PATH = "/internal/ssh-mesh/state";
 const PEER_NOTIFY_PATH = "/internal/ssh-mesh/notify";
 
@@ -100,11 +100,20 @@ export class ClusterSshMeshStore {
         const parsed = JSON.parse(raw) as Partial<SshMeshStateFile>;
         const next = nullProtoRecord<SshMeshNodeRecord>();
         if (parsed && parsed.nodes && typeof parsed.nodes === "object" && !Array.isArray(parsed.nodes)) {
+          let activeCount = 0;
+          let revokedCount = 0;
           for (const candidate of Object.values(parsed.nodes)) {
             const normalized = normalizeSshMeshRecord(candidate);
             if (!normalized) continue;
-            next[normalized.deviceId] = normalized;
-            if (Object.keys(next).length >= MAX_NODES) break;
+            if (normalized.revoked) {
+              if (revokedCount >= MAX_REVOKED_NODES) continue;
+              next[normalized.deviceId] = normalized;
+              revokedCount += 1;
+            } else {
+              if (activeCount >= MAX_NODES) continue;
+              next[normalized.deviceId] = normalized;
+              activeCount += 1;
+            }
           }
         }
         this.nodes = next;
@@ -184,6 +193,22 @@ export class ClusterSshMeshStore {
     };
   }
 
+  private countActiveNodes(): number {
+    let count = 0;
+    for (const node of Object.values(this.nodes)) {
+      if (!node.revoked) count += 1;
+    }
+    return count;
+  }
+
+  private countRevokedNodes(): number {
+    let count = 0;
+    for (const node of Object.values(this.nodes)) {
+      if (node.revoked) count += 1;
+    }
+    return count;
+  }
+
   private async persistUnlocked(): Promise<void> {
     const payload: SshMeshStateFile = {
       version: 1,
@@ -219,7 +244,8 @@ export class ClusterSshMeshStore {
           `SSH mesh device "${normalized.deviceId}" is revoked and cannot self-unrevoke.`
         );
       }
-      if (!existing && Object.keys(this.nodes).length >= MAX_NODES) {
+      const becomesActive = !existing || Boolean(existing.revoked);
+      if (becomesActive && this.countActiveNodes() >= MAX_NODES) {
         throw new Error(`SSH mesh exceeds maximum active entries (${MAX_NODES}).`);
       }
 
@@ -305,7 +331,11 @@ export class ClusterSshMeshStore {
 
         const existing = this.nodes[remote.deviceId];
         if (!existing) {
-          if (Object.keys(this.nodes).length >= MAX_NODES) continue;
+          if (remote.revoked) {
+            if (this.countRevokedNodes() >= MAX_REVOKED_NODES) continue;
+          } else {
+            if (this.countActiveNodes() >= MAX_NODES) continue;
+          }
           this.nodes[remote.deviceId] = remote;
           count += 1;
           continue;

@@ -82,6 +82,55 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
+/**
+ * Parses `name` across ALL raw `Cookie` headers and repeated semicolon-separated pairs,
+ * rejecting duplicate occurrences fail-closed (guards against cookie-tossing/shadowing).
+ */
+export function parseStrictSingleCookie(
+  req: Pick<IncomingMessage, "rawHeaders" | "headers">,
+  name: string
+): { ok: true; value: string | null } | { ok: false; reason: "duplicate_cookie" } {
+  const headerValues: string[] = [];
+  if (Array.isArray(req.rawHeaders) && req.rawHeaders.length > 0) {
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === "cookie") {
+        headerValues.push(req.rawHeaders[i + 1] ?? "");
+      }
+    }
+  } else if (Array.isArray(req.headers.cookie)) {
+    for (const item of req.headers.cookie) {
+      if (typeof item === "string") headerValues.push(item);
+    }
+  } else if (typeof req.headers.cookie === "string") {
+    headerValues.push(req.headers.cookie);
+  }
+
+  let found: string | null = null;
+  let count = 0;
+  for (const header of headerValues) {
+    for (const part of header.split(";")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (key === name) {
+        count += 1;
+        if (count > 1) {
+          return { ok: false, reason: "duplicate_cookie" };
+        }
+        const raw = trimmed.slice(eq + 1).trim();
+        try {
+          found = decodeURIComponent(raw);
+        } catch {
+          found = raw;
+        }
+      }
+    }
+  }
+  return { ok: true, value: found };
+}
+
 export function buildGoogleBindCookie(value: string, secure: boolean, maxAgeSeconds: number): string {
   return `nomsod_gauth=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/oauth/google/callback; Max-Age=${maxAgeSeconds}${
     secure ? "; Secure" : ""
@@ -142,8 +191,10 @@ export function safeSecretEqual(a: string, b: string): boolean {
 }
 
 export function validRedirectUri(value: string): boolean {
+  if (value.includes("#")) return false;
   try {
     const url = new URL(value);
+    if (url.hash !== "") return false;
     if (url.protocol === "https:") return true;
     return url.protocol === "http:" && ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   } catch {
@@ -153,10 +204,11 @@ export function validRedirectUri(value: string): boolean {
 
 export function trustedLegacyChatGptClient(clientId: string, redirectUri: string): boolean {
   if (!clientId.startsWith("nmc_")) return false;
+  if (redirectUri.includes("#")) return false;
 
   try {
     const url = new URL(redirectUri);
-    if (url.protocol !== "https:") return false;
+    if (url.hash !== "" || url.protocol !== "https:") return false;
 
     const host = url.hostname.toLowerCase();
     return host === "chatgpt.com" || host.endsWith(".chatgpt.com");
@@ -179,8 +231,10 @@ const TRUSTED_AI_CLIENT_HOSTS = [
 ];
 
 export function isTrustedAiClientRedirect(redirectUri: string): boolean {
+  if (redirectUri.includes("#")) return false;
   try {
     const url = new URL(redirectUri);
+    if (url.hash !== "") return false;
     const host = url.hostname.toLowerCase();
     if (url.protocol === "http:") {
       return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
@@ -198,10 +252,13 @@ export function isClientRedirectAllowed(
   clientId: string,
   redirectUri: string
 ): boolean {
+  if (!validRedirectUri(redirectUri)) return false;
   if (!client && trustedLegacyChatGptClient(clientId, redirectUri)) return true;
   if (!client) return false;
   if (client.redirectUris.includes(redirectUri)) return true;
-  if (Boolean(client.clientSecret) && isTrustedAiClientRedirect(redirectUri)) return true;
+  if (Boolean(client.clientSecret) && client.redirectUris.length === 0 && isTrustedAiClientRedirect(redirectUri)) {
+    return true;
+  }
   return false;
 }
 

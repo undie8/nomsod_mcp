@@ -18,7 +18,7 @@ import {
   isSameOriginPost,
   json,
   normalizeOAuthResource,
-  parseCookies,
+  parseStrictSingleCookie,
   readBody,
   resolveGoogleAuthConfig,
   resolveOwnerEmails,
@@ -264,9 +264,9 @@ export class OAuthService {
   }
 
   revokeDashboardSession(req: IncomingMessage): Promise<void> {
-    const cookies = parseCookies(req);
-    const token = cookies.nomsod_dash;
-    if (!token) return Promise.resolve();
+    const cookieRes = parseStrictSingleCookie(req, "nomsod_dash");
+    if (!cookieRes.ok || !cookieRes.value) return Promise.resolve();
+    const token = cookieRes.value;
     const now = Date.now();
     const expiresAt = now + 30 * 24 * 60 * 60_000;
     const tokenHash = createHash("sha256").update(token).digest("hex");
@@ -299,9 +299,9 @@ export class OAuthService {
     if (!this.googleAuth) return null;
     const key = this.dashboardSigningKey();
     if (!key) return null;
-    const cookies = parseCookies(req);
-    const token = cookies.nomsod_dash;
-    if (!token) return null;
+    const cookieRes = parseStrictSingleCookie(req, "nomsod_dash");
+    if (!cookieRes.ok || !cookieRes.value) return null;
+    const token = cookieRes.value;
     const tokenHash = createHash("sha256").update(token).digest("hex");
     const revokedUntil = this.revokedDashboardTokens.get(tokenHash);
     if (revokedUntil !== undefined) {
@@ -330,6 +330,8 @@ export class OAuthService {
     }
     const oidcNonce = randomBytes(16).toString("base64url");
     const browserBind = randomBytes(16).toString("base64url");
+    const googleCodeVerifier = randomBytes(32).toString("base64url");
+    const googleCodeChallenge = createHash("sha256").update(googleCodeVerifier).digest("base64url");
     const safeNext =
       typeof nextPath === "string" &&
       nextPath.startsWith("/") &&
@@ -349,7 +351,8 @@ export class OAuthService {
       scope: "dashboard",
       resource: `${this.publicBase}/`,
       oidcNonce,
-      browserBind
+      browserBind,
+      googleCodeVerifier
     });
     const isHttps = this.publicBase.startsWith("https://");
     const bindCookie = buildGoogleBindCookie(browserBind, isHttps, 600);
@@ -360,6 +363,8 @@ export class OAuthService {
     googleUrl.searchParams.set("scope", "openid email");
     googleUrl.searchParams.set("state", gState);
     googleUrl.searchParams.set("nonce", oidcNonce);
+    googleUrl.searchParams.set("code_challenge", googleCodeChallenge);
+    googleUrl.searchParams.set("code_challenge_method", "S256");
     googleUrl.searchParams.set("prompt", "select_account");
     res.writeHead(302, {
       location: googleUrl.toString(),
@@ -566,7 +571,7 @@ export class OAuthService {
     }
     const isConfidential = Boolean(client && client.clientSecret);
     if (codeChallenge) {
-      if (codeChallengeMethod !== "S256") {
+      if (codeChallengeMethod !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge)) {
         json(res, 400, { error: "invalid_request", error_description: "PKCE S256 is required" });
         return true;
       }
@@ -633,14 +638,17 @@ export class OAuthService {
     const preClient = await this.store.getClient(clientId);
     const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
 
-    const csrfCookieVal = parseCookies(req)["nomsod_csrf"] || "";
-    const csrfResult = this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
-      browserBind: csrfCookieVal,
-      codeChallenge,
-      scope,
-      resource,
-      state
-    });
+    const csrfCookieRes = parseStrictSingleCookie(req, "nomsod_csrf");
+    const csrfCookieVal = csrfCookieRes.ok ? csrfCookieRes.value || "" : "";
+    const csrfResult = csrfCookieRes.ok
+      ? this.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
+          browserBind: csrfCookieVal,
+          codeChallenge,
+          scope,
+          resource,
+          state
+        })
+      : ({ ok: false as const, reason: "cookie_mismatch" as const });
     if (!csrfResult.ok) {
       console.warn("[oauth] authorize rejected: invalid_or_expired_csrf", {
         clientId,

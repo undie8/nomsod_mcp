@@ -24,6 +24,63 @@ import type {
 } from "../shared/desktop-types.js";
 
 const execFileAsync = promisify(execFile);
+const fallbackCompileInFlight = new Map<string, Promise<void>>();
+
+async function ensureFallbackDesktopExe(csSourcePath: string, tempExe: string): Promise<void> {
+  if (fs.existsSync(tempExe)) return;
+  const existing = fallbackCompileInFlight.get(tempExe);
+  if (existing) {
+    await existing;
+    return;
+  }
+
+  const compilePromise = (async () => {
+    if (fs.existsSync(tempExe)) return;
+    const csc = path.join(
+      process.env.WINDIR || "C:\\Windows",
+      "Microsoft.NET",
+      "Framework64",
+      "v4.0.30319",
+      "csc.exe"
+    );
+    const stageExe = `${tempExe}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await execFileAsync(
+        csc,
+        [
+          "/nologo",
+          "/target:exe",
+          "/optimize+",
+          "/reference:System.dll",
+          "/reference:System.Core.dll",
+          "/reference:System.Drawing.dll",
+          "/reference:System.Windows.Forms.dll",
+          `/out:${stageExe}`,
+          csSourcePath
+        ],
+        { windowsHide: true, timeout: 20_000 }
+      );
+      try {
+        fs.renameSync(stageExe, tempExe);
+      } catch (renameErr) {
+        if (!fs.existsSync(tempExe)) throw renameErr;
+        try { fs.unlinkSync(stageExe); } catch {}
+      }
+    } catch (err) {
+      try { fs.unlinkSync(stageExe); } catch {}
+      throw err;
+    }
+  })();
+
+  fallbackCompileInFlight.set(tempExe, compilePromise);
+  try {
+    await compilePromise;
+  } finally {
+    if (fallbackCompileInFlight.get(tempExe) === compilePromise) {
+      fallbackCompileInFlight.delete(tempExe);
+    }
+  }
+}
 
 export function compareSemverDesc(a: string, b: string): number {
   const parse = (v: string) =>
@@ -110,42 +167,7 @@ async function runWindowsDesktopCommand<T = Record<string, unknown>>(args: strin
       : path.join(process.cwd(), "data", "cache");
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     const tempExe = path.join(cacheDir, `nomsod-desktop-fallback-${srcHash}.exe`);
-    if (!fs.existsSync(tempExe)) {
-      const csc = path.join(
-        process.env.WINDIR || "C:\\Windows",
-        "Microsoft.NET",
-        "Framework64",
-        "v4.0.30319",
-        "csc.exe"
-      );
-      const stageExe = `${tempExe}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      try {
-        await execFileAsync(
-          csc,
-          [
-            "/nologo",
-            "/target:exe",
-            "/optimize+",
-            "/reference:System.dll",
-            "/reference:System.Core.dll",
-            "/reference:System.Drawing.dll",
-            "/reference:System.Windows.Forms.dll",
-            `/out:${stageExe}`,
-            csSourcePath
-          ],
-          { windowsHide: true, timeout: 20_000 }
-        );
-        try {
-          fs.renameSync(stageExe, tempExe);
-        } catch (renameErr) {
-          if (!fs.existsSync(tempExe)) throw renameErr;
-          try { fs.unlinkSync(stageExe); } catch {}
-        }
-      } catch (err) {
-        try { fs.unlinkSync(stageExe); } catch {}
-        throw err;
-      }
-    }
+    await ensureFallbackDesktopExe(csSourcePath, tempExe);
 
     const { stdout } = await execFileAsync(tempExe, args, {
       encoding: "utf8",

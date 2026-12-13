@@ -22,6 +22,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify
+      - run: npm run mini:build-agent
+      - run: npm run mini:audit-agent
 
   verify-rust:
     name: Rust Native Helper (${{ matrix.os }})

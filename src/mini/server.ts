@@ -1,13 +1,11 @@
 import { randomBytes } from "node:crypto";
-import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
-import { URL, fileURLToPath } from "node:url";
+import { URL } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
-import { createToolAuditLogger } from "../gateway/audit-log.js";
 import { MiniEnrollBootstrapResultSchema } from "../shared/mini-contracts.js";
 import {
   MINI_CLUSTER_ID_HEX_RE,
@@ -16,11 +14,6 @@ import {
   type MiniActorId
 } from "../shared/mini-types.js";
 import { getNomsodVersion } from "../shared/version.js";
-import { CoordinationStore } from "../supervisor/coordination-store.js";
-import { ClusterMemoryStore } from "../supervisor/memory-store.js";
-import { ClusterProfileStore } from "../supervisor/profile-store.js";
-import { ClusterSessionStore } from "../supervisor/session-store.js";
-import { ClusterUpstreamMcpStore } from "../supervisor/upstream-mcp-store.js";
 import { MiniAuditHub } from "./audit-log.js";
 import { MiniDesktopEnrollService } from "./desktop-enroll.js";
 import {
@@ -35,7 +28,7 @@ import {
   buildProtectedResourceMetadata
 } from "./mini-oauth.js";
 import { MiniOAuthStore } from "./mini-oauth-store.js";
-import { constantTimeStringEqual, intersectMiniToolsets } from "./mini-policy.js";
+import { constantTimeStringEqual, resolveMiniToolsets } from "./mini-policy.js";
 import {
   renderMiniDownloadPage,
   renderMiniPrivacyPage,
@@ -44,10 +37,13 @@ import {
 import { assertNoWorkersEnvVars } from "./runtime-guard.js";
 import {
   FixedWindowRateLimiter,
+  closeMiniTenantBundle,
   getClientIp,
   isDisabledMiniRoute,
+  openMiniTenantBundle,
   parseRequestHostname,
   readJsonLimited,
+  readMiniIconAsset,
   sendMiniJson as sendJson
 } from "./server-helpers.js";
 import type {
@@ -66,34 +62,11 @@ import { isValidFormPostOrigin, mintCspNonces, sendStrictMiniHtml } from "./ui-s
 export { isDisabledMiniRoute };
 export type { MiniServerContext, MiniServerOptions, MiniTenantBundle };
 
-const MINI_ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "assets");
-const miniIconCache = new Map<string, Buffer | null>();
-
-function readMiniIconAsset(filename: string): Buffer | null {
-  if (miniIconCache.has(filename)) {
-    return miniIconCache.get(filename) ?? null;
-  }
-  const candidates = [
-    path.join(MINI_ASSETS_DIR, filename),
-    path.resolve(process.cwd(), "assets", filename)
-  ];
-  for (const candidate of candidates) {
-    try {
-      const buf = fs.readFileSync(candidate);
-      miniIconCache.set(filename, buf);
-      return buf;
-    } catch {
-      // Try next candidate.
-    }
-  }
-  miniIconCache.set(filename, null);
-  return null;
-}
-
 const DEFAULT_PING_INTERVAL_MS = 30_000;
 const MAX_ENROLL_BODY_BYTES = 16 * 1024;
 const MAX_MCP_BODY_BYTES = 1_048_576;
-const MAX_MCP_SESSIONS = 1_024;
+const DEFAULT_MAX_MCP_SESSIONS = 1_024;
+const DEFAULT_MCP_SESSION_IDLE_TTL_MS = 30 * 60 * 1_000;
 
 const EXPLICIT_MCP_RE = /^\/c\/(mini_[a-f0-9]{12})\/mcp$/;
 const EXPLICIT_PRM_RE = /^\/\.well-known\/oauth-protected-resource\/c\/(mini_[a-f0-9]{12})\/mcp$/;
@@ -104,6 +77,7 @@ interface PinnedMcpSession {
   googleSub: string;
   clusterId: string;
   createdAtMs: number;
+  lastActivityAtMs: number;
 }
 
 export class MiniServer {
@@ -119,11 +93,15 @@ export class MiniServer {
   private readonly preAuthSockets = new Set<WebSocket>();
   private readonly aliveSockets = new WeakSet<WebSocket>();
   private readonly mcpSessions = new Map<string, PinnedMcpSession>();
+  private readonly maxMcpSessions: number;
+  private readonly mcpSessionIdleTtlMs: number;
   private readonly enrollIpLimiter = new FixedWindowRateLimiter(30);
   private readonly oauthRegisterIpLimiter = new FixedWindowRateLimiter(15);
   private readonly oauthAuthorizeIpLimiter = new FixedWindowRateLimiter(60);
   private readonly oauthConsentIpLimiter = new FixedWindowRateLimiter(30);
+  private readonly oauthCallbackIpLimiter = new FixedWindowRateLimiter(60);
   private readonly oauthTokenIpLimiter = new FixedWindowRateLimiter(60);
+  private readonly installIpLimiter = new FixedWindowRateLimiter(120);
   private readonly mcpIpLimiter = new FixedWindowRateLimiter(300);
   private readonly selfRevokeIpLimiter = new FixedWindowRateLimiter(30);
   private readonly portalApiIpLimiter = new FixedWindowRateLimiter(180);
@@ -147,6 +125,11 @@ export class MiniServer {
     this.miniOrigin = miniUrl.origin;
     this.wsUrl = `${miniUrl.protocol === "https:" ? "wss:" : "ws:"}//${miniUrl.host}/agent`;
     this.now = options.now ?? (() => Date.now());
+    this.maxMcpSessions = Math.max(1, Math.trunc(options.maxMcpSessions ?? DEFAULT_MAX_MCP_SESSIONS));
+    this.mcpSessionIdleTtlMs = Math.max(
+      1_000,
+      Math.trunc(options.mcpSessionIdleTtlMs ?? DEFAULT_MCP_SESSION_IDLE_TTL_MS)
+    );
     this.desktopEnroll = new MiniDesktopEnrollService({ wsUrl: this.wsUrl, now: this.now });
 
     this.wss = new WebSocketServer({
@@ -190,69 +173,8 @@ export class MiniServer {
     const quotaLedger = new StorageQuotaLedger(tenantsRoot);
     const tenantManager = new TenantManager<MiniTenantBundle>({
       tenantsRoot,
-      openBundle: async (clusterId, rootDir) => {
-        await quotaLedger.hydrateCluster(clusterId, { cleanupOrphanTmp: true });
-        const silentLog = (): void => undefined;
-        const profileStore = new ClusterProfileStore({
-          rootDir,
-          nodeName: clusterId,
-          clusterId,
-          profileDir: path.join(rootDir, "profile"),
-          now,
-          log: silentLog
-        });
-        const sessionStore = new ClusterSessionStore({
-          rootDir,
-          nodeName: clusterId,
-          clusterId,
-          sessionsDir: path.join(rootDir, "sessions"),
-          now,
-          log: silentLog
-        });
-        const memoryStore = new ClusterMemoryStore({
-          rootDir,
-          nodeName: clusterId,
-          clusterId,
-          memoriesDir: path.join(rootDir, "memories"),
-          now,
-          log: silentLog
-        });
-        const upstreamMcpStore = new ClusterUpstreamMcpStore({
-          rootDir,
-          nodeName: clusterId,
-          clusterId,
-          storeDir: path.join(rootDir, "upstreams"),
-          allowLiteralHeaders: true,
-          now,
-          log: silentLog
-        });
-        const coordinationStore = new CoordinationStore({
-          stateDir: path.join(rootDir, "coordination"),
-          now
-        });
-        const auditLogger = createToolAuditLogger({
-          filePath: path.join(rootDir, "audit", "activity.jsonl")
-        });
-        return {
-          clusterId,
-          rootDir,
-          profileStore,
-          sessionStore,
-          memoryStore,
-          upstreamMcpStore,
-          coordinationStore,
-          auditLogger
-        };
-      },
-      closeBundle: async (_clusterId, bundle) => {
-        await Promise.allSettled([
-          bundle.profileStore.stop(),
-          bundle.sessionStore.stop(),
-          bundle.memoryStore.stop(),
-          bundle.upstreamMcpStore.stop(),
-          bundle.auditLogger.flush()
-        ]);
-      },
+      openBundle: (clusterId, rootDir) => openMiniTenantBundle(clusterId, rootDir, quotaLedger, now),
+      closeBundle: (_clusterId, bundle) => closeMiniTenantBundle(bundle),
       now
     });
     const audit = new MiniAuditHub(options.dataDir, now);
@@ -331,6 +253,7 @@ export class MiniServer {
       this.pingTimer.unref();
     }
     this.maintenanceTimer = setInterval(() => {
+      this.sweepExpiredMcpSessions(this.now());
       void this.context.tenantManager.evictIdle().catch(() => undefined);
       void this.context.registry.sweepExpiredRebinds().catch(() => undefined);
     }, 60_000);
@@ -377,6 +300,14 @@ export class MiniServer {
     await this.context.tenantManager.closeAll();
     await this.context.oauthStore.flush();
     await this.context.registry.close();
+  }
+
+  private sweepExpiredMcpSessions(nowMs: number): void {
+    for (const [id, session] of this.mcpSessions.entries()) {
+      if (nowMs - session.lastActivityAtMs > this.mcpSessionIdleTtlMs) {
+        this.mcpSessions.delete(id);
+      }
+    }
   }
 
   private purgeRevokedMcpSessions(
@@ -630,6 +561,10 @@ export class MiniServer {
       return;
     }
     if (req.method === "GET" && pathname === "/oauth/google/callback") {
+      if (!this.oauthCallbackIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.context.oauth.handleGoogleCallback(req, res, url, "mini");
       return;
     }
@@ -679,6 +614,10 @@ export class MiniServer {
     }
 
     if (pathname.startsWith("/install/")) {
+      if (!this.installIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       if (this.options.onInstallRequest) {
         await this.options.onInstallRequest(req, res, url, this.context);
         return;
@@ -844,6 +783,7 @@ export class MiniServer {
       return;
     }
 
+    const nowMs = this.now();
     const headerSid =
       typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"].trim() : "";
     let sessionId = headerSid;
@@ -851,16 +791,27 @@ export class MiniServer {
       const pinned = this.mcpSessions.get(sessionId);
       if (
         !pinned ||
+        nowMs - pinned.lastActivityAtMs > this.mcpSessionIdleTtlMs ||
         !constantTimeStringEqual(pinned.googleSub, auth.user.googleSub ?? "") ||
         pinned.clusterId !== auth.cluster.clusterId
       ) {
+        if (pinned && nowMs - pinned.lastActivityAtMs > this.mcpSessionIdleTtlMs) {
+          this.mcpSessions.delete(sessionId);
+        }
         sendJson(res, 404, { error: "Session not found" });
         return;
       }
+      pinned.lastActivityAtMs = nowMs;
+      this.mcpSessions.delete(sessionId);
+      this.mcpSessions.set(sessionId, pinned);
     } else {
-      if (this.mcpSessions.size >= MAX_MCP_SESSIONS) {
+      if (this.mcpSessions.size >= this.maxMcpSessions) {
+        this.sweepExpiredMcpSessions(nowMs);
+      }
+      while (this.mcpSessions.size >= this.maxMcpSessions) {
         const oldest = this.mcpSessions.keys().next().value;
-        if (oldest) this.mcpSessions.delete(oldest);
+        if (!oldest) break;
+        this.mcpSessions.delete(oldest);
       }
       sessionId = randomBytes(24).toString("base64url");
       this.mcpSessions.set(sessionId, {
@@ -868,7 +819,8 @@ export class MiniServer {
         userId: auth.user.userId,
         googleSub: auth.user.googleSub ?? "",
         clusterId: auth.cluster.clusterId,
-        createdAtMs: this.now()
+        createdAtMs: nowMs,
+        lastActivityAtMs: nowMs
       });
     }
 
@@ -917,14 +869,17 @@ export class MiniServer {
       return;
     }
 
+    if (this.options.onMcpRequest) {
+      await this.options.onMcpRequest(req, res, url, auth, sessionId, this.context);
+      return;
+    }
+
     await this.context.tenantManager.withTenant(auth.cluster.clusterId, async () => {
-      if (this.options.onMcpRequest) {
-        await this.options.onMcpRequest(req, res, url, auth, sessionId, this.context);
-        return;
-      }
-      const rawToolsets = url.searchParams.get("toolsets") ?? url.searchParams.get("tools");
-      const requested = rawToolsets ? rawToolsets.split(",") : null;
-      const effectiveToolsets = Array.from(intersectMiniToolsets(requested));
+      const rawToolsets =
+        url.searchParams.get("tools")?.trim() ||
+        url.searchParams.get("toolsets")?.trim() ||
+        req.headers["x-nomsod-toolsets"];
+      const effectiveToolsets = Array.from(resolveMiniToolsets(rawToolsets));
       let rpcBody: unknown = {};
       if (req.method === "POST") {
         try {

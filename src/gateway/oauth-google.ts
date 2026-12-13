@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { signClusterToken } from "../shared/cluster-token.js";
@@ -14,8 +14,8 @@ import {
   isSameOriginPost,
   json,
   normalizeOAuthResource,
-  parseCookies,
   parseJwtPayload,
+  parseStrictSingleCookie,
   readBody,
   safeSecretEqual,
   sendConsentHtmlError
@@ -128,14 +128,17 @@ export async function handleGoogleStart(
   const preClient = await ctx.store.getClient(clientId);
   const canRetryForm = isClientRedirectAllowed(preClient, clientId, redirectUri);
 
-  const csrfCookieVal = parseCookies(req)["nomsod_csrf"] || "";
-  const csrfResult = ctx.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
-    browserBind: csrfCookieVal,
-    codeChallenge,
-    scope,
-    resource,
-    state
-  });
+  const csrfCookieRes = parseStrictSingleCookie(req, "nomsod_csrf");
+  const csrfCookieVal = csrfCookieRes.ok ? csrfCookieRes.value || "" : "";
+  const csrfResult = csrfCookieRes.ok
+    ? ctx.store.consumeCsrfTokenDetailed(csrfToken, clientId, redirectUri, {
+        browserBind: csrfCookieVal,
+        codeChallenge,
+        scope,
+        resource,
+        state
+      })
+    : ({ ok: false as const, reason: "cookie_mismatch" as const });
   if (!csrfResult.ok) {
     console.warn("[oauth] google_start rejected: invalid_or_expired_csrf", {
       clientId,
@@ -197,6 +200,8 @@ export async function handleGoogleStart(
 
   const oidcNonce = randomBytes(16).toString("base64url");
   const browserBind = randomBytes(16).toString("base64url");
+  const googleCodeVerifier = randomBytes(32).toString("base64url");
+  const googleCodeChallenge = createHash("sha256").update(googleCodeVerifier).digest("base64url");
   const googleState = ctx.store.issueGoogleAuthState(
     {
       clientId,
@@ -206,7 +211,8 @@ export async function handleGoogleStart(
       scope,
       resource,
       oidcNonce,
-      browserBind
+      browserBind,
+      googleCodeVerifier
     },
     600
   );
@@ -218,6 +224,8 @@ export async function handleGoogleStart(
   googleUrl.searchParams.set("scope", "openid email");
   googleUrl.searchParams.set("state", googleState);
   googleUrl.searchParams.set("nonce", oidcNonce);
+  googleUrl.searchParams.set("code_challenge", googleCodeChallenge);
+  googleUrl.searchParams.set("code_challenge_method", "S256");
   googleUrl.searchParams.set("prompt", "select_account");
   if (ctx.googleAuth.allowedEmails.length === 1) {
     googleUrl.searchParams.set("login_hint", ctx.googleAuth.allowedEmails[0]);
@@ -248,10 +256,11 @@ export async function handleGoogleCallback(
   const code = url.searchParams.get("code") || "";
   const state = url.searchParams.get("state") || "";
   const errorParam = url.searchParams.get("error") || "";
-  const cookieBind = parseCookies(req)["nomsod_gauth"] || "";
+  const cookieBindRes = parseStrictSingleCookie(req, "nomsod_gauth");
+  const cookieBind = cookieBindRes.ok ? cookieBindRes.value || "" : "";
 
   const stateRecord = ctx.store.consumeGoogleAuthState(state);
-  if (!stateRecord || !cookieBind || !safeSecretEqual(cookieBind, stateRecord.browserBind)) {
+  if (!cookieBindRes.ok || !stateRecord || !cookieBind || !safeSecretEqual(cookieBind, stateRecord.browserBind)) {
     console.warn("[oauth] google_callback rejected: invalid_state_or_cookie", {
       hasState: Boolean(state),
       stateValid: Boolean(stateRecord),
@@ -325,16 +334,21 @@ export async function handleGoogleCallback(
   let idToken = "";
   let exchangeStatus: number | undefined;
   try {
+    const tokenParams = new URLSearchParams({
+      code,
+      client_id: ctx.googleAuth.clientId,
+      client_secret: ctx.googleAuth.clientSecret,
+      redirect_uri: `${ctx.publicBase}/oauth/google/callback`,
+      grant_type: "authorization_code"
+    });
+    if (stateRecord.googleCodeVerifier) {
+      tokenParams.set("code_verifier", stateRecord.googleCodeVerifier);
+    }
     const tokenResp = await ctx.fetchImpl("https://oauth2.googleapis.com/token", {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        code,
-        client_id: ctx.googleAuth.clientId,
-        client_secret: ctx.googleAuth.clientSecret,
-        redirect_uri: `${ctx.publicBase}/oauth/google/callback`,
-        grant_type: "authorization_code"
-      }).toString(),
+      body: tokenParams.toString(),
       signal: AbortSignal.timeout(10_000)
     });
     exchangeStatus = tokenResp.status;

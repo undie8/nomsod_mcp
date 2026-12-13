@@ -11,7 +11,7 @@ import {
   type SshTargetPlatform,
   type SshTargetProbeResult
 } from "../shared/ssh-target-types.js";
-import { applyFuzzyReplacement } from "./file-safety-and-lint.js";
+import { applyFuzzyReplacement, assertSafeSystemWritePath } from "./file-safety-and-lint.js";
 
 export interface SshTargetConnectionSpec {
   id: string;
@@ -409,6 +409,7 @@ export async function executeSshTargetRpc(
     const filePath = String(params.path || "");
     const content = typeof params.content === "string" ? params.content : "";
     if (!filePath) throw new Error("path is required.");
+    assertSafeSystemWritePath(filePath);
     const expectedSha256 = typeof params.expectedSha256 === "string" ? params.expectedSha256 : undefined;
     if (expectedSha256) {
       const current = (await executeSshTargetRpc(spec, "fs.read", { path: filePath }, viaNodeLabel)) as { sha256: string };
@@ -442,6 +443,7 @@ export async function executeSshTargetRpc(
     const replacements = Array.isArray(params.replacements) ? params.replacements : [];
     const fuzzyMatch = Boolean(params.fuzzyMatch);
     if (!filePath || !expectedSha256) throw new Error("path and expectedSha256 are required.");
+    assertSafeSystemWritePath(filePath);
 
     const current = (await executeSshTargetRpc(spec, "fs.read", { path: filePath }, viaNodeLabel)) as {
       content: string;
@@ -496,6 +498,7 @@ export async function executeSshTargetRpc(
   if (method === "fs.mkdir") {
     const dirPath = String(params.path || "");
     if (!dirPath) throw new Error("path is required.");
+    assertSafeSystemWritePath(dirPath);
     const res = isWinTarget
       ? await runWindowsPs(spec, `New-Item -ItemType Directory -Force -Path '${dirPath.replace(/'/g, "''")}' | Out-Null`, 15_000)
       : await runSshCommand(spec, `mkdir -p ${shSingleQuote(dirPath)}`, { timeoutMs: 15_000 });
@@ -507,9 +510,25 @@ export async function executeSshTargetRpc(
     const src = String(params.sourcePath || params.from || "");
     const dst = String(params.destinationPath || params.to || "");
     if (!src || !dst) throw new Error("sourcePath and destinationPath are required.");
-    const res = isWinTarget
-      ? await runWindowsPs(spec, `Move-Item -LiteralPath '${src.replace(/'/g, "''")}' -Destination '${dst.replace(/'/g, "''")}' -Force`, 15_000)
-      : await runSshCommand(spec, `mv -f ${shSingleQuote(src)} ${shSingleQuote(dst)}`, { timeoutMs: 15_000 });
+    assertSafeSystemWritePath(src);
+    assertSafeSystemWritePath(dst);
+    const overwrite = params.overwrite === true;
+    let res: SshExecResult;
+    if (isWinTarget) {
+      const escSrc = src.replace(/'/g, "''");
+      const escDst = dst.replace(/'/g, "''");
+      const script = overwrite
+        ? `Move-Item -LiteralPath '${escSrc}' -Destination '${escDst}' -Force`
+        : `if (Test-Path -LiteralPath '${escDst}') { [Console]::Error.WriteLine('Destination already exists'); exit 1 }; Move-Item -LiteralPath '${escSrc}' -Destination '${escDst}'`;
+      res = await runWindowsPs(spec, script, 15_000);
+    } else {
+      const qSrc = shSingleQuote(src);
+      const qDst = shSingleQuote(dst);
+      const cmd = overwrite
+        ? `mv -f ${qSrc} ${qDst}`
+        : `if [ -e ${qDst} ] || [ -L ${qDst} ]; then echo 'Destination already exists' >&2; exit 1; fi; mv ${qSrc} ${qDst}`;
+      res = await runSshCommand(spec, cmd, { timeoutMs: 15_000 });
+    }
     if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || "fs.move failed over SSH");
     return { ok: true, sourcePath: src, destinationPath: dst };
   }

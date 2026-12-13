@@ -10,7 +10,6 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
     readOnlyAnnotations,
     writeAnnotations,
     destructiveAnnotations,
-    tryCreatePreviewLink,
     productName
   } = ctx;
   const brand = productName ?? "Nomsod MCP";
@@ -23,8 +22,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           `Read ${brand}'s own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.`,
         inputSchema: z.object({
-          maxPolicyBytes: z.number().int().min(1024).max(524288).optional(),
-          maxSkills: z.number().int().min(1).max(200).optional()
+          maxPolicyBytes: z.number().int().min(1024).max(524288).optional().describe("Maximum UTF-8 bytes of global AGENTS.md policy to return."),
+          maxSkills: z.number().int().min(1).max(200).optional().describe("Maximum number of global skill index entries to return.")
         })
       },
       readOnlyAnnotations
@@ -45,8 +44,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Read the full SKILL.md (or a supporting file) of a cluster-synced Nomsod global skill by name.",
         inputSchema: z.object({
-          name: z.string().min(1),
-          file: z.string().min(1).optional()
+          name: z.string().min(1).describe("Global skill name to read."),
+          file: z.string().min(1).optional().describe("Optional relative supporting file path inside the skill (defaults to SKILL.md).")
         })
       },
       readOnlyAnnotations
@@ -67,8 +66,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           `Create or update ${brand}'s cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing policy.`,
         inputSchema: z.object({
-          content: z.string(),
-          expectedSha256: z.string().length(64).optional()
+          content: z.string().describe("Full UTF-8 Markdown content of global AGENTS.md policy."),
+          expectedSha256: z.string().length(64).optional().describe("Required SHA-256 hex of current policy when overwriting an existing AGENTS.md.")
         })
       },
       destructiveAnnotations
@@ -89,10 +88,10 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Create or update a cluster-synced Nomsod global skill (defaults to SKILL.md, or a supporting file inside the skill) from any connected machine and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing file.",
         inputSchema: z.object({
-          name: z.string().min(1),
-          content: z.string(),
-          file: z.string().min(1).optional(),
-          expectedSha256: z.string().length(64).optional()
+          name: z.string().min(1).describe("Global skill name to create or update."),
+          content: z.string().describe("Full UTF-8 content for the skill file."),
+          file: z.string().min(1).optional().describe("Optional relative supporting file path inside the skill (defaults to SKILL.md)."),
+          expectedSha256: z.string().length(64).optional().describe("Required SHA-256 hex of current file when overwriting an existing skill file.")
         })
       },
       destructiveAnnotations
@@ -113,8 +112,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Delete a cluster-synced Nomsod global skill (or a specific supporting file inside it) and propagate the deletion to peer nodes.",
         inputSchema: z.object({
-          name: z.string().min(1),
-          file: z.string().min(1).optional()
+          name: z.string().min(1).describe("Global skill name to delete."),
+          file: z.string().min(1).optional().describe("Optional relative supporting file path inside the skill to delete instead of the entire skill.")
         })
       },
       destructiveAnnotations
@@ -135,8 +134,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "List or keyword-search compact summaries of active or completed cross-account work sessions synced across Nomsod nodes so you can pick up prior work without pasting chat links. Also flags stale active sessions (>7 days).",
         inputSchema: z.object({
-          status: z.enum(["active", "done", "all"]).optional(),
-          tag: z.string().min(1).optional(),
+          status: z.enum(["active", "done", "all"]).optional().describe("Filter sessions by lifecycle status (defaults to 'active', or 'all' when query is provided)."),
+          tag: z.string().min(1).optional().describe("Filter sessions matching a specific tag."),
           accountEmail: z.string().min(1).max(254).optional().describe("Filter sessions associated with a specific account email."),
           chatPlatform: z.string().min(1).max(64).optional().describe("Filter sessions by chat platform (e.g. gemini, chatgpt, claude)."),
           repo: z.string().min(1).max(260).optional().describe("Filter sessions by related repo substring."),
@@ -151,7 +150,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
             ),
           sinceMs: z.number().int().positive().optional().describe("Optional lower-bound Unix epoch ms (updatedAtMs >= sinceMs) for timeline filtering."),
           untilMs: z.number().int().positive().optional().describe("Optional upper-bound Unix epoch ms (updatedAtMs <= untilMs) for timeline filtering."),
-          limit: z.number().int().min(1).max(50).optional()
+          limit: z.number().int().min(1).max(50).optional().describe("Maximum number of sessions to return (1-50).")
         })
       },
       readOnlyAnnotations
@@ -174,10 +173,10 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Read a saved session's rolling summary, current state, decisions, next steps, and recent checkpoints. Omit sessionId to load the most recent active session. Defaults to compact mode (5 recent checkpoints) to keep context lean; pass mode='full' or checkpointLimit/checkpointOffset for large tasks.",
         inputSchema: z.object({
-          sessionId: z.string().min(1).optional(),
-          mode: z.enum(["compact", "full"]).optional(),
-          checkpointLimit: z.number().int().min(0).max(500).optional(),
-          checkpointOffset: z.number().int().min(0).max(500).optional()
+          sessionId: z.string().min(1).optional().describe("Session ID to load (omit to load the most recent active session)."),
+          mode: z.enum(["compact", "full"]).optional().describe("Response verbosity: 'compact' (default, 5 recent checkpoints) or 'full'."),
+          checkpointLimit: z.number().int().min(0).max(500).optional().describe("Maximum number of checkpoints to return."),
+          checkpointOffset: z.number().int().min(0).max(500).optional().describe("Zero-based offset into checkpoint history for pagination.")
         })
       },
       readOnlyAnnotations
@@ -200,8 +199,8 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Create a new session or update an existing session's rolling summary/state/decisions/nextSteps and append a milestone checkpoint note, syncing immediately across Nomsod nodes. Never include passwords, tokens, or secrets.",
         inputSchema: z.object({
-          sessionId: z.string().min(1).optional(),
-          title: z.string().min(1).optional(),
+          sessionId: z.string().min(1).optional().describe("Existing session ID to update, or custom slug for a new session (auto-generated when omitted)."),
+          title: z.string().min(1).optional().describe("Human-readable session title."),
           tags: z.array(z.string()).optional().describe("Replaces existing tags when provided."),
           addTags: z.array(z.string()).optional().describe("Appends/merges tags into existing tags without overwriting."),
           relatedRepos: z.array(z.string()).optional().describe("Replaces existing relatedRepos when provided."),
@@ -246,7 +245,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Mark a cluster-synced work session as done with an optional final summary/note and sync across nodes.",
         inputSchema: z.object({
-          sessionId: z.string().min(1),
+          sessionId: z.string().min(1).describe("Session ID to mark as done."),
           summary: z.string().optional().describe("Optional final session summary (default limit: 8000 chars)."),
           finalNote: z.string().optional().describe("Optional closing checkpoint note (default limit: 1200 chars; configurable via NOMSOD_SESSION_MAX_NOTE_CHARS).")
         })
@@ -269,15 +268,15 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Search or list enduring cross-project long-term memories (environment facts, lessons learned, preferences, architecture notes) synced across Nomsod nodes.",
         inputSchema: z.object({
-          query: z.string().min(1).max(200).optional(),
-          category: z.string().min(1).max(48).optional(),
-          tag: z.string().min(1).max(48).optional(),
+          query: z.string().min(1).max(200).optional().describe("Optional keyword/phrase search across memory titles, tags, and content."),
+          category: z.string().min(1).max(48).optional().describe("Filter memories by category."),
+          tag: z.string().min(1).max(48).optional().describe("Filter memories matching a specific tag."),
           accountEmail: z.string().min(1).max(254).optional().describe("Filter memories recorded under a specific account email."),
           observationType: z.enum(["fact", "decision", "bugfix", "gotcha", "rule_candidate"]).optional().describe("Filter by structured observation type."),
           needsReview: z.boolean().optional().describe("Filter Review Stack items awaiting human approval (true) or already approved (false)."),
           sinceMs: z.number().int().positive().optional().describe("Optional lower-bound Unix epoch ms (updatedAtMs >= sinceMs) for timeline filtering."),
           untilMs: z.number().int().positive().optional().describe("Optional upper-bound Unix epoch ms (updatedAtMs <= untilMs) for timeline filtering."),
-          limit: z.number().int().min(1).max(50).optional(),
+          limit: z.number().int().min(1).max(50).optional().describe("Maximum number of memories to return (1-50)."),
           includeContent: z
             .boolean()
             .optional()
@@ -306,7 +305,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Read the full content, revision, and SHA-256 of a specific cluster-synced long-term memory by memoryId. Previous revision history is omitted by default to keep context lean; pass includeHistory=true or revision='1.0' to inspect older snapshots.",
         inputSchema: z.object({
-          memoryId: z.string().min(1).max(96),
+          memoryId: z.string().min(1).max(96).describe("Unique identifier of the long-term memory to read."),
           includeHistory: z
             .boolean()
             .optional()
@@ -336,12 +335,12 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Create or update an enduring long-term memory (facts, environment notes, lessons learned, preferences) and sync immediately across Nomsod nodes. Updates automatically snapshot the previous revision (bounded to 10) and bump the major.minor revision. Never store passwords, tokens, API keys, or secrets.",
         inputSchema: z.object({
-          memoryId: z.string().min(1).max(96).optional(),
-          title: z.string().min(1).max(160),
-          category: z.string().min(1).max(48).optional(),
-          tags: z.array(z.string()).optional(),
-          content: z.string().min(1).max(16000),
-          expectedSha256: z.string().length(64).optional(),
+          memoryId: z.string().min(1).max(96).optional().describe("Optional memory ID to update or create with a deterministic slug."),
+          title: z.string().min(1).max(160).describe("Short descriptive title for the memory."),
+          category: z.string().min(1).max(48).optional().describe("Optional category grouping (e.g. 'architecture', 'workflow', 'preference')."),
+          tags: z.array(z.string()).optional().describe("Optional tags for discovery and filtering."),
+          content: z.string().min(1).max(16000).describe("Full UTF-8 Markdown content of the memory (no secrets or credentials)."),
+          expectedSha256: z.string().length(64).optional().describe("Optional optimistic concurrency SHA-256 hex guard when updating an existing memory."),
           accountEmail: z.string().min(1).max(254).optional().describe("Active account email for provenance (auto-filled from OAuth identity when available)."),
           chatPlatform: z.string().min(1).max(64).optional().describe("Chat platform where this memory was recorded."),
           sourceSessionId: z.string().min(1).max(96).optional().describe("Optional originating sessionId."),
@@ -377,7 +376,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Delete an obsolete long-term memory by memoryId and propagate the deletion across Nomsod nodes.",
         inputSchema: z.object({
-          memoryId: z.string().min(1).max(96)
+          memoryId: z.string().min(1).max(96).describe("Unique identifier of the long-term memory to delete.")
         })
       },
       destructiveAnnotations
@@ -398,13 +397,13 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Prevent parallel agents (Claude, Codex, Gemini, or Workers) from editing the same file simultaneously. Acquire a TTL soft-lock before modifying shared files, release when done, or list active locks.",
         inputSchema: z.object({
-          action: z.enum(["list", "acquire", "release"]),
+          action: z.enum(["list", "acquire", "release"]).describe("File lock action: 'list' active locks, 'acquire' a soft-lock, or 'release' a lock."),
           path: z.string().min(1).max(512).optional().describe("File path to lock/release (required for acquire/release)."),
           owner: z.string().min(1).max(96).optional().describe("Agent/worker identifier (required for acquire, optional filter for list/release)."),
           ttlSeconds: z.number().int().min(30).max(3600).optional().describe("Lock TTL in seconds (default 900, max 3600)."),
-          sessionId: z.string().min(1).max(96).optional(),
-          taskId: z.string().min(1).max(96).optional(),
-          reason: z.string().min(1).max(240).optional(),
+          sessionId: z.string().min(1).max(96).optional().describe("Optional session ID associated with the lock or filter."),
+          taskId: z.string().min(1).max(96).optional().describe("Optional coordination task ID associated with the lock."),
+          reason: z.string().min(1).max(240).optional().describe("Optional brief reason describing why the file is locked."),
           pathPrefix: z.string().min(1).max(512).optional().describe("Optional path prefix filter when action='list'."),
           force: z.boolean().optional().describe("Override another owner's lock (use only for stale/abandoned locks).")
         })
@@ -445,17 +444,17 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
         description:
           "Track parallel or multi-step work as tasks grouped by convoyId with dependsOn dependency checks (cycle-protected). Computes ready vs blockedBy tasks automatically and flags needs_review items.",
         inputSchema: z.object({
-          action: z.enum(["list", "upsert", "delete"]),
-          taskId: z.string().min(1).max(96).optional(),
+          action: z.enum(["list", "upsert", "delete"]).describe("Task coordination action: 'list', 'upsert' (create/update), or 'delete'."),
+          taskId: z.string().min(1).max(96).optional().describe("Task identifier (required for delete, optional for upsert)."),
           convoyId: z.string().min(1).max(96).optional().describe("Optional group/convoy identifier bundling related tasks."),
-          title: z.string().min(1).max(200).optional(),
-          status: z.enum(["all", "pending", "in_progress", "blocked", "needs_review", "done", "failed"]).optional(),
+          title: z.string().min(1).max(200).optional().describe("Short task title when creating or updating a task."),
+          status: z.enum(["all", "pending", "in_progress", "blocked", "needs_review", "done", "failed"]).optional().describe("Task status value for upsert, or status filter ('all' included) for list."),
           dependsOn: z.array(z.string().min(1).max(96)).max(32).optional().describe("Task IDs that must be 'done' before this task becomes ready."),
-          assignee: z.string().min(1).max(96).optional(),
-          sessionId: z.string().min(1).max(96).optional(),
-          notes: z.string().max(2000).optional(),
+          assignee: z.string().min(1).max(96).optional().describe("Optional agent/worker assignee identifier."),
+          sessionId: z.string().min(1).max(96).optional().describe("Optional session ID linked to the task or used as a list filter."),
+          notes: z.string().max(2000).optional().describe("Optional implementation notes or status details for the task."),
           readyOnly: z.boolean().optional().describe("When action='list', return only pending tasks with all dependencies satisfied."),
-          limit: z.number().int().min(1).max(200).optional()
+          limit: z.number().int().min(1).max(200).optional().describe("Maximum number of tasks to return when action='list' (1-200).")
         })
       },
       writeAnnotations

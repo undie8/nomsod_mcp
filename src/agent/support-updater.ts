@@ -9,6 +9,76 @@ const execFileAsync = promisify(execFile);
 
 export const APPLY_UPDATE_EXIT_CODE = 75;
 export const MAX_UPDATE_ZIP_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_RELEASE_PUBLIC_KEY_PEM =
+  "-----BEGIN PUBLIC KEY-----\n" +
+  "MCowBQYDK2VwAyEA28ODbp5TXZ1f8mM3vfAek+udYuDScSU2omc/D6OFVws=\n" +
+  "-----END PUBLIC KEY-----\n";
+
+export function canonicalizeSupportManifest(manifest: Record<string, unknown>): string {
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(manifest).sort()) {
+    if (key === "signature" || key === "signatureAlg") continue;
+    sorted[key] = manifest[key];
+  }
+  return JSON.stringify(sorted);
+}
+
+export function verifySupportManifestSignature(
+  manifest: Record<string, unknown>,
+  publicKeyPem: string
+): { ok: true } | { ok: false; reason: string } {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return { ok: false, reason: "invalid_manifest_object" };
+  }
+  if (manifest.signatureAlg !== "ed25519") {
+    return { ok: false, reason: "unsupported_or_missing_signature_alg" };
+  }
+  if (typeof manifest.signature !== "string" || !manifest.signature.trim()) {
+    return { ok: false, reason: "missing_signature" };
+  }
+  const sigBuf = Buffer.from(manifest.signature.trim(), "base64");
+  if (sigBuf.length !== 64) {
+    return { ok: false, reason: "invalid_signature_length" };
+  }
+  try {
+    const canonical = canonicalizeSupportManifest(manifest);
+    const valid = crypto.verify(null, Buffer.from(canonical, "utf8"), publicKeyPem, sigBuf);
+    return valid ? { ok: true } : { ok: false, reason: "signature_mismatch" };
+  } catch {
+    return { ok: false, reason: "verify_error" };
+  }
+}
+
+async function resolveSupportReleasePublicKeyPem(ctx: SupportUpdaterContext): Promise<string | null> {
+  if (typeof ctx.publicKeyPem === "string" && ctx.publicKeyPem.trim()) {
+    return ctx.publicKeyPem;
+  }
+  const explicitPath =
+    (typeof ctx.publicKeyPath === "string" && ctx.publicKeyPath.trim()) ||
+    (process.env.NOMSOD_RELEASE_PUBLIC_KEY_PATH || "").trim();
+  if (explicitPath) {
+    try {
+      const pem = await fs.readFile(explicitPath, "utf8");
+      return pem.trim() ? pem : null;
+    } catch {
+      return null;
+    }
+  }
+  const candidatePaths = [
+    path.join(ctx.workDir, "app", "scripts", "release", "release-public.pem"),
+    path.join(ctx.workDir, "scripts", "release", "release-public.pem"),
+    path.resolve(import.meta.dirname, "..", "..", "scripts", "release", "release-public.pem")
+  ];
+  for (const candidate of candidatePaths) {
+    try {
+      const pem = await fs.readFile(candidate, "utf8");
+      if (pem.trim()) return pem;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return DEFAULT_RELEASE_PUBLIC_KEY_PEM;
+}
 
 export function compareSemver(a: string, b: string): number {
   const pa = a.split(".").map(n => Number(n));
@@ -51,6 +121,9 @@ export interface SupportUpdaterContext {
   getActiveRequests: () => number;
   writeSupportStatus: (state: string) => void;
   shutdownGracefully: () => Promise<void>;
+  publicKeyPem?: string;
+  publicKeyPath?: string;
+  fetchImpl?: typeof fetch;
 }
 
 export function buildLegacySupportSwapScript(opts: {
@@ -216,6 +289,7 @@ export async function runSupportAutoUpdateCheck(
   const origin = deriveUpdateOrigin(wsUrl);
   if (!origin) return;
 
+  const fetchFn = ctx.fetchImpl ?? fetch;
   state.updateInProgress = true;
   try {
     const manifestUrl = `${origin}/releases/latest/support-windows.json`;
@@ -223,7 +297,7 @@ export async function runSupportAutoUpdateCheck(
     const t = setTimeout(() => ac.abort(), 15_000);
     let manifestRes: Response;
     try {
-      manifestRes = await fetch(manifestUrl, {
+      manifestRes = await fetchFn(manifestUrl, {
         signal: ac.signal,
         redirect: "error",
         headers: { "cache-control": "no-store" }
@@ -233,14 +307,24 @@ export async function runSupportAutoUpdateCheck(
     }
     if (!manifestRes.ok) return;
 
-    const manifest = (await manifestRes.json()) as {
-      version?: string;
-      url?: string;
-      sha256?: string;
-    };
-    const nextVer = typeof manifest?.version === "string" ? manifest.version.trim() : "";
-    const nextSha = typeof manifest?.sha256 === "string" ? manifest.sha256.trim().toLowerCase() : "";
-    const nextUrl = typeof manifest?.url === "string" ? manifest.url.trim() : "";
+    const rawManifest = (await manifestRes.json()) as unknown;
+    if (!rawManifest || typeof rawManifest !== "object" || Array.isArray(rawManifest)) {
+      return;
+    }
+    const manifest = rawManifest as Record<string, unknown>;
+    const publicKeyPem = await resolveSupportReleasePublicKeyPem(ctx);
+    if (!publicKeyPem) {
+      console.warn("[support-agent] skipping update: release public key unavailable");
+      return;
+    }
+    const sigCheck = verifySupportManifestSignature(manifest, publicKeyPem);
+    if (!sigCheck.ok) {
+      console.warn(`[support-agent] rejecting update manifest: invalid Ed25519 signature (${sigCheck.reason})`);
+      return;
+    }
+    const nextVer = typeof manifest.version === "string" ? manifest.version.trim() : "";
+    const nextSha = typeof manifest.sha256 === "string" ? manifest.sha256.trim().toLowerCase() : "";
+    const nextUrl = typeof manifest.url === "string" ? manifest.url.trim() : "";
 
     if (!/^\d+\.\d+\.\d+$/.test(nextVer) || !/^[a-f0-9]{64}$/.test(nextSha) || !nextUrl) {
       return;
@@ -270,7 +354,7 @@ export async function runSupportAutoUpdateCheck(
     const dlTimer = setTimeout(() => dlAc.abort(), 60_000);
     let buf: Buffer;
     try {
-      const dlRes = await fetch(nextUrl, {
+      const dlRes = await fetchFn(nextUrl, {
         signal: dlAc.signal,
         redirect: "error",
         headers: { "cache-control": "no-store" }

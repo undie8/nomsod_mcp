@@ -57,6 +57,8 @@ export interface MiniAdminRpcHandlerOptions {
   };
   /** Optional explicit replay-store file path (defaults to `<ctx.dataDir>/admin-rpc-nonces.json`). */
   nonceStorePath?: string;
+  /** Optional explicit allowlist of admin actor emails (defaults to `ctx.oauth.isAllowedAdminEmail`). */
+  adminEmails?: Iterable<string>;
   maxBodyBytes?: number;
   maxSkewMs?: number;
   nonceTtlMs?: number;
@@ -194,6 +196,23 @@ export function createMiniAdminRpcHandler(
   const postAuthLimiter = new FixedWindowRateLimiter(
     options.postAuthMaxPerMin ?? DEFAULT_POST_AUTH_KEY_PER_MIN
   );
+  const configuredAdminEmails =
+    options.adminEmails !== undefined
+      ? new Set(
+          Array.from(options.adminEmails)
+            .map(e => e.trim().toLowerCase())
+            .filter(Boolean)
+        )
+      : null;
+  const isAllowedAdminActor = (ctx: MiniServerContext, email: string): boolean => {
+    if (configuredAdminEmails !== null) {
+      return configuredAdminEmails.has(email);
+    }
+    if (typeof ctx.oauth?.isAllowedAdminEmail === "function") {
+      return ctx.oauth.isAllowedAdminEmail(email);
+    }
+    return false;
+  };
 
   const nonceStoresByPath = new Map<string, AdminRpcNonceStore>();
   const getNonceStore = (ctx: MiniServerContext): AdminRpcNonceStore => {
@@ -359,6 +378,22 @@ export function createMiniAdminRpcHandler(
         sendMiniJson(res, 400, { ok: false, error: "invalid_actor_email" });
         return;
       }
+      if (!isAllowedAdminActor(ctx, claimedActorEmail)) {
+        await ctx.audit.adminRpc.append(
+          {
+            event: "export_download",
+            outcome: "denied",
+            tsMs: nowMs,
+            authChannel: "main-ed25519",
+            keyId: verified.keyId,
+            claimedActorEmail,
+            reason: "actor_not_authorized"
+          },
+          [ticketId]
+        );
+        sendMiniJson(res, 403, { ok: false, error: "actor_not_authorized" });
+        return;
+      }
       const actorId = `admin:${claimedActorEmail}` as MiniActorId;
       try {
         const consumed = ctx.exportTickets.consume({
@@ -500,6 +535,25 @@ export function createMiniAdminRpcHandler(
         400,
         verified.nonce,
         { ok: false, error: "invalid_actor_email", message: "claimedActorEmail must be a valid email" },
+        nowMs
+      );
+      return;
+    }
+    if (!isAllowedAdminActor(ctx, claimedActorEmail)) {
+      await ctx.audit.adminRpc.append({
+        event: envelope.data.op,
+        outcome: "denied",
+        tsMs: nowMs,
+        authChannel: "main-ed25519",
+        keyId: verified.keyId,
+        claimedActorEmail,
+        reason: "actor_not_authorized"
+      });
+      sendSignedJson(
+        res,
+        403,
+        verified.nonce,
+        { ok: false, error: "actor_not_authorized", message: "claimedActorEmail is not an authorized admin" },
         nowMs
       );
       return;

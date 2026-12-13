@@ -211,6 +211,58 @@ const __nomsodFindElement = (spec) => {
   scored.sort((a, b) => b.score - a.score);
   return scored[wantIndex]?.el || null;
 };
+
+const __nomsodFindUniqueFallback = (fallbackSpec, rawLabel) => {
+  if (!fallbackSpec || !fallbackSpec.semantic) return { el: null, healed: false, error: null };
+  const sem = fallbackSpec.semantic;
+  const exact = sem.exact === true;
+  const wantRole = sem.role ? String(sem.role).trim().toLowerCase() : '';
+  const wantLabel = sem.label ? String(sem.label).trim().toLowerCase() : '';
+  const wantPlaceholder = sem.placeholder ? String(sem.placeholder).trim().toLowerCase() : '';
+  const wantText = sem.text ? String(sem.text).trim().toLowerCase() : '';
+  if (!wantRole && !wantLabel && !wantPlaceholder && !wantText) return { el: null, healed: false, error: null };
+  const matchStr = (candidate, needle) => {
+    if (!candidate) return false;
+    const norm = candidate.replace(/\\\\s+/g, ' ').trim().toLowerCase();
+    return exact ? norm === needle : norm.includes(needle);
+  };
+  const all = __nomsodCollectAll(document.body || document.documentElement);
+  const matches = [];
+  for (const node of all) {
+    if (wantRole) {
+      const r = __nomsodImplicitRole(node);
+      if (r !== wantRole && node.tagName.toLowerCase() !== wantRole) continue;
+    }
+    if (wantPlaceholder) {
+      const ph = (node.getAttribute('placeholder') || node.getAttribute('data-placeholder') || '').trim();
+      if (!matchStr(ph, wantPlaceholder)) continue;
+    }
+    if (wantLabel) {
+      const lbl = __nomsodAccessibleLabel(node);
+      if (!matchStr(lbl, wantLabel)) continue;
+    }
+    if (wantText) {
+      const lbl = __nomsodAccessibleLabel(node);
+      const ph = (node.getAttribute('placeholder') || '').trim();
+      const rawTxt = (node.innerText || node.textContent || '').replace(/\\\\s+/g, ' ').trim();
+      if (!matchStr(lbl, wantText) && !matchStr(ph, wantText) && !matchStr(rawTxt, wantText)) continue;
+    }
+    matches.push(node);
+  }
+  const visibleMatches = matches.filter(__nomsodIsVisible);
+  const candidates = visibleMatches.length > 0 ? visibleMatches : matches;
+  if (candidates.length > 1) {
+    return {
+      el: null,
+      healed: false,
+      error: 'Ambiguous stale ref fallback for ' + rawLabel + ': matched ' + candidates.length + ' elements; call browser_snapshot again to refresh refs'
+    };
+  }
+  if (candidates.length === 1) {
+    return { el: candidates[0], healed: true, error: null };
+  }
+  return { el: null, healed: false, error: null };
+};
 `;
 
 function normalizeLineForDiff(line: string): string {

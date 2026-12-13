@@ -1,16 +1,16 @@
 # Nomsod MCP
 
-Nomsod MCP is a cross-platform remote-computer MCP gateway, cluster sync hub, and agent for Gemini, ChatGPT, Claude, and MCP-compatible clients.
+Nomsod MCP is a cross-platform remote-computer MCP gateway, cluster sync hub, and agent for Gemini, Claude, Codex, ChatGPT, and other MCP-compatible clients.
 
 The project replaces separate Windows/macOS connectors with one active-active architecture that runs on Windows, macOS, and Linux without hardcoded computer names.
 
 ## Core architecture
 
 ```text
-ChatGPT
+Gemini / Claude / Codex / ChatGPT (MCP Clients)
    |
-   | OAuth 2.0 Authorization Code + PKCE
-   | Streamable HTTP (stateless)
+   | OAuth 2.0 Authorization Code + PKCE (or Confidential)
+   | Streamable HTTP (stateless, /mcp?tools=...)
    v
 +--------------------------------------------------+
 | Nomsod Supervisor                               |
@@ -107,7 +107,7 @@ It uses the same known-good pattern as the Gateway Runtime:
 - rollback
 - automatic restart after worker crash
 
-This means Nomsod can repair action code while the Guardian keeps the computer online in ChatGPT.
+This means Nomsod can repair action code while the Guardian keeps the computer online for connected MCP clients.
 
 Use `reload_device_runtime` and `rollback_device_runtime` for a selected computer.
 
@@ -121,11 +121,11 @@ This prevents orphan Runtime/Worker processes from holding internal ports and ca
 
 ## Connection resilience
 
-### ChatGPT -> Nomsod
+### MCP Clients -> Nomsod
 
 Nomsod uses stateless Streamable HTTP instead of depending on one permanently open legacy SSE MCP session.
 
-OAuth access/refresh token hashes are persisted under `data/oauth.json`. Replacing a Gateway Runtime therefore does not invalidate ChatGPT authorization.
+OAuth access/refresh token hashes are persisted under `data/oauth.json`. Replacing a Gateway Runtime therefore does not invalidate client OAuth authorization.
 
 ### Agent -> Supervisor
 
@@ -186,32 +186,21 @@ These rules are designed to prevent Thai-text mojibake and accidental full-file 
 
 ## MCP tools
 
-Computer tools:
+Nomsod exposes ~104 MCP tools organized into 9 toolsets (filterable via `/mcp?tools=...` or `X-Nomsod-Toolsets`):
 
-- `list_computers`
-- `get_system_info`
-- `list_directory`
-- `read_text_file`
-- `read_text_range`
-- `patch_text_file`
-- `write_text_file`
-- `execute_command`
-
-Per-device self-healing tools:
-
-- `device_runtime_status`
-- `reload_device_runtime`
-- `rollback_device_runtime`
-
-Gateway self-healing tools:
-
-- `runtime_status`
-- `reload_runtime`
-- `rollback_runtime`
+- **Device Info & Fleet (`device-info`, 5 tools)**: `list_computers`, `ping_device`, `get_system_info`, `list_processes`, `get_recent_activity`
+- **Filesystem & Transfers (`filesystem`, 17 tools)**: `list_directory`, `read_text_file`, `read_text_range`, `read_multiple_files`, `get_file_info`, `get_project_context`, `search_files`, `read_image_file`, `capture_screenshot`, `patch_text_file`, `write_text_file`, `write_binary_file`, `list_file_backups`, `restore_file_backup`, `transfer_file`, `create_directory`, `move_file`
+- **Commands, Runtime & Upstream MCPs (`commands-runtime`, 17 tools)**: `execute_command`, `execute_command_async`, `get_command_status`, `cancel_command`, `send_command_input`, `list_commands`, `device_runtime_status`, `reload_device_runtime`, `rollback_device_runtime`, `windows_autologon`, `runtime_status`, `reload_runtime`, `rollback_runtime`, `list_upstream_mcps`, `describe_upstream_tool`, `call_upstream_mcp`, `manage_upstream_mcp`
+- **Browser Automation & QA (`browser`, 23 tools)**: `browser_connect`, `browser_list_tabs`, `browser_select_tab`, `browser_new_tab`, `browser_navigate`, `browser_snapshot`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_hover`, `browser_keypress`, `browser_resize`, `browser_wait`, `browser_console`, `browser_network`, `browser_audit`, `browser_dialog`, `browser_upload_files`, `browser_run_steps`, `browser_profile`, `browser_takeover`, `browser_record`, `browser_close`
+- **Background Desktop Automation (`desktop`, 15 tools)**: `desktop_status`, `desktop_list_windows`, `desktop_focus_window`, `desktop_inspect_window`, `desktop_verify_window`, `desktop_click`, `desktop_mouse_move`, `desktop_get_cursor_position`, `desktop_type`, `desktop_key_press`, `desktop_set_value`, `desktop_invoke_menu`, `desktop_run_steps`, `desktop_run_script`, `desktop_action`
+- **Cluster Context, Memory, Sessions & Coordination (`cluster-context`, 15 tools)**: `get_global_context`, `read_global_skill`, `save_global_policy`, `save_global_skill`, `delete_global_skill`, `list_sessions`, `get_session`, `save_session_checkpoint`, `close_session`, `search_memories`, `get_memory`, `save_memory`, `delete_memory`, `coordinate_file_locks`, `coordinate_tasks`
+- **Relay Notifications (`relay`, 3 tools)**: `list_relays`, `manage_relay`, `send_relay_message`
+- **Agentless SSH Targets (`ssh-targets`, 5 tools)**: `list_ssh_targets`, `save_ssh_target`, `test_ssh_target`, `delete_ssh_target`, `sync_ssh_target_keys`
+- **Support Mode (`support`, 4 tools)**: `create_support_session`, `list_support_sessions`, `rename_support_session`, `end_support_session`
 
 ## Authentication
 
-ChatGPT authenticates to the public Supervisor using OAuth Authorization Code + PKCE.
+MCP clients (Gemini, Claude, Codex, ChatGPT, and other OAuth-capable clients) authenticate to the public Supervisor using OAuth 2.0 Authorization Code + PKCE (or Confidential client credentials).
 
 The owner key is used only on the authorization approval page; it is not accepted directly as an MCP bearer token.
 
@@ -229,7 +218,7 @@ Copy-Item .env.example .env
 
 Important values are:
 
-- `NOMSOD_PUBLIC_BASE_URL`: public HTTPS origin seen by ChatGPT
+- `NOMSOD_PUBLIC_BASE_URL`: public HTTPS origin seen by MCP clients
 - `NOMSOD_OWNER_KEY`: long random owner authorization secret
 - `NOMSOD_PAIRING_TOKEN`: separate first-pairing secret
 - `NOMSOD_GATEWAY_WS`: public `wss://.../agent` endpoint used by computers
@@ -437,7 +426,7 @@ Promotion copies the immutable versioned artifacts first, then the installer scr
 
 Nomsod MCP does not connect to 9Router and does not route AI-model or image-generation traffic.
 
-Image generation remains a ChatGPT capability. Nomsod MCP is the secure bridge between ChatGPT and connected computers.
+Image generation remains an AI client capability. Nomsod MCP is the secure bridge between MCP clients (Gemini, Claude, Codex, ChatGPT) and connected computers.
 
 ## Reliability boundary
 
@@ -455,10 +444,10 @@ Nomsod uses centralized owner-trusted Auto Approve hints across all existing and
 
 ### MCP Toolsets (Slim Mode)
 
-Clients can reduce `tools/list` token overhead by requesting specific toolsets via query string (`/mcp?tools=core,browser`) or HTTP header (`X-Nomsod-Toolsets: core,desktop`). Available toolsets: `core`, `browser`, `desktop`, `admin`, and `all` (default).
+Clients can reduce `tools/list` token overhead by requesting specific toolsets via query string (`/mcp?tools=core,browser`) or HTTP header (`X-Nomsod-Toolsets: core,desktop`). Supported alias bundles: `core`, `slim`, `admin`, and `all` (default). Canonical toolsets: `device-info`, `filesystem`, `commands-runtime`, `browser`, `desktop`, `cluster-context`, `relay`, `ssh-targets`, and `support`.
 
 ### Cluster Dashboard, Command Palette & Developer Commands
 
 - **Web Dashboard (`/dashboard`)**: Google OAuth / owner-key protected monochrome UI with smart background polling (preserves active form focus and pauses while hidden), keyboard-first Command Palette (`⌘K` / `Ctrl+K` / `/`), native modal dialogs, and a **Release & Cluster Cockpit** with one-click dev repo sync.
-- **`npm run doctor`**: Cross-platform preflight check for `VERSION` / `package.json` / `package-lock.json` parity, Node.js >= 22, compiled `dist/`, `.env` key coverage, `NOMSOD_DEV_REPO_DIR` branch/cleanliness, and local Supervisor/Guardian health.
+- **`npm run doctor`**: Cross-platform preflight check for `VERSION` / `package.json` / `package-lock.json` / `Cargo.toml` / `Cargo.lock` parity, Node.js >= 22, compiled `dist/`, `.env` key coverage, `NOMSOD_DEV_REPO_DIR` branch/cleanliness, and local Supervisor/Guardian health.
 - **`npm run sync:repos`**: Cross-platform parallel SSH Mesh dev-repo sync (`git pull --ff-only origin main`) across opted-in peer nodes (`--json`, `--alias`, `--timeout`).

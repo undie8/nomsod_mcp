@@ -38,16 +38,16 @@ export function registerSshTargetTools(ctx: ToolRegistrationContext): void {
         description:
           "Register or update a remote computer (Linux, macOS, NAS, or Windows with OpenSSH) as an agentless SSH target (deviceId: ssh_<id>) synced across all Nomsod cluster hubs. Returns one-liner key setup commands to authorize cluster SSH Mesh keys on the target.",
         inputSchema: z.object({
-          id: z.string().min(1).max(48).optional(),
-          label: z.string().min(1).max(120),
-          host: z.string().min(1).max(253),
-          port: z.number().int().min(1).max(65535).optional(),
-          username: z.string().min(1).max(64),
-          platform: z.enum(["linux", "macos", "windows", "unknown"]).optional(),
-          viaNode: z.string().min(1).max(128).optional(),
-          identityFile: z.string().min(1).max(300).optional(),
-          tags: z.array(z.string().min(1).max(40)).max(12).optional(),
-          notes: z.string().max(500).optional()
+          id: z.string().min(1).max(48).optional().describe("Optional short slug ID (1-48 chars); auto-derived from label if omitted."),
+          label: z.string().min(1).max(120).describe("Human-readable display label for the SSH target (1-120 chars)."),
+          host: z.string().min(1).max(253).describe("Hostname, Tailscale IP, or IP address of the SSH server (max 253 chars)."),
+          port: z.number().int().min(1).max(65535).optional().describe("SSH TCP port (1-65535, default 22)."),
+          username: z.string().min(1).max(64).describe("SSH login username (1-64 chars)."),
+          platform: z.enum(["linux", "macos", "windows", "unknown"]).optional().describe("Target OS hint ('linux', 'macos', 'windows', or 'unknown')."),
+          viaNode: z.string().min(1).max(128).optional().describe("Preferred cluster node deviceId/name to initiate SSH connections from."),
+          identityFile: z.string().min(1).max(300).optional().describe("Optional custom SSH private key path on the jump node (max 300 chars)."),
+          tags: z.array(z.string().min(1).max(40)).max(12).optional().describe("Optional tags for grouping targets (max 12 tags, 40 chars each)."),
+          notes: z.string().max(500).optional().describe("Optional operator notes (max 500 chars; never store secrets).")
         })
       },
       writeAnnotations
@@ -68,8 +68,8 @@ export function registerSshTargetTools(ctx: ToolRegistrationContext): void {
         description:
           "Probe an agentless SSH target (by id or ssh_<id> deviceId) from a cluster node (viaNode or automatic fallback), verifying key authentication, OS/platform detection, and updating its live online status across the cluster.",
         inputSchema: z.object({
-          idOrDeviceId: z.string().min(1).max(64),
-          viaNode: z.string().min(1).max(128).optional()
+          idOrDeviceId: z.string().min(1).max(64).describe("Target slug ID or ssh_<id> deviceId to probe."),
+          viaNode: z.string().min(1).max(128).optional().describe("Optional cluster node deviceId/name to run the SSH probe from.")
         })
       },
       readOnlyAnnotations
@@ -90,7 +90,7 @@ export function registerSshTargetTools(ctx: ToolRegistrationContext): void {
         description:
           "Remove an agentless SSH target (by id or ssh_<id> deviceId) from Nomsod Hub and propagate the deletion across cluster peers.",
         inputSchema: z.object({
-          idOrDeviceId: z.string().min(1).max(64)
+          idOrDeviceId: z.string().min(1).max(64).describe("Target slug ID or ssh_<id> deviceId to delete.")
         })
       },
       destructiveAnnotations
@@ -111,8 +111,8 @@ export function registerSshTargetTools(ctx: ToolRegistrationContext): void {
         description:
           "Synchronize all active cluster SSH Mesh public keys (and prune revoked keys) to one or all registered agentless SSH targets automatically via any online authorized cluster node.",
         inputSchema: z.object({
-          idOrDeviceId: z.string().min(1).max(64).optional(),
-          force: z.boolean().optional()
+          idOrDeviceId: z.string().min(1).max(64).optional().describe("Target slug ID or ssh_<id> deviceId; omit to sync keys to all targets."),
+          force: z.boolean().optional().describe("If true, force rewriting authorized_keys even when already up to date.")
         })
       },
       writeAnnotations

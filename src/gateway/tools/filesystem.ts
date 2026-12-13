@@ -20,11 +20,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         title: "List directory",
         description: "List files and directories on a connected computer (deterministic sort, optional pattern/limit/offset).",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          pattern: z.string().optional(),
-          limit: z.number().int().min(1).max(2000).optional(),
-          offset: z.number().int().min(0).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Directory path to list on the target computer."),
+          pattern: z.string().optional().describe("Optional glob or substring filter on entry names."),
+          limit: z.number().int().min(1).max(2000).optional().describe("Maximum number of directory entries to return (1-2000)."),
+          offset: z.number().int().min(0).optional().describe("Zero-based pagination offset into sorted entries.")
         })
       },
       readOnlyAnnotations
@@ -41,9 +41,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Read a complete UTF-8 text file (default max 2 MB, configurable up to 8 MB via maxBytes). The result includes SHA-256 for safe compare-and-write updates.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          maxBytes: z.number().int().min(1024).max(8 * 1024 * 1024).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Path to the UTF-8 text file to read."),
+          maxBytes: z.number().int().min(1024).max(8 * 1024 * 1024).optional().describe("Maximum file size in bytes (1024-8388608, default 2097152).")
         })
       },
       readOnlyAnnotations
@@ -60,11 +60,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Read a bounded line range from a UTF-8 file (streamed up to 16 MB). Returns totalLines, linesReturned, complete and SHA-256. Pass allowLossyUtf8=true for read-only inspection of mixed-encoding logs.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          startLine: z.number().int().min(1).optional(),
-          maxLines: z.number().int().min(1).max(500).optional(),
-          allowLossyUtf8: z.boolean().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Path to the UTF-8 text file to read."),
+          startLine: z.number().int().min(1).optional().describe("1-based starting line number (default 1)."),
+          maxLines: z.number().int().min(1).max(500).optional().describe("Maximum number of lines to return (1-500)."),
+          allowLossyUtf8: z.boolean().optional().describe("If true, replace invalid UTF-8 bytes with U+FFFD for read-only log inspection.")
         })
       },
       readOnlyAnnotations
@@ -88,10 +88,10 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Read multiple UTF-8 text files in a single call on a connected computer, returning per-file contents, SHA-256 hashes, or per-file errors within bounded byte limits.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          paths: z.array(z.string().min(1)).min(1).max(20),
-          maxBytesPerFile: z.number().int().min(1024).max(262144).optional(),
-          maxTotalBytes: z.number().int().min(4096).max(524288).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          paths: z.array(z.string().min(1)).min(1).max(20).describe("List of 1-20 file paths to read in one round-trip."),
+          maxBytesPerFile: z.number().int().min(1024).max(262144).optional().describe("Per-file byte limit (1024-262144)."),
+          maxTotalBytes: z.number().int().min(4096).max(524288).optional().describe("Combined byte budget across all files (4096-524288).")
         })
       },
       readOnlyAnnotations
@@ -114,8 +114,8 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Inspect metadata (type, size, timestamps, permissions, and existence) for a file or directory on a connected computer without reading its contents.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1)
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("File or directory path to inspect.")
         })
       },
       readOnlyAnnotations
@@ -132,11 +132,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Dynamically resolve the project root from any file or directory path, read AGENTS.md policies (with fallback metadata), detect project types, and index available SKILL.md files for progressive disclosure.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          maxPolicyBytes: z.number().int().min(1024).max(131072).optional(),
-          includeNestedPolicies: z.boolean().optional(),
-          maxSkills: z.number().int().min(1).max(200).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Any file or directory path inside the project."),
+          maxPolicyBytes: z.number().int().min(1024).max(131072).optional().describe("Maximum AGENTS.md policy bytes to return (1024-131072)."),
+          includeNestedPolicies: z.boolean().optional().describe("If true, include nested subdirectory AGENTS.md files along the path."),
+          maxSkills: z.number().int().min(1).max(200).optional().describe("Maximum number of SKILL.md entries to index (1-200).")
         })
       },
       readOnlyAnnotations
@@ -160,15 +160,15 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Fast text or regex search across files in a directory on a connected computer. Automatically skips common build and cache directories.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          query: z.string().min(1),
-          path: z.string().optional(),
-          pattern: z.string().optional(),
-          isRegex: z.boolean().optional(),
-          caseSensitive: z.boolean().optional(),
-          maxResults: z.number().int().min(1).max(200).optional(),
-          includeHidden: z.boolean().optional(),
-          timeoutMs: z.number().int().min(500).max(60000).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          query: z.string().min(1).describe("Literal substring or regex pattern to search for."),
+          path: z.string().optional().describe("Root directory to search (defaults to device home/cwd)."),
+          pattern: z.string().optional().describe("Optional filename glob filter (e.g. '*.ts')."),
+          isRegex: z.boolean().optional().describe("If true, interpret query as a regular expression (default false)."),
+          caseSensitive: z.boolean().optional().describe("If true, match exact character casing (default false)."),
+          maxResults: z.number().int().min(1).max(200).optional().describe("Maximum matching lines to return (1-200)."),
+          includeHidden: z.boolean().optional().describe("If true, include dotfiles and hidden directories."),
+          timeoutMs: z.number().int().min(500).max(60000).optional().describe("Search timeout in milliseconds (500-60000, default 15000).")
         })
       },
       readOnlyAnnotations
@@ -201,8 +201,8 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Read an image file (.png, .jpg, .webp, .svg, .gif) from a connected computer and return standard MCP image content.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Path to the image file (.png, .jpg, .webp, .svg, .gif)."),
           ...previewLinkInputFields
         })
       },
@@ -265,11 +265,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Capture a screenshot of the connected computer's screen and return standard MCP image content plus desktopGeometry for coordinate mapping. Supports optional maxEdge downscaling (e.g. 1568 for vision models) and JPEG format.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          screenMode: z.enum(["primary", "virtual"]).optional(),
-          maxEdge: z.number().int().min(0).max(8192).optional(),
-          format: z.enum(["png", "jpeg"]).optional(),
-          quality: z.number().int().min(1).max(100).optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          screenMode: z.enum(["primary", "virtual"]).optional().describe("Capture 'primary' monitor (default) or full 'virtual' multi-monitor desktop."),
+          maxEdge: z.number().int().min(0).max(8192).optional().describe("Optional max pixel dimension for downscaling (0-8192, e.g. 1568)."),
+          format: z.enum(["png", "jpeg"]).optional().describe("Output image format ('png' or 'jpeg')."),
+          quality: z.number().int().min(1).max(100).optional().describe("JPEG compression quality (1-100; ignored for PNG)."),
           ...previewLinkInputFields
         })
       },
@@ -340,21 +340,22 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Apply text replacements to a UTF-8 file using expectedSha256. Supports optional fuzzyMatch (line-trimmed / Unicode-quote fallback) and post-edit syntax lint.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          expectedSha256: z.string().length(64),
-          fuzzyMatch: z.boolean().optional(),
-          lint: z.boolean().optional(),
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Path to the existing UTF-8 text file to patch."),
+          expectedSha256: z.string().length(64).describe("64-char hex SHA-256 hash from the latest read to prevent stale overwrites."),
+          fuzzyMatch: z.boolean().optional().describe("If true, allow line-trimmed and smart-quote fallback matching."),
+          lint: z.boolean().optional().describe("If true, run post-edit syntax validation on supported file types."),
           replacements: z
             .array(
               z.object({
-                oldText: z.string().min(1),
-                newText: z.string(),
-                expectedOccurrences: z.number().int().min(1).optional()
+                oldText: z.string().min(1).describe("Exact substring to locate and replace."),
+                newText: z.string().describe("Replacement text (may be empty to delete oldText)."),
+                expectedOccurrences: z.number().int().min(1).optional().describe("Expected match count (default 1); fails if actual count differs.")
               })
             )
             .min(1)
             .max(200)
+            .describe("Ordered list of 1-200 text replacements to apply atomically.")
         })
       },
       writeAnnotations
@@ -379,11 +380,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Create or overwrite a UTF-8 text file (existing files require expectedSha256). Supports optional post-write syntax lint.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          content: z.string().max(16 * 1024 * 1024),
-          expectedSha256: z.string().length(64).optional(),
-          lint: z.boolean().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Destination path for the UTF-8 text file."),
+          content: z.string().max(16 * 1024 * 1024).describe("Full UTF-8 text content to write (max 16 MiB)."),
+          expectedSha256: z.string().length(64).optional().describe("64-char hex SHA-256 required when overwriting an existing file."),
+          lint: z.boolean().optional().describe("If true, run post-write syntax validation on supported file types.")
         })
       },
       destructiveAnnotations
@@ -407,18 +408,18 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Write a binary file on a connected computer from contentBase64 or streaming sourceUrl (mutually exclusive), with atomic write, SHA-256 verification, and optional temp TTL.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1).optional(),
-          filename: z.string().min(1).max(120).optional(),
-          contentBase64: z.string().max(Math.ceil((100 * 1024 * 1024 * 4) / 3) + 64).optional(),
-          sourceUrl: z.string().min(1).max(4096).optional(),
-          temp: z.boolean().optional(),
-          ttlMinutes: z.number().int().min(1).max(1440).optional(),
-          append: z.boolean().optional(),
-          overwrite: z.boolean().optional(),
-          expectedSha256: z.string().length(64).optional(),
-          maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional(),
-          timeoutMs: z.number().int().min(1000).max(300000).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).optional().describe("Destination file path (required unless temp=true)."),
+          filename: z.string().min(1).max(120).optional().describe("Optional filename when temp=true (max 120 chars)."),
+          contentBase64: z.string().max(Math.ceil((100 * 1024 * 1024 * 4) / 3) + 64).optional().describe("Base64-encoded binary payload (mutually exclusive with sourceUrl; max 100 MiB decoded)."),
+          sourceUrl: z.string().min(1).max(4096).optional().describe("HTTP/HTTPS URL to stream directly to disk (mutually exclusive with contentBase64)."),
+          temp: z.boolean().optional().describe("If true, write into the managed temp directory with automatic TTL cleanup."),
+          ttlMinutes: z.number().int().min(1).max(1440).optional().describe("Auto-cleanup TTL in minutes when temp=true (1-1440)."),
+          append: z.boolean().optional().describe("If true, append bytes to an existing file instead of replacing it."),
+          overwrite: z.boolean().optional().describe("If true, allow overwriting an existing file."),
+          expectedSha256: z.string().length(64).optional().describe("Optional 64-char hex SHA-256 to verify written bytes against."),
+          maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional().describe("Maximum allowed payload size in bytes (1-104857600)."),
+          timeoutMs: z.number().int().min(1000).max(300000).optional().describe("Download timeout in milliseconds when using sourceUrl (1000-300000, default 120000).")
         })
       },
       destructiveAnnotations
@@ -477,9 +478,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "List recent automatic pre-edit backups captured on a connected computer before write_text_file, patch_text_file, or transfer_file overwrites.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1).optional(),
-          limit: z.number().int().min(1).max(100).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).optional().describe("Optional file path filter to show backups for one file."),
+          limit: z.number().int().min(1).max(100).optional().describe("Maximum backup records to return (1-100).")
         })
       },
       readOnlyAnnotations
@@ -501,9 +502,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Restore a file on a connected computer from an automatic backup by backupId, verifying SHA-256 integrity and saving a pre-restore safety backup.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          backupId: z.string().min(1).max(80),
-          targetPath: z.string().min(1).optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          backupId: z.string().min(1).max(80).describe("Backup ID returned by list_file_backups or a prior edit (max 80 chars)."),
+          targetPath: z.string().min(1).optional().describe("Optional alternate destination path; defaults to the original file path.")
         })
       },
       destructiveAnnotations
@@ -525,11 +526,11 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Transfer any regular file (binary, image, archive, or text up to 100 MB) directly between two connected computers in 512 KB chunks with end-to-end SHA-256 verification and atomic write, without loading file contents into chat context.",
         inputSchema: z.object({
-          sourceDeviceId: z.string().min(1),
-          sourcePath: z.string().min(1),
-          targetDeviceId: z.string().min(1),
-          targetPath: z.string().min(1),
-          overwrite: z.boolean().optional()
+          sourceDeviceId: z.string().min(1).describe("Source computer deviceId to read the file from."),
+          sourcePath: z.string().min(1).describe("File path on the source computer (max 100 MiB)."),
+          targetDeviceId: z.string().min(1).describe("Destination computer deviceId to write the file to."),
+          targetPath: z.string().min(1).describe("Destination file path on the target computer."),
+          overwrite: z.boolean().optional().describe("If true, overwrite an existing target file (default false).")
         })
       },
       destructiveAnnotations
@@ -675,9 +676,9 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Create a directory on a connected computer, optionally creating parent directories recursively.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          path: z.string().min(1),
-          recursive: z.boolean().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          path: z.string().min(1).describe("Directory path to create."),
+          recursive: z.boolean().optional().describe("If true, create missing parent directories automatically.")
         })
       },
       writeAnnotations
@@ -699,10 +700,10 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
         description:
           "Move or rename a file or directory on a connected computer, with optional overwrite control.",
         inputSchema: z.object({
-          deviceId: z.string().min(1),
-          sourcePath: z.string().min(1),
-          destinationPath: z.string().min(1),
-          overwrite: z.boolean().optional()
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          sourcePath: z.string().min(1).describe("Existing file or directory path to move/rename."),
+          destinationPath: z.string().min(1).describe("New destination file or directory path."),
+          overwrite: z.boolean().optional().describe("If true, replace an existing file at destinationPath.")
         })
       },
       destructiveAnnotations

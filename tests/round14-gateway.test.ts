@@ -239,7 +239,7 @@ describe("Round 14 Slice A — Gateway & OAuth fixes", () => {
     }
   });
 
-  it("Fix #5: OAuthStore.prune evicts earliest-expiring revokedClusterTokens first", async () => {
+  it("Fix #5: OAuthStore.prune preserves all unexpired revokedClusterTokens beyond 4096 and prunes expired ones", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "nomsod-r14-oauth-"));
     tempDirs.push(dir);
     const storeFile = path.join(dir, "oauth.json");
@@ -247,15 +247,20 @@ describe("Round 14 Slice A — Gateway & OAuth fixes", () => {
     const now = Date.now();
     const longLivedExp = now + 30 * 24 * 3600 * 1000; // 30 days (inserted FIRST)
     const shortLivedExp = now + 5 * 60 * 1000; // 5 minutes (inserted AFTER)
+    const expiredExp = now - 1_000; // already expired
 
     const revokedClusterTokens: Record<string, number> = {};
-    // Insert 10 long-lived refresh tokens first (FIFO would have evicted these!)
+    // Insert 10 long-lived refresh tokens first
     for (let i = 0; i < 10; i++) {
       revokedClusterTokens[`refresh_${i}`] = longLivedExp + i;
     }
-    // Insert 4100 short-lived auth codes after
+    // Insert 4100 short-lived unexpired auth codes after
     for (let i = 0; i < 4100; i++) {
       revokedClusterTokens[`authcode_${i}`] = shortLivedExp + i;
+    }
+    // Insert 5 already-expired entries
+    for (let i = 0; i < 5; i++) {
+      revokedClusterTokens[`expired_${i}`] = expiredExp - i;
     }
 
     writeFileSync(
@@ -273,17 +278,18 @@ describe("Round 14 Slice A — Gateway & OAuth fixes", () => {
     await store.load();
 
     const remaining = (store as any).data.revokedClusterTokens as Record<string, number>;
-    expect(Object.keys(remaining)).toHaveLength(4096);
+    expect(Object.keys(remaining)).toHaveLength(4110);
     // All 10 long-lived refresh tokens must survive
     for (let i = 0; i < 10; i++) {
       expect(remaining[`refresh_${i}`]).toBe(longLivedExp + i);
     }
-    // The 14 earliest-expiring auth codes must have been evicted
-    for (let i = 0; i < 14; i++) {
-      expect(remaining[`authcode_${i}`]).toBeUndefined();
-    }
-    // Newer auth codes remain
+    // All unexpired short-lived auth codes must also survive until expiry
+    expect(remaining["authcode_0"]).toBe(shortLivedExp);
     expect(remaining["authcode_4099"]).toBe(shortLivedExp + 4099);
+    // Expired tokens must be pruned
+    for (let i = 0; i < 5; i++) {
+      expect(remaining[`expired_${i}`]).toBeUndefined();
+    }
   });
 
   it("Fix #6 & #7: AgentHub helloDeadline frees unauthenticatedSockets + terminates, and reconnect supersede rejects old pending RPCs", async () => {

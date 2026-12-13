@@ -293,6 +293,96 @@ export class StorageQuotaLedger {
   }
 
   /**
+   * Reserves quota for creating or overwriting a file using exact block-aligned deltas:
+   * charges `0` new files when `existingLogicalBytes !== null`, reserves only positive
+   * block growth (`max(0, roundUp(new) - roundUp(old))`), and on commit applies the
+   * signed block delta so shrinking an existing file releases reclaimed blocks.
+   */
+  reserveOverwrite(
+    clusterId: string,
+    existingLogicalBytes: number | null,
+    expectedNewLogicalBytes: number,
+    limits: MiniStorageLimits
+  ): StorageReservationLease {
+    resolveContainedTenantPath(this.tenantsRoot, clusterId);
+    const existed = existingLogicalBytes !== null;
+    const oldRounded = existed ? roundUpToStorageBlock(existingLogicalBytes) : 0;
+    const expectedNewRounded = roundUpToStorageBlock(expectedNewLogicalBytes);
+    const expectedPositiveDelta = Math.max(0, expectedNewRounded - oldRounded);
+    const expectedNewFiles = existed ? 0 : 1;
+    const entry = this.getOrInitEntry(clusterId);
+
+    if (
+      expectedPositiveDelta > 0 &&
+      entry.usedBytes + entry.reservedBytes + expectedPositiveDelta > limits.maxStorageBytes
+    ) {
+      throw new MiniStorageError(
+        "storage_quota_exceeded",
+        `Cluster ${clusterId} exceeds maxStorageBytes (${limits.maxStorageBytes})`,
+        413
+      );
+    }
+    if (
+      expectedNewFiles > 0 &&
+      entry.fileCount + entry.reservedFiles + expectedNewFiles > limits.maxFiles
+    ) {
+      throw new MiniStorageError(
+        "file_count_quota_exceeded",
+        `Cluster ${clusterId} exceeds maxFiles (${limits.maxFiles})`,
+        413
+      );
+    }
+
+    entry.reservedBytes += expectedPositiveDelta;
+    entry.reservedFiles += expectedNewFiles;
+    let settled = false;
+
+    return {
+      commit(actualNewLogicalBytes: number, actualNewFiles = expectedNewFiles): void {
+        if (settled) return;
+        const actualNewRounded = roundUpToStorageBlock(actualNewLogicalBytes);
+        const signedBlockDelta = actualNewRounded - oldRounded;
+        const committedFiles = Math.max(0, Math.trunc(actualNewFiles));
+        const nextUsedBytes = Math.max(0, entry.usedBytes + signedBlockDelta);
+        const nextFiles = entry.fileCount + committedFiles;
+        const otherReservedBytes = Math.max(0, entry.reservedBytes - expectedPositiveDelta);
+        const otherReservedFiles = Math.max(0, entry.reservedFiles - expectedNewFiles);
+        if (signedBlockDelta > 0 && nextUsedBytes + otherReservedBytes > limits.maxStorageBytes) {
+          entry.reservedBytes = otherReservedBytes;
+          entry.reservedFiles = otherReservedFiles;
+          settled = true;
+          throw new MiniStorageError(
+            "storage_quota_exceeded",
+            `Cluster ${clusterId} actual write exceeds maxStorageBytes`,
+            413
+          );
+        }
+        if (committedFiles > 0 && nextFiles + otherReservedFiles > limits.maxFiles) {
+          entry.reservedBytes = otherReservedBytes;
+          entry.reservedFiles = otherReservedFiles;
+          settled = true;
+          throw new MiniStorageError(
+            "file_count_quota_exceeded",
+            `Cluster ${clusterId} actual write exceeds maxFiles`,
+            413
+          );
+        }
+        entry.reservedBytes = otherReservedBytes;
+        entry.reservedFiles = otherReservedFiles;
+        entry.usedBytes = nextUsedBytes;
+        entry.fileCount = nextFiles;
+        settled = true;
+      },
+      release(): void {
+        if (settled) return;
+        entry.reservedBytes = Math.max(0, entry.reservedBytes - expectedPositiveDelta);
+        entry.reservedFiles = Math.max(0, entry.reservedFiles - expectedNewFiles);
+        settled = true;
+      }
+    };
+  }
+
+  /**
    * Byte-counting stream transform for chunked writes lacking trusted `Content-Length`.
    * Destroys the stream with `MiniStorageError("storage_quota_exceeded")` immediately on overflow.
    */

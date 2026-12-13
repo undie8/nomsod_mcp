@@ -19,9 +19,9 @@ export function registerSupportTools(ctx: ToolRegistrationContext): void {
         description:
           "Create a guest remote-support session and return one-time download/run links (NomsodSupport.cmd, run.ps1, and PowerShell one-liner). Guest devices are isolated from cluster secrets, SSH mesh, and upstream MCPs.",
         inputSchema: z.object({
-          label: z.string().min(1).max(120).optional(),
-          persistent: z.boolean().optional(),
-          ttlMinutes: z.number().int().min(1).max(525_600).nullable().optional()
+          label: z.string().min(1).max(120).optional().describe("Human-readable label for the guest support session (1-120 chars)."),
+          persistent: z.boolean().optional().describe("If true, install a persistent background support agent instead of an ephemeral session."),
+          ttlMinutes: z.number().int().min(1).max(525_600).nullable().optional().describe("Session expiry in minutes (1-525600), or null for no automatic expiry.")
         })
       },
       writeAnnotations
@@ -67,8 +67,8 @@ export function registerSupportTools(ctx: ToolRegistrationContext): void {
         description:
           "Update the display label/name of a Support Mode device/session by sessionId (sup_...) or deviceId (support_...), immediately updating its live displayName and syncing across all cluster hubs.",
         inputSchema: z.object({
-          sessionIdOrDeviceId: z.string().min(1).max(128),
-          label: z.string().min(1).max(120)
+          sessionIdOrDeviceId: z.string().min(1).max(128).describe("Support session ID (sup_...) or guest deviceId (support_...)."),
+          label: z.string().min(1).max(120).describe("New display label for the support device/session (1-120 chars).")
         })
       },
       writeAnnotations
@@ -94,8 +94,8 @@ export function registerSupportTools(ctx: ToolRegistrationContext): void {
         description:
           "Revoke a Support Mode session by sessionId (sup_...) or deviceId (support_...), disconnect the guest across all cluster hubs, and trigger guest self-destruct cleanup.",
         inputSchema: z.object({
-          sessionIdOrDeviceId: z.string().min(1).max(128),
-          reason: z.string().min(1).max(200).optional()
+          sessionIdOrDeviceId: z.string().min(1).max(128).describe("Support session ID (sup_...) or guest deviceId (support_...) to revoke."),
+          reason: z.string().min(1).max(200).optional().describe("Optional audit reason for ending the support session (max 200 chars).")
         })
       },
       destructiveAnnotations

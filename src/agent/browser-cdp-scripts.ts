@@ -21,7 +21,11 @@ export function buildTypeProbeExpression(params: {
         const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
         const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
         let el = __nomsodFindElement(primarySpec);
-        if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+        if (!el && fallbackSpec) {
+          const healed = __nomsodFindUniqueFallback(fallbackSpec, ${JSON.stringify(spec.rawLabel)});
+          if (healed.error) return { found: false, error: healed.error };
+          el = healed.el;
+        }
         if (!el) {
           return {
             found: false,
@@ -104,7 +108,11 @@ export function buildTypeDomExpression(params: {
           const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
           const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
           let el = __nomsodFindElement(primarySpec);
-          if (!el && fallbackSpec) el = __nomsodFindElement(fallbackSpec);
+          if (!el && fallbackSpec) {
+            const healed = __nomsodFindUniqueFallback(fallbackSpec, ${JSON.stringify(spec.rawLabel)});
+            if (healed.error) return { success: false, error: healed.error };
+            el = healed.el;
+          }
           if (!el) return { success: false, error: 'Element not found: ' + ${JSON.stringify(spec.rawLabel)} };
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
           el.focus();
@@ -393,7 +401,7 @@ export function buildSnapshotExpression(params: {
 }
 
 export function buildHoverPointExpression(params: {
-  spec: Pick<TargetScriptSpec, "cssSelector" | "semantic">;
+  spec: Pick<TargetScriptSpec, "cssSelector" | "semantic"> & { rawLabel?: string };
   fallbackSemantic?: BrowserSemanticTarget;
 }): string {
   const { spec, fallbackSemantic } = params;
@@ -403,7 +411,11 @@ export function buildHoverPointExpression(params: {
         const primarySpec = ${JSON.stringify({ cssSelector: spec.cssSelector, semantic: spec.semantic })};
         const fallbackSpec = ${JSON.stringify(fallbackSemantic ? { semantic: fallbackSemantic } : null)};
         let e = __nomsodFindElement(primarySpec);
-        if (!e && fallbackSpec) e = __nomsodFindElement(fallbackSpec);
+        if (!e && fallbackSpec) {
+          const healed = __nomsodFindUniqueFallback(fallbackSpec, ${JSON.stringify(spec.rawLabel ?? "")});
+          if (healed.error) return { error: healed.error };
+          e = healed.el;
+        }
         if (!e) return null;
         e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const r = e.getBoundingClientRect();

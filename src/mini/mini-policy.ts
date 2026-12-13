@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { parseMcpToolsets } from "../gateway/request-context.js";
 import {
   MAX_ON_DEMAND_GRANT_TTL_MS,
   MINI_CLUSTER_ID_HEX_RE,
@@ -117,7 +118,8 @@ export function constantTimeStringEqual(a: string, b: string): boolean {
 }
 
 /**
- * Computes the intersection of client-requested toolsets with the v2.1 Mini ceiling.
+ * Computes the intersection of client-requested toolsets (including Main aliases such as
+ * `core`, `slim`, `fs`, `web`, `gui`, `cmd`) with the v2.1 Mini ceiling.
  * Callers can only narrow permissions (`null`, empty, `"all"`, or `"*"` yields the ceiling).
  */
 export function intersectMiniToolsets(
@@ -128,19 +130,46 @@ export function intersectMiniToolsets(
   }
   const tokens: string[] = [];
   for (const raw of requested) {
-    const token = raw.trim().toLowerCase();
-    if (token) tokens.push(token);
+    for (const part of raw.split(/[,\s]+/)) {
+      const token = part.trim().toLowerCase();
+      if (token) tokens.push(token);
+    }
   }
   if (tokens.length === 0 || tokens.includes("all") || tokens.includes("*")) {
     return new Set(MINI_OWNER_TOOLSET_CEILING);
   }
+  const parsed = parseMcpToolsets(tokens);
+  if (!parsed) {
+    return new Set<MiniAllowedToolset>();
+  }
   const result = new Set<MiniAllowedToolset>();
-  for (const token of tokens) {
+  for (const token of parsed) {
     if (CEILING_SET.has(token)) {
       result.add(token as MiniAllowedToolset);
     }
   }
   return result;
+}
+
+/**
+ * Resolves raw `?tools=` / `?toolsets=` / `x-nomsod-toolsets` values using Main's
+ * canonical alias parser (`parseMcpToolsets`) intersected with `MINI_OWNER_TOOLSET_CEILING`.
+ */
+export function resolveMiniToolsets(
+  rawToolsets: string | string[] | null | undefined
+): Set<MiniAllowedToolset> {
+  if (!rawToolsets) {
+    return new Set(MINI_OWNER_TOOLSET_CEILING);
+  }
+  const rawList = Array.isArray(rawToolsets) ? rawToolsets.join(",") : rawToolsets;
+  const tokens = rawList
+    .split(/[,\s]+/)
+    .map(t => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0 || tokens.includes("all") || tokens.includes("*")) {
+    return new Set(MINI_OWNER_TOOLSET_CEILING);
+  }
+  return intersectMiniToolsets(tokens);
 }
 
 export function isAllowedMiniAgentMethod(method: string): boolean {

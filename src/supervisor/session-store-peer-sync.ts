@@ -95,6 +95,23 @@ export interface AppliedSessionSummary {
   updatedAtMs: number;
 }
 
+const POST_MERGE_NOTIFY_DEBOUNCE_MS = 100;
+const sessionMergeNotifyTimers = new Map<string, NodeJS.Timeout>();
+
+function scheduleDebouncedSessionMergeNotify(ctx: SessionPeerSyncContext): void {
+  if (ctx.isStopped() || !ctx.resolvePeers || !ctx.clusterId || !ctx.clusterKey) return;
+  const key = ctx.sessionsDir;
+  const prev = sessionMergeNotifyTimers.get(key);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    sessionMergeNotifyTimers.delete(key);
+    if (ctx.isStopped()) return;
+    void notifySessionPeers(ctx).catch(() => {});
+  }, POST_MERGE_NOTIFY_DEBOUNCE_MS);
+  timer.unref();
+  sessionMergeNotifyTimers.set(key, timer);
+}
+
 export async function notifySessionPeers(ctx: SessionPeerSyncContext): Promise<number> {
   if (ctx.isStopped() || !ctx.resolvePeers || !ctx.clusterId || !ctx.clusterKey) return 0;
   let peers: string[];
@@ -168,6 +185,7 @@ export async function syncSessionStoreWithPeersOnce(
 
   let peersReached = 0;
   let applied = 0;
+  let synthesizedMerge = false;
   const appliedSummaries: AppliedSessionSummary[] = [];
   let lastErr: string | null = null;
   const nowMs = ctx.now();
@@ -392,7 +410,10 @@ export async function syncSessionStoreWithPeersOnce(
               const content = Object.hasOwn(itemsMap, normalizedRemote.sessionId)
                 ? itemsMap[normalizedRemote.sessionId]
                 : undefined;
-              if (typeof content !== "string") continue;
+              if (typeof content !== "string") {
+                singleFallback.push(normalizedRemote);
+                continue;
+              }
               if (!acceptSessionPayload(normalizedRemote, content)) break;
             }
           } catch {
@@ -491,6 +512,7 @@ export async function syncSessionStoreWithPeersOnce(
                 let finalContent = content;
                 let finalEntry = entry;
                 let finalParsed: SessionRecord | null = null;
+                let didMerge = false;
                 try {
                   const remoteParsed = JSON.parse(content);
                   if (isValidSessionRecord(remoteParsed, sessionId)) {
@@ -518,6 +540,7 @@ export async function syncSessionStoreWithPeersOnce(
                               updatedAtMs: merged.updatedAtMs,
                               originNode: ctx.nodeName
                             };
+                            didMerge = true;
                           }
                         }
                       }
@@ -529,6 +552,7 @@ export async function syncSessionStoreWithPeersOnce(
                 const absPath = ctx.sessionFilePath(sessionId);
                 await assertNoSymlinkInside(absPath, ctx.sessionsDir);
                 await atomicWriteUtf8(absPath, finalContent);
+                if (didMerge) synthesizedMerge = true;
                 statusCache.set(sessionId, status);
                 if (finalParsed) {
                   const st = await fs.lstat(absPath).catch(() => null);
@@ -589,6 +613,9 @@ export async function syncSessionStoreWithPeersOnce(
         // Best-effort checkpoint tracker reset must never disrupt peer sync.
       }
     }
+  }
+  if (synthesizedMerge && !ctx.isStopped()) {
+    scheduleDebouncedSessionMergeNotify(ctx);
   }
 
   ctx.setLastSyncStats({

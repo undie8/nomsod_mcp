@@ -2,12 +2,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync
 } from "node:fs";
 import os from "node:os";
@@ -273,6 +273,11 @@ export function auditAgentBundleDir({
 
   let manifest = null;
   try {
+    const manifestStat = lstatSync(manifestPath);
+    if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+      findings.push("manifest.json is a symlink or not a regular file");
+      return { ok: false, findings, manifest: null, entries: [] };
+    }
     manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   } catch (err) {
     findings.push(`Failed to read/parse manifest.json: ${err instanceof Error ? err.message : String(err)}`);
@@ -313,9 +318,9 @@ export function auditAgentBundleDir({
 
   let archiveBuf;
   try {
-    const stat = statSync(bundlePath);
-    if (!stat.isFile()) {
-      findings.push("agent-bundle.tgz is not a regular file");
+    const stat = lstatSync(bundlePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      findings.push("agent-bundle.tgz is a symlink or not a regular file");
       return { ok: false, findings, manifest, entries: [] };
     }
     archiveBuf = readFileSync(bundlePath);
