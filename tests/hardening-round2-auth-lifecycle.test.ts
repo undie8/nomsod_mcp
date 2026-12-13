@@ -30,6 +30,11 @@ import { OAuthService } from "../src/gateway/oauth.js";
 import { DeviceRegistry } from "../src/gateway/registry.js";
 import { signClusterToken } from "../src/shared/cluster-token.js";
 import { ReleaseManager } from "../src/shared/release-manager.js";
+import {
+  OAUTH_REVOCATION_MAX_PAGE_LIMIT,
+  pullOAuthRevocationsFromPeer,
+  sliceOAuthRevocationPage
+} from "../src/supervisor/peer-http-server.js";
 
 const tempDirs: string[] = [];
 
@@ -697,6 +702,94 @@ describe("Hardening Round 2 — Workstream B (Auth, Revocation, Worker Atomicity
       expect(scrubbed.NO_COLOR).toBe("1");
       expect(scrubbed.NOMSOD_INTERNAL_COOKIE).toBeUndefined();
       expect(scrubbed.NOMSOD_UNKNOWN_FUTURE_VAR).toBeUndefined();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. OAuth revocation peer sync pagination (> 1 MiB safety)
+  // -------------------------------------------------------------------------
+  describe("7. OAuth revocation peer sync pagination", () => {
+    it("slices deterministically, clamps oversized limit to max page size, and keeps each page well under 1 MiB", () => {
+      const all: Record<string, number> = {};
+      const exp = Date.now() + 60_000;
+      for (let i = 0; i < 6_200; i++) {
+        const key = crypto.createHash("sha256").update(`tok-${i}`).digest("hex");
+        all[key] = exp + i;
+      }
+
+      const page1 = sliceOAuthRevocationPage(all, 0, 999_999);
+      expect(page1.limit).toBe(OAUTH_REVOCATION_MAX_PAGE_LIMIT);
+      expect(page1.total).toBe(6_200);
+      expect(page1.offset).toBe(0);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextOffset).toBe(OAUTH_REVOCATION_MAX_PAGE_LIMIT);
+      expect(Object.keys(page1.revocations)).toHaveLength(OAUTH_REVOCATION_MAX_PAGE_LIMIT);
+      expect(Buffer.byteLength(JSON.stringify(page1), "utf8")).toBeLessThan(1024 * 1024);
+
+      const page2 = sliceOAuthRevocationPage(all, page1.nextOffset, 999_999);
+      expect(page2.offset).toBe(OAUTH_REVOCATION_MAX_PAGE_LIMIT);
+      expect(page2.hasMore).toBe(false);
+      expect(page2.nextOffset).toBeNull();
+      expect(Object.keys(page2.revocations)).toHaveLength(1_200);
+
+      const merged = { ...page1.revocations, ...page2.revocations };
+      expect(Object.keys(merged)).toHaveLength(6_200);
+    });
+
+    it("pulls multi-page revocations from a peer until convergence and handles legacy unpaginated peers", async () => {
+      const remote: Record<string, number> = {};
+      const exp = Date.now() + 60_000;
+      for (let i = 0; i < 12; i++) {
+        remote[`tok_${String(i).padStart(2, "0")}`] = exp + i;
+      }
+
+      const localMerged: Record<string, number> = {};
+      const requestedPaths: string[] = [];
+      const result = await pullOAuthRevocationsFromPeer({
+        peer: "peer-a:34101",
+        pageLimit: 5,
+        peerJsonRequest: async (_peer, _method, pathname) => {
+          requestedPaths.push(pathname);
+          const url = new URL(pathname, "http://peer-a");
+          const page = sliceOAuthRevocationPage(
+            remote,
+            url.searchParams.get("offset") ?? undefined,
+            url.searchParams.get("limit") ?? undefined
+          );
+          return { status: 200, json: { ok: true, ...page } };
+        },
+        mergeRevokedTokens: async revocations => {
+          const entries = Object.entries(revocations as Record<string, number>);
+          for (const [k, v] of entries) {
+            localMerged[k] = v;
+          }
+          return entries.length;
+        }
+      });
+
+      expect(result).toEqual({ pagesFetched: 3, applied: 12, truncated: false });
+      expect(requestedPaths).toEqual([
+        "/internal/oauth/revocations?offset=0&limit=5",
+        "/internal/oauth/revocations?offset=5&limit=5",
+        "/internal/oauth/revocations?offset=10&limit=5"
+      ]);
+      expect(localMerged).toEqual(remote);
+
+      // Legacy peer (no hasMore / nextOffset fields) finishes in 1 request
+      const legacyMerged: Record<string, number> = {};
+      const legacyResult = await pullOAuthRevocationsFromPeer({
+        peer: "legacy-peer:34101",
+        peerJsonRequest: async () => ({
+          status: 200,
+          json: { ok: true, revocations: { legacy_tok: exp } }
+        }),
+        mergeRevokedTokens: async revocations => {
+          Object.assign(legacyMerged, revocations as Record<string, number>);
+          return 1;
+        }
+      });
+      expect(legacyResult).toEqual({ pagesFetched: 1, applied: 1, truncated: false });
+      expect(legacyMerged).toEqual({ legacy_tok: exp });
     });
   });
 });

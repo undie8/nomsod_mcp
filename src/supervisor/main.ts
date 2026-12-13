@@ -32,7 +32,7 @@ import { ClusterSshMeshStore } from "./ssh-mesh-store.js";
 import { ClusterSshTargetStore } from "./ssh-target-store.js";
 import { createSshTargetDispatcher } from "./ssh-target-dispatcher.js";
 import { createSupportClusterCoordinator } from "./support-cluster-coordinator.js";
-import { createPeerHttpServer } from "./peer-http-server.js";
+import { createPeerHttpServer, pullOAuthRevocationsFromPeer } from "./peer-http-server.js";
 import { createControlHttpServer } from "./control-http-server.js";
 import { createPublicHttpServer } from "./public-http-server.js";
 import {
@@ -127,6 +127,25 @@ async function broadcastOAuthRevocation(tokenKey: string, expiresAtMs: number): 
         if (remoteRevocations) {
           await oauth.mergeRevokedTokens(remoteRevocations);
         }
+        const nextOffset =
+          res.json.hasMore === true &&
+          typeof res.json.nextOffset === "number" &&
+          Number.isFinite(res.json.nextOffset)
+            ? Math.floor(res.json.nextOffset)
+            : null;
+        if (nextOffset !== null && nextOffset > 0) {
+          await pullOAuthRevocationsFromPeer({
+            peer,
+            peerJsonRequest,
+            mergeRevokedTokens: revocations => oauth.mergeRevokedTokens(revocations),
+            initialOffset: nextOffset,
+            onHttpError: (status, offset) => {
+              console.warn(
+                `[supervisor] oauth revocation follow-up pull from ${peer} (offset=${offset}) returned HTTP ${status}`
+              );
+            }
+          });
+        }
       } else if (res) {
         console.warn(`[supervisor] oauth revocation push to ${peer} returned HTTP ${res.status}`);
       }
@@ -140,22 +159,14 @@ async function syncOAuthRevocationsFromPeers(): Promise<void> {
   if (peers.length === 0) return;
   await Promise.allSettled(
     peers.map(async peer => {
-      const res = await peerJsonRequest(
+      await pullOAuthRevocationsFromPeer({
         peer,
-        "GET",
-        "/internal/oauth/revocations",
-        undefined,
-        5_000,
-        1024 * 1024
-      );
-      if (res && res.status >= 200 && res.status < 300 && res.json && typeof res.json === "object") {
-        const remoteRevocations = res.json.revocations;
-        if (remoteRevocations) {
-          await oauth.mergeRevokedTokens(remoteRevocations);
+        peerJsonRequest,
+        mergeRevokedTokens: revocations => oauth.mergeRevokedTokens(revocations),
+        onHttpError: (status, offset) => {
+          console.warn(`[supervisor] oauth revocation pull from ${peer} (offset=${offset}) returned HTTP ${status}`);
         }
-      } else if (res) {
-        console.warn(`[supervisor] oauth revocation pull from ${peer} returned HTTP ${res.status}`);
-      }
+      });
     })
   );
 }

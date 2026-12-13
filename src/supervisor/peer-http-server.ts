@@ -25,6 +25,131 @@ import type { SupportSessionStore } from "./support-sessions.js";
 import type { TempMediaStore } from "./temp-media.js";
 import type { ClusterUpstreamMcpStore } from "./upstream-mcp-store.js";
 
+export const OAUTH_REVOCATION_DEFAULT_PAGE_LIMIT = 5_000;
+export const OAUTH_REVOCATION_MAX_PAGE_LIMIT = 5_000;
+export const OAUTH_REVOCATION_MAX_SYNC_PAGES = 64;
+
+export interface OAuthRevocationPage {
+  revocations: Record<string, number>;
+  total: number;
+  offset: number;
+  limit: number;
+  nextOffset: number | null;
+  hasMore: boolean;
+}
+
+export function sliceOAuthRevocationPage(
+  all: Record<string, number>,
+  rawOffset?: unknown,
+  rawLimit?: unknown
+): OAuthRevocationPage {
+  const keys = Object.keys(all).sort();
+  const total = keys.length;
+  const parsedOffset = Number(rawOffset);
+  const offset =
+    Number.isFinite(parsedOffset) && parsedOffset > 0
+      ? Math.min(Math.floor(parsedOffset), total)
+      : 0;
+  const parsedLimit = Number(rawLimit);
+  const limit =
+    Number.isFinite(parsedLimit) && parsedLimit >= 1
+      ? Math.min(Math.floor(parsedLimit), OAUTH_REVOCATION_MAX_PAGE_LIMIT)
+      : OAUTH_REVOCATION_DEFAULT_PAGE_LIMIT;
+  const end = Math.min(offset + limit, total);
+  const revocations: Record<string, number> = {};
+  for (let i = offset; i < end; i++) {
+    const key = keys[i];
+    revocations[key] = all[key];
+  }
+  const hasMore = end < total;
+  return {
+    revocations,
+    total,
+    offset,
+    limit,
+    nextOffset: hasMore ? end : null,
+    hasMore
+  };
+}
+
+export type PeerJsonRequesterLike = (
+  peer: string,
+  method: "GET" | "POST",
+  pathname: string,
+  body?: unknown,
+  timeoutMs?: number,
+  maxBytes?: number
+) => Promise<{ status: number; json?: unknown } | null>;
+
+export async function pullOAuthRevocationsFromPeer(options: {
+  peer: string;
+  peerJsonRequest: PeerJsonRequesterLike;
+  mergeRevokedTokens: (revocations: unknown) => Promise<number>;
+  initialOffset?: number;
+  pageLimit?: number;
+  maxPages?: number;
+  timeoutMs?: number;
+  maxBytes?: number;
+  onHttpError?: (status: number, offset: number) => void;
+}): Promise<{ pagesFetched: number; applied: number; truncated: boolean }> {
+  const pageLimit = Math.max(
+    1,
+    Math.min(
+      Math.floor(options.pageLimit ?? OAUTH_REVOCATION_DEFAULT_PAGE_LIMIT),
+      OAUTH_REVOCATION_MAX_PAGE_LIMIT
+    )
+  );
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? OAUTH_REVOCATION_MAX_SYNC_PAGES));
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  const maxBytes = options.maxBytes ?? 1024 * 1024;
+  let offset = Math.max(0, Math.floor(options.initialOffset ?? 0));
+  let pagesFetched = 0;
+  let applied = 0;
+  let truncated = false;
+
+  for (let page = 0; page < maxPages; page++) {
+    const res = await options.peerJsonRequest(
+      options.peer,
+      "GET",
+      `/internal/oauth/revocations?offset=${offset}&limit=${pageLimit}`,
+      undefined,
+      timeoutMs,
+      maxBytes
+    );
+    if (!res) break;
+    if (
+      res.status < 200 ||
+      res.status >= 300 ||
+      !res.json ||
+      typeof res.json !== "object" ||
+      Array.isArray(res.json)
+    ) {
+      options.onHttpError?.(res.status, offset);
+      break;
+    }
+    const payload = res.json as Record<string, unknown>;
+    pagesFetched += 1;
+    if (payload.revocations) {
+      applied += await options.mergeRevokedTokens(payload.revocations);
+    }
+    const hasMore = payload.hasMore === true;
+    const nextOffset =
+      typeof payload.nextOffset === "number" && Number.isFinite(payload.nextOffset)
+        ? Math.floor(payload.nextOffset)
+        : null;
+    if (!hasMore || nextOffset === null || nextOffset <= offset) {
+      break;
+    }
+    if (page + 1 >= maxPages) {
+      truncated = true;
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  return { pagesFetched, applied, truncated };
+}
+
 export interface PeerHttpServerDeps {
   root: string;
   version: string;
@@ -372,10 +497,15 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
             sendSignedPeer(503, { ok: false, error: "oauth_unavailable" });
             return;
           }
+          const page = sliceOAuthRevocationPage(
+            oauth.exportRevokedTokens(),
+            url.searchParams.get("offset") ?? undefined,
+            url.searchParams.get("limit") ?? undefined
+          );
           sendSignedPeer(200, {
             ok: true,
             nodeName,
-            revocations: oauth.exportRevokedTokens()
+            ...page
           });
           return;
         }
@@ -387,11 +517,16 @@ export function createPeerHttpServer(deps: PeerHttpServerDeps): http.Server {
           }
           const body = parseJsonObjectBody(rawBody ?? Buffer.alloc(0));
           const applied = await oauth.mergeRevokedTokens(body.revocations);
+          const page = sliceOAuthRevocationPage(
+            oauth.exportRevokedTokens(),
+            url.searchParams.get("offset") ?? undefined,
+            url.searchParams.get("limit") ?? undefined
+          );
           sendSignedPeer(200, {
             ok: true,
             nodeName,
             applied,
-            revocations: oauth.exportRevokedTokens()
+            ...page
           });
           return;
         }
