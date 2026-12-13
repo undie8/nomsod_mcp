@@ -298,7 +298,9 @@ export function createSshTargetDispatcher(deps: SshTargetDispatcherDeps): SshTar
       await sshTargetStore.recordProbeResult(target.id, failProbe);
       return failProbe;
     }
-    void sshTargetStore.markActivity(target.id, false, msg);
+    if (isSshRelayFailoverError(msg, method)) {
+      void sshTargetStore.markActivity(target.id, false, msg);
+    }
     throw lastErr instanceof Error ? lastErr : new Error(msg);
   }
 

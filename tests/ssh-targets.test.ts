@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildSshKeySetupCommands,
   computeClusterKeysHash,
@@ -18,6 +18,7 @@ import {
   type SshTargetConnectionSpec
 } from "../src/agent/ssh-target-runner.js";
 import { ClusterSshTargetStore } from "../src/supervisor/ssh-target-store.js";
+import { createSshTargetDispatcher } from "../src/supervisor/ssh-target-dispatcher.js";
 
 const tempDirs: string[] = [];
 
@@ -216,5 +217,47 @@ describe("ssh-target-runner fs.stat / fs.info parity", () => {
     });
 
     expect(() => parsePosixStatOutput("/vol/x", "garbled")).toThrow(/Unexpected fs\.stat output/);
+  });
+
+  it("keeps cached SSH target online on non-connectivity RPC errors and marks offline on timeouts", async () => {
+    const targetRec = {
+      id: "nas1",
+      deviceId: "ssh_nas1",
+      label: "NAS1",
+      host: "192.168.1.50",
+      port: 22,
+      username: "admin",
+      platform: "linux" as const,
+      viaNode: "Undie"
+    };
+    const markActivity = vi.fn(async () => {});
+    const hubRequest = vi.fn();
+    const dispatcher = createSshTargetDispatcher({
+      nodeName: "Undie",
+      hub: {
+        listDevices: () => [
+          { deviceId: "dev_1", displayName: "Undie", hostname: "Undie", online: true, isSupportGuest: false }
+        ],
+        request: hubRequest
+      } as any,
+      sshMeshStore: { listNodes: () => [] } as any,
+      sshTargetStore: {
+        getTarget: (id: string) => (id === "ssh_nas1" || id === "nas1" ? targetRec : undefined),
+        listTargets: () => [targetRec],
+        markActivity,
+        recordProbeResult: vi.fn(async () => {}),
+        recordKeySyncResult: vi.fn(async () => {})
+      } as any
+    });
+
+    hubRequest.mockRejectedValueOnce(new Error('Method "fs.stat" is not supported on agentless SSH target "ssh_nas1"'));
+    await expect(dispatcher.dispatchSshTargetRequest("ssh_nas1", "fs.stat", { path: "/tmp" })).rejects.toThrow(/not supported/);
+    expect(markActivity).not.toHaveBeenCalled();
+
+    hubRequest.mockRejectedValueOnce(new Error("ssh: connect to host 192.168.1.50 port 22: Connection timed out"));
+    await expect(dispatcher.dispatchSshTargetRequest("ssh_nas1", "fs.stat", { path: "/tmp" })).rejects.toThrow(/Connection timed out/);
+    expect(markActivity).toHaveBeenCalledTimes(1);
+    expect(markActivity).toHaveBeenCalledWith("nas1", false, expect.stringContaining("Connection timed out"));
+    dispatcher.clearTimers();
   });
 });
