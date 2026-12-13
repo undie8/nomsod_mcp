@@ -758,7 +758,7 @@ final class NomsodMiniApp: NSObject, NSApplicationDelegate {
 
         let bindOk = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         if bindOk != 0 || listen(fd, 4) != 0 {
