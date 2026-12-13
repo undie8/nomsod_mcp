@@ -1652,6 +1652,11 @@ const HTML = `<!doctype html>
     };
 
     window.removeThread = async (id) => {
+      const th = (boardData?.threads || []).find((t) => t.threadId === id);
+      const label = th?.title ? ('"' + th.title + '"') : "ห้องแชทนี้";
+      if (!confirm("ยืนยันการลบ " + label + " ?\\nข้อความในห้องนี้จะถูกลบถาวรและซิงก์ลบไปยังทุกเครื่อง")) {
+        return;
+      }
       const res = await api("/api/threads/" + encodeURIComponent(id), { method: "DELETE" });
       if (!res || res.ok === false) {
         showToast("Error: " + (res?.error || "ลบห้องไม่สำเร็จ"));
