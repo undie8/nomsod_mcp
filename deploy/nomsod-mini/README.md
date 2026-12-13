@@ -22,7 +22,7 @@ Use one dedicated Cloudflare Tunnel (`CF_TUNNEL_TOKEN`) with **two** public host
 2. `https://admin-mini.nomsod.net` -> `http://nomsod-mini:3220`
    - Serves the standalone `mini-admin` console only.
    - Protect the **entire** hostname with a Cloudflare Access self-hosted app restricted to the admin email allowlist; copy the team domain into `NOMSOD_MINI_CF_TEAM_DOMAIN` and the Audience tag into `NOMSOD_MINI_CF_ACCESS_AUD`.
-3. Create a **separate** Google OAuth web client for Mini with redirect URIs registered for both origins (`/portal/callback` on `mini.nomsod.net` and `/admin/callback` on `admin-mini.nomsod.net`).
+3. Create a **separate** Google OAuth web client for Mini with redirect URIs registered for both origins (`/oauth/google/callback` on `mini.nomsod.net` and `/admin/google/callback` on `admin-mini.nomsod.net`).
 
 ## 3. Ed25519 Keypair Generation & Zero-Downtime Rotation
 

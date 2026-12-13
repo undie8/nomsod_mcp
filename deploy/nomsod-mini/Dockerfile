@@ -43,6 +43,6 @@ USER 10001:10001
 EXPOSE 3220
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:3220/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+  CMD ["node", "-e", "require('node:http').get({host:'127.0.0.1',port:3220,path:'/healthz',headers:{host:new URL(process.env.NOMSOD_MINI_PUBLIC_URL).host}},r=>process.exit(r.statusCode>=200&&r.statusCode<300?0:1)).on('error',()=>process.exit(1))"]
 
 CMD ["node", "dist/bootstrap/mini.js"]
