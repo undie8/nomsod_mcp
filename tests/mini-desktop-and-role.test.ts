@@ -265,6 +265,9 @@ describe("Mini desktop OAuth + PKCE loopback enrollment", () => {
       headers: { cookie: `${portalCookie}; ${bindCookie}` }
     });
     expect(approveGet.status).toBe(200);
+    expect(String(approveGet.headers["content-security-policy"] || "")).toContain(
+      "form-action 'self' http://127.0.0.1:"
+    );
     const csrfMatch = approveGet.body.match(/name="csrf"\s+value="([^"]+)"/);
     expect(csrfMatch).not.toBeNull();
     const csrf = csrfMatch![1]!;

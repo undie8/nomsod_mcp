@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
 import { z } from "zod";
-import { escapeHtml } from "../dashboard-ui/html.js";
+import { buildDashboardCsp, escapeHtml } from "../dashboard-ui/html.js";
 import {
   computeEffectiveClusterStatus,
   MINI_CLUSTER_ID_HEX_RE,
@@ -554,7 +554,12 @@ export class MiniDesktopEnrollService {
 </main>
 </body>
 </html>`;
-    sendStrictMiniHtml(res, 200, html, { styleNonce });
+    const loopbackOrigin = new URL(pending.redirectUri).origin;
+    const approveCsp = buildDashboardCsp(undefined, styleNonce).replace(
+      "form-action 'self'",
+      `form-action 'self' ${loopbackOrigin}`
+    );
+    sendStrictMiniHtml(res, 200, html, { styleNonce }, { "content-security-policy": approveCsp });
   }
 
   private async handleApprovePost(

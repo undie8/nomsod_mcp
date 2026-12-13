@@ -155,7 +155,6 @@ namespace NomsodMiniControl
         private Process _agentProc;
 
         private TcpListener _authListener;
-        private volatile bool _authCancelled;
         private int _authGeneration;
         private bool _authInProgress;
         private Form _infoDialog;
@@ -921,12 +920,19 @@ namespace NomsodMiniControl
             }
         }
 
+        private bool IsAuthGenerationActive(int generation)
+        {
+            lock (_authLock)
+            {
+                return !_quitting && _authGeneration == generation && _authListener != null;
+            }
+        }
+
         private void CancelPendingSignIn()
         {
             lock (_authLock)
             {
                 _authGeneration++;
-                _authCancelled = true;
                 _authInProgress = false;
                 if (_authListener != null)
                 {
@@ -973,7 +979,6 @@ namespace NomsodMiniControl
             lock (_authLock)
             {
                 _authListener = listener;
-                _authCancelled = false;
                 _authInProgress = true;
                 myGen = _authGeneration;
             }
@@ -1000,7 +1005,7 @@ namespace NomsodMiniControl
             DateTime deadline = DateTime.UtcNow.AddMinutes(10);
             try
             {
-                while (!_authCancelled && !_quitting && DateTime.UtcNow < deadline)
+                while (IsAuthGenerationActive(generation) && DateTime.UtcNow < deadline)
                 {
                     if (!listener.Pending())
                     {
@@ -1078,7 +1083,7 @@ namespace NomsodMiniControl
             }
             catch (Exception ex)
             {
-                if (!_authCancelled && !_quitting)
+                if (IsAuthGenerationActive(generation))
                 {
                     AppendLog("[control] Sign-in callback error: " + ex.Message);
                     FinishSignInError(generation, "Sign-in interrupted: " + ex.Message);
@@ -1095,7 +1100,7 @@ namespace NomsodMiniControl
             }
         }
 
-        private void ClearAuthStateIfCurrent(int generation)
+        private bool ClearAuthStateIfCurrent(int generation)
         {
             lock (_authLock)
             {
@@ -1103,7 +1108,9 @@ namespace NomsodMiniControl
                 {
                     _authInProgress = false;
                     _authListener = null;
+                    return true;
                 }
+                return false;
             }
         }
 
@@ -1111,7 +1118,7 @@ namespace NomsodMiniControl
         {
             BeginUiAction(delegate
             {
-                ClearAuthStateIfCurrent(generation);
+                if (!ClearAuthStateIfCurrent(generation)) return;
                 RefreshUi();
                 ShowBalloon("Nomsod Mini", message, ToolTipIcon.Warning);
             });
