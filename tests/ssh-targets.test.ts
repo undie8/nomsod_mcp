@@ -11,6 +11,12 @@ import {
   validateSshPort,
   validateSshUsername
 } from "../src/shared/ssh-target-types.js";
+import {
+  buildPosixStatCommand,
+  executeSshTargetRpc,
+  parsePosixStatOutput,
+  type SshTargetConnectionSpec
+} from "../src/agent/ssh-target-runner.js";
 import { ClusterSshTargetStore } from "../src/supervisor/ssh-target-store.js";
 
 const tempDirs: string[] = [];
@@ -137,5 +143,78 @@ describe("ClusterSshTargetStore", () => {
     expect(del.deleted).toBe(true);
     expect(store2.listTargets()).toHaveLength(0);
     expect(store2.listTargets(true)).toHaveLength(1);
+  });
+});
+
+describe("ssh-target-runner fs.stat / fs.info parity", () => {
+  const dummySpec: SshTargetConnectionSpec = {
+    id: "nas",
+    deviceId: "ssh_nas",
+    host: "10.0.0.2",
+    port: 22,
+    username: "ops",
+    platform: "linux"
+  };
+
+  it("routes both canonical fs.stat and legacy fs.info (unlike unsupported methods)", async () => {
+    await expect(executeSshTargetRpc(dummySpec, "fs.stat", { path: "" })).rejects.toThrow("path is required.");
+    await expect(executeSshTargetRpc(dummySpec, "fs.info", { path: "" })).rejects.toThrow("path is required.");
+    await expect(executeSshTargetRpc(dummySpec, "fs.nonexistent", {})).rejects.toThrow(
+      /not supported on agentless SSH target/
+    );
+  });
+
+  it("builds safe POSIX stat command handling broken symlinks and single quotes", () => {
+    const cmd = buildPosixStatCommand("/tmp/my file's.env");
+    expect(cmd).toContain("p='/tmp/my file'\\''s.env';");
+    expect(cmd).toContain('[ -L "$p" ] || [ -e "$p" ]');
+    expect(cmd).toContain("stat -c '%s %a %Y'");
+    expect(cmd).toContain("stat -f '%z %Lp %m'");
+  });
+
+  it("parses POSIX stat outputs matching agent fs.stat shape", () => {
+    expect(parsePosixStatOutput("/vol/.env", "MISSING\n")).toEqual({
+      path: "/vol/.env",
+      exists: false
+    });
+
+    expect(parsePosixStatOutput("/vol/docker-compose.yml", "EXISTS file 0 3019 644 1797160484\n")).toEqual({
+      path: "/vol/docker-compose.yml",
+      exists: true,
+      type: "file",
+      isSymlink: false,
+      size: 3019,
+      mode: "644",
+      mtime: new Date(1797160484 * 1000).toISOString()
+    });
+
+    expect(parsePosixStatOutput("/vol/tmp", "banner line\nEXISTS directory 0 0 1777 1797160322\n")).toEqual({
+      path: "/vol/tmp",
+      exists: true,
+      type: "directory",
+      isSymlink: false,
+      size: 0,
+      mode: "777",
+      mtime: new Date(1797160322 * 1000).toISOString()
+    });
+
+    expect(parsePosixStatOutput("/vol/broken-link", "EXISTS symlink 1 12 777 1797160322\n")).toEqual({
+      path: "/vol/broken-link",
+      exists: true,
+      type: "symlink",
+      isSymlink: true,
+      size: 12,
+      mode: "777",
+      mtime: new Date(1797160322 * 1000).toISOString()
+    });
+
+    expect(parsePosixStatOutput("/vol/fifo", "EXISTS other 0 \n")).toEqual({
+      path: "/vol/fifo",
+      exists: true,
+      type: "other",
+      isSymlink: false
+    });
+
+    expect(() => parsePosixStatOutput("/vol/x", "garbled")).toThrow(/Unexpected fs\.stat output/);
   });
 });

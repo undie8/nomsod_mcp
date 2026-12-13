@@ -554,7 +554,7 @@ export function createSupportClusterCoordinator(deps: SupportClusterCoordinatorD
         "fs.read_range",
         "fs.write",
         "fs.patch",
-        "fs.info",
+        "fs.stat",
         "fs.mkdir",
         "fs.move",
         "shell.exec",

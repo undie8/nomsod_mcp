@@ -47,6 +47,69 @@ function shSingleQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+export interface SshStatResult {
+  path: string;
+  exists: boolean;
+  type?: "symlink" | "directory" | "file" | "other";
+  size?: number;
+  mode?: string;
+  isSymlink?: boolean;
+  mtime?: string;
+  birthtime?: string;
+}
+
+export function buildPosixStatCommand(targetPath: string): string {
+  const q = shSingleQuote(targetPath);
+  return (
+    `p=${q}; ` +
+    `if [ -L "$p" ] || [ -e "$p" ]; then ` +
+    `if [ -L "$p" ]; then t=symlink; l=1; elif [ -d "$p" ]; then t=directory; l=0; elif [ -f "$p" ]; then t=file; l=0; else t=other; l=0; fi; ` +
+    `m=$(stat -c '%s %a %Y' -- "$p" 2>/dev/null || stat -f '%z %Lp %m' -- "$p" 2>/dev/null || true); ` +
+    `printf 'EXISTS %s %s %s\\n' "$t" "$l" "$m"; ` +
+    `else printf 'MISSING\\n'; fi`
+  );
+}
+
+export function parsePosixStatOutput(targetPath: string, stdout: string): SshStatResult {
+  const line = stdout.trim().split(/\r?\n/).pop()?.trim() ?? "";
+  if (line === "MISSING") {
+    return { path: targetPath, exists: false };
+  }
+  const parts = line.split(/\s+/);
+  const tag = parts[0];
+  const rawType = parts[1];
+  const rawLink = parts[2];
+  if (
+    tag !== "EXISTS" ||
+    (rawType !== "symlink" && rawType !== "directory" && rawType !== "file" && rawType !== "other")
+  ) {
+    throw new Error(`Unexpected fs.stat output over SSH: ${line.slice(0, 120) || "<empty>"}`);
+  }
+  const result: SshStatResult = {
+    path: targetPath,
+    exists: true,
+    type: rawType,
+    isSymlink: rawLink === "1" || rawType === "symlink"
+  };
+  const rawSize = parts[3];
+  const rawMode = parts[4];
+  const rawMtime = parts[5];
+  if (rawSize && /^\d+$/.test(rawSize)) {
+    const size = Number(rawSize);
+    if (Number.isSafeInteger(size)) result.size = size;
+  }
+  if (rawMode && /^[0-7]{1,6}$/.test(rawMode)) {
+    result.mode = (Number.parseInt(rawMode, 8) & 0o777).toString(8).padStart(3, "0");
+  }
+  if (rawMtime && /^-?\d+$/.test(rawMtime)) {
+    const epochSec = Number(rawMtime);
+    if (Number.isFinite(epochSec)) {
+      result.mtime = new Date(epochSec * 1000).toISOString();
+    }
+  }
+  return result;
+}
+
 function psEncodedCommand(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
@@ -414,24 +477,20 @@ export async function executeSshTargetRpc(
     return { path: filePath, bytesWritten: written.bytesWritten, sha256: written.sha256, replacementsApplied: applied };
   }
 
-  if (method === "fs.info") {
+  if (method === "fs.stat" || method === "fs.info") {
     const targetPath = String(params.path || "");
     if (!targetPath) throw new Error("path is required.");
     if (isWinTarget) {
       const escaped = targetPath.replace(/'/g, "''");
       const script =
-        `$p='${escaped}'; if(Test-Path -LiteralPath $p){ $i=Get-Item -LiteralPath $p -Force; @{ exists=$true; path=$p; type=$(if($i.PSIsContainer){'directory'}else{'file'}); size=$(if($i.PSIsContainer){0}else{$i.Length}); modifiedAt=$i.LastWriteTimeUtc.ToString('o') } | ConvertTo-Json -Compress } else { @{ exists=$false; path=$p } | ConvertTo-Json -Compress }`;
+        `$p='${escaped}'; if(Test-Path -LiteralPath $p){ $i=Get-Item -LiteralPath $p -Force; $isLink=[bool]($i.Attributes -band [IO.FileAttributes]::ReparsePoint); $t=if($isLink){'symlink'}elseif($i.PSIsContainer){'directory'}else{'file'}; @{ exists=$true; path=$p; type=$t; size=$(if($i.PSIsContainer){0}else{$i.Length}); isSymlink=$isLink; mtime=$i.LastWriteTimeUtc.ToString('o'); birthtime=$i.CreationTimeUtc.ToString('o') } | ConvertTo-Json -Compress } else { @{ exists=$false; path=$p } | ConvertTo-Json -Compress }`;
       const res = await runWindowsPs(spec, script, 15_000);
-      if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || "fs.info failed over SSH");
+      if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || `${method} failed over SSH`);
       return JSON.parse(res.stdout.trim());
     }
-    const res = await runSshCommand(
-      spec,
-      `if [ -e ${shSingleQuote(targetPath)} ]; then if [ -d ${shSingleQuote(targetPath)} ]; then echo '{"exists":true,"type":"directory"}'; else echo '{"exists":true,"type":"file"}'; fi; else echo '{"exists":false}'; fi`,
-      { timeoutMs: 15_000 }
-    );
-    if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || "fs.info failed over SSH");
-    return { path: targetPath, ...JSON.parse(res.stdout.trim()) };
+    const res = await runSshCommand(spec, buildPosixStatCommand(targetPath), { timeoutMs: 15_000 });
+    if (res.exitCode !== 0) throw new Error(res.stderr || res.stdout || `${method} failed over SSH`);
+    return parsePosixStatOutput(targetPath, res.stdout);
   }
 
   if (method === "fs.mkdir") {

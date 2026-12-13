@@ -147,7 +147,7 @@ export function buildVirtualSshDevices(sshTargetStore: ClusterSshTargetStore, no
         "fs.read_range",
         "fs.write",
         "fs.patch",
-        "fs.info",
+        "fs.stat",
         "fs.mkdir",
         "fs.move",
         "shell.exec",
