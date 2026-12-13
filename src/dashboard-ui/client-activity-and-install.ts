@@ -128,13 +128,7 @@ function renderActivityView(box) {
   reqInput.type = "text";
   reqInput.placeholder = "Filter reqId...";
   reqInput.value = activityReqId;
-  reqInput.style.padding = "4px 8px";
-  reqInput.style.borderRadius = "6px";
-  reqInput.style.border = "1px solid var(--border)";
-  reqInput.style.background = "var(--bg)";
-  reqInput.style.color = "var(--text)";
-  reqInput.style.fontSize = "12px";
-  reqInput.style.width = "140px";
+  reqInput.style.cssText = "padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:12px;width:140px";
   reqInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       activityReqId = reqInput.value.trim();
@@ -647,12 +641,7 @@ function renderMiniInstallView(box) {
     openDl.href = miniBase + "/download";
     openDl.target = "_blank";
     openDl.rel = "noopener noreferrer";
-    openDl.style.textDecoration = "none";
-    openDl.style.display = "inline-flex";
-    openDl.style.alignItems = "center";
-    openDl.style.padding = "5px 10px";
-    openDl.style.borderRadius = "7px";
-    openDl.style.fontSize = "12px";
+    openDl.style.cssText = "text-decoration:none;display:inline-flex;align-items:center;padding:5px 10px;border-radius:7px;font-size:12px";
     r0.appendChild(makeLinkRow("Download Page (Windows & macOS)", miniBase + "/download", "Download Page URL", openDl));
     r0.appendChild(makeLinkRow("Windows One-Click Setup (.cmd)", miniBase + "/install/NomsodMiniSetup.cmd", "Windows Setup URL"));
     r0.appendChild(makeLinkRow("macOS One-Click Setup (.command)", miniBase + "/install/NomsodMiniSetup.command", "macOS Setup URL"));
@@ -786,23 +775,11 @@ function renderInstallView(box) {
     labelInput.type = "text";
     labelInput.placeholder = "Device label (e.g. เครื่องงานธุรการ)";
     labelInput.value = lastSupportLabel;
-    labelInput.style.flex = "1 1 180px";
-    labelInput.style.minWidth = "160px";
-    labelInput.style.padding = "7px 10px";
-    labelInput.style.borderRadius = "7px";
-    labelInput.style.border = "1px solid var(--border)";
-    labelInput.style.background = "var(--bg)";
-    labelInput.style.color = "var(--text)";
-    labelInput.style.fontSize = "12.5px";
+    labelInput.style.cssText = "flex:1 1 180px;min-width:160px;padding:7px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:12.5px";
     labelInput.addEventListener("input", () => { lastSupportLabel = labelInput.value; });
 
     const modeSelect = el("select");
-    modeSelect.style.padding = "7px 10px";
-    modeSelect.style.borderRadius = "7px";
-    modeSelect.style.border = "1px solid var(--border)";
-    modeSelect.style.background = "var(--bg)";
-    modeSelect.style.color = "var(--text)";
-    modeSelect.style.fontSize = "12.5px";
+    modeSelect.style.cssText = "padding:7px 10px;border-radius:7px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:12.5px";
     for (const [val, txt] of [
       ["permanent", "Permanent (ถาวร)"],
       ["temp60", "Temporary (60 min)"],

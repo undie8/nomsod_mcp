@@ -6,7 +6,42 @@ import { constantTimeStringEqual } from "./mini-policy.js";
 import { sha256Hex } from "./tenant-registry-store.js";
 
 export const EXPLICIT_MCP_PATH_RE = /^\/c\/(mini_[a-f0-9]{12})\/mcp$/;
+export const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+export const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+export function buildGoogleAuthRedirectUrl(params: {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  nonce: string;
+  codeChallenge: string;
+}): string {
+  const target = new URL(GOOGLE_AUTH_ENDPOINT);
+  target.searchParams.set("client_id", params.clientId);
+  target.searchParams.set("redirect_uri", params.redirectUri);
+  target.searchParams.set("response_type", "code");
+  target.searchParams.set("scope", "openid email");
+  target.searchParams.set("state", params.state);
+  target.searchParams.set("nonce", params.nonce);
+  target.searchParams.set("code_challenge", params.codeChallenge);
+  target.searchParams.set("code_challenge_method", "S256");
+  target.searchParams.set("prompt", "select_account");
+  return target.toString();
+}
+
+export function buildOAuthConsentCsp(styleNonce: string): string {
+  return [
+    "default-src 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "img-src 'self' data:",
+    "script-src 'none'",
+    `style-src 'nonce-${styleNonce}'`
+  ].join("; ");
+}
 
 export function applyMiniSecurityHeaders(res: ServerResponse): void {
   res.setHeader("cache-control", "private, no-store");
@@ -239,4 +274,84 @@ export function verifyClientSecret(
   if (!client.clientSecretHash) return true;
   if (!providedSecret) return false;
   return constantTimeStringEqual(client.clientSecretHash, sha256Hex(providedSecret));
+}
+
+const ALLOWED_OAUTH_SCOPES = new Set(["mcp", "offline_access"]);
+
+export function validateRequestedScopes(rawScope: string | null): { ok: true; scope: string } | { ok: false } {
+  const trimmed = (rawScope ?? "").trim();
+  if (!trimmed) return { ok: true, scope: "mcp" };
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 8) return { ok: false };
+  const unique: string[] = [];
+  for (const token of tokens) {
+    if (!ALLOWED_OAUTH_SCOPES.has(token)) return { ok: false };
+    if (!unique.includes(token)) unique.push(token);
+  }
+  return { ok: true, scope: unique.join(" ") };
+}
+
+function escapeOAuthHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function renderOAuthConsentHtml(params: {
+  consentId: string;
+  csrf: string;
+  clientName: string;
+  redirectOrigin: string;
+  userEmail: string;
+  clusterDisplayName: string;
+  clusterId: string;
+  scope: string;
+  styleNonce: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Authorize MCP Access — Nomsod Mini</title>
+<link rel="icon" type="image/png" href="/favicon.png" />
+<style nonce="${escapeOAuthHtml(params.styleNonce)}">
+  body { margin:0; font-family: system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f1115; color:#eef2f7; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; }
+  .card { width:100%; max-width:440px; background:#171a21; border:1px solid #2a303c; border-radius:14px; padding:26px; box-shadow:0 18px 40px rgba(0,0,0,.45); }
+  .eyebrow { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#f472b6; font-weight:600; margin-bottom:6px; }
+  h1 { margin:0 0 8px; font-size:20px; }
+  p { margin:0 0 16px; color:#9aa4b2; font-size:14px; line-height:1.5; }
+  .box { background:#101318; border:1px solid #262c38; border-radius:10px; padding:12px 14px; margin-bottom:12px; font-size:13px; }
+  .label { color:#8b95a5; font-size:11px; text-transform:uppercase; letter-spacing:.05em; margin-bottom:3px; }
+  .val { color:#eef2f7; word-break:break-all; font-weight:500; }
+  .actions { display:flex; gap:10px; margin-top:18px; }
+  button { flex:1; border:0; border-radius:9px; padding:11px 14px; font-size:14px; font-weight:600; cursor:pointer; }
+  .deny { background:#232833; color:#d5dce6; }
+  .allow { background:#ec4899; color:#fff; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="eyebrow">Nomsod Mini · OAuth Consent</div>
+    <h1>Allow MCP client access?</h1>
+    <p>Confirm that you want to grant this client access to your Nomsod Mini workspace.</p>
+    <div class="box"><div class="label">Application</div><div class="val">${escapeOAuthHtml(params.clientName)}</div></div>
+    <div class="box"><div class="label">Redirect Target</div><div class="val">${escapeOAuthHtml(params.redirectOrigin)}</div></div>
+    <div class="box"><div class="label">Account</div><div class="val">${escapeOAuthHtml(params.userEmail)}</div></div>
+    <div class="box"><div class="label">Workspace</div><div class="val">${escapeOAuthHtml(params.clusterDisplayName)} (${escapeOAuthHtml(params.clusterId)})</div></div>
+    <div class="box"><div class="label">Scope</div><div class="val">${escapeOAuthHtml(params.scope)}</div></div>
+    <form method="POST" action="/oauth/consent">
+      <input type="hidden" name="consent_id" value="${escapeOAuthHtml(params.consentId)}" />
+      <input type="hidden" name="csrf" value="${escapeOAuthHtml(params.csrf)}" />
+      <div class="actions">
+        <button type="submit" name="decision" value="deny" class="deny">Cancel</button>
+        <button type="submit" name="decision" value="approve" class="allow">Allow Access</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>`;
 }

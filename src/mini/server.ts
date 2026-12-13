@@ -7,13 +7,12 @@ import type { Duplex } from "node:stream";
 import { URL, fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
-import { createToolAuditLogger, type ToolAuditLogger } from "../gateway/audit-log.js";
+import { createToolAuditLogger } from "../gateway/audit-log.js";
 import { MiniEnrollBootstrapResultSchema } from "../shared/mini-contracts.js";
 import {
   MINI_CLUSTER_ID_HEX_RE,
   MINI_WS_CLOSE_CODES,
   MINI_WS_MAX_PAYLOAD_BYTES,
-  computeEffectiveClusterStatus,
   type MiniActorId
 } from "../shared/mini-types.js";
 import { getNomsodVersion } from "../shared/version.js";
@@ -28,13 +27,12 @@ import {
   readMiniAgentBundleManifestSync,
   type MiniAgentBundleManifest
 } from "./install-handler.js";
-import { verifyCloudflareAccessJwt, type JwksKeySource } from "./jwt-jwks.js";
+import { verifyCloudflareAccessJwt } from "./jwt-jwks.js";
 import {
   MiniOAuthService,
   applyMiniSecurityHeaders,
   buildAuthorizationServerMetadata,
-  buildProtectedResourceMetadata,
-  type BearerAuthResult
+  buildProtectedResourceMetadata
 } from "./mini-oauth.js";
 import { MiniOAuthStore } from "./mini-oauth-store.js";
 import { constantTimeStringEqual, intersectMiniToolsets } from "./mini-policy.js";
@@ -45,26 +43,28 @@ import {
 } from "./public-pages.js";
 import { assertNoWorkersEnvVars } from "./runtime-guard.js";
 import {
-  AgentHelloSchema,
   FixedWindowRateLimiter,
   getClientIp,
   isDisabledMiniRoute,
   parseRequestHostname,
-  rawDataByteLength,
-  rawDataToString,
   readJsonLimited,
-  sendMiniJson as sendJson,
-  writeRawUpgradeReject
+  sendMiniJson as sendJson
 } from "./server-helpers.js";
+import type {
+  MiniServerContext,
+  MiniServerOptions,
+  MiniTenantBundle
+} from "./server-types.js";
+import { handleMiniAgentUpgrade } from "./server-ws.js";
 import { StorageQuotaLedger } from "./storage-quota.js";
 import { ExportTicketStore } from "./streaming-export.js";
 import { TenantHub } from "./tenant-hub.js";
 import { TenantManager } from "./tenant-manager.js";
 import { MiniRegistryError, TenantRegistry } from "./tenant-registry.js";
-import { sha256Hex } from "./tenant-registry-store.js";
 import { isValidFormPostOrigin, mintCspNonces, sendStrictMiniHtml } from "./ui-shared.js";
 
 export { isDisabledMiniRoute };
+export type { MiniServerContext, MiniServerOptions, MiniTenantBundle };
 
 const MINI_ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "assets");
 const miniIconCache = new Map<string, Buffer | null>();
@@ -90,9 +90,6 @@ function readMiniIconAsset(filename: string): Buffer | null {
   return null;
 }
 
-const PRE_AUTH_WS_CAP = 64;
-const MAX_HELLO_BYTES = 65_536;
-const DEFAULT_HELLO_TIMEOUT_MS = 10_000;
 const DEFAULT_PING_INTERVAL_MS = 30_000;
 const MAX_ENROLL_BODY_BYTES = 16 * 1024;
 const MAX_MCP_BODY_BYTES = 1_048_576;
@@ -107,96 +104,6 @@ interface PinnedMcpSession {
   googleSub: string;
   clusterId: string;
   createdAtMs: number;
-}
-
-export interface MiniTenantBundle {
-  clusterId: string;
-  rootDir: string;
-  profileStore: ClusterProfileStore;
-  sessionStore: ClusterSessionStore;
-  memoryStore: ClusterMemoryStore;
-  upstreamMcpStore: ClusterUpstreamMcpStore;
-  coordinationStore: CoordinationStore;
-  auditLogger: ToolAuditLogger;
-}
-
-export interface MiniServerOptions {
-  dataDir: string;
-  bindHost?: string;
-  port?: number;
-  miniPublicUrl: string;
-  adminMiniPublicUrl: string;
-  googleClientId: string;
-  googleClientSecret: string;
-  googleJwks: JwksKeySource;
-  cfTeamDomain: string;
-  cfAccessAud: string;
-  cfAccessJwks: JwksKeySource;
-  adminEmails: Iterable<string>;
-  adminSessionSecret: string;
-  blockedEmails?: Iterable<string>;
-  minAgentVersion?: string;
-  recommendedAgentVersion?: string;
-  serverVersion?: string;
-  agentBundleDir?: string;
-  helloTimeoutMs?: number;
-  pingIntervalMs?: number;
-  fetchImpl?: typeof fetch;
-  now?: () => number;
-  env?: Readonly<Record<string, string | undefined>>;
-  onPortalRequest?: (
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    ctx: MiniServerContext
-  ) => Promise<void> | void;
-  onAdminRequest?: (
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    cfEmail: string,
-    ctx: MiniServerContext
-  ) => Promise<void> | void;
-  onAdminRpcRequest?: (
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    ctx: MiniServerContext
-  ) => Promise<void> | void;
-  onInstallRequest?: (
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    ctx: MiniServerContext
-  ) => Promise<void> | void;
-  onMcpRequest?: (
-    req: IncomingMessage,
-    res: ServerResponse,
-    url: URL,
-    auth: Extract<BearerAuthResult, { ok: true }>,
-    sessionId: string,
-    ctx: MiniServerContext
-  ) => Promise<void> | void;
-}
-
-export interface MiniServerContext {
-  readonly dataDir: string;
-  readonly tenantsRoot: string;
-  readonly registry: TenantRegistry;
-  readonly hub: TenantHub;
-  readonly tenantManager: TenantManager<MiniTenantBundle>;
-  readonly quotaLedger: StorageQuotaLedger;
-  readonly audit: MiniAuditHub;
-  readonly oauth: MiniOAuthService;
-  readonly oauthStore: MiniOAuthStore;
-  readonly exportTickets: ExportTicketStore;
-  readonly miniPublicUrl: string;
-  readonly adminMiniPublicUrl: string;
-  readonly serverVersion: string;
-  readonly minAgentVersion: string;
-  readonly agentBundleDir?: string;
-  readonly agentDownloadReady: boolean;
-  getAgentBundleManifest(): MiniAgentBundleManifest | null;
 }
 
 export class MiniServer {
@@ -1052,228 +959,25 @@ export class MiniServer {
     });
   }
 
-  private evaluateDeviceTokenPreCheck(rawToken: string): {
-    ok: true;
-  } | {
-    ok: false;
-    httpStatus: 401 | 403;
-    closeCode: number;
-    retryAfterSec: number;
-    reason: string;
-  } {
-    const device = this.context.registry.findDeviceByToken(rawToken);
-    if (!device) {
-      return {
-        ok: false,
-        httpStatus: 401,
-        closeCode: MINI_WS_CLOSE_CODES.DEVICE_REVOKED,
-        retryAfterSec: 60,
-        reason: "unknown_device_token"
-      };
-    }
-    const cluster = this.context.registry.findClusterById(device.clusterId);
-    const owner = cluster ? this.context.registry.findUserById(cluster.ownerUserId) : null;
-    if (!cluster || !owner) {
-      return {
-        ok: false,
-        httpStatus: 403,
-        closeCode: MINI_WS_CLOSE_CODES.CLUSTER_REVOKED,
-        retryAfterSec: 300,
-        reason: "cluster_revoked"
-      };
-    }
-    const effective = computeEffectiveClusterStatus(cluster, owner, this.now());
-    if (effective === "revoked") {
-      return {
-        ok: false,
-        httpStatus: 403,
-        closeCode: MINI_WS_CLOSE_CODES.CLUSTER_REVOKED,
-        retryAfterSec: 300,
-        reason: "cluster_revoked"
-      };
-    }
-    if (device.status === "revoked") {
-      return {
-        ok: false,
-        httpStatus: 403,
-        closeCode: MINI_WS_CLOSE_CODES.DEVICE_REVOKED,
-        retryAfterSec: 300,
-        reason: "device_revoked"
-      };
-    }
-    if (effective !== "active") {
-      return {
-        ok: false,
-        httpStatus: 403,
-        closeCode: MINI_WS_CLOSE_CODES.CLUSTER_SUSPENDED,
-        retryAfterSec: 30,
-        reason: `cluster_${effective}`
-      };
-    }
-    return { ok: true };
-  }
-
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    const hostname = parseRequestHostname(req.headers.host);
-    if (hostname !== this.miniHostname) {
-      writeRawUpgradeReject(socket, hostname === this.adminHostname ? 404 : 421, "Rejected");
-      return;
-    }
-    let url: URL;
-    try {
-      url = new URL(req.url ?? "/", this.miniOrigin);
-    } catch {
-      writeRawUpgradeReject(socket, 400, "Bad Request");
-      return;
-    }
-    if (url.pathname !== "/agent") {
-      writeRawUpgradeReject(socket, 404, "Not Found");
-      return;
-    }
-    const nowMs = this.now();
-    if (!this.wsIpLimiter.allow(getClientIp(req), nowMs)) {
-      writeRawUpgradeReject(socket, 429, "Too Many Requests", { "Retry-After": "60" });
-      return;
-    }
-    const authHeader = req.headers.authorization;
-    const headerToken =
-      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
-        ? authHeader.slice(7).trim()
-        : undefined;
-    if (headerToken !== undefined) {
-      if (!this.wsTokenLimiter.allow(sha256Hex(headerToken), nowMs)) {
-        writeRawUpgradeReject(socket, 429, "Too Many Requests", { "Retry-After": "60" });
-        return;
-      }
-      const check = this.evaluateDeviceTokenPreCheck(headerToken);
-      if (!check.ok) {
-        writeRawUpgradeReject(socket, check.httpStatus, check.httpStatus === 401 ? "Unauthorized" : "Forbidden", {
-          "X-Nomsod-Close-Code": String(check.closeCode),
-          "Retry-After": String(check.retryAfterSec)
-        });
-        return;
-      }
-    }
-    if (this.preAuthSockets.size >= PRE_AUTH_WS_CAP) {
-      writeRawUpgradeReject(socket, 503, "Service Unavailable", { "Retry-After": "10" });
-      return;
-    }
-
-    this.wss.handleUpgrade(req, socket, head, ws => {
-      this.attachPreAuthSocket(ws, headerToken);
-    });
-  }
-
-  private attachPreAuthSocket(ws: WebSocket, headerToken?: string): void {
-    ws.on("error", () => {
-      // Prevent uncaught socket errors from crashing the server process.
-    });
-    this.preAuthSockets.add(ws);
-    const timeoutMs = this.options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
-    const helloTimer = setTimeout(() => {
-      this.preAuthSockets.delete(ws);
-      ws.close(MINI_WS_CLOSE_CODES.SESSION_REVOKED, "hello_timeout");
-    }, timeoutMs);
-    helloTimer.unref();
-
-    ws.once("close", () => {
-      clearTimeout(helloTimer);
-      this.preAuthSockets.delete(ws);
-    });
-
-    ws.once("message", raw => {
-      clearTimeout(helloTimer);
-      this.preAuthSockets.delete(ws);
-      if (rawDataByteLength(raw) > MAX_HELLO_BYTES) {
-        ws.close(1009, "hello_too_large");
-        return;
-      }
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(rawDataToString(raw));
-      } catch {
-        ws.close(1008, "invalid_hello");
-        return;
-      }
-      const parsed = AgentHelloSchema.safeParse(parsedJson);
-      if (!parsed.success) {
-        ws.close(1008, "invalid_hello");
-        return;
-      }
-      const token = parsed.data.token ?? headerToken ?? "";
-      if (!token || (headerToken && parsed.data.token && !constantTimeStringEqual(headerToken, parsed.data.token))) {
-        ws.close(MINI_WS_CLOSE_CODES.DEVICE_REVOKED, "invalid_device_token");
-        return;
-      }
-      const check = this.evaluateDeviceTokenPreCheck(token);
-      if (!check.ok) {
-        ws.close(check.closeCode, check.reason);
-        return;
-      }
-      const device = this.context.registry.findDeviceByToken(token);
-      if (!device) {
-        ws.close(MINI_WS_CLOSE_CODES.DEVICE_REVOKED, "unknown_device_token");
-        return;
-      }
-
-      void this.context.tenantManager
-        .acquire(device.clusterId)
-        .then(lease => {
-          if (this.closed || ws.readyState !== 1) {
-            lease.release();
-            return;
-          }
-          const regResult = this.context.hub.registerDeviceSocket({
-            clusterId: device.clusterId,
-            innerDeviceId: device.innerDeviceId,
-            socket: ws,
-            agentVersion: parsed.data.agentVersion,
-            protocolVersion: parsed.data.protocolVersion,
-            onRelease: () => {
-              lease.release();
-            }
-          });
-          if (!regResult.ok) {
-            lease.release();
-            return;
-          }
-
-          this.aliveSockets.add(ws);
-          ws.on("pong", () => {
-            this.aliveSockets.add(ws);
-            this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
-          });
-          ws.on("message", frame => {
-            this.aliveSockets.add(ws);
-            this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
-            this.context.hub.handleDeviceMessage(
-              device.clusterId,
-              device.innerDeviceId,
-              rawDataToString(frame)
-            );
-          });
-          ws.once("close", () => {
-            this.context.hub.unregisterDeviceSocket(regResult.wireDeviceId, ws);
-          });
-
-          this.context.registry.touchDeviceSeen(regResult.wireDeviceId);
-          ws.send(
-            JSON.stringify({
-              type: "welcome",
-              wireDeviceId: regResult.wireDeviceId,
-              clusterId: device.clusterId,
-              innerDeviceId: device.innerDeviceId,
-              outdated: regResult.outdated,
-              serverVersion: this.context.serverVersion,
-              protocolVersion: 1
-            })
-          );
-        })
-        .catch(() => {
-          if (ws.readyState === 1) {
-            ws.close(1011, "tenant_load_failed");
-          }
-        });
-    });
+    handleMiniAgentUpgrade(
+      {
+        context: this.context,
+        miniHostname: this.miniHostname,
+        adminHostname: this.adminHostname,
+        miniOrigin: this.miniOrigin,
+        helloTimeoutMs: this.options.helloTimeoutMs,
+        now: this.now,
+        isClosed: () => this.closed,
+        wss: this.wss,
+        preAuthSockets: this.preAuthSockets,
+        aliveSockets: this.aliveSockets,
+        wsIpLimiter: this.wsIpLimiter,
+        wsTokenLimiter: this.wsTokenLimiter
+      },
+      req,
+      socket,
+      head
+    );
   }
 }

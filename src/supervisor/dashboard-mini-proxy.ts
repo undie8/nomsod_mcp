@@ -2,8 +2,12 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pipeline } from "node:stream/promises";
 import { URL } from "node:url";
-import { MINI_ADMIN_CLUSTER_BAR_SCRIPT } from "../mini/admin-ui-client.js";
-import { readFormTicketId, renderClusterSwitcherStrip, renderMiniAdminBarHtml } from "../mini/ui-shared.js";
+import {
+  MINI_ADMIN_CLUSTER_BAR_SCRIPT,
+  readFormTicketId,
+  renderClusterSwitcherStrip,
+  renderMiniAdminBarHtml
+} from "../dashboard-ui/mini-admin-bar.js";
 import { MiniBootConfigSchema } from "../shared/mini-contracts.js";
 import { MINI_CLUSTER_ID_HEX_RE, MINI_USER_ID_RE } from "../shared/mini-types.js";
 import {

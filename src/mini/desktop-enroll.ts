@@ -15,7 +15,7 @@ import {
   readBoundedText
 } from "./mini-oauth-helpers.js";
 import { constantTimeStringEqual } from "./mini-policy.js";
-import type { MiniServerContext } from "./server.js";
+import type { MiniServerContext } from "./server-types.js";
 import {
   FixedWindowRateLimiter,
   getClientIp,
