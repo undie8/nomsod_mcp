@@ -65,6 +65,17 @@ export async function readDotEnvFile(
   return { file, values };
 }
 
+export function stripNomsodEnvVars(env: NodeJS.ProcessEnv = process.env): string[] {
+  const removed: string[] = [];
+  for (const key of Object.keys(env)) {
+    if (/^NOMSOD_/i.test(key)) {
+      delete env[key];
+      removed.push(key);
+    }
+  }
+  return removed;
+}
+
 export async function loadDotEnv(): Promise<string | undefined> {
   const loaded = await readDotEnvFile();
   if (!loaded) return undefined;
@@ -75,4 +86,48 @@ export async function loadDotEnv(): Promise<string | undefined> {
   }
 
   return loaded.file;
+}
+
+export interface AgentDotEnvLoadResult {
+  file: string | undefined;
+  isolatedMiniEnv: boolean;
+  strippedKeys: string[];
+}
+
+/**
+ * Loads `.env` for the agent guardian bootstrap. When the working directory's
+ * own `.env` declares `NOMSOD_MINI_MODE=1` (or `true`), ignores any inherited
+ * `NOMSOD_ENV_FILE`, strips all inherited `NOMSOD_*` variables from `env`, and
+ * applies only Mini's local `.env` values so a parent Main runtime cannot bleed
+ * ports, log directories, or cluster settings into Nomsod Mini.
+ */
+export async function loadAgentDotEnv(
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}
+): Promise<AgentDotEnvLoadResult> {
+  const env = options.env ?? process.env;
+  const localEnvPath = path.resolve(options.cwd ?? process.cwd(), ".env");
+  const localLoaded = await readDotEnvFile(localEnvPath);
+  const localMiniMode = (localLoaded?.values.NOMSOD_MINI_MODE ?? "").trim().toLowerCase();
+
+  if (localLoaded && (localMiniMode === "1" || localMiniMode === "true")) {
+    const strippedKeys = stripNomsodEnvVars(env);
+    for (const [key, value] of Object.entries(localLoaded.values)) {
+      env[key] = value;
+    }
+    return { file: localLoaded.file, isolatedMiniEnv: true, strippedKeys };
+  }
+
+  const configuredPath = env.NOMSOD_ENV_FILE?.trim() || localEnvPath;
+  const loaded =
+    configuredPath === localEnvPath ? localLoaded : await readDotEnvFile(configuredPath);
+  if (!loaded) {
+    return { file: undefined, isolatedMiniEnv: false, strippedKeys: [] };
+  }
+
+  for (const [key, value] of Object.entries(loaded.values)) {
+    if (env[key] !== undefined) continue;
+    env[key] = value;
+  }
+
+  return { file: loaded.file, isolatedMiniEnv: false, strippedKeys: [] };
 }

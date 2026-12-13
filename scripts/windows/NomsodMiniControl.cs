@@ -786,6 +786,22 @@ namespace NomsodMiniControl
             }
         }
 
+        private static void StripInheritedNomsodEnv(ProcessStartInfo psi)
+        {
+            List<string> toRemove = new List<string>();
+            foreach (string key in psi.EnvironmentVariables.Keys)
+            {
+                if (key != null && key.StartsWith("NOMSOD_", StringComparison.OrdinalIgnoreCase))
+                {
+                    toRemove.Add(key);
+                }
+            }
+            foreach (string key in toRemove)
+            {
+                psi.EnvironmentVariables.Remove(key);
+            }
+        }
+
         private void StartAgentLocked()
         {
             if (_quitting || !_isEnrolled) return;
@@ -816,6 +832,7 @@ namespace NomsodMiniControl
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
+                StripInheritedNomsodEnv(psi);
 
                 Process proc = new Process();
                 proc.StartInfo = psi;
