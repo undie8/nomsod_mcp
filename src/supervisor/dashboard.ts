@@ -235,7 +235,16 @@ export class ClusterDashboard {
         }
       }
 
-      const targets = await this.resolveRankedWorkersTargets(candidateTargets, workersToken);
+      const explicitPrimaryUrl = (process.env.NOMSOD_WORKERS_DASHBOARD_URL || "").trim();
+      const targets = explicitPrimaryUrl
+        ? [
+            explicitPrimaryUrl,
+            ...(await this.resolveRankedWorkersTargets(
+              candidateTargets.filter(u => u !== explicitPrimaryUrl),
+              workersToken
+            ))
+          ]
+        : await this.resolveRankedWorkersTargets(candidateTargets, workersToken);
 
       const strippedPath = url.pathname.slice("/workers".length) || "/";
       const upstreamPath = `${strippedPath}${url.search}`;
