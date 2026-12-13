@@ -109,6 +109,21 @@ describe("network probes", () => {
     });
   });
 
+  it("propagates sanitized peer version from peer /health into ClusterMonitor status summary", async () => {
+    const port = await serve((_req, res) => {
+      res.end(JSON.stringify({ ok: true, service: "nomsod-peer", version: "0.4.150\r\n", gatewayNode: "mac", hubId: "hub_m", deviceIds: ["mac"], tunnelReady: true }));
+    });
+    const monitor = new ClusterMonitor({
+      resolvePeers: async () => [`http://127.0.0.1:${port}`],
+      localDeviceIds: () => ["mac"],
+      log: () => undefined
+    });
+    await monitor.check();
+    expect(monitor.current().peers).toEqual([
+      { gatewayNode: "mac", hubId: "hub_m", version: "0.4.150", reachable: true, devices: 1, tunnelReady: true }
+    ]);
+  });
+
   it("treats old peers without deviceIds as unreachable for comparison", async () => {
     const port = await serve((_req, res) => res.end(JSON.stringify({ ok: true, connectedDevices: 2 })));
     expect((await fetchPeerHubView(`http://127.0.0.1:${port}`)).reachable).toBe(false);

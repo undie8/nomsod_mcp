@@ -121,6 +121,7 @@ export interface DashboardReleaseCockpit {
   peers: Array<{
     gatewayNode?: string;
     hubId?: string;
+    version?: string;
     reachable: boolean;
     devices: number;
     tunnelReady: boolean;

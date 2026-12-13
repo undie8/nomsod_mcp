@@ -7,6 +7,7 @@ export interface PeerHubView {
   reachable: boolean;
   gatewayNode?: string;
   hubId?: string;
+  version?: string;
   deviceIds: string[];
   tunnelReady: boolean;
 }
@@ -26,7 +27,7 @@ export interface ClusterStatus {
   drainRecommended: boolean;
   expectedPeers: number;
   onlinePeers: number;
-  peers: Array<{ gatewayNode?: string; hubId?: string; reachable: boolean; devices: number; tunnelReady: boolean }>;
+  peers: Array<{ gatewayNode?: string; hubId?: string; version?: string; reachable: boolean; devices: number; tunnelReady: boolean }>;
 }
 
 export function deviceSetHash(deviceIds: string[]): string {
@@ -133,11 +134,16 @@ export async function fetchPeerHubView(
       return { base, reachable: false, deviceIds: [], tunnelReady: false };
     }
   }
+  const version =
+    typeof body.version === "string"
+      ? body.version.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim().slice(0, 64)
+      : "";
   return {
     base,
     reachable: true,
     gatewayNode: typeof body.gatewayNode === "string" ? body.gatewayNode : undefined,
     hubId: typeof body.hubId === "string" ? body.hubId : undefined,
+    ...(version ? { version } : {}),
     deviceIds: body.deviceIds.filter((id: unknown): id is string => typeof id === "string"),
     tunnelReady: body.tunnelReady === true
   };
@@ -262,6 +268,7 @@ export class ClusterMonitor {
       peers: peers.map(peer => ({
         gatewayNode: peer.gatewayNode,
         hubId: peer.hubId,
+        ...(peer.version ? { version: peer.version } : {}),
         reachable: peer.reachable,
         devices: peer.deviceIds.length,
         tunnelReady: peer.tunnelReady
