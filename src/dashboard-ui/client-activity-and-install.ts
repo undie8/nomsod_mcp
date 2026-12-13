@@ -680,26 +680,34 @@ function renderMiniInstallView(box) {
 
     if (lastMiniEnroll) {
       const e = lastMiniEnroll;
-      const expectedSha = e.sha256 || "<RELEASE_SHA256_PENDING>";
-      const posixCmd =
-        "NOMSOD_ENROLL_TOKEN='" + e.token + "' sh -c '" +
-        "curl -fsSL " + e.downloadUrl + " -o nomsod-mini-agent.tgz && " +
-        'printf "%s  nomsod-mini-agent.tgz\\\\n" "' + expectedSha + '" | sha256sum -c - && ' +
-        "tar -xzf nomsod-mini-agent.tgz && " +
-        "node nomsod-mini-agent/enroll.mjs --gateway " + e.wsUrl + "'";
+      const base = String(e.miniPublicBaseUrl || miniBase || "").replace(/\\/+$/, "");
+      const urls = e.installUrls && typeof e.installUrls === "object" ? e.installUrls : {};
+      const winUrl = urls.windows || (base ? base + "/install/windows.ps1" : "");
+      const unixUrl = urls.unix || (base ? base + "/install/unix.sh" : "");
+      const bundleUrl = urls.bundle || e.downloadUrl || (base ? base + "/install/agent-bundle.tgz" : "");
+      const manifestUrl = urls.manifest || e.manifestUrl || (base ? base + "/install/manifest.json" : "");
+      const bundleSha = e.agentBundleSha256 || e.sha256 || "";
+      const tokenVal = String(e.token || e.enrollToken || "");
+      const psEscToken = tokenVal.replace(/'/g, "''");
+      const shEscToken = tokenVal.split("'").join("'\\x22'\\x22'");
       const psCmd =
-        "$env:NOMSOD_ENROLL_TOKEN='" + e.token + "'; " +
-        "Invoke-WebRequest -Uri '" + e.downloadUrl + "' -OutFile 'nomsod-mini-agent.tgz'; " +
-        "if ((Get-FileHash 'nomsod-mini-agent.tgz' -Algorithm SHA256).Hash.ToLower() -ne '" + expectedSha + "') { throw 'SHA-256 mismatch' }; " +
-        "tar -xzf nomsod-mini-agent.tgz; " +
-        "node nomsod-mini-agent/enroll.mjs --gateway '" + e.wsUrl + "'";
-      r2.appendChild(makeLinkRow("Enrollment Token (expires " + fmtTime(e.expiresAtMs) + ")", e.token, "Enroll Token"));
+        "$f = Join-Path $env:TEMP 'install-nomsod-mini.ps1'; " +
+        "Invoke-WebRequest -UseBasicParsing -Uri '" + winUrl + "' -OutFile $f; " +
+        "$env:NOMSOD_MINI_ENROLL_TOKEN='" + psEscToken + "'; " +
+        "try { & powershell -NoProfile -ExecutionPolicy Bypass -File $f } " +
+        "finally { Remove-Item -Force -ErrorAction SilentlyContinue $f; Remove-Item Env:NOMSOD_MINI_ENROLL_TOKEN -ErrorAction SilentlyContinue }";
+      const posixCmd =
+        'f="$(mktemp)"; curl -fsSL ' + "'" + unixUrl + "' " +
+        '-o "$f" && NOMSOD_MINI_ENROLL_TOKEN=' + "'" + shEscToken + "' " +
+        'sh "$f"; rc=$?; rm -f "$f"; (exit $rc)';
+      r2.appendChild(makeLinkRow("Enrollment Token (expires " + fmtTime(e.expiresAtMs) + ")", tokenVal, "Enroll Token"));
       r2.appendChild(makeLinkRow("Agent WebSocket Endpoint (Node >= " + (e.nodeMinVersion || "22") + ", min agent v" + (e.minAgentVersion || "-") + ")", e.wsUrl, "WebSocket URL"));
-      if (e.agentDownloadReady && e.sha256) {
-        r2.appendChild(makeLinkRow("POSIX sh (env var + SHA-256 verified)", posixCmd, "POSIX install snippet"));
-        r2.appendChild(makeLinkRow("Windows PowerShell (env var + SHA-256 verified)", psCmd, "PowerShell install snippet"));
+      if (e.agentDownloadReady && bundleSha && winUrl && unixUrl) {
+        r2.appendChild(makeLinkRow("Windows PowerShell (verifies SHA-256 automatically)", psCmd, "PowerShell install command"));
+        r2.appendChild(makeLinkRow("macOS / Linux sh (verifies SHA-256 automatically)", posixCmd, "Shell install command"));
+        r2.appendChild(makeLinkRow("Bundle SHA-256 (" + (e.agentVersion || "latest") + ")", bundleSha, "SHA-256"));
       } else {
-        const pendingBox = el("div", "enroll-box show", "Package URL (pending publish): " + e.downloadUrl + "\\nManifest: " + e.manifestUrl + "\\nBootstrap token issued for " + e.clusterId + " — pass via NOMSOD_ENROLL_TOKEN env var.");
+        const pendingBox = el("div", "enroll-box show", "Package URL (pending publish): " + (bundleUrl || "unavailable") + "\\nManifest: " + (manifestUrl || "unavailable") + "\\nBootstrap token issued for " + e.clusterId + " — pass via NOMSOD_MINI_ENROLL_TOKEN env var.");
         r2.appendChild(pendingBox);
       }
     }

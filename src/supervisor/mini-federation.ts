@@ -132,8 +132,19 @@ export class MiniFederationError extends Error {
   }
 }
 
+export interface MiniInstallManifest {
+  agentVersion: string;
+  minAgentVersion: string;
+  nodeMinVersion: string;
+  filename: string;
+  sha256: string;
+  sizeBytes: number;
+  builtAt: string;
+}
+
 export interface MiniFederationOptions {
   miniBaseUrl: string;
+  miniPublicUrl?: string;
   adminMiniPublicUrl?: string;
   clientKeyId: string;
   clientPrivateKey: KeyObject | string;
@@ -242,6 +253,7 @@ function normalizeTaggedDevice(raw: MiniFederatedDevice): MiniFederatedDevice {
  */
 export class MiniFederationService {
   readonly miniBaseUrl: URL;
+  readonly miniPublicUrl: string;
   readonly adminMiniPublicUrl: string;
   private readonly clientKeyId: string;
   private readonly clientPrivateKey: KeyObject;
@@ -260,6 +272,7 @@ export class MiniFederationService {
   private lastError: { code: string; message: string; atMs: number } | null = null;
   private negativeCacheUntilMs = 0;
   private inFlightRefresh: Promise<MiniLauncherStatus> | null = null;
+  private manifestCache: { value: MiniInstallManifest | null; expiresAtMs: number } | null = null;
 
   constructor(options: MiniFederationOptions) {
     const parsedBase = new URL(options.miniBaseUrl.trim().replace(/\/+$/, ""));
@@ -273,6 +286,18 @@ export class MiniFederationService {
       throw new Error("adminMiniPublicUrl must use http:// or https://");
     }
     this.adminMiniPublicUrl = parsedAdmin.origin;
+    const rawPublic = options.miniPublicUrl?.trim().replace(/\/+$/, "");
+    if (rawPublic) {
+      const parsedPublic = new URL(rawPublic);
+      if (parsedPublic.protocol !== "https:" && parsedPublic.protocol !== "http:") {
+        throw new Error("miniPublicUrl must use http:// or https://");
+      }
+      this.miniPublicUrl = parsedPublic.origin;
+    } else if (options.hostHeaderOverride?.trim()) {
+      this.miniPublicUrl = `${parsedAdmin.protocol}//${options.hostHeaderOverride.trim().toLowerCase()}`;
+    } else {
+      this.miniPublicUrl = parsedBase.origin;
+    }
     this.clientKeyId = options.clientKeyId.trim();
     this.clientPrivateKey =
       typeof options.clientPrivateKey === "string"
@@ -637,6 +662,160 @@ export class MiniFederationService {
     this.invalidateCache();
     return this.callOp("mini.admin.set_cluster_access_mode", actorEmail, { ...input });
   }
+
+  /**
+   * Best-effort cached fetch of the public `/install/manifest.json` metadata served by `nomsod-mini`.
+   * Omits Cloudflare Access service credentials since `/install/*` is unauthenticated.
+   */
+  async fetchInstallManifest(timeoutMs = 2_500): Promise<MiniInstallManifest | null> {
+    const nowMs = this.now();
+    if (this.manifestCache && this.manifestCache.expiresAtMs > nowMs) {
+      return this.manifestCache.value;
+    }
+    try {
+      const targetUrl = new URL("/install/manifest.json", this.miniBaseUrl);
+      const host = this.hostHeaderOverride ?? targetUrl.host.toLowerCase();
+      const { status, rawBody } = await performHttpRequest({
+        targetUrl,
+        method: "GET",
+        headers: { host, accept: "application/json" },
+        timeoutMs: clampTimeoutMs(timeoutMs, 2_500),
+        maxBodyBytes: 16_384
+      });
+      if (status !== 200) {
+        this.manifestCache = { value: null, expiresAtMs: nowMs + 10_000 };
+        return null;
+      }
+      const parsed = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.agentVersion === "string" &&
+        parsed.agentVersion.length > 0 &&
+        typeof parsed.minAgentVersion === "string" &&
+        parsed.minAgentVersion.length > 0 &&
+        typeof parsed.nodeMinVersion === "string" &&
+        parsed.nodeMinVersion.length > 0 &&
+        parsed.filename === "agent-bundle.tgz" &&
+        typeof parsed.sha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(parsed.sha256) &&
+        typeof parsed.sizeBytes === "number" &&
+        Number.isFinite(parsed.sizeBytes) &&
+        parsed.sizeBytes > 0 &&
+        typeof parsed.builtAt === "string" &&
+        parsed.builtAt.length > 0
+      ) {
+        const value: MiniInstallManifest = {
+          agentVersion: parsed.agentVersion,
+          minAgentVersion: parsed.minAgentVersion,
+          nodeMinVersion: parsed.nodeMinVersion,
+          filename: parsed.filename,
+          sha256: parsed.sha256,
+          sizeBytes: parsed.sizeBytes,
+          builtAt: parsed.builtAt
+        };
+        this.manifestCache = { value, expiresAtMs: nowMs + 60_000 };
+        return value;
+      }
+      this.manifestCache = { value: null, expiresAtMs: nowMs + 10_000 };
+      return null;
+    } catch {
+      this.manifestCache = { value: null, expiresAtMs: nowMs + 10_000 };
+      return null;
+    }
+  }
+
+  // Access-mode-gated cluster data-plane wrappers used by Main's embedded `/mini/:userId/:clusterId` 7-tab view.
+  getClusterOverview(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; q?: string }
+  ): Promise<Record<string, unknown>> {
+    return this.callOp("mini.admin.cluster_overview", actorEmail, { ...input });
+  }
+
+  getClusterSession(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string }
+  ): Promise<{ session: unknown }> {
+    return this.callOp("mini.admin.cluster_get_session", actorEmail, { ...input });
+  }
+
+  setClusterSessionStatus(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string; status: "active" | "done" }
+  ): Promise<{ session: unknown }> {
+    return this.callOp("mini.admin.cluster_set_session_status", actorEmail, { ...input });
+  }
+
+  getClusterMemory(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string }
+  ): Promise<{ memory: unknown }> {
+    return this.callOp("mini.admin.cluster_get_memory", actorEmail, { ...input });
+  }
+
+  getClusterPolicy(
+    actorEmail: string,
+    input: { userId: string; clusterId: string }
+  ): Promise<Record<string, unknown>> {
+    return this.callOp("mini.admin.cluster_get_policy", actorEmail, { ...input });
+  }
+
+  getClusterSkill(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; name: string; file?: string }
+  ): Promise<Record<string, unknown>> {
+    return this.callOp("mini.admin.cluster_get_skill", actorEmail, { ...input });
+  }
+
+  listClusterBackups(
+    actorEmail: string,
+    input: { userId: string; clusterId: string }
+  ): Promise<{ backups: unknown[] }> {
+    return this.callOp("mini.admin.cluster_list_backups", actorEmail, { ...input });
+  }
+
+  listClusterActivity(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; limit?: number; onlyErrors?: boolean; reqId?: string; q?: string }
+  ): Promise<{ entries: unknown[] }> {
+    return this.callOp("mini.admin.cluster_list_activity", actorEmail, { ...input });
+  }
+
+  toggleClusterUpstream(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string; enabled: boolean }
+  ): Promise<{ upstream: unknown }> {
+    return this.callOp("mini.admin.cluster_toggle_upstream", actorEmail, { ...input });
+  }
+
+  toggleClusterRelay(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string; enabled: boolean }
+  ): Promise<{ relay: unknown }> {
+    return this.callOp("mini.admin.cluster_toggle_relay", actorEmail, { ...input });
+  }
+
+  testClusterRelay(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; id: string }
+  ): Promise<Record<string, unknown>> {
+    return this.callOp("mini.admin.cluster_test_relay", actorEmail, { ...input });
+  }
+
+  createEnrollToken(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; label?: string; ttlMs?: number }
+  ): Promise<{ clusterId: string; enrollToken: string; expiresAtMs: number; wsUrl: string; mcpUrl: string }> {
+    return this.callOp("mini.admin.create_enroll_token", actorEmail, { ...input });
+  }
+
+  createExportTicket(
+    actorEmail: string,
+    input: { userId: string; clusterId: string; ttlMs?: number }
+  ): Promise<{ ticketId: string; downloadPath: string; filename: string; expiresAtMs: number }> {
+    return this.callOp("mini.admin.create_export_ticket", actorEmail, { ...input });
+  }
 }
 
 /**
@@ -657,6 +836,7 @@ export function createMiniFederationFromEnv(
   const cfSecret = (env.NOMSOD_MINI_ADMIN_RPC_CF_CLIENT_SECRET ?? "").trim();
   return new MiniFederationService({
     miniBaseUrl,
+    ...(env.NOMSOD_MINI_PUBLIC_URL?.trim() ? { miniPublicUrl: env.NOMSOD_MINI_PUBLIC_URL.trim() } : {}),
     adminMiniPublicUrl: env.NOMSOD_MINI_ADMIN_URL?.trim() || DEFAULT_ADMIN_MINI_PUBLIC_URL,
     clientKeyId,
     clientPrivateKey,

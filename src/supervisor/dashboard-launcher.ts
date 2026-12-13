@@ -387,15 +387,14 @@ export function renderMainHomeLauncherHtml(opts: MainHomeLauncherOptions): strin
       <div class="mini-card-head">
         <div>
           <h2 class="mini-card-title">Nomsod Mini</h2>
-          <div class="mini-card-sub">Isolated multi-tenant lifecycle control plane</div>
+          <div class="mini-card-sub">Isolated multi-tenant control plane &amp; cluster inspector</div>
         </div>
         <span id="launcherMiniBadge" class="mini-badge">${escapeHtml(miniInitBadge)}</span>
       </div>
       <div id="launcherMiniMeta" class="mini-card-sub">${escapeHtml(miniInitMeta)}</div>
       <div id="launcherMiniNote" class="mini-notice is-hidden" role="status"></div>
       <div class="mini-user-actions">
-        <a class="btn-link" href="/mini">Manage Mini Lifecycle</a>
-        <a class="btn-link" href="${escapeHtml(opts.adminMiniPublicUrl)}" target="_blank" rel="noopener noreferrer">Open Mini Admin</a>
+        <a class="btn-link" href="/mini">Open Nomsod Mini</a>
       </div>
     </section>
   </div>`;

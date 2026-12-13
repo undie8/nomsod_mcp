@@ -12,8 +12,7 @@ import {
   MINI_CLUSTER_ID_HEX_RE,
   MINI_USER_ID_RE,
   type MiniActorId,
-  type MiniClusterRecord,
-  type MiniUserRecord
+  type MiniClusterRecord
 } from "../shared/mini-types.js";
 import {
   MINI_ADMIN_CLUSTER_BAR_SCRIPT,
@@ -21,7 +20,6 @@ import {
 } from "./admin-ui-client.js";
 import { handleMiniClusterApi } from "./cluster-api.js";
 import { validateSafeNextPath } from "./mini-oauth.js";
-import { isAdminDataAccessAllowed } from "./mini-policy.js";
 import type { MiniDnsLookup } from "./mini-ssrf.js";
 import type { MiniServerContext } from "./server.js";
 import { sendMiniJson } from "./server-helpers.js";
@@ -29,11 +27,11 @@ import { MiniRegistryError } from "./tenant-registry.js";
 import {
   mintCspNonces,
   renderClusterSwitcherStrip,
+  renderMiniAdminBarHtml,
   requireMiniJsonMutation,
   sanitizeClusterForApi,
   sanitizeUserForApi,
-  sendStrictMiniHtml,
-  statusBadgeClass
+  sendStrictMiniHtml
 } from "./ui-shared.js";
 
 const USER_PAGE_RE = /^\/u\/([^/]+)\/?$/;
@@ -56,54 +54,6 @@ function collectOnlineWireIds(ctx: MiniServerContext, clusters: readonly MiniClu
     }
   }
   return set;
-}
-
-function renderAdminBarHtml(user: MiniUserRecord, cluster: MiniClusterRecord, effectiveStatus: string, nowMs: number): string {
-  const isRevoked = cluster.status === "revoked";
-  const dataAllowed = isAdminDataAccessAllowed(cluster, nowMs);
-  const accessLabel =
-    cluster.accessMode === "on-demand" && cluster.onDemandGrantExpiresAtMs
-      ? `on-demand until ${new Date(cluster.onDemandGrantExpiresAtMs).toISOString().slice(0, 16)}Z`
-      : cluster.accessMode;
-
-  let downgradeHtml = "";
-  if (!isRevoked && cluster.accessMode !== "disabled") {
-    const opts: string[] = [];
-    if (cluster.accessMode === "managed") {
-      opts.push(`<option value="on-demand:4">Downgrade: on-demand (4h)</option>`);
-      opts.push(`<option value="on-demand:1">Downgrade: on-demand (1h)</option>`);
-    } else if (cluster.onDemandGrantExpiresAtMs && cluster.onDemandGrantExpiresAtMs - nowMs > 3_600_000) {
-      opts.push(`<option value="on-demand:1">Shorten: on-demand (1h)</option>`);
-    }
-    opts.push(`<option value="disabled">Downgrade: disabled</option>`);
-    downgradeHtml = `<select id="miniAdminAccessSelect" class="mini-select" aria-label="Downgrade admin access mode">${opts.join("")}</select>
-      <button id="miniAdminAccessApplyBtn" type="button" class="status-btn">Apply</button>`;
-  }
-
-  return `<section class="mini-bar" id="miniAdminBar" aria-label="Admin containment controls">
-    <div class="mini-bar-meta">
-      <span class="mini-mono">${escapeHtml(user.email)}</span>
-      <span class="${statusBadgeClass(effectiveStatus)}">${escapeHtml(effectiveStatus)}</span>
-      <span class="${statusBadgeClass(dataAllowed ? cluster.accessMode : "disabled")}">access: ${escapeHtml(accessLabel)}</span>
-      <span class="mini-mono">${escapeHtml(cluster.clusterId)}</span>
-    </div>
-    <div class="mini-bar-actions">
-      <button id="miniAdminNewClusterBtn" type="button" class="status-btn">+ Cluster</button>
-      <button id="miniAdminQuotasBtn" type="button" class="status-btn">Quotas</button>
-      ${
-        !isRevoked
-          ? `<button id="miniAdminClusterStatusBtn" type="button" class="status-btn">${cluster.status === "suspended" ? "Resume" : "Suspend"}</button>
-             <button id="miniAdminClusterRevokeBtn" type="button" class="status-btn status-btn-reopen">Revoke</button>`
-          : ""
-      }
-      ${downgradeHtml}
-      ${
-        dataAllowed && !isRevoked
-          ? `<button id="miniAdminExportBtn" type="button" class="status-btn">Export .tar.gz</button>`
-          : ""
-      }
-    </div>
-  </section>`;
 }
 
 function sendRegistryOrJsonError(res: ServerResponse, err: unknown): void {
@@ -354,7 +304,7 @@ export function createMiniAdminHandler(
           defaultClusterId: user.defaultClusterId,
           buildHref: id => `/u/${encodeURIComponent(userId)}/c/${encodeURIComponent(id)}`
         });
-        const adminBarHtml = renderAdminBarHtml(user, cluster, sanitizedCluster.effectiveStatus, nowMs);
+        const adminBarHtml = renderMiniAdminBarHtml(user, cluster, sanitizedCluster.effectiveStatus, nowMs);
         const nonces = mintCspNonces();
         const html = renderDashboardPage(ctx.serverVersion, adminEmail, nonces.scriptNonce, {
           title: `${cluster.slug} · ${user.displayName} — Mini Admin`,

@@ -289,7 +289,13 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
   if (!node || !node.textContent) return;
   let meta;
   try { meta = JSON.parse(node.textContent); } catch { return; }
-  const userBase = "/admin/api/users/" + encodeURIComponent(meta.user.userId);
+  const isRelPath = v => typeof v === "string" && v.startsWith("/") && !v.startsWith("//") && !v.includes("..");
+  const userBase = isRelPath(meta.userApiBase)
+    ? meta.userApiBase
+    : "/admin/api/users/" + encodeURIComponent(meta.user.userId);
+  const clusterUrlPrefix = isRelPath(meta.clusterUrlPrefix)
+    ? meta.clusterUrlPrefix
+    : "/u/" + encodeURIComponent(meta.user.userId) + "/c/";
   const clusterBase = BOOT.apiBase;
 
   async function postJson(url, body) {
@@ -359,7 +365,7 @@ export const MINI_ADMIN_CLUSTER_BAR_SCRIPT = `
       try {
         const out = await postJson(userBase + "/clusters", { slug: slug.trim().toLowerCase() });
         if (out && out.cluster) {
-          location.href = "/u/" + encodeURIComponent(meta.user.userId) + "/c/" + encodeURIComponent(out.cluster.clusterId);
+          location.href = clusterUrlPrefix + encodeURIComponent(out.cluster.clusterId);
         }
       } catch (err) {
         showToast("Create failed: " + err.message);

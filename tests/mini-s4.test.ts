@@ -888,6 +888,7 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
     expect(homeHtml).toContain('href="/main"');
     expect(homeHtml).toContain('href="/workers"');
     expect(homeHtml).toContain('href="/mini"');
+    expect(homeHtml).not.toContain("Open Mini Admin");
     expect(homeHtml).not.toMatch(/<[a-z][^>]*\sstyle=/i);
     expect(homeRes.headers.get("content-security-policy")).not.toContain("unsafe-inline");
 
@@ -909,7 +910,7 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
     expect(dashHtml).toContain("cmdBackdrop");
   });
 
-  it("serves plain-text /mini/* (zero innerHTML, strict CSP) and enforces lifecycle-only /mini/api/* with 404 on data-plane routes", async () => {
+  it("serves plain-text /mini launcher, embedded 7-tab /mini/:u/:c console via signed admin-rpc, and returns 404 on Main-only routes", async () => {
     // Parse client script cleanly and assert no unsafe DOM sinks or native dialogs
     expect(() => new Function(MAIN_MINI_PROXY_CLIENT_SCRIPT)).not.toThrow();
     expect(MAIN_MINI_PROXY_CLIENT_SCRIPT).not.toContain("innerHTML");
@@ -923,7 +924,7 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
     const clientKey = generateAdminRpcKeyPair();
     const srvKey = generateAdminRpcKeyPair();
     const dataDir = await makeTempDir("nomsod-s4-proxy-");
-    const { port } = await startMiniWithAdminRpc({
+    const { port, server } = await startMiniWithAdminRpc({
       dataDir,
       clientPublicKeys: { k1: clientKey.publicKeyPem },
       serverPrivateKeyPem: srvKey.privateKeyPem
@@ -984,15 +985,98 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
     const u = invited.user.userId;
     const c = invited.cluster.clusterId;
 
-    // Rendered /mini and /mini/:u/:c escape payload safely, use strict nonce CSP, and include admin-mini deep link
+    // Rendered /mini hides external Open Mini Admin button when healthy; /mini/:u/:c embeds full 7-tab console with strict CSP & safe escaping
+    const miniIndexRes = await fetch(`${main.baseUrl}/mini`, { headers: { cookie } });
+    expect(miniIndexRes.status).toBe(200);
+    const miniIndexHtml = await miniIndexRes.text();
+    expect(miniIndexHtml.split("<script")[0]).not.toContain("Open Mini Admin");
+    expect(miniIndexHtml).not.toContain("Open 7-Tab Admin");
+    expect(miniIndexHtml).toContain("Open Cluster");
+    expect(miniIndexHtml).not.toContain(xssName);
+
     const clusterPageRes = await fetch(`${main.baseUrl}/mini/${u}/${c}`, { headers: { cookie } });
     expect(clusterPageRes.status).toBe(200);
     expect(clusterPageRes.headers.get("content-security-policy")).not.toContain("unsafe-inline");
     const clusterHtml = await clusterPageRes.text();
     expect(clusterHtml).not.toContain(xssName);
-    expect(clusterHtml).toContain(`${ADMIN_ORIGIN}/u/${u}/c/${c}`);
-    expect(clusterHtml).toContain('rel="noopener noreferrer"');
+    expect(clusterHtml).toContain("miniAdminBar");
+    expect(clusterHtml).toContain("nomsodMiniData");
+    expect(clusterHtml).toContain("cmdBackdrop");
+    expect(clusterHtml).toContain(`"apiBase":"\\u002fmini\\u002fapi\\u002fusers\\u002f${u}\\u002fclusters\\u002f${c}"`);
+    expect(clusterHtml).not.toContain("Open Mini Admin");
     expect(clusterHtml).not.toMatch(/<[a-z][^>]*\sstyle=/i);
+
+    // Embedded 7-tab scripts parse cleanly with no syntax errors
+    const scriptMatches = Array.from(clusterHtml.matchAll(/<script\s+nonce="[^"]+">([\s\S]*?)<\/script>/g));
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    for (const m of scriptMatches) {
+      expect(() => new Function(m[1] ?? "")).not.toThrow();
+    }
+
+    // While cluster is in default managed accessMode, proxied data-plane endpoints succeed via signed /admin-rpc
+    const overviewRes = await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/overview`, {
+      headers: { cookie }
+    });
+    expect(overviewRes.status).toBe(200);
+    expect((await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/policy`, { headers: { cookie } })).status).toBe(200);
+    expect((await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/backups`, { headers: { cookie } })).status).toBe(200);
+    expect((await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/activity`, { headers: { cookie } })).status).toBe(200);
+    // Before first verified Google sign-in, enroll is gated with 403 cluster_pending_activation
+    const pendingEnroll = await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/enroll`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ label: "Test Laptop" })
+    });
+    expect(pendingEnroll.status).toBe(403);
+
+    // After first verified Google sign-in binds google_sub, enroll succeeds with single-use nme_ token
+    await server.context.registry.completeVerifiedGoogleLogin({
+      email: "xss@example.com",
+      googleSub: "sub-xss",
+      emailVerified: true,
+      nowMs: Date.now()
+    });
+    const enrollRes = await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/enroll`, {
+      method: "POST",
+      headers: postHeaders,
+      body: JSON.stringify({ label: "Test Laptop" })
+    });
+    expect(enrollRes.status).toBe(200);
+    const enrollData = (await enrollRes.json()) as { ok: boolean; token: string; wsUrl: string; mcpUrl: string };
+    expect(enrollData.ok).toBe(true);
+    expect(enrollData.token.startsWith("nme_")).toBe(true);
+    expect(enrollData.wsUrl).toContain("/agent");
+    expect(enrollData.mcpUrl).toContain(`/c/${c}/mcp`);
+
+    // Export ticket rewrites downloadPath to Main proxy and streams .tar.gz via POST form body (rejecting query ticketId)
+    const exportRes = await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/export`, {
+      method: "POST",
+      headers: postHeaders,
+      body: "{}"
+    });
+    expect(exportRes.status).toBe(200);
+    const exportData = (await exportRes.json()) as { ok: boolean; ticketId: string; downloadPath: string };
+    expect(exportData.ok).toBe(true);
+    expect(exportData.downloadPath).toBe(`/mini/api/users/${u}/clusters/${c}/export/download`);
+    expect(
+      (
+        await fetch(`${main.baseUrl}${exportData.downloadPath}?ticketId=${encodeURIComponent(exportData.ticketId)}`, {
+          method: "POST",
+          headers: { cookie, origin: main.baseUrl, "content-type": "application/x-www-form-urlencoded" },
+          body: ""
+        })
+      ).status
+    ).toBe(400);
+    const dlRes = await fetch(`${main.baseUrl}${exportData.downloadPath}`, {
+      method: "POST",
+      headers: { cookie, origin: main.baseUrl, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ticketId: exportData.ticketId }).toString()
+    });
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-type")).toBe("application/gzip");
+    const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+    expect(dlBuf[0]).toBe(0x1f);
+    expect(dlBuf[1]).toBe(0x8b);
 
     // Lifecycle endpoints succeed; access-mode upgrade blocked 403
     expect(
@@ -1023,22 +1107,20 @@ describe("Slice S4 — Home Launcher, plain-text /mini/* proxy & zero-diff core 
       ).status
     ).toBe(403);
 
-    // All data-plane and disabled routes under /mini/api/* strictly return 404
+    // Once accessMode is disabled, proxied data-plane routes are denied by Mini with 403
+    expect((await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/overview`, { headers: { cookie } })).status).toBe(403);
+    expect(
+      (
+        await fetch(`${main.baseUrl}/mini/api/users/${u}/clusters/${c}/enroll`, {
+          method: "POST",
+          headers: postHeaders,
+          body: "{}"
+        })
+      ).status
+    ).toBe(403);
+
+    // Main-only disabled routes under /mini/api/* still strictly return 404
     const forbiddenRoutes: Array<[string, "GET" | "POST"]> = [
-      [`/mini/api/users/${u}/clusters/${c}/overview`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/session`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/session/status`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/memory`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/policy`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/skill`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/backups`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/activity`, "GET"],
-      [`/mini/api/users/${u}/clusters/${c}/upstream-mcp/toggle`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/relay/toggle`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/relay/test`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/enroll`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/export`, "POST"],
-      [`/mini/api/users/${u}/clusters/${c}/export/download`, "POST"],
       ["/mini/api/workers", "GET"],
       ["/mini/api/ssh-mesh", "GET"],
       ["/mini/api/ssh-targets", "GET"],

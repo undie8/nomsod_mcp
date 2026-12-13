@@ -156,7 +156,7 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     row.appendChild(info);
 
     var actions = el('div', 'mini-user-actions');
-    actions.appendChild(makeExternalLink(adminClusterUrl(user.userId, c.clusterId), 'Open 7-Tab Admin'));
+    actions.appendChild(makeLocalLink('/mini/' + encodeURIComponent(user.userId) + '/' + encodeURIComponent(c.clusterId), 'Open Cluster'));
     if(c.status !== 'revoked'){
       var nextStatus = c.status === 'suspended' ? 'active' : 'suspended';
       var toggleBtn = el('button', 'status-btn', c.status === 'suspended' ? 'Resume' : 'Suspend');
@@ -271,7 +271,6 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     if(!state.selectedUserId){
       actions.appendChild(makeLocalLink('/mini/' + encodeURIComponent(user.userId), 'Focus'));
     }
-    actions.appendChild(makeExternalLink(adminClusterUrl(user.userId, null), 'Mini Admin'));
 
     var addBtn = el('button', 'status-btn', '+ Cluster');
     addBtn.type = 'button';
@@ -349,9 +348,8 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
     var head = el('div', 'mini-card-head');
     var wrap = el('div', '');
     wrap.appendChild(el('h2', 'mini-card-title', 'Invite Tenant User'));
-    wrap.appendChild(el('div', 'mini-card-sub', 'Lifecycle-only plain-text view. For 7-tab tenant data inspection, open Mini Admin directly.'));
+    wrap.appendChild(el('div', 'mini-card-sub', 'Create a tenant account and initial cluster. No email is sent automatically — share the Mini portal link or generate an enrollment token inside the cluster.'));
     head.appendChild(wrap);
-    head.appendChild(makeExternalLink(adminClusterUrl(null, null), 'Open Mini Admin'));
     card.appendChild(head);
 
     var form = el('form', 'mini-form-grid');
@@ -410,7 +408,8 @@ export const MAIN_MINI_PROXY_CLIENT_SCRIPT = `(function(){
       return;
     }
     if(state.error){
-      var notice = el('div', 'mini-notice', 'Unable to load Nomsod Mini inventory (' + state.error + '). Use direct Mini Admin origin if needed.');
+      var notice = el('div', 'mini-notice', 'Unable to load Nomsod Mini inventory (' + state.error + '). Use direct Mini Admin origin if needed. ');
+      notice.appendChild(makeExternalLink(adminClusterUrl(state.selectedUserId, state.selectedClusterId), 'Open Mini Admin'));
       root.appendChild(notice);
     }
     if(!state.selectedUserId){
