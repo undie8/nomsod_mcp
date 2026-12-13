@@ -19,6 +19,29 @@ export interface ControlStoreRoutesDeps {
   relayStore: ClusterRelayStore;
   clusterSecretsStore: ClusterSecretsStore;
   coordinationStore?: CoordinationStore;
+  onSessionCheckpointSaved?: (payload: {
+    scopeKeys?: string[];
+    accountEmails?: string[];
+    resetAtMs?: number;
+  }) => void;
+}
+
+function buildSessionResetPayload(session: {
+  relatedRepos?: string[];
+  accountEmail?: string;
+  accountEmails?: string[];
+  updatedAtMs?: number;
+}): { scopeKeys?: string[]; accountEmails?: string[]; resetAtMs?: number } {
+  const emailSet = new Set<string>();
+  if (session.accountEmail) emailSet.add(session.accountEmail.trim().toLowerCase());
+  for (const em of session.accountEmails || []) {
+    if (em && em.trim()) emailSet.add(em.trim().toLowerCase());
+  }
+  return {
+    scopeKeys: session.relatedRepos?.length ? session.relatedRepos : undefined,
+    accountEmails: emailSet.size > 0 ? [...emailSet] : undefined,
+    resetAtMs: session.updatedAtMs
+  };
 }
 
 export async function handleControlStoreRoutes(
@@ -34,7 +57,8 @@ export async function handleControlStoreRoutes(
     sshMeshStore,
     relayStore,
     clusterSecretsStore,
-    coordinationStore
+    coordinationStore,
+    onSessionCheckpointSaved
   } = deps;
 
   if (req.method === "GET" && url.pathname === "/profile/context") {
@@ -181,6 +205,9 @@ export async function handleControlStoreRoutes(
       try {
         const detail = await sessionStore.getSession({ sessionId: saved.sessionId, mode: "compact" });
         if (detail.session) {
+          try {
+            onSessionCheckpointSaved?.(buildSessionResetPayload(detail.session));
+          } catch {}
           const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
           const safeCheckpointNote = checkpointNote ? stripPrivateTags(checkpointNote).text : undefined;
           await relayStore.notifySessionEvent("session.checkpoint", detail.session, safeCheckpointNote, fallbackEnv);
@@ -203,6 +230,9 @@ export async function handleControlStoreRoutes(
       try {
         const detail = await sessionStore.getSession({ sessionId: closed.sessionId, mode: "compact" });
         if (detail.session) {
+          try {
+            onSessionCheckpointSaved?.(buildSessionResetPayload(detail.session));
+          } catch {}
           const fallbackEnv = await clusterSecretsStore.getDecryptedMap();
           const safeFinalNote = finalNote ? stripPrivateTags(finalNote).text : undefined;
           await relayStore.notifySessionEvent("session.close", detail.session, safeFinalNote, fallbackEnv);

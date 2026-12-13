@@ -28,8 +28,16 @@ import { registerCommandsRuntimeTools } from "./tools/commands-runtime.js";
 import { registerRelayTools } from "./tools/relay.js";
 import { registerSupportTools } from "./tools/support.js";
 import { registerSshTargetTools } from "./tools/ssh-targets.js";
+import {
+  attachCheckpointReminder,
+  CheckpointNudgeRegistry,
+  CheckpointNudgeTracker,
+  type CheckpointNudgeResetPayload
+} from "./checkpoint-nudge.js";
 
 export {
+  CheckpointNudgeTracker,
+  type CheckpointNudgeResetPayload,
   applyToolApprovalPolicy,
   getToolAnnotations,
   isToolAutoApproveEnabled,
@@ -60,139 +68,20 @@ export function extractSoftToolErrorSummary(result: unknown): string | undefined
   return firstText ? firstText.text.trim().slice(0, 300) : undefined;
 }
 
-const MUTATING_WORK_TOOLS = new Set([
-  "write_text_file",
-  "write_binary_file",
-  "patch_text_file",
-  "restore_file_backup",
-  "transfer_file",
-  "create_directory",
-  "move_file",
-  "execute_command",
-  "execute_command_async",
-  "send_command_input",
-  "save_global_policy",
-  "save_global_skill",
-  "delete_global_skill",
-  "desktop_run_steps",
-  "desktop_run_script",
-  "desktop_action",
-  "reload_runtime",
-  "reload_device_runtime"
-]);
-
-const MILESTONE_NUDGE_TOOLS = new Set([
-  "reload_runtime",
-  "reload_device_runtime"
-]);
-
-const CHECKPOINT_RESET_TOOLS = new Set([
-  "save_session_checkpoint",
-  "close_session"
-]);
-
 const WORK_SESSION_AUDIT_TOOLS = new Set([
   "get_session",
   "save_session_checkpoint",
   "close_session"
 ]);
 
-export class CheckpointNudgeTracker {
-  private readonly threshold: number;
-  private readonly idleResetMs: number;
-  private readonly now: () => number;
-  private mutatingCalls = 0;
-  private lastActivityMs = 0;
+export type NomsodMcpHandler = ReturnType<typeof createMcpHandler> & {
+  resetCheckpointTrackers: (payload: CheckpointNudgeResetPayload) => number;
+};
 
-  constructor(options?: { threshold?: number; idleResetMs?: number; now?: () => number }) {
-    this.threshold =
-      options?.threshold !== undefined ? Math.max(0, Math.trunc(options.threshold)) : 6;
-    this.idleResetMs = options?.idleResetMs ?? 30 * 60 * 1000;
-    this.now = options?.now || (() => Date.now());
-  }
-
-  recordToolSuccess(toolName: string): string | null {
-    if (this.threshold <= 0) return null;
-    const nowMs = this.now();
-    if (this.lastActivityMs > 0 && nowMs - this.lastActivityMs >= this.idleResetMs) {
-      this.mutatingCalls = 0;
-    }
-    this.lastActivityMs = nowMs;
-
-    if (CHECKPOINT_RESET_TOOLS.has(toolName)) {
-      this.mutatingCalls = 0;
-      return null;
-    }
-
-    if (!MUTATING_WORK_TOOLS.has(toolName)) {
-      return null;
-    }
-
-    this.mutatingCalls += 1;
-    const isMilestone = MILESTONE_NUDGE_TOOLS.has(toolName);
-    const isThresholdHit = this.mutatingCalls > 0 && this.mutatingCalls % this.threshold === 0;
-    if (!isMilestone && !isThresholdHit) {
-      return null;
-    }
-
-    const opsLabel = `${this.mutatingCalls} mutating operation${this.mutatingCalls === 1 ? "" : "s"}`;
-    const milestoneNote = isMilestone ? ` (including ${toolName})` : "";
-    if (this.mutatingCalls >= this.threshold * 3) {
-      return `Urgent checkpoint reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint (cluster session and Relay notifications are significantly behind). Please call save_session_checkpoint soon (include accountEmail and chatTitle when known) to avoid losing progress across chats/accounts.`;
-    }
-    if (this.mutatingCalls >= this.threshold * 2) {
-      return `Overdue reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint (cluster session and Relay notifications have not been updated yet). Call save_session_checkpoint (include accountEmail and chatTitle when known) before moving to the next phase.`;
-    }
-    if (isMilestone && !isThresholdHit) {
-      return `Milestone reminder: ${toolName} succeeded (${opsLabel} since your last session checkpoint). Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) to record this milestone across chats/accounts.`;
-    }
-    return `Soft reminder: ${opsLabel} have completed${milestoneNote} since your last session checkpoint. Consider calling save_session_checkpoint (include accountEmail and chatTitle when known) at the next milestone to preserve progress across chats/accounts.`;
-  }
-
-  get count(): number {
-    return this.mutatingCalls;
-  }
-}
-
-interface McpToolResultLike {
-  isError?: boolean;
-  content?: Array<{ type?: string; text?: string; [key: string]: unknown }>;
-  [key: string]: unknown;
-}
-
-function attachCheckpointReminder(result: unknown, reminder: string): unknown {
-  if (!result || typeof result !== "object") {
-    return result;
-  }
-  const typed = result as McpToolResultLike;
-  if (!Array.isArray(typed.content)) {
-    return result;
-  }
-  const first = typed.content[0];
-  if (!first || first.type !== "text" || typeof first.text !== "string") {
-    return result;
-  }
-  try {
-    const parsed = JSON.parse(first.text) as Record<string, unknown>;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      if (!Object.hasOwn(parsed, "_checkpointReminder")) {
-        parsed._checkpointReminder = reminder;
-        return {
-          ...typed,
-          content: [
-            { ...first, text: JSON.stringify(parsed, null, 2) },
-            ...typed.content.slice(1)
-          ]
-        };
-      }
-    }
-  } catch {
-    // Non-JSON text output; leave untouched
-  }
-  return result;
-}
-
-export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHandlerOptions) {
+export function createNomsodMcpHandler(
+  hub: ComputerHub,
+  options?: NomsodMcpHandlerOptions
+): NomsodMcpHandler {
   const version = getNomsodVersion(process.cwd());
   const approvalMode = resolveApprovalMode(options);
   const { readOnlyAnnotations, writeAnnotations, destructiveAnnotations } = getToolAnnotations(approvalMode);
@@ -228,24 +117,12 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
     return "strict_prompt";
   };
 
-  const checkpointTrackers = new Map<string, CheckpointNudgeTracker>();
-  const getCheckpointTracker = (sessionKey: string): CheckpointNudgeTracker => {
-    let tracker = checkpointTrackers.get(sessionKey);
-    if (!tracker) {
-      if (checkpointTrackers.size >= 100) {
-        const oldestKey = checkpointTrackers.keys().next().value;
-        if (oldestKey !== undefined) checkpointTrackers.delete(oldestKey);
-      }
-      tracker = new CheckpointNudgeTracker({
-        threshold: options?.checkpointNudgeThreshold,
-        idleResetMs: options?.checkpointNudgeIdleResetMs
-      });
-      checkpointTrackers.set(sessionKey, tracker);
-    }
-    return tracker;
-  };
+  const checkpointRegistry = new CheckpointNudgeRegistry({
+    threshold: options?.checkpointNudgeThreshold,
+    idleResetMs: options?.checkpointNudgeIdleResetMs
+  });
 
-  return createMcpHandler(() => {
+  const handler = createMcpHandler(() => {
     const server = new McpServer(
       {
         name: options?.serverName ?? "nomsod-mcp",
@@ -309,7 +186,7 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
         try {
           let result = hasInputSchema ? await cb(toolArgs, extra) : await cb(extra);
           const isErr = Boolean(
-            result && typeof result === "object" && (result as McpToolResultLike).isError
+            result && typeof result === "object" && (result as { isError?: boolean }).isError
           );
           const softErrSummary = isErr ? extractSoftToolErrorSummary(result) : undefined;
           if (isErr) {
@@ -334,15 +211,13 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
             });
           }
           if (!isErr) {
-            const sessionKey =
-              typeof extraObj?.sessionId === "string" && extraObj.sessionId
-                ? extraObj.sessionId
-                : reqCtx?.accountEmail
-                  ? `acct:${reqCtx.accountEmail}`
-                  : reqCtx?.tokenKey
-                    ? `tok:${reqCtx.tokenKey}`
-                    : "default";
-            const reminder = getCheckpointTracker(sessionKey).recordToolSuccess(name);
+            const reminder = checkpointRegistry.record({
+              toolName: name,
+              argsObj,
+              mcpSessionId: typeof extraObj?.sessionId === "string" ? extraObj.sessionId : undefined,
+              accountEmail: reqCtx?.accountEmail,
+              tokenKey: reqCtx?.tokenKey
+            });
             if (reminder) {
               result = attachCheckpointReminder(result, reminder);
             }
@@ -412,5 +287,9 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       const reqId = getMcpRequestContext()?.reqId;
       console.error(reqId ? `[mcp] [req=${reqId}] handler error:` : "[mcp] handler error:", error);
     }
+  });
+  return Object.assign(handler, {
+    resetCheckpointTrackers: (payload: CheckpointNudgeResetPayload) =>
+      checkpointRegistry.reset(payload)
   });
 }

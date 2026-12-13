@@ -96,6 +96,7 @@ function getMcpEndpointUrl() {
 
 let currentTab = "sessions";
 let lastData = null;
+let sessionLimit = 50;
 let lastOverviewDenied = null;
 let activityData = null;
 let backupsData = null;

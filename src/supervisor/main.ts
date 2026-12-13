@@ -2,7 +2,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { AgentHub } from "../gateway/agent-hub.js";
-import { OAuthService, resolveGoogleAuthConfig } from "../gateway/oauth.js";
+import { OAuthService, resolveGoogleAuthConfig, resolveOwnerEmails } from "../gateway/oauth.js";
 import { DeviceRegistry } from "../gateway/registry.js";
 import { ReleaseManager } from "../shared/release-manager.js";
 import { RuntimeManager } from "./runtime-manager.js";
@@ -173,6 +173,7 @@ const oauthRevocationSync = createCoalescedSyncController<void>({
 
 const oauth = new OAuthService(publicBase, ownerKey, undefined, {
   googleAuth,
+  ownerEmails: resolveOwnerEmails(process.env),
   onTokenRevoked: (tokenKey, expiresAtMs) => {
     void broadcastOAuthRevocation(tokenKey, expiresAtMs);
   }
@@ -271,6 +272,7 @@ const envOptionalNonNegInt = (name: string): number | undefined => {
   const num = Number(raw);
   return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : undefined;
 };
+let runtimeManagerRef: RuntimeManager | undefined;
 const sessionStore = new ClusterSessionStore({
   rootDir: root,
   nodeName,
@@ -286,7 +288,16 @@ const sessionStore = new ClusterSessionStore({
   maxCheckpoints: envOptionalInt("NOMSOD_SESSION_MAX_CHECKPOINTS"),
   maxFileBytes: envOptionalInt("NOMSOD_SESSION_MAX_FILE_BYTES"),
   retentionDays: envOptionalNonNegInt("NOMSOD_SESSION_RETENTION_DAYS"),
-  maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED")
+  maxClosedSessions: envOptionalInt("NOMSOD_SESSION_MAX_CLOSED"),
+  onSessionsApplied: items => {
+    for (const item of items) {
+      runtimeManagerRef?.notifyCheckpointReset({
+        scopeKeys: item.relatedRepos.length > 0 ? item.relatedRepos : undefined,
+        accountEmails: item.accountEmails.length > 0 ? item.accountEmails : undefined,
+        resetAtMs: item.updatedAtMs
+      });
+    }
+  }
 });
 await sessionStore.initialize();
 const memoryStore = new ClusterMemoryStore({
@@ -640,6 +651,7 @@ const runtimeManager = new RuntimeManager(
   releaseManager,
   Number(process.env.NOMSOD_RUNTIME_DRAIN_TIMEOUT_MS || 300_000)
 );
+runtimeManagerRef = runtimeManager;
 
 await runtimeManager.initialize();
 

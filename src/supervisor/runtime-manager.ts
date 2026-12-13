@@ -684,6 +684,37 @@ export class RuntimeManager {
     }
   }
 
+  notifyCheckpointReset(payload: {
+    scopeKeys?: string[];
+    accountEmails?: string[];
+    resetAtMs?: number;
+  }): void {
+    const runtime = this.active;
+    if (!runtime) return;
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: runtime.port,
+        path: "/internal/checkpoint-nudge/reset",
+        method: "POST",
+        headers: {
+          host: `127.0.0.1:${runtime.port}`,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.byteLength),
+          "x-nomsod-runtime-key": this.controlKey
+        },
+        timeout: 1_500
+      },
+      res => {
+        res.resume();
+      }
+    );
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => {});
+    req.end(body);
+  }
+
   proxy(req: IncomingMessage, res: ServerResponse): void {
     const runtime = this.active;
 

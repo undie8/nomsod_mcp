@@ -10,6 +10,7 @@ export interface GoogleAuthConfig {
 
 export interface OAuthServiceOptions {
   googleAuth?: GoogleAuthConfig;
+  ownerEmails?: string[];
   fetchImpl?: typeof fetch;
   onTokenRevoked?: (tokenKey: string, expiresAtMs: number) => void | Promise<void>;
 }
@@ -21,6 +22,26 @@ export const AUTH_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 export const REGISTER_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 export const REGISTER_RATE_LIMIT_MAX_REQUESTS = 20;
 
+export function resolveOwnerEmails(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackEnv?: Record<string, string>
+): string[] {
+  const raw = (env.NOMSOD_OWNER_EMAILS || fallbackEnv?.NOMSOD_OWNER_EMAILS || "").trim();
+  if (!raw) return [];
+  const emails = raw
+    .split(",")
+    .map(v => v.trim().toLowerCase())
+    .filter(v => v.length > 0 && v.includes("@"));
+  return [...new Set(emails)];
+}
+
+export function resolveSingleOwnerEmail(emails?: readonly string[]): string | undefined {
+  if (!emails || emails.length === 0) return undefined;
+  const unique = [...new Set(emails.map(v => v.trim().toLowerCase()).filter(v => v.length > 0))];
+  if (unique.length !== 1) return undefined;
+  return unique[0].includes("@") ? unique[0] : undefined;
+}
+
 export function resolveGoogleAuthConfig(
   env: NodeJS.ProcessEnv = process.env,
   fallbackEnv?: Record<string, string>
@@ -29,15 +50,12 @@ export function resolveGoogleAuthConfig(
     (env[key] || fallbackEnv?.[key] || "").trim();
   const clientId = readVal("NOMSOD_GOOGLE_AUTH_CLIENT_ID");
   const clientSecret = readVal("NOMSOD_GOOGLE_AUTH_CLIENT_SECRET");
-  const allowedEmails = readVal("NOMSOD_OWNER_EMAILS")
-    .split(",")
-    .map(v => v.trim().toLowerCase())
-    .filter(v => v.length > 0 && v.includes("@"));
+  const allowedEmails = resolveOwnerEmails(env, fallbackEnv);
   if (!clientId || !clientSecret || allowedEmails.length === 0) return undefined;
   return {
     clientId,
     clientSecret,
-    allowedEmails: [...new Set(allowedEmails)]
+    allowedEmails
   };
 }
 
@@ -248,6 +266,7 @@ export interface ConsentPageOptions {
   resource: string;
   errorMessage?: string;
   expandOwnerKey?: boolean;
+  singleOwnerEmailFallback?: boolean;
   extraHeaders?: Record<string, string | string[]>;
 }
 
@@ -260,10 +279,19 @@ export function renderConsentPageHtml(opts: ConsentPageOptions, googleAuthEnable
 <input type="hidden" name="scope" value="${htmlEscape(opts.scope)}">
 <input type="hidden" name="resource" value="${htmlEscape(opts.resource)}">`;
 
+  const ownerKeyHint = opts.singleOwnerEmailFallback
+    ? googleAuthEnabled
+      ? "Warning: Owner key sign-in skips Google verification and assigns the single configured owner email to this token. Prefer Continue with Google when available."
+      : "Note: Owner key sign-in assigns the single configured owner email to this token without per-user verification."
+    : googleAuthEnabled
+      ? "Warning: Owner key tokens do not attach an account email automatically. Prefer Continue with Google for per-account tracking."
+      : "Warning: Owner key tokens do not attach an account email automatically because no single owner email is configured.";
+
   const ownerKeyForm = `<form method="post" action="/oauth/authorize">
 ${hiddenInputs}
 <label>Owner key</label>
 <input type="password" name="owner_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" autofocus>
+<p class="hint">${ownerKeyHint}</p>
 <div class="actions">
 <button type="submit" name="decision" value="approve">Authorize ${htmlEscape(opts.clientDisplayName)}</button>
 <button type="submit" name="decision" value="deny" class="deny">Deny</button>
@@ -293,6 +321,7 @@ main{width:min(440px,calc(100% - 32px));background:#1e293b;border:1px solid #334
 h1{font-size:22px;margin:0 0 12px}p{color:#94a3b8;line-height:1.5}label{display:block;margin-top:16px;font-weight:600}
 input{width:100%;box-sizing:border-box;margin-top:8px;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:white}
 .error{background:#450a0a;border:1px solid #dc2626;color:#fecaca;border-radius:8px;padding:10px 12px;margin:14px 0 0;font-size:14px;line-height:1.4}
+.hint{font-size:12px;color:#cbd5e1;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px 10px;margin:10px 0 0;line-height:1.4}
 .actions{display:flex;flex-direction:row-reverse;gap:10px;margin-top:18px}
 button{flex:1;width:100%;padding:12px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:700;cursor:pointer}
 button.google{background:#ffffff;color:#0f172a;margin-top:18px;font-size:15px}

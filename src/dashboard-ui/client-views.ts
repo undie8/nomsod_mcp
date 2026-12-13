@@ -467,6 +467,23 @@ function renderList() {
       row.appendChild(foot);
       list.appendChild(row);
     }
+    const matchedTotal = typeof lastData.sessionsMatchedTotal === "number"
+      ? lastData.sessionsMatchedTotal
+      : ((lastData.stores && lastData.stores.sessions && lastData.stores.sessions.totalSessions) || items.length);
+    if (matchedTotal > items.length || sessionLimit > 50) {
+      const moreBar = el("div", "activity-bar");
+      moreBar.appendChild(el("span", "mono-meta", "Showing " + items.length + " of " + matchedTotal + " sessions"));
+      if (items.length < matchedTotal && sessionLimit < 200) {
+        const moreBtn = el("button", "status-btn", "Load more");
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", () => {
+          sessionLimit = Math.min(200, sessionLimit + 50);
+          void loadOverview();
+        });
+        moreBar.appendChild(moreBtn);
+      }
+      list.appendChild(moreBar);
+    }
   } else if (currentTab === "memories") {
     const items = lastData.memories || [];
     if (!items.length) { box.appendChild(el("div", "empty", "No long-term memories yet.")); return; }
@@ -549,7 +566,11 @@ async function loadOverview(opts) {
   let data;
   try {
     const q = document.getElementById("searchBox").value.trim();
-    const url = apiUrl("/overview" + (q ? "?q=" + encodeURIComponent(q) : ""));
+    const qs = new URLSearchParams();
+    if (q) qs.set("q", q);
+    if (sessionLimit !== 50) qs.set("sessionLimit", String(sessionLimit));
+    const qStr = qs.toString();
+    const url = apiUrl("/overview" + (qStr ? "?" + qStr : ""));
     const res = await fetch(url, { credentials: "same-origin" });
     if (res.status === 401) { location.reload(); return; }
     if (res.status === 403) {
@@ -813,7 +834,10 @@ document.getElementById("searchBox").addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     if (currentTab === "skills" || currentTab === "integrations" || currentTab === "activity" || currentTab === "devices") renderList();
-    else void loadOverview();
+    else {
+      if (currentTab === "sessions") sessionLimit = 50;
+      void loadOverview();
+    }
   }, 220);
 });
 

@@ -48,6 +48,16 @@ export type {
   DashboardSupportSessionSummary
 };
 
+export const DEFAULT_OVERVIEW_SESSION_LIMIT = 50;
+export const MAX_OVERVIEW_SESSION_LIMIT = 200;
+
+export function parseOverviewSessionLimit(raw: string | null): number {
+  if (raw === null || raw.trim() === "") return DEFAULT_OVERVIEW_SESSION_LIMIT;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_OVERVIEW_SESSION_LIMIT;
+  return Math.max(1, Math.min(MAX_OVERVIEW_SESSION_LIMIT, Math.trunc(parsed)));
+}
+
 interface WorkersTargetProbe {
   url: string;
   online: boolean;
@@ -501,6 +511,7 @@ export class ClusterDashboard {
       }
 
       const query = (url.searchParams.get("q") || "").trim() || undefined;
+      const sessionLimit = parseOverviewSessionLimit(url.searchParams.get("sessionLimit"));
       const devices = excludeMiniDevices(this.deps.listDevices());
       const onlineDevices = devices.filter(d => d.online);
       const profileSt = this.deps.profileStore.status();
@@ -540,7 +551,7 @@ export class ClusterDashboard {
 
       const [ctx, sessRes, memRes, upstreamMcps, relays, supportSessions, deviceInventory] = await Promise.all([
         this.deps.profileStore.getGlobalContext({ maxPolicyBytes: 1024, maxSkills: 200 }),
-        this.deps.sessionStore.listSessions({ status: "all", query, limit: 30 }),
+        this.deps.sessionStore.listSessions({ status: "all", query, limit: sessionLimit }),
         this.deps.memoryStore.searchMemories({ query, limit: 30 }),
         this.deps.upstreamMcpStore ? this.deps.upstreamMcpStore.list() : Promise.resolve([]),
         this.deps.relayStore ? this.deps.relayStore.list() : Promise.resolve([]),
@@ -629,6 +640,8 @@ export class ClusterDashboard {
           files: s.files
         })),
         sessions: sessRes.sessions,
+        sessionsLimit: sessionLimit,
+        sessionsMatchedTotal: sessRes.total,
         memories: memRes.memories,
         upstreamMcps,
         relays

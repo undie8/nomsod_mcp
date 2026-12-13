@@ -10,9 +10,38 @@ import {
   createNomsodMcpHandler,
   MCP_MAX_REQUEST_BODY_BYTES,
   parseMcpToolsets,
-  runWithMcpRequestContext
+  runWithMcpRequestContext,
+  type CheckpointNudgeResetPayload
 } from "./mcp.js";
 import { createToolAuditLogger, isToolAuditEnabled } from "./audit-log.js";
+
+const MAX_INTERNAL_RESET_BODY_BYTES = 16 * 1024;
+
+async function readBoundedJsonObject(
+  req: http.IncomingMessage,
+  maxBytes: number
+): Promise<Record<string, unknown> | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      return null;
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 export function verifyRuntimeKey(
   providedHeader: string | string[] | undefined,
@@ -30,8 +59,9 @@ export function createGatewayHttpServer(options: {
   controlKey: string;
   version: string;
   mcpNodeHandler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> | void;
+  onCheckpointReset?: (payload: CheckpointNudgeResetPayload) => number;
 }): http.Server {
-  const { controlKey, version, mcpNodeHandler } = options;
+  const { controlKey, version, mcpNodeHandler, onCheckpointReset } = options;
   const server = http.createServer(async (req, res) => {
     try {
       let url: URL;
@@ -51,6 +81,36 @@ export function createGatewayHttpServer(options: {
           version,
           pid: process.pid
         }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/internal/checkpoint-nudge/reset") {
+        if (!verifyRuntimeKey(req.headers["x-nomsod-runtime-key"], controlKey)) {
+          res.writeHead(401, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        const body = await readBoundedJsonObject(req, MAX_INTERNAL_RESET_BODY_BYTES);
+        if (!body) {
+          res.writeHead(400, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+          res.end(JSON.stringify({ error: "invalid_json_body" }));
+          return;
+        }
+        const scopeKeys = Array.isArray(body.scopeKeys)
+          ? body.scopeKeys.filter((v): v is string => typeof v === "string").slice(0, 32)
+          : undefined;
+        const accountEmails = Array.isArray(body.accountEmails)
+          ? body.accountEmails.filter((v): v is string => typeof v === "string").slice(0, 16)
+          : undefined;
+        const resetAtMs =
+          typeof body.resetAtMs === "number" && Number.isFinite(body.resetAtMs) && body.resetAtMs > 0
+            ? body.resetAtMs
+            : undefined;
+        const resetCount = onCheckpointReset
+          ? onCheckpointReset({ scopeKeys, accountEmails, resetAtMs })
+          : 0;
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify({ ok: true, resetCount }));
         return;
       }
 
@@ -147,7 +207,12 @@ if (isMainModule) {
     onerror: error => console.error("[runtime] MCP adapter error:", error)
   });
 
-  const server = createGatewayHttpServer({ controlKey, version, mcpNodeHandler });
+  const server = createGatewayHttpServer({
+    controlKey,
+    version,
+    mcpNodeHandler,
+    onCheckpointReset: payload => mcp.resetCheckpointTrackers(payload)
+  });
 
   server.listen(port, host, () => {
     console.log(`[runtime] listening on http://${host}:${port}`);

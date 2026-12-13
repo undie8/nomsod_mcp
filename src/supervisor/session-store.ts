@@ -85,6 +85,9 @@ export interface ClusterSessionStoreOptions {
   reconcileIntervalMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn", message: string) => void;
+  onSessionsApplied?: (
+    items: Array<{ relatedRepos: string[]; accountEmails: string[]; updatedAtMs: number }>
+  ) => void;
 }
 
 const MANIFEST_FILENAME = ".sessions-manifest.json";
@@ -114,6 +117,9 @@ export class ClusterSessionStore {
   private readonly reconcileIntervalMs: number;
   private readonly now: () => number;
   private readonly log: (level: "info" | "warn", message: string) => void;
+  private readonly onSessionsApplied?: (
+    items: Array<{ relatedRepos: string[]; accountEmails: string[]; updatedAtMs: number }>
+  ) => void;
 
   private readonly mutex = new AsyncMutex();
   private manifest: SessionManifest;
@@ -152,6 +158,7 @@ export class ClusterSessionStore {
     this.tombstoneRetentionDays = clampInt(options.tombstoneRetentionDays, 30, 1, 3650);
     this.reconcileIntervalMs = clampInt(options.reconcileIntervalMs, 5_000, 0, 300_000);
     this.now = options.now ?? (() => Date.now());
+    this.onSessionsApplied = options.onSessionsApplied;
     this.log =
       options.log ??
       ((level, message) => {
@@ -427,6 +434,7 @@ export class ClusterSessionStore {
         this.notifyTimer = t;
       },
       syncWithPeers: () => this.syncWithPeers(),
+      onSessionsApplied: this.onSessionsApplied,
       setLastSyncStats: stats => {
         if (stats.lastSyncAt !== undefined) this.lastSyncAt = stats.lastSyncAt;
         if (stats.lastSyncPeersReached !== undefined) this.lastSyncPeersReached = stats.lastSyncPeersReached;

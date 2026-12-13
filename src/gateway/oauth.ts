@@ -21,6 +21,8 @@ import {
   parseCookies,
   readBody,
   resolveGoogleAuthConfig,
+  resolveOwnerEmails,
+  resolveSingleOwnerEmail,
   safeSecretEqual,
   sendConsentHtmlError,
   sendConsentPage,
@@ -38,6 +40,8 @@ export {
   type GoogleAuthConfig,
   type OAuthServiceOptions,
   resolveGoogleAuthConfig,
+  resolveOwnerEmails,
+  resolveSingleOwnerEmail,
   normalizeOAuthResource,
   extractClientIp
 };
@@ -51,6 +55,7 @@ export class OAuthService {
   private readonly tokenByIp = new Map<string, number[]>();
   private readonly revokedDashboardTokens = new Map<string, number>();
   private googleAuth?: GoogleAuthConfig;
+  private readonly ownerEmails?: string[];
   private readonly fetchImpl: typeof fetch;
   private readonly onTokenRevoked?: (tokenKey: string, expiresAtMs: number) => void | Promise<void>;
 
@@ -61,6 +66,7 @@ export class OAuthService {
     options: OAuthServiceOptions = {}
   ) {
     this.googleAuth = options.googleAuth;
+    this.ownerEmails = options.ownerEmails;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.onTokenRevoked = options.onTokenRevoked;
   }
@@ -143,8 +149,20 @@ export class OAuthService {
     this.failedAuthByIp.delete(ip);
   }
 
+  private getSingleOwnerFallbackEmail(): string | undefined {
+    return resolveSingleOwnerEmail(this.googleAuth?.allowedEmails ?? this.ownerEmails);
+  }
+
   private renderConsentPage(res: ServerResponse, statusCode: number, opts: ConsentPageOptions): void {
-    sendConsentPage(res, statusCode, opts, Boolean(this.googleAuth));
+    sendConsentPage(
+      res,
+      statusCode,
+      {
+        ...opts,
+        singleOwnerEmailFallback: opts.singleOwnerEmailFallback ?? Boolean(this.getSingleOwnerFallbackEmail())
+      },
+      Boolean(this.googleAuth)
+    );
   }
 
   private async issueCodeAndRedirect(
@@ -716,6 +734,10 @@ export class OAuthService {
       return true;
     }
     this.clearAuthFailures(clientIp);
+    const fallbackEmail = this.getSingleOwnerFallbackEmail();
+    if (fallbackEmail) {
+      console.info("[oauth] authorize approved via owner_key with single-owner email fallback", { clientId });
+    }
 
     await this.issueCodeAndRedirect(res, {
       clientId,
@@ -723,7 +745,8 @@ export class OAuthService {
       state,
       codeChallenge,
       scope,
-      resource
+      resource,
+      ...(fallbackEmail ? { email: fallbackEmail } : {})
     });
     return true;
   }

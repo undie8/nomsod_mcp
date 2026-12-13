@@ -51,7 +51,7 @@ export function filterAndScoreSessions(
     typeof params?.untilMs === "number" && Number.isFinite(params.untilMs) && params.untilMs > 0
       ? Math.trunc(params.untilMs)
       : undefined;
-  const limit = clampInt(params?.limit, 10, 1, 50);
+  const limit = clampInt(params?.limit, 10, 1, 200);
 
   const sortedRecords = [...allRecords].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   const activeRecords = sortedRecords.filter(r => r.status === "active");

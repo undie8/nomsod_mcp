@@ -452,7 +452,8 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
           sshMeshStore,
           relayStore,
           clusterSecretsStore,
-          coordinationStore
+          coordinationStore,
+          onSessionCheckpointSaved: payload => runtimeManager.notifyCheckpointReset(payload)
         })
       ) {
         return;

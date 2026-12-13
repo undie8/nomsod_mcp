@@ -86,6 +86,13 @@ export interface SessionPeerSyncContext {
     lastSyncApplied?: number;
     lastSyncError?: string | null;
   }) => void;
+  onSessionsApplied?: (items: AppliedSessionSummary[]) => void;
+}
+
+export interface AppliedSessionSummary {
+  relatedRepos: string[];
+  accountEmails: string[];
+  updatedAtMs: number;
 }
 
 export async function notifySessionPeers(ctx: SessionPeerSyncContext): Promise<number> {
@@ -161,6 +168,7 @@ export async function syncSessionStoreWithPeersOnce(
 
   let peersReached = 0;
   let applied = 0;
+  const appliedSummaries: AppliedSessionSummary[] = [];
   let lastErr: string | null = null;
   const nowMs = ctx.now();
   const { limits } = ctx;
@@ -537,6 +545,18 @@ export async function syncSessionStoreWithPeersOnce(
                 manifest.updatedAtMs = Math.max(manifest.updatedAtMs, finalEntry.updatedAtMs);
                 dirty = true;
                 count += 1;
+                const accountEmails = [
+                  ...new Set(
+                    [finalParsed?.accountEmail, ...(finalParsed?.accountEmails ?? [])]
+                      .map(e => (typeof e === "string" ? e.trim().toLowerCase() : ""))
+                      .filter(Boolean)
+                  )
+                ];
+                appliedSummaries.push({
+                  relatedRepos: Array.isArray(finalParsed?.relatedRepos) ? [...finalParsed.relatedRepos] : [],
+                  accountEmails,
+                  updatedAtMs: finalEntry.updatedAtMs
+                });
                 if (status === "done") hasDoneWrite = true;
               } catch (err) {
                 lastErr = `write commit failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`;
@@ -562,6 +582,13 @@ export async function syncSessionStoreWithPeersOnce(
 
   if (applied > 0) {
     ctx.log("info", `[session-sync] applied ${applied} session update(s) from ${peersReached} peer(s)`);
+    if (appliedSummaries.length > 0 && ctx.onSessionsApplied) {
+      try {
+        ctx.onSessionsApplied(appliedSummaries);
+      } catch {
+        // Best-effort checkpoint tracker reset must never disrupt peer sync.
+      }
+    }
   }
 
   ctx.setLastSyncStats({
