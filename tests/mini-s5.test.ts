@@ -217,6 +217,9 @@ describe("Slice S5 — Agent bundle builder, CI audit & install handler", () => 
     await fs.mkdir(tamperedDir, { recursive: true });
     await fs.copyFile(path.join(bundleDir, "manifest.json"), path.join(tamperedDir, "manifest.json"));
     const bytes = Buffer.from(await fs.readFile(path.join(bundleDir, "agent-bundle.tgz")));
+    expect(bytes[0]).toBe(0x1f);
+    expect(bytes[1]).toBe(0x8b);
+    expect(bytes[9]).toBe(0xff);
     bytes[bytes.length - 1] = (bytes[bytes.length - 1]! ^ 0xff) & 0xff;
     await fs.writeFile(path.join(tamperedDir, "agent-bundle.tgz"), bytes);
 

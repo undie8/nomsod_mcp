@@ -132,7 +132,12 @@ export function createDeterministicTarGz(entries) {
     }
   }
   chunks.push(Buffer.alloc(TAR_BLOCK_SIZE * 2, 0));
-  return gzipSync(Buffer.concat(chunks), { level: 9, mtime: 0 });
+  const gz = gzipSync(Buffer.concat(chunks), { level: 9, mtime: 0 });
+  if (gz.byteLength >= 10) {
+    // Normalize RFC 1952 gzip OS flag byte (offset 9) to 0xff (unknown) for cross-OS determinism.
+    gz[9] = 0xff;
+  }
+  return gz;
 }
 
 /**
