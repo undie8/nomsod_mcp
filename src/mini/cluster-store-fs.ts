@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { redactMiniValue } from "./audit-log.js";
@@ -70,7 +71,7 @@ async function writeContainedJsonAtomic(
   const fullPath = resolveContainedTenantPath(tenantsRoot, clusterId, relativePath);
   await assertNoSymlinkEscape(tenantsRoot, fullPath);
   await fs.mkdir(path.dirname(fullPath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}`;
+  const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
   await fs.writeFile(tmpPath, `${JSON.stringify(value, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600
@@ -107,7 +108,7 @@ async function readJsonDir(
   for (const dir of candidateDirs) {
     const names = await listContainedDir(tenantsRoot, clusterId, dir);
     for (const file of names) {
-      if (!file.endsWith(".json")) continue;
+      if (file.startsWith(".") || !file.endsWith(".json")) continue;
       try {
         const raw = await readContainedUtf8(tenantsRoot, clusterId, path.join(dir, file));
         if (!raw) continue;

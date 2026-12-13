@@ -386,7 +386,9 @@ export function createNomsodMcpHandler(hub: ComputerHub, options?: NomsodMcpHand
       readOnlyAnnotations,
       writeAnnotations,
       destructiveAnnotations,
-      tryCreatePreviewLink: createTryCreatePreviewLink(hub)
+      tryCreatePreviewLink: createTryCreatePreviewLink(hub),
+      forbidDefaultAuditFallback: options?.forbidDefaultAuditFallback,
+      productName: options?.productName
     };
 
     const activeToolsets = getMcpRequestContext()?.toolsets ?? null;

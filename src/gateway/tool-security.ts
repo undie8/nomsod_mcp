@@ -16,6 +16,8 @@ export interface NomsodMcpHandlerOptions {
   autoApproveTools?: boolean;
   approvalMode?: ToolApprovalMode;
   auditLogger?: ToolAuditLogger;
+  forbidDefaultAuditFallback?: boolean;
+  productName?: string;
   checkpointNudgeThreshold?: number;
   checkpointNudgeIdleResetMs?: number;
   serverName?: string;
@@ -253,4 +255,6 @@ export interface ToolRegistrationContext {
   writeAnnotations: Record<string, boolean>;
   destructiveAnnotations: Record<string, boolean>;
   tryCreatePreviewLink: TryCreatePreviewLink;
+  forbidDefaultAuditFallback?: boolean;
+  productName?: string;
 }

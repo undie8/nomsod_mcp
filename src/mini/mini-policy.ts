@@ -18,8 +18,7 @@ export const MINI_OWNER_TOOLSET_CEILING = [
   "filesystem",
   "browser",
   "desktop",
-  "commands-runtime",
-  "relay"
+  "commands-runtime"
 ] as const;
 
 export type MiniAllowedToolset = (typeof MINI_OWNER_TOOLSET_CEILING)[number];

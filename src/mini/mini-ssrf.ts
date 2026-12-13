@@ -68,11 +68,20 @@ const BLOCKED_IPV4_CIDRS: ReadonlyArray<readonly [number, number]> = [
   [0x7f000000, 8], // 127.0.0.0/8 loopback
   [0xa9fe0000, 16], // 169.254.0.0/16 link-local / IMDS
   [0xac100000, 12], // 172.16.0.0/12 RFC 1918 / Docker bridges
+  [0xc0000000, 24], // 192.0.0.0/24 IETF protocol assignments
+  [0xc0000200, 24], // 192.0.2.0/24 TEST-NET-1
   [0xc0a80000, 16], // 192.168.0.0/16 RFC 1918 / LAN / NAS
   [0xc6120000, 15], // 198.18.0.0/15 benchmarking
+  [0xc6336400, 24], // 198.51.100.0/24 TEST-NET-2
+  [0xcb007100, 24], // 203.0.113.0/24 TEST-NET-3
   [0xe0000000, 4], // 224.0.0.0/4 multicast
   [0xf0000000, 4] // 240.0.0.0/4 reserved / broadcast
 ];
+
+function isIpv6DocOrSiteLocal(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  return lower.startsWith("2001:db8:") || lower.startsWith("2001:0db8:") || /^fe[c-f][0-9a-f]:/.test(lower);
+}
 
 /**
  * Unconditionally blocks non-public IPv4 and IPv6 ranges for tenant-influenced outbound
@@ -104,7 +113,8 @@ export function isBlockedMiniIp(
       isIpv6LinkLocal(ip) ||
       isIpv6UniqueLocal(ip) ||
       isIpv6Multicast(ip) ||
-      isBlockedTransitionIpv6(ip)
+      isBlockedTransitionIpv6(ip) ||
+      isIpv6DocOrSiteLocal(ip)
     );
   }
 

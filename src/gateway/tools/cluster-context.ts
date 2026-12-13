@@ -10,8 +10,10 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
     readOnlyAnnotations,
     writeAnnotations,
     destructiveAnnotations,
-    tryCreatePreviewLink
+    tryCreatePreviewLink,
+    productName
   } = ctx;
+  const brand = productName ?? "Nomsod MCP";
 
   server.registerTool(
     "get_global_context",
@@ -19,7 +21,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       {
         title: "Read Nomsod global AGENTS.md and skills index",
         description:
-          "Read Nomsod MCP's own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.",
+          `Read ${brand}'s own cluster-synced global AGENTS.md policy and index of global skills (progressive disclosure). Works on any online node without needing a project path or source-code repo.`,
         inputSchema: z.object({
           maxPolicyBytes: z.number().int().min(1024).max(524288).optional(),
           maxSkills: z.number().int().min(1).max(200).optional()
@@ -63,7 +65,7 @@ export function registerClusterContextTools(ctx: ToolRegistrationContext): void 
       {
         title: "Save Nomsod global AGENTS.md",
         description:
-          "Create or update Nomsod MCP's cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing policy.",
+          `Create or update ${brand}'s cluster-synced global AGENTS.md policy from any connected machine (no source-code access required) and immediately notify peer nodes to sync. expectedSha256 is required when overwriting an existing policy.`,
         inputSchema: z.object({
           content: z.string(),
           expectedSha256: z.string().length(64).optional()

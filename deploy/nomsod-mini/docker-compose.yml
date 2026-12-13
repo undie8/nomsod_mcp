@@ -44,6 +44,7 @@ services:
       UV_USE_IO_URING: "0"
     volumes:
       - /volume1/docker/nomsod-mini/data:/data:rw
+      - /volume1/docker/nomsod-mini/tray:/app/dist/mini-tray:ro
     healthcheck:
       test:
         - CMD

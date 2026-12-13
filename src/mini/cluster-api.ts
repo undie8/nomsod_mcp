@@ -3,6 +3,7 @@ import { URL } from "node:url";
 import { readJsonBody } from "../dashboard-ui/html.js";
 import { formatMiniDeviceId } from "../shared/device-visibility.js";
 import {
+  DEFAULT_MINI_USER_QUOTAS,
   MAX_ON_DEMAND_GRANT_TTL_MS,
   computeEffectiveClusterStatus,
   type MiniAccessMode,
@@ -16,21 +17,22 @@ import {
   getTenantSkill,
   listTenantActivity,
   listTenantBackups,
-  listTenantMemories,
   listTenantRelays,
-  listTenantSessions,
   listTenantSkills,
-  listTenantUpstreams,
-  setTenantSessionStatus,
-  toggleTenantRelay,
-  toggleTenantUpstream
+  toggleTenantRelay
 } from "./cluster-store-fs.js";
+import { redactMiniUpstreamRecord } from "./mcp-handler.js";
 import {
   authorizeClusterAccess,
+  isAllowedMiniUpstreamTransport,
   type MiniAccessModeCallerKind,
   type MiniClusterAction
 } from "./mini-policy.js";
 import { testMiniRelayEndpoint, type MiniDnsLookup } from "./mini-ssrf.js";
+import {
+  assertAllowedMiniUpstreamSave,
+  invalidateMiniUpstreamToolCache
+} from "./mini-upstream-http.js";
 import type { MiniServerContext } from "./server.js";
 import { sendMiniJson } from "./server-helpers.js";
 import { MiniStorageError } from "./storage-quota.js";
@@ -207,22 +209,42 @@ export async function buildClusterOverviewPayload(
     };
   });
 
-  const [sessions, memories, policy, skills, upstreamMcps, relays] = await ctx.tenantManager.withTenant(
-    clusterId,
-    async () =>
+  const [sessionsRes, memoriesRes, policy, skills, rawUpstreams, relays] =
+    await ctx.tenantManager.withTenant(clusterId, async lease =>
       Promise.all([
-        listTenantSessions(ctx.tenantsRoot, clusterId, query, nowMs),
-        listTenantMemories(ctx.tenantsRoot, clusterId, query),
+        lease.bundle.sessionStore.listSessions({
+          status: "all",
+          ...(query.trim() ? { query: query.trim() } : {}),
+          limit: 50
+        }),
+        lease.bundle.memoryStore.searchMemories({
+          ...(query.trim() ? { query: query.trim() } : {}),
+          limit: 50
+        }),
         getTenantPolicy(ctx.tenantsRoot, clusterId),
         listTenantSkills(ctx.tenantsRoot, clusterId),
-        listTenantUpstreams(ctx.tenantsRoot, clusterId),
+        lease.bundle.upstreamMcpStore.list(),
         listTenantRelays(ctx.tenantsRoot, clusterId)
       ])
+    );
+
+  const sessionStatus = await ctx.tenantManager.withTenant(clusterId, async lease =>
+    lease.bundle.sessionStore.status()
   );
+  const memoryStatus = await ctx.tenantManager.withTenant(clusterId, async lease =>
+    lease.bundle.memoryStore.status()
+  );
+  const upstreamMcps = rawUpstreams
+    .filter(
+      record =>
+        record.transport === "http" &&
+        isAllowedMiniUpstreamTransport("streamable-http", record.url).allowed
+    )
+    .map(redactMiniUpstreamRecord);
 
   const alerts: string[] = [];
   if (effectiveStatus !== "active") {
-    alerts.push(`Cluster status: ${effectiveStatus}`);
+    alerts.push(`Workspace status: ${effectiveStatus}`);
   }
   const outdatedCount = deviceInventory.filter(d => d.online && d.outdated).length;
   if (outdatedCount > 0) {
@@ -247,18 +269,18 @@ export async function buildClusterOverviewPayload(
     },
     devices: deviceInventory.filter(d => d.status !== "revoked"),
     deviceInventory,
-    sessions: sessions.items,
-    memories: memories.items,
+    sessions: sessionsRes.sessions,
+    memories: memoriesRes.memories,
     skills,
     upstreamMcps,
     relays,
     stores: {
       sessions: {
-        activeSessions: sessions.active,
-        totalSessions: sessions.total
+        activeSessions: sessionStatus.activeSessions,
+        totalSessions: sessionStatus.totalSessions
       },
       memories: {
-        totalMemories: memories.total
+        totalMemories: memoryStatus.totalMemories
       },
       profile: {
         policyExists: policy.exists,
@@ -389,9 +411,20 @@ export async function handleMiniClusterApi(p: MiniClusterApiRequest): Promise<vo
         sendMiniJson(res, 400, { error: "invalid_request" });
         return;
       }
-      const session = await ctx.tenantManager.withTenant(clusterId, () =>
-        setTenantSessionStatus(ctx.tenantsRoot, clusterId, id, status, nowMs)
-      );
+      const session = await ctx.tenantManager.withTenant(clusterId, async lease => {
+        const existing = await lease.bundle.sessionStore.getSession({ sessionId: id });
+        if (!existing.found) return null;
+        if (status === "done") {
+          await lease.bundle.sessionStore.closeSession({ sessionId: id });
+        } else {
+          await lease.bundle.sessionStore.saveSessionCheckpoint({
+            sessionId: id,
+            reopen: true
+          });
+        }
+        const refreshed = await lease.bundle.sessionStore.getSession({ sessionId: id });
+        return refreshed.found ? refreshed.session : null;
+      });
       if (!session) {
         sendMiniJson(res, 404, { error: "session_not_found" });
         return;
@@ -501,9 +534,19 @@ export async function handleMiniClusterApi(p: MiniClusterApiRequest): Promise<vo
         return;
       }
       const enabled = body.enabled;
-      const upstream = await ctx.tenantManager.withTenant(clusterId, () =>
-        toggleTenantUpstream(ctx.tenantsRoot, clusterId, id, enabled, nowMs)
-      );
+      const upstream = await ctx.tenantManager.withTenant(clusterId, async lease => {
+        const existing = await lease.bundle.upstreamMcpStore.get(id).catch(() => null);
+        if (!existing) return null;
+        if (
+          existing.transport !== "http" ||
+          !isAllowedMiniUpstreamTransport("streamable-http", existing.url).allowed
+        ) {
+          return null;
+        }
+        const updated = await lease.bundle.upstreamMcpStore.setEnabled(id, enabled);
+        invalidateMiniUpstreamToolCache(clusterId, id);
+        return redactMiniUpstreamRecord(updated.record);
+      });
       if (!upstream) {
         sendMiniJson(res, 404, { error: "upstream_not_found" });
         return;
@@ -514,6 +557,120 @@ export async function handleMiniClusterApi(p: MiniClusterApiRequest): Promise<vo
         detail: { id, enabled }
       });
       sendMiniJson(res, 200, { ok: true, upstream });
+      return;
+    }
+
+    if (method === "POST" && subPath === "/upstream-mcp/save") {
+      if (!requireMiniJsonMutation(req, res, url, p.configuredPublicBaseUrl)) return;
+      if (!(await checkAccess(p, "data_write", "cluster_save_upstream", nowMs))) return;
+      const body = await readJsonSafe(req, res);
+      if (!body) return;
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      const urlVal = typeof body.url === "string" ? body.url.trim() : "";
+      const name = typeof body.name === "string" ? body.name.trim() : undefined;
+      const description = typeof body.description === "string" ? body.description.trim() : undefined;
+      const enabled = typeof body.enabled === "boolean" ? body.enabled : true;
+      let headers: Record<string, string> | undefined;
+      if (body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+        headers = {};
+        for (const [k, v] of Object.entries(body.headers as Record<string, unknown>)) {
+          const cleanKey = k.trim();
+          if (!cleanKey) continue;
+          headers[cleanKey] = String(v ?? "");
+        }
+        if (Object.keys(headers).length === 0) headers = undefined;
+      }
+      if (!id || !urlVal) {
+        sendMiniJson(res, 400, { error: "invalid_request", message: "id and url are required" });
+        return;
+      }
+      const saveParams = {
+        id,
+        name,
+        description,
+        transport: "http" as const,
+        url: urlVal,
+        headers,
+        enabled
+      };
+      try {
+        assertAllowedMiniUpstreamSave(saveParams);
+      } catch (err) {
+        sendMiniJson(res, 400, {
+          error: "invalid_upstream_mcp",
+          message: err instanceof Error ? err.message : String(err)
+        });
+        return;
+      }
+      const cluster = ctx.registry.findClusterById(clusterId);
+      const quotaLimits = {
+        maxStorageBytes: cluster?.quotas.maxStorageBytes ?? DEFAULT_MINI_USER_QUOTAS.maxStorageBytesPerCluster,
+        maxFiles: cluster?.quotas.maxFiles ?? DEFAULT_MINI_USER_QUOTAS.maxFilesPerCluster
+      };
+      const expectedBytes = Math.max(256, Buffer.byteLength(JSON.stringify(saveParams), "utf8"));
+      const saved = await ctx.tenantManager.withTenant(clusterId, async lease => {
+        const existing = await lease.bundle.upstreamMcpStore.get(id).catch(() => null);
+        const reservation = ctx.quotaLedger.reserve(
+          clusterId,
+          expectedBytes,
+          existing ? 0 : 1,
+          quotaLimits
+        );
+        let committed = false;
+        try {
+          const result = await lease.bundle.upstreamMcpStore.save(saveParams);
+          const actualBytes = Buffer.byteLength(JSON.stringify(result.record), "utf8");
+          reservation.commit(actualBytes, existing ? 0 : 1);
+          committed = true;
+          invalidateMiniUpstreamToolCache(clusterId, result.record.id);
+          return redactMiniUpstreamRecord(result.record);
+        } finally {
+          if (!committed) reservation.release();
+        }
+      });
+      await recordClusterAudit(
+        p,
+        {
+          event: "cluster_save_upstream",
+          outcome: "ok",
+          detail: { id: saved.id, url: saved.url, enabled: saved.enabled }
+        },
+        headers ? Object.values(headers) : undefined
+      );
+      sendMiniJson(res, 200, { ok: true, upstream: saved });
+      return;
+    }
+
+    if (method === "POST" && subPath === "/upstream-mcp/delete") {
+      if (!requireMiniJsonMutation(req, res, url, p.configuredPublicBaseUrl)) return;
+      if (!(await checkAccess(p, "data_write", "cluster_delete_upstream", nowMs))) return;
+      const body = await readJsonSafe(req, res);
+      if (!body) return;
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) {
+        sendMiniJson(res, 400, { error: "invalid_request" });
+        return;
+      }
+      const deleted = await ctx.tenantManager.withTenant(clusterId, async lease => {
+        const existing = await lease.bundle.upstreamMcpStore.get(id).catch(() => null);
+        const existingBytes = existing ? Buffer.byteLength(JSON.stringify(existing), "utf8") : 0;
+        const result = await lease.bundle.upstreamMcpStore.delete(id);
+        if (result.deleted) {
+          ctx.quotaLedger.recordDeletion(clusterId, existingBytes, 1);
+          invalidateMiniUpstreamToolCache(clusterId, result.id);
+        }
+        return result.deleted;
+      });
+      if (!deleted) {
+        sendMiniJson(res, 404, { error: "upstream_not_found" });
+        return;
+      }
+      await recordClusterAudit(p, {
+        event: "cluster_delete_upstream",
+        outcome: "ok",
+        detail: { id }
+      });
+      sendMiniJson(res, 200, { ok: true, deleted: true, id });
       return;
     }
 

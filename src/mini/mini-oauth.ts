@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
 import {
@@ -39,6 +40,21 @@ import {
 import { constantTimeStringEqual, verifyLiveCredential } from "./mini-policy.js";
 import { MiniRegistryError, type TenantRegistry } from "./tenant-registry.js";
 
+const ALLOWED_OAUTH_SCOPES = new Set(["mcp", "offline_access"]);
+
+function validateRequestedScopes(rawScope: string | null): { ok: true; scope: string } | { ok: false } {
+  const trimmed = (rawScope ?? "").trim();
+  if (!trimmed) return { ok: true, scope: "mcp" };
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 8) return { ok: false };
+  const unique: string[] = [];
+  for (const token of tokens) {
+    if (!ALLOWED_OAUTH_SCOPES.has(token)) return { ok: false };
+    if (!unique.includes(token)) unique.push(token);
+  }
+  return { ok: true, scope: unique.join(" ") };
+}
+
 export {
   applyMiniSecurityHeaders,
   buildAuthorizationServerMetadata,
@@ -73,6 +89,7 @@ function renderOAuthConsentHtml(params: {
   clusterDisplayName: string;
   clusterId: string;
   scope: string;
+  styleNonce: string;
 }): string {
   return `<!doctype html>
 <html lang="en">
@@ -81,7 +98,7 @@ function renderOAuthConsentHtml(params: {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Authorize MCP Access — Nomsod Mini</title>
 <link rel="icon" type="image/png" href="/favicon.png" />
-<style>
+<style nonce="${escapeHtml(params.styleNonce)}">
   body { margin:0; font-family: system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f1115; color:#eef2f7; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; }
   .card { width:100%; max-width:440px; background:#171a21; border:1px solid #2a303c; border-radius:14px; padding:26px; box-shadow:0 18px 40px rgba(0,0,0,.45); }
   .eyebrow { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#f472b6; font-weight:600; margin-bottom:6px; }
@@ -262,7 +279,12 @@ export class MiniOAuthService {
     const clientState = url.searchParams.get("state") ?? "";
     const codeChallenge = url.searchParams.get("code_challenge") ?? "";
     const codeChallengeMethod = url.searchParams.get("code_challenge_method") ?? "";
-    const scope = (url.searchParams.get("scope") ?? "mcp").trim() || "mcp";
+    const parsedScope = validateRequestedScopes(url.searchParams.get("scope"));
+    if (!parsedScope.ok) {
+      sendJson(res, 400, { error: "invalid_scope" });
+      return;
+    }
+    const scope = parsedScope.scope;
     const rawResource = url.searchParams.get("resource") ?? `${this.miniOrigin}/mcp`;
 
     const client = this.store.getClient(clientId);
@@ -591,6 +613,7 @@ export class MiniOAuthService {
       Math.floor(OAUTH_CONSENT_TTL_MS / 1000)
     );
     const redirectOrigin = new URL(mcpReq.redirectUri).origin;
+    const styleNonce = randomBytes(16).toString("base64");
     const html = renderOAuthConsentHtml({
       consentId: consent.consentId,
       csrf: consent.csrf,
@@ -599,12 +622,25 @@ export class MiniOAuthService {
       userEmail: liveUser.email,
       clusterDisplayName: cluster.displayName,
       clusterId: cluster.clusterId,
-      scope: mcpReq.scope
+      scope: mcpReq.scope,
+      styleNonce
     });
+    const csp = [
+      "default-src 'self'",
+      "object-src 'none'",
+      "frame-ancestors 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "img-src 'self' data:",
+      "script-src 'none'",
+      `style-src 'nonce-${styleNonce}'`
+    ].join("; ");
     applyMiniSecurityHeaders(res);
-    res.setHeader("content-type", "text/html; charset=utf-8");
-    res.setHeader("set-cookie", [clearBind, consentCookie]);
-    res.statusCode = 200;
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": csp,
+      "set-cookie": [clearBind, consentCookie]
+    });
     res.end(html);
   }
 

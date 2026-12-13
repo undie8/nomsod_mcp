@@ -104,6 +104,7 @@ export function sendHtml(
     "content-security-policy": buildDashboardCsp(cspNonce, styleNonce),
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
     ...(extraHeaders || {})
   });
   res.end(html);
@@ -114,7 +115,8 @@ export function sendJson(res: ServerResponse, status: number, value: unknown): v
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-frame-options": "DENY",
-    "x-content-type-options": "nosniff"
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer"
   });
   res.end(JSON.stringify(value));
 }

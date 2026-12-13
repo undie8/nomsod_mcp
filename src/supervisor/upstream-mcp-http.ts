@@ -56,12 +56,22 @@ export async function postPinnedUpstreamHttp(
   headers: Record<string, string>,
   body: string,
   timeoutMs: number,
-  pinnedAddress?: { address: string; family: number }
+  pinnedAddress?: { address: string; family: number },
+  options?: {
+    maxResponseBytes?: number;
+    method?: "POST" | "DELETE";
+    rejectUnauthorized?: boolean;
+  }
 ): Promise<{ status: number; contentType: string; sessionId?: string; raw: string }> {
   const parsed = new URL(rawUrl);
   const isHttps = parsed.protocol === "https:";
   const mod = isHttps ? https : http;
-  const payload = Buffer.from(body, "utf8");
+  const method = options?.method ?? "POST";
+  const maxBytes = Math.max(
+    1024,
+    Math.min(MAX_UPSTREAM_HTTP_RESPONSE_BYTES, Math.trunc(options?.maxResponseBytes ?? MAX_UPSTREAM_HTTP_RESPONSE_BYTES))
+  );
+  const payload = method === "DELETE" ? Buffer.alloc(0) : Buffer.from(body, "utf8");
   const reqHeaders: Record<string, string | number> = {};
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase();
@@ -70,7 +80,9 @@ export async function postPinnedUpstreamHttp(
     }
     reqHeaders[k] = v;
   }
-  reqHeaders["content-length"] = payload.byteLength;
+  if (method !== "DELETE") {
+    reqHeaders["content-length"] = payload.byteLength;
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (
@@ -98,10 +110,16 @@ export async function postPinnedUpstreamHttp(
         })
       : undefined;
 
-    const reqOptions: http.RequestOptions = {
-      method: "POST",
+    const reqOptions: https.RequestOptions = {
+      method,
       headers: reqHeaders,
-      ...(pinnedLookup ? { lookup: pinnedLookup } : {})
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
+      ...(isHttps
+        ? {
+            servername: parsed.hostname,
+            rejectUnauthorized: options?.rejectUnauthorized ?? true
+          }
+        : {})
     };
 
     const req = mod.request(parsed, reqOptions, (res) => {
@@ -112,8 +130,8 @@ export async function postPinnedUpstreamHttp(
         return;
       }
       const contentLength = Number(res.headers["content-length"] || "");
-      if (Number.isFinite(contentLength) && contentLength > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
-        finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        finish(new Error(`Upstream MCP HTTP response exceeded ${maxBytes} byte limit.`));
         res.destroy();
         req.destroy();
         return;
@@ -123,8 +141,8 @@ export async function postPinnedUpstreamHttp(
       res.on("data", (chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.byteLength;
-        if (total > MAX_UPSTREAM_HTTP_RESPONSE_BYTES) {
-          finish(new Error(`Upstream MCP HTTP response exceeded ${MAX_UPSTREAM_HTTP_RESPONSE_BYTES} byte limit.`));
+        if (total > maxBytes) {
+          finish(new Error(`Upstream MCP HTTP response exceeded ${maxBytes} byte limit.`));
           res.destroy();
           req.destroy();
           return;
@@ -158,7 +176,11 @@ export async function postPinnedUpstreamHttp(
     timer.unref();
 
     req.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
-    req.end(payload);
+    if (method === "DELETE") {
+      req.end();
+    } else {
+      req.end(payload);
+    }
   });
 }
 

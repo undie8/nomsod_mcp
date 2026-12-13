@@ -23,8 +23,11 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
     readOnlyAnnotations,
     writeAnnotations,
     destructiveAnnotations,
-    tryCreatePreviewLink
+    tryCreatePreviewLink,
+    forbidDefaultAuditFallback,
+    productName
   } = ctx;
+  const brand = productName ?? "Nomsod MCP";
 
   server.registerTool(
     "list_computers",
@@ -32,7 +35,7 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
       {
         title: "List connected computers",
         description:
-          "List computers connected to Nomsod MCP. By default (when include is omitted, including for requests like 'my computers' or 'all my devices'), returns full entries only for core cluster agents and SSH targets while hiding support guests and external mini nodes behind count summaries. Only pass include (e.g. ['support'] or ['mini']) or clusterId when the user explicitly asks to inspect those remote categories. Device names are discovered at runtime and are never hardcoded.",
+          `List computers connected to ${brand}. By default (when include is omitted, including for requests like 'my computers' or 'all my devices'), returns full entries only for core cluster agents and SSH targets while hiding support guests and external mini nodes behind count summaries. Only pass include (e.g. ['support'] or ['mini']) or clusterId when the user explicitly asks to inspect those remote categories. Device names are discovered at runtime and are never hardcoded.`,
         inputSchema: z.object({
           include: z.array(z.enum(DEVICE_INCLUDE_FILTERS)).max(5).optional(),
           query: z.string().max(120).optional(),
@@ -144,6 +147,12 @@ export function registerDeviceInfoTools(ctx: ToolRegistrationContext, auditLogge
       readOnlyAnnotations
     ),
     async ({ limit, errorsOnly, tool, deviceId, reqId, includeArgs }) => {
+      if (!auditLogger && forbidDefaultAuditFallback) {
+        return textResult({
+          count: 0,
+          entries: []
+        });
+      }
       if (auditLogger) {
         await auditLogger.flush();
       }

@@ -72,6 +72,7 @@ export interface ClusterUpstreamMcpStoreOptions {
   clusterId?: string;
   clusterKey?: string;
   storeDir?: string;
+  allowLiteralHeaders?: boolean;
   resolvePeers?: UpstreamMcpPeerProvider;
   syncIntervalMs?: number;
   now?: () => number;
@@ -124,9 +125,14 @@ function sanitizeStringMap(raw: Record<string, string> | undefined, maxEntries =
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function isSafeUpstreamRecordForIngest(record: UpstreamMcpRecord): boolean {
+function isSafeUpstreamRecordForIngest(
+  record: UpstreamMcpRecord,
+  allowLiteralHeaders = false
+): boolean {
   try {
-    assertNoLiteralSecretsInMap(record.headers, "headers");
+    if (!allowLiteralHeaders) {
+      assertNoLiteralSecretsInMap(record.headers, "headers");
+    }
     assertNoLiteralSecretsInMap(record.env, "env");
     if (record.transport === "http" && record.url) {
       assertSafeHttpUpstreamUrl(record.url);
@@ -142,6 +148,7 @@ export class ClusterUpstreamMcpStore {
   readonly nodeName: string;
   private readonly clusterId?: string;
   private readonly clusterKey?: string;
+  private readonly allowLiteralHeaders: boolean;
   private readonly resolvePeers?: UpstreamMcpPeerProvider;
   private readonly syncIntervalMs: number;
   private readonly now: () => number;
@@ -161,6 +168,7 @@ export class ClusterUpstreamMcpStore {
     this.nodeName = options.nodeName;
     this.clusterId = options.clusterId;
     this.clusterKey = options.clusterKey;
+    this.allowLiteralHeaders = options.allowLiteralHeaders === true;
     this.storeDir = path.resolve(
       options.storeDir || path.join(options.rootDir, "data", "upstream-mcps")
     );
@@ -291,7 +299,7 @@ export class ClusterUpstreamMcpStore {
         const raw = await readBoundedUtf8File(abs, this.storeDir, MAX_FILE_BYTES);
         const parsed = JSON.parse(raw);
         if (!isValidRecord(parsed, id)) continue;
-        if (!isSafeUpstreamRecordForIngest(parsed)) continue;
+        if (!isSafeUpstreamRecordForIngest(parsed, this.allowLiteralHeaders)) continue;
         const existing = Object.hasOwn(this.manifest.entries, id)
           ? this.manifest.entries[id]
           : undefined;
@@ -415,7 +423,9 @@ export class ClusterUpstreamMcpStore {
         throw new Error(`http upstream MCP "${id}" requires a valid http:// or https:// url.`);
       }
       assertSafeHttpUpstreamUrl(params.url.trim());
-      assertNoLiteralSecretsInMap(params.headers, "headers");
+      if (!this.allowLiteralHeaders) {
+        assertNoLiteralSecretsInMap(params.headers, "headers");
+      }
     }
 
     const record = await this.mutex.runExclusive(async () => {
@@ -700,7 +710,7 @@ export class ClusterUpstreamMcpStore {
             if (contentBytes > MAX_FILE_BYTES) continue;
             const parsed = JSON.parse(content);
             if (!isValidRecord(parsed, id)) continue;
-            if (!isSafeUpstreamRecordForIngest(parsed)) continue;
+            if (!isSafeUpstreamRecordForIngest(parsed, this.allowLiteralHeaders)) continue;
 
             const didApply = await this.mutex.runExclusive(async () => {
               const localExisting = Object.hasOwn(this.manifest.entries, id)

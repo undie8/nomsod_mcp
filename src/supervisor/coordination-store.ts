@@ -21,6 +21,7 @@ import type {
 } from "../shared/coordination-types.js";
 import {
   AsyncMutex,
+  assertNoSymlinkInside,
   atomicWriteUtf8,
   clampInt,
   clipTextSafe,
@@ -90,6 +91,7 @@ function generateTaskId(title: string): string {
 }
 
 export class CoordinationStore {
+  private readonly stateDir: string;
   private readonly filePath: string;
   private readonly now: () => number;
   private readonly mutex = new AsyncMutex();
@@ -98,7 +100,8 @@ export class CoordinationStore {
   private tasks = new Map<string, CoordinationTaskRecord>();
 
   constructor(opts: { stateDir: string; now?: () => number }) {
-    this.filePath = path.join(opts.stateDir, "coordination-state.json");
+    this.stateDir = path.resolve(opts.stateDir);
+    this.filePath = path.join(this.stateDir, "coordination-state.json");
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -111,7 +114,8 @@ export class CoordinationStore {
 
   private async initializeLocked(): Promise<void> {
     if (this.initialized) return;
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    await fs.mkdir(this.stateDir, { recursive: true });
+    await assertNoSymlinkInside(this.filePath, this.stateDir);
     try {
       const raw = await fs.readFile(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedCoordinationState>;
@@ -171,6 +175,7 @@ export class CoordinationStore {
       locks: Array.from(this.locks.values()),
       tasks: Array.from(this.tasks.values())
     };
+    await assertNoSymlinkInside(this.filePath, this.stateDir);
     await atomicWriteUtf8(this.filePath, JSON.stringify(payload, null, 2) + "\n");
   }
 

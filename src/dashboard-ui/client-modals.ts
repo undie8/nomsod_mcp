@@ -277,11 +277,135 @@ function openUpstreamMcpModal(m) {
   const mapObj = m.transport === "stdio" ? m.env : m.headers;
   if (mapObj && Object.keys(mapObj).length) {
     const es = el("div");
-    es.appendChild(el("div", "sec-label", m.transport === "stdio" ? "Env Placeholders" : "Header Placeholders"));
+    es.appendChild(el("div", "sec-label", m.transport === "stdio" ? "Env Placeholders" : (BOOT.installMode === "mini" ? "Headers (Redacted)" : "Header Placeholders")));
     es.appendChild(el("pre", "sec-pre", JSON.stringify(mapObj, null, 2)));
     nodes.push(es);
   }
-  openModal(m.name || m.id, m.transport.toUpperCase() + " MCP · " + (m.enabled ? "ENABLED" : "DISABLED"), [toggleBtn], nodes);
+  const modalActions = [toggleBtn];
+  if (BOOT.installMode === "mini") {
+    const delBtn = el("button", "btn-danger", "Delete");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => { void deleteUpstreamMcp(m.id, m.name || m.id); });
+    modalActions.push(delBtn);
+  }
+  openModal(m.name || m.id, m.transport.toUpperCase() + " MCP · " + (m.enabled ? "ENABLED" : "DISABLED"), modalActions, nodes);
+}
+
+function openAddUpstreamMcpModal() {
+  activeModalSessionId = null;
+  const form = document.createElement("form");
+  form.className = "mini-form-grid";
+  form.style.cssText = "display:flex;flex-direction:column;gap:12px";
+
+  const mkField = (id, label, placeholder, type, required) => {
+    const wrap = el("div", "mini-field");
+    const lbl = el("label", "sec-label", label);
+    lbl.htmlFor = id;
+    const inp = document.createElement(type === "textarea" ? "textarea" : "input");
+    inp.id = id;
+    inp.className = "mini-input";
+    if (type !== "textarea") inp.type = type || "text"; else inp.rows = 3;
+    inp.placeholder = placeholder || "";
+    if (required) inp.required = true;
+    wrap.append(lbl, inp);
+    return { wrap, inp };
+  };
+
+  const idField = mkField("mcpAddId", "ID (lowercase letters, digits, hyphens)", "my-mcp", "text", true);
+  const nameField = mkField("mcpAddName", "Display Name (optional)", "My HTTPS MCP", "text", false);
+  const urlField = mkField("mcpAddUrl", "HTTPS Endpoint URL (port 443)", "https://mcp.example.com/mcp", "url", true);
+  const descField = mkField("mcpAddDesc", "Description (optional)", "Remote Streamable HTTP MCP server", "text", false);
+  const headersField = mkField("mcpAddHeaders", "HTTP Headers (optional, one per line: Key: Value)", "Authorization: Bearer ...", "textarea", false);
+  const errBox = el("div", "mono-meta sync-err", "");
+  form.append(idField.wrap, nameField.wrap, urlField.wrap, descField.wrap, headersField.wrap, errBox);
+
+  const saveBtn = el("button", "status-btn status-btn-done", "Save MCP");
+  saveBtn.type = "button";
+  const doSave = async () => {
+    errBox.textContent = "";
+    const id = idField.inp.value.trim();
+    const url = urlField.inp.value.trim();
+    if (!id || !url) {
+      errBox.textContent = "ID and HTTPS URL are required.";
+      return;
+    }
+    const headers = {};
+    const rawHeaders = headersField.inp.value.trim();
+    if (rawHeaders) {
+      for (const line of rawHeaders.split(/\\r?\\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const idx = trimmed.indexOf(":");
+        if (idx <= 0) {
+          errBox.textContent = "Invalid header line (expected Key: Value): " + trimmed;
+          return;
+        }
+        headers[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
+      }
+    }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving...";
+    try {
+      const res = await fetch(apiUrl("/upstream-mcp/save"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+        body: JSON.stringify({
+          id,
+          name: nameField.inp.value.trim() || undefined,
+          description: descField.inp.value.trim() || undefined,
+          url,
+          headers: Object.keys(headers).length ? headers : undefined,
+          enabled: true
+        })
+      });
+      if (res.status === 401) { location.reload(); return; }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.ok) {
+        errBox.textContent = body.message || body.error || ("HTTP " + res.status);
+        return;
+      }
+      closeModal();
+      await loadOverview();
+      showToast("Saved upstream MCP " + id);
+    } catch {
+      errBox.textContent = "Network error";
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save MCP";
+    }
+  };
+  saveBtn.addEventListener("click", () => { void doSave(); });
+  form.addEventListener("submit", (e) => { e.preventDefault(); void doSave(); });
+  openModal("Add HTTPS Upstream MCP", "Remote Streamable HTTP (https:// on port 443)", [saveBtn], [form]);
+}
+
+async function deleteUpstreamMcp(id, label) {
+  const confirmed = await showConfirmDialog({
+    title: "Delete Upstream MCP",
+    message: 'Delete upstream MCP "' + (label || id) + '" from this workspace?',
+    confirmLabel: "Delete"
+  });
+  if (!confirmed) return;
+  try {
+    const res = await fetch(apiUrl("/upstream-mcp/delete"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", "x-nomsod-action": "1" },
+      body: JSON.stringify({ id })
+    });
+    if (res.status === 401) { location.reload(); return; }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body.ok) {
+      showToast("Delete failed: " + (body.error || res.status));
+      return;
+    }
+    closeModal();
+    await loadOverview();
+    showToast("Deleted upstream MCP " + id);
+  } catch {
+    showToast("Network error");
+  }
 }
 
 async function toggleUpstreamMcp(id, enabled) {
@@ -575,7 +699,7 @@ function openDeviceModal(d) {
     d.sshMeshDeviceId
       ? ("SSH Mesh: " + (d.sshMeshRevoked ? "Revoked" : ((d.sshMeshUser ? d.sshMeshUser + "@" : "") + (d.sshMeshIp || "-") + ":" + (d.sshMeshPort || 22))))
       : null,
-    "Platform: " + (d.platform || "unknown") + " / " + (d.arch || "unknown"),
+    "Platform: " + (d.platform || "unknown") + (d.arch && d.arch !== "unknown" ? " / " + d.arch : ""),
     d.version && d.category !== "ssh" ? ("Version: " + (/^\\d/.test(d.version) ? "v" : "") + d.version + (d.outdated ? " (update recommended)" : "")) : null,
     "Status: " + (d.revoked ? "REVOKED" : (d.online ? "ONLINE" : "OFFLINE")),
     d.hostNode ? ("Host hub: " + d.hostNode) : null,

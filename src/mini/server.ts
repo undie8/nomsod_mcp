@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import { URL, fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
+import { createToolAuditLogger, type ToolAuditLogger } from "../gateway/audit-log.js";
 import { MiniEnrollBootstrapResultSchema } from "../shared/mini-contracts.js";
 import {
   MINI_CLUSTER_ID_HEX_RE,
@@ -61,7 +62,7 @@ import { TenantHub } from "./tenant-hub.js";
 import { TenantManager } from "./tenant-manager.js";
 import { MiniRegistryError, TenantRegistry } from "./tenant-registry.js";
 import { sha256Hex } from "./tenant-registry-store.js";
-import { mintCspNonces, sendStrictMiniHtml } from "./ui-shared.js";
+import { isValidFormPostOrigin, mintCspNonces, sendStrictMiniHtml } from "./ui-shared.js";
 
 export { isDisabledMiniRoute };
 
@@ -116,6 +117,7 @@ export interface MiniTenantBundle {
   memoryStore: ClusterMemoryStore;
   upstreamMcpStore: ClusterUpstreamMcpStore;
   coordinationStore: CoordinationStore;
+  auditLogger: ToolAuditLogger;
 }
 
 export interface MiniServerOptions {
@@ -212,6 +214,12 @@ export class MiniServer {
   private readonly mcpSessions = new Map<string, PinnedMcpSession>();
   private readonly enrollIpLimiter = new FixedWindowRateLimiter(30);
   private readonly oauthRegisterIpLimiter = new FixedWindowRateLimiter(15);
+  private readonly oauthAuthorizeIpLimiter = new FixedWindowRateLimiter(60);
+  private readonly oauthConsentIpLimiter = new FixedWindowRateLimiter(30);
+  private readonly oauthTokenIpLimiter = new FixedWindowRateLimiter(60);
+  private readonly mcpIpLimiter = new FixedWindowRateLimiter(300);
+  private readonly selfRevokeIpLimiter = new FixedWindowRateLimiter(30);
+  private readonly portalApiIpLimiter = new FixedWindowRateLimiter(180);
   private readonly wsIpLimiter = new FixedWindowRateLimiter(60);
   private readonly wsTokenLimiter = new FixedWindowRateLimiter(30);
   private readonly desktopEnroll: MiniDesktopEnrollService;
@@ -307,12 +315,16 @@ export class MiniServer {
           nodeName: clusterId,
           clusterId,
           storeDir: path.join(rootDir, "upstreams"),
+          allowLiteralHeaders: true,
           now,
           log: silentLog
         });
         const coordinationStore = new CoordinationStore({
           stateDir: path.join(rootDir, "coordination"),
           now
+        });
+        const auditLogger = createToolAuditLogger({
+          filePath: path.join(rootDir, "audit", "activity.jsonl")
         });
         return {
           clusterId,
@@ -321,7 +333,8 @@ export class MiniServer {
           sessionStore,
           memoryStore,
           upstreamMcpStore,
-          coordinationStore
+          coordinationStore,
+          auditLogger
         };
       },
       closeBundle: async (_clusterId, bundle) => {
@@ -329,7 +342,8 @@ export class MiniServer {
           bundle.profileStore.stop(),
           bundle.sessionStore.stop(),
           bundle.memoryStore.stop(),
-          bundle.upstreamMcpStore.stop()
+          bundle.upstreamMcpStore.stop(),
+          bundle.auditLogger.flush()
         ]);
       },
       now
@@ -599,7 +613,15 @@ export class MiniServer {
       await this.context.oauth.handleGoogleCallback(req, res, url, "admin", cfVerified.email);
       return;
     }
-    if ((req.method === "POST" || req.method === "GET") && pathname === "/admin/logout") {
+    if (pathname === "/admin/logout") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
+        return;
+      }
+      if (!isValidFormPostOrigin(req, url, this.context.adminMiniPublicUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return;
+      }
       await this.context.oauth.handleLogout(req, res, "mini-admin");
       return;
     }
@@ -685,10 +707,18 @@ export class MiniServer {
       return;
     }
     if (req.method === "GET" && pathname === "/oauth/authorize") {
+      if (!this.oauthAuthorizeIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       this.context.oauth.startOAuthAuthorize(req, res, url);
       return;
     }
     if (req.method === "POST" && pathname === "/oauth/consent") {
+      if (!this.oauthConsentIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.context.oauth.handleConsentDecision(req, res);
       return;
     }
@@ -697,11 +727,19 @@ export class MiniServer {
       return;
     }
     if (req.method === "POST" && pathname === "/oauth/token") {
+      if (!this.oauthTokenIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.context.oauth.handleToken(req, res, url);
       return;
     }
 
     if (req.method === "POST" && pathname === "/agent/self-revoke") {
+      if (!this.selfRevokeIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.handleAgentSelfRevoke(req, res);
       return;
     }
@@ -716,6 +754,10 @@ export class MiniServer {
     }
 
     if (pathname === "/mcp" || EXPLICIT_MCP_RE.test(pathname)) {
+      if (!this.mcpIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       await this.handleMcpEndpoint(req, res, url);
       return;
     }
@@ -742,11 +784,23 @@ export class MiniServer {
       this.context.oauth.startPortalLogin(res, url.searchParams.get("next"));
       return;
     }
-    if ((req.method === "POST" || req.method === "GET") && pathname === "/portal/logout") {
+    if (pathname === "/portal/logout") {
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "method_not_allowed" }, { allow: "POST" });
+        return;
+      }
+      if (!isValidFormPostOrigin(req, url, this.context.miniPublicUrl)) {
+        sendJson(res, 403, { error: "csrf_rejected" });
+        return;
+      }
       await this.context.oauth.handleLogout(req, res, "mini-portal");
       return;
     }
     if (pathname === "/portal" || pathname.startsWith("/portal/")) {
+      if (pathname.startsWith("/portal/api/") && !this.portalApiIpLimiter.allow(getClientIp(req), this.now())) {
+        sendJson(res, 429, { error: "rate_limited" }, { "retry-after": "60" });
+        return;
+      }
       if (this.options.onPortalRequest) {
         await this.options.onPortalRequest(req, res, url, this.context);
         return;
@@ -913,28 +967,46 @@ export class MiniServer {
 
     if (req.method === "GET" && !this.options.onMcpRequest) {
       const lease = await this.context.tenantManager.acquire(auth.cluster.clusterId);
+      let leaseReleased = false;
+      const releaseLeaseOnce = () => {
+        if (!leaseReleased) {
+          leaseReleased = true;
+          lease.release();
+        }
+      };
       const streamId = randomBytes(12).toString("hex");
       const controller = new AbortController();
-      applyMiniSecurityHeaders(res);
-      res.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "mcp-session-id": sessionId,
-        connection: "keep-alive"
-      });
-      res.write(`: connected ${auth.cluster.clusterId}\n\n`);
-      const cleanup = () => {
+      try {
+        applyMiniSecurityHeaders(res);
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "mcp-session-id": sessionId,
+          connection: "keep-alive"
+        });
+        res.write(`: connected ${auth.cluster.clusterId}\n\n`);
+        const cleanup = () => {
+          this.context.hub.unregisterSseStream(streamId);
+          releaseLeaseOnce();
+          if (!res.writableEnded) res.end();
+        };
+        controller.signal.addEventListener("abort", cleanup, { once: true });
+        req.once("close", cleanup);
+        res.once("close", cleanup);
+        this.context.hub.registerSseStream({
+          streamId,
+          userId: auth.user.userId,
+          clusterId: auth.cluster.clusterId,
+          controller,
+          onRelease: releaseLeaseOnce
+        });
+        if (req.destroyed || res.writableEnded || res.destroyed) {
+          cleanup();
+        }
+      } catch (err) {
         this.context.hub.unregisterSseStream(streamId);
-        if (!res.writableEnded) res.end();
-      };
-      controller.signal.addEventListener("abort", cleanup, { once: true });
-      req.once("close", cleanup);
-      this.context.hub.registerSseStream({
-        streamId,
-        userId: auth.user.userId,
-        clusterId: auth.cluster.clusterId,
-        controller,
-        onRelease: () => lease.release()
-      });
+        releaseLeaseOnce();
+        throw err;
+      }
       return;
     }
 

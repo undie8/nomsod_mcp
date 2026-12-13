@@ -13,6 +13,8 @@ export function applyMiniSecurityHeaders(res: ServerResponse): void {
   res.setHeader("pragma", "no-cache");
   res.setHeader("x-content-type-options", "nosniff");
   res.setHeader("x-frame-options", "DENY");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader("strict-transport-security", "max-age=31536000; includeSubDomains");
 }
 
 export function sendOAuthJson(
@@ -162,7 +164,8 @@ export function buildAuthorizationServerMetadata(miniBaseUrl: string): Record<st
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
-    scopes_supported: ["mcp", "offline_access"]
+    scopes_supported: ["mcp", "offline_access"],
+    service_documentation: `${issuer}/download`
   };
 }
 
@@ -173,9 +176,11 @@ export function buildProtectedResourceMetadata(
   const issuer = new URL(miniBaseUrl).origin;
   return {
     resource: `${issuer}${resourcePath}`,
+    resource_name: "Nomsod Mini",
     authorization_servers: [issuer],
     bearer_methods_supported: ["header"],
-    scopes_supported: ["mcp", "offline_access"]
+    scopes_supported: ["mcp", "offline_access"],
+    service_documentation: `${issuer}/download`
   };
 }
 

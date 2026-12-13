@@ -397,8 +397,147 @@ describe("Nomsod Mini per-tenant sessions, memories, global context, and upstrea
       });
       expect(fileInjectRes.isError).toBe(true);
       expect(fileInjectRes.text).toMatch(/fileBase64Fields/i);
+
+      // 7. Literal Authorization header: saved unredacted on disk, redacted in MCP tool responses.
+      const authUpstreamSave = await callMcpTool(port, "a", "manage_upstream_mcp", {
+        action: "save",
+        id: "alice-auth-mcp",
+        name: "Alice Auth MCP",
+        transport: "http",
+        url: "https://mcp.example.com/auth",
+        headers: { Authorization: "Bearer super-secret-alice-token" }
+      });
+      expect(authUpstreamSave.isError).toBe(false);
+      expect(JSON.stringify(authUpstreamSave.parsed)).not.toContain("super-secret-alice-token");
+      expect(JSON.stringify(authUpstreamSave.parsed)).toContain("[REDACTED]");
+
+      const listWithAuth = await callMcpTool(port, "a", "list_upstream_mcps", {});
+      expect(listWithAuth.isError).toBe(false);
+      expect(JSON.stringify(listWithAuth.parsed)).not.toContain("super-secret-alice-token");
+      expect(JSON.stringify(listWithAuth.parsed)).toContain("[REDACTED]");
+
+      // Verify disk record retains literal header so outbound calls can authenticate
+      const rawDiskRecord = JSON.parse(
+        await fsp.readFile(
+          path.join(miniServer.context.tenantsRoot, clusterA.clusterId, "upstreams", "alice-auth-mcp.json"),
+          "utf8"
+        )
+      ) as { headers?: Record<string, string> };
+      expect(rawDiskRecord.headers?.Authorization).toBe("Bearer super-secret-alice-token");
+
+      // 8. Cross-tenant get_recent_activity isolation (per-tenant audit/activity.jsonl, never falls back to global log).
+      const aliceActivity = await callMcpTool(port, "a", "get_recent_activity", { limit: 20 });
+      expect(aliceActivity.isError).toBe(false);
+      expect(JSON.stringify(aliceActivity.parsed)).toContain("save_session_checkpoint");
+
+      const bobActivity = await callMcpTool(port, "b", "get_recent_activity", { limit: 20 });
+      expect(bobActivity.isError).toBe(false);
+      expect(JSON.stringify(bobActivity.parsed)).not.toContain("save_session_checkpoint");
+      expect(JSON.stringify(bobActivity.parsed)).not.toContain("alice-work");
+
+      // 9. StorageQuotaLedger enforcement on Mini MCP writes.
+      await miniServer.context.registry.setClusterQuotas({
+        userId: userB.userId,
+        clusterId: clusterB.clusterId,
+        quotas: { maxStorageBytes: 32, maxFiles: 100 }
+      });
+      const quotaBlocked = await callMcpTool(port, "b", "save_memory", {
+        memoryId: "bob-too-big",
+        title: "Too Big",
+        category: "notes",
+        content: "x".repeat(256)
+      });
+      expect(quotaBlocked.isError).toBe(true);
+      expect(quotaBlocked.text).toMatch(/quota|storage/i);
     } finally {
       await new Promise<void>(resolve => harness.close(() => resolve()));
+      await miniServer.close();
+    }
+  });
+
+  it("enforces POST-only logout with origin check and rejects invalid OAuth scopes", async () => {
+    const dataDir = await makeTempDir("nomsod-mini-security-headers-");
+    const jwks = new JwksCache({ jwksUrl: "https://example.invalid/jwks" });
+    const miniServer = await MiniServer.create({
+      dataDir,
+      bindHost: "127.0.0.1",
+      port: 0,
+      miniPublicUrl: "https://mini.example.test",
+      adminMiniPublicUrl: "https://admin-mini.example.test",
+      googleClientId: "test-client",
+      googleClientSecret: "test-secret",
+      googleJwks: jwks,
+      cfTeamDomain: "test.cloudflareaccess.com",
+      cfAccessAud: "test-aud",
+      cfAccessJwks: jwks,
+      adminEmails: ["admin@example.test"],
+      adminSessionSecret: "a".repeat(64),
+      pingIntervalMs: 0
+    });
+    const { port } = await miniServer.start();
+    const rawReq = (
+      method: string,
+      reqPath: string,
+      extraHeaders: Record<string, string> = {}
+    ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method,
+            path: reqPath,
+            headers: { host: "mini.example.test", connection: "close", ...extraHeaders },
+            agent: false
+          },
+          res => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8")
+              })
+            );
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    try {
+      // GET /portal/logout -> 405
+      const getLogout = await rawReq("GET", "/portal/logout");
+      expect(getLogout.status).toBe(405);
+      expect(getLogout.headers["referrer-policy"]).toBe("no-referrer");
+
+      // POST /portal/logout with cross-origin -> 403
+      const badOriginLogout = await rawReq("POST", "/portal/logout", {
+        origin: "https://evil.example.test"
+      });
+      expect(badOriginLogout.status).toBe(403);
+
+      // POST /portal/logout with same origin -> 302
+      const goodLogout = await rawReq("POST", "/portal/logout", {
+        origin: "https://mini.example.test"
+      });
+      expect(goodLogout.status).toBe(302);
+
+      // OAuth metadata exposes resource_name and service_documentation
+      const prm = await rawReq("GET", "/.well-known/oauth-protected-resource");
+      expect(prm.status).toBe(200);
+      const prmJson = JSON.parse(prm.body) as { resource_name?: string };
+      expect(prmJson.resource_name).toBe("Nomsod Mini");
+
+      // Invalid OAuth scope rejected with 400
+      const badScope = await rawReq(
+        "GET",
+        "/oauth/authorize?response_type=code&client_id=test&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&scope=admin%3Aall"
+      );
+      expect(badScope.status).toBe(400);
+      expect(badScope.body).toContain("invalid_scope");
+    } finally {
       await miniServer.close();
     }
   });

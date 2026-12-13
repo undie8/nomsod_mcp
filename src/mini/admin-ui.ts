@@ -307,7 +307,7 @@ export function createMiniAdminHandler(
         const adminBarHtml = renderMiniAdminBarHtml(user, cluster, sanitizedCluster.effectiveStatus, nowMs);
         const nonces = mintCspNonces();
         const html = renderDashboardPage(ctx.serverVersion, adminEmail, nonces.scriptNonce, {
-          title: `${cluster.slug} · ${user.displayName} — Mini Admin`,
+          title: `${cluster.slug} · ${user.displayName} — Nomsod Mini Admin`,
           brandLabel: "Nomsod Mini Admin",
           homeHref: "/",
           styleNonce: nonces.styleNonce,

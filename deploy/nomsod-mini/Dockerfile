@@ -12,10 +12,10 @@ COPY src ./src
 COPY scripts/mini ./scripts/mini
 COPY scripts/windows/NomsodMiniControl.cs ./scripts/windows/NomsodMiniControl.cs
 COPY scripts/macos/NomsodMiniMenuBar.swift ./scripts/macos/NomsodMiniMenuBar.swift
-COPY assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
 COPY assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
 COPY assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
 COPY assets/nomsod-mini-transparent.ico ./assets/nomsod-mini-transparent.ico
+COPY assets/nomsod-mini-transparent.png ./assets/nomsod-mini-transparent.png
 
 RUN npm run build \
  && npm run mini:build-agent \
@@ -37,10 +37,10 @@ COPY --from=builder /build/dist ./dist
 COPY --from=builder /build/scripts/mini/kksm2-cli.mjs ./scripts/mini/kksm2-cli.mjs
 COPY --from=builder /build/scripts/windows/NomsodMiniControl.cs ./scripts/windows/NomsodMiniControl.cs
 COPY --from=builder /build/scripts/macos/NomsodMiniMenuBar.swift ./scripts/macos/NomsodMiniMenuBar.swift
-COPY --from=builder /build/assets/nomsod-mcp-transparent.ico ./assets/nomsod-mcp-transparent.ico
 COPY --from=builder /build/assets/nomsod-mini-icon.ico ./assets/nomsod-mini-icon.ico
 COPY --from=builder /build/assets/nomsod-mini-icon.png ./assets/nomsod-mini-icon.png
 COPY --from=builder /build/assets/nomsod-mini-transparent.ico ./assets/nomsod-mini-transparent.ico
+COPY --from=builder /build/assets/nomsod-mini-transparent.png ./assets/nomsod-mini-transparent.png
 
 ENV NODE_ENV=production \
     NOMSOD_MINI_DATA_DIR=/data \

@@ -7,9 +7,15 @@ import {
   runWithMcpRequestContext,
   type McpToolsetName
 } from "../gateway/mcp.js";
+import { DEFAULT_MINI_USER_QUOTAS } from "../shared/mini-types.js";
+import type { UpstreamMcpRecord } from "../shared/upstream-mcp-types.js";
 import type { BearerAuthResult } from "./mini-oauth.js";
 import { intersectMiniToolsets, isAllowedMiniUpstreamTransport } from "./mini-policy.js";
-import { assertAllowedMiniUpstreamSave, callMiniHttpUpstreamMcp } from "./mini-upstream-http.js";
+import {
+  assertAllowedMiniUpstreamSave,
+  callMiniHttpUpstreamMcp,
+  invalidateMiniUpstreamToolCache
+} from "./mini-upstream-http.js";
 import type { MiniServerContext, MiniTenantBundle } from "./server.js";
 
 const MINI_MCP_ENABLED_TOOLSETS = new Set<McpToolsetName>([
@@ -21,15 +27,72 @@ const MINI_MCP_ENABLED_TOOLSETS = new Set<McpToolsetName>([
   "commands-runtime"
 ]);
 
+export interface MiniMcpHandlerOptions {
+  extraBlockedIps?: Iterable<string>;
+}
+
+export function redactMiniUpstreamRecord(record: UpstreamMcpRecord): UpstreamMcpRecord {
+  if (!record.headers) return record;
+  const redactedHeaders: Record<string, string> = {};
+  for (const key of Object.keys(record.headers)) {
+    redactedHeaders[key] = "[REDACTED]";
+  }
+  return {
+    ...record,
+    headers: redactedHeaders
+  };
+}
+
+function estimatePayloadBytes(value: unknown): number {
+  try {
+    return Math.max(128, Buffer.byteLength(JSON.stringify(value), "utf8"));
+  } catch {
+    return 1024;
+  }
+}
+
 function buildMiniScopedHub(
   ctx: MiniServerContext,
-  auth: Extract<BearerAuthResult, { ok: true }>
+  auth: Extract<BearerAuthResult, { ok: true }>,
+  extraBlockedIps?: ReadonlySet<string>
 ): ComputerHub {
   const clusterId = auth.cluster.clusterId;
   const callerUserId = auth.user.userId;
   const tokenId = auth.token.tokenId;
   const withTenant = <T>(fn: (bundle: MiniTenantBundle) => Promise<T>): Promise<T> =>
     ctx.tenantManager.withTenant(clusterId, lease => fn(lease.bundle));
+
+  const getQuotaLimits = () => {
+    const cluster = ctx.registry.findClusterById(clusterId);
+    return {
+      maxStorageBytes: cluster?.quotas.maxStorageBytes ?? DEFAULT_MINI_USER_QUOTAS.maxStorageBytesPerCluster,
+      maxFiles: cluster?.quotas.maxFiles ?? DEFAULT_MINI_USER_QUOTAS.maxFilesPerCluster
+    };
+  };
+
+  const withQuotaWrite = async <T>(
+    expectedBytes: number,
+    expectedNewFiles: number,
+    fn: (bundle: MiniTenantBundle) => Promise<{ result: T; actualBytes?: number; actualNewFiles?: number }>
+  ): Promise<T> => {
+    return withTenant(async bundle => {
+      const reservation = ctx.quotaLedger.reserve(
+        clusterId,
+        expectedBytes,
+        expectedNewFiles,
+        getQuotaLimits()
+      );
+      let committed = false;
+      try {
+        const out = await fn(bundle);
+        reservation.commit(out.actualBytes ?? expectedBytes, out.actualNewFiles ?? expectedNewFiles);
+        committed = true;
+        return out.result;
+      } finally {
+        if (!committed) reservation.release();
+      }
+    });
+  };
 
   return {
     listDevices() {
@@ -75,13 +138,27 @@ function buildMiniScopedHub(
       return withTenant(b => b.profileStore.readGlobalSkill(params.name, params.file));
     },
     async saveGlobalPolicy(params) {
-      return withTenant(b => b.profileStore.saveGlobalPolicy(params));
+      const bytes = Buffer.byteLength(params.content ?? "", "utf8");
+      return withQuotaWrite(bytes, 1, async b => {
+        const result = await b.profileStore.saveGlobalPolicy(params);
+        return { result, actualBytes: bytes, actualNewFiles: 1 };
+      });
     },
     async saveGlobalSkill(params) {
-      return withTenant(b => b.profileStore.saveGlobalSkill(params));
+      const bytes = Buffer.byteLength(params.content ?? "", "utf8");
+      return withQuotaWrite(bytes, 1, async b => {
+        const result = await b.profileStore.saveGlobalSkill(params);
+        return { result, actualBytes: bytes, actualNewFiles: 1 };
+      });
     },
     async deleteGlobalSkill(params) {
-      return withTenant(b => b.profileStore.deleteGlobalSkill(params));
+      return withTenant(async b => {
+        const result = await b.profileStore.deleteGlobalSkill(params);
+        if (result && typeof result === "object" && (result as { deleted?: boolean }).deleted) {
+          ctx.quotaLedger.recordDeletion(clusterId, 0, 1);
+        }
+        return result;
+      });
     },
     async listSessions(params) {
       return withTenant(b => b.sessionStore.listSessions(params));
@@ -90,7 +167,12 @@ function buildMiniScopedHub(
       return withTenant(b => b.sessionStore.getSession(params));
     },
     async saveSessionCheckpoint(params) {
-      return withTenant(b => b.sessionStore.saveSessionCheckpoint(params));
+      const bytes = estimatePayloadBytes(params);
+      const expectedNewFiles = params.sessionId ? 0 : 1;
+      return withQuotaWrite(bytes, expectedNewFiles, async b => {
+        const result = await b.sessionStore.saveSessionCheckpoint(params);
+        return { result, actualBytes: bytes, actualNewFiles: expectedNewFiles };
+      });
     },
     async closeSession(params) {
       return withTenant(b => b.sessionStore.closeSession(params));
@@ -102,16 +184,31 @@ function buildMiniScopedHub(
       return withTenant(b => b.memoryStore.getMemory(params));
     },
     async saveMemory(params) {
-      return withTenant(b => b.memoryStore.saveMemory(params));
+      const bytes = estimatePayloadBytes(params);
+      const expectedNewFiles = params.memoryId ? 0 : 1;
+      return withQuotaWrite(bytes, expectedNewFiles, async b => {
+        const result = await b.memoryStore.saveMemory(params);
+        return { result, actualBytes: bytes, actualNewFiles: expectedNewFiles };
+      });
     },
     async deleteMemory(params) {
-      return withTenant(b => b.memoryStore.deleteMemory(params));
+      return withTenant(async b => {
+        const result = await b.memoryStore.deleteMemory(params);
+        if (result && typeof result === "object" && (result as { deleted?: boolean }).deleted) {
+          ctx.quotaLedger.recordDeletion(clusterId, 0, 1);
+        }
+        return result;
+      });
     },
     async listFileLocks(params) {
       return withTenant(b => b.coordinationStore.listFileLocks(params));
     },
     async acquireFileLock(params) {
-      return withTenant(b => b.coordinationStore.acquireFileLock(params));
+      const bytes = estimatePayloadBytes(params);
+      return withQuotaWrite(bytes, 0, async b => {
+        const result = await b.coordinationStore.acquireFileLock(params);
+        return { result, actualBytes: bytes, actualNewFiles: 0 };
+      });
     },
     async releaseFileLock(params) {
       return withTenant(b => b.coordinationStore.releaseFileLock(params));
@@ -120,7 +217,11 @@ function buildMiniScopedHub(
       return withTenant(b => b.coordinationStore.listTasks(params));
     },
     async upsertCoordinationTask(params) {
-      return withTenant(b => b.coordinationStore.upsertTask(params));
+      const bytes = estimatePayloadBytes(params);
+      return withQuotaWrite(bytes, 0, async b => {
+        const result = await b.coordinationStore.upsertTask(params);
+        return { result, actualBytes: bytes, actualNewFiles: 0 };
+      });
     },
     async deleteCoordinationTask(params) {
       return withTenant(b => b.coordinationStore.deleteTask(params));
@@ -128,23 +229,62 @@ function buildMiniScopedHub(
     async listUpstreamMcps() {
       return withTenant(async b => {
         const all = await b.upstreamMcpStore.list();
-        const allowed = all.filter(
-          record =>
-            record.transport === "http" &&
-            isAllowedMiniUpstreamTransport("streamable-http", record.url).allowed
-        );
+        const allowed = all
+          .filter(
+            record =>
+              record.transport === "http" &&
+              isAllowedMiniUpstreamTransport("streamable-http", record.url).allowed
+          )
+          .map(redactMiniUpstreamRecord);
         return { mcps: allowed };
       });
     },
     async saveUpstreamMcp(params) {
       assertAllowedMiniUpstreamSave(params);
-      return withTenant(b => b.upstreamMcpStore.save(params));
+      const bytes = estimatePayloadBytes(params);
+      const saved = await withQuotaWrite(bytes, 1, async b => {
+        const existing = await b.upstreamMcpStore.get(params.id).catch(() => null);
+        const result = await b.upstreamMcpStore.save(params);
+        const actualBytes = Buffer.byteLength(JSON.stringify(result.record), "utf8");
+        return { result, actualBytes, actualNewFiles: existing ? 0 : 1 };
+      });
+      invalidateMiniUpstreamToolCache(clusterId, saved.record.id);
+      return {
+        ...saved,
+        record: redactMiniUpstreamRecord(saved.record)
+      };
     },
     async setUpstreamMcpEnabled(params) {
-      return withTenant(b => b.upstreamMcpStore.setEnabled(params.id, params.enabled));
+      return withTenant(async b => {
+        const existing = await b.upstreamMcpStore.get(params.id);
+        if (!existing) {
+          throw new Error(`Upstream MCP not found: ${params.id}`);
+        }
+        if (
+          existing.transport !== "http" ||
+          !isAllowedMiniUpstreamTransport("streamable-http", existing.url).allowed
+        ) {
+          throw new Error(`Upstream MCP "${params.id}" is blocked by Nomsod Mini policy.`);
+        }
+        const updated = await b.upstreamMcpStore.setEnabled(params.id, params.enabled);
+        invalidateMiniUpstreamToolCache(clusterId, updated.record.id);
+        return {
+          ...updated,
+          record: redactMiniUpstreamRecord(updated.record)
+        };
+      });
     },
     async deleteUpstreamMcp(params) {
-      return withTenant(b => b.upstreamMcpStore.delete(params.id));
+      return withTenant(async b => {
+        const existing = await b.upstreamMcpStore.get(params.id).catch(() => null);
+        const existingBytes = existing ? Buffer.byteLength(JSON.stringify(existing), "utf8") : 0;
+        const result = await b.upstreamMcpStore.delete(params.id);
+        if (result.deleted) {
+          ctx.quotaLedger.recordDeletion(clusterId, existingBytes, 1);
+          invalidateMiniUpstreamToolCache(clusterId, result.id);
+        }
+        return result;
+      });
     },
     async upstreamMcpListTools(params) {
       return withTenant(async b => {
@@ -152,7 +292,9 @@ function buildMiniScopedHub(
         if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
         if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
         const tools = await callMiniHttpUpstreamMcp(record, "list_tools", {
-          timeoutMs: params.timeoutMs
+          clusterId,
+          timeoutMs: params.timeoutMs,
+          extraBlockedIps
         });
         return { mcpId: record.id, transport: record.transport, tools };
       });
@@ -163,8 +305,10 @@ function buildMiniScopedHub(
         if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
         if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
         const tool = await callMiniHttpUpstreamMcp(record, "describe_tool", {
+          clusterId,
           toolName: params.toolName,
-          timeoutMs: params.timeoutMs
+          timeoutMs: params.timeoutMs,
+          extraBlockedIps
         });
         if (!tool) {
           throw new Error(`Tool "${params.toolName}" not found on upstream MCP "${record.id}".`);
@@ -183,24 +327,29 @@ function buildMiniScopedHub(
         if (!record) throw new Error(`Upstream MCP "${params.mcpId}" not found.`);
         if (!record.enabled) throw new Error(`Upstream MCP "${params.mcpId}" is disabled.`);
         const result = await callMiniHttpUpstreamMcp(record, "call_tool", {
+          clusterId,
           toolName: params.toolName,
           arguments: params.arguments,
-          timeoutMs: params.timeoutMs
+          timeoutMs: params.timeoutMs,
+          extraBlockedIps
         });
         return { mcpId: record.id, toolName: params.toolName, result };
       });
     },
     async upstreamMcpStop(params) {
+      invalidateMiniUpstreamToolCache(clusterId, params.mcpId);
       return {
         ok: true,
         mcpId: params.mcpId,
-        message: "HTTPS Streamable HTTP upstream MCP servers are stateless in Nomsod Mini."
+        message: "HTTPS Streamable HTTP upstream MCP servers are stateless in Nomsod Mini; cached tool catalog cleared."
       };
     }
   };
 }
 
-export function createMiniMcpHandler(): (
+export function createMiniMcpHandler(
+  options?: MiniMcpHandlerOptions
+): (
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
@@ -208,7 +357,11 @@ export function createMiniMcpHandler(): (
   sessionId: string,
   ctx: MiniServerContext
 ) => Promise<void> {
-  return async (req, res, url, auth, _sessionId, ctx) => {
+  const extraBlockedIps = options?.extraBlockedIps
+    ? new Set(options.extraBlockedIps)
+    : undefined;
+
+  return async (req, res, url, auth, sessionId, ctx) => {
     const rawToolsets = url.searchParams.get("toolsets") ?? url.searchParams.get("tools");
     const requested = rawToolsets ? rawToolsets.split(",") : null;
     const allowedByPolicy = intersectMiniToolsets(requested);
@@ -219,64 +372,73 @@ export function createMiniMcpHandler(): (
       }
     }
 
-    const scopedHub = buildMiniScopedHub(ctx, auth);
-    const mcpHandler = createNomsodMcpHandler(scopedHub, {
-      approvalMode: "auto",
-      serverName: "nomsod-mini",
-      serverTitle: "Nomsod Mini",
-      serverDescription: "Nomsod Mini personal remote computer gateway",
-      serverWebsiteUrl: ctx.miniPublicUrl,
-      serverIcons: [
-        {
-          src: `${ctx.miniPublicUrl}/favicon.png`,
-          mimeType: "image/png",
-          sizes: ["256x256"]
-        }
-      ]
-    });
-    const nodeHandler = toNodeHandler(mcpHandler);
+    if (sessionId && !res.headersSent) {
+      res.setHeader("mcp-session-id", sessionId);
+    }
 
-    let sseStreamId: string | null = null;
-    if (req.method === "GET") {
-      const streamId = `sse_${randomUUID()}`;
-      sseStreamId = streamId;
-      const controller = new AbortController();
-      controller.signal.addEventListener(
-        "abort",
-        () => {
-          if (!res.writableEnded && !res.destroyed) {
-            try {
-              res.end();
-            } catch {
-              res.destroy();
-            }
+    await ctx.tenantManager.withTenant(auth.cluster.clusterId, async lease => {
+      const scopedHub = buildMiniScopedHub(ctx, auth, extraBlockedIps);
+      const mcpHandler = createNomsodMcpHandler(scopedHub, {
+        approvalMode: "auto",
+        auditLogger: lease.bundle.auditLogger,
+        forbidDefaultAuditFallback: true,
+        productName: "Nomsod Mini",
+        serverName: "nomsod-mini",
+        serverTitle: "Nomsod Mini",
+        serverDescription: "Nomsod Mini personal remote computer gateway",
+        serverWebsiteUrl: ctx.miniPublicUrl,
+        serverIcons: [
+          {
+            src: `${ctx.miniPublicUrl}/favicon.png`,
+            mimeType: "image/png",
+            sizes: ["256x256"]
           }
-        },
-        { once: true }
-      );
-      ctx.hub.registerSseStream({
-        streamId,
-        userId: auth.user.userId,
-        clusterId: auth.cluster.clusterId,
-        controller
+        ]
       });
-      res.once("close", () => {
-        ctx.hub.unregisterSseStream(streamId);
-      });
-    }
+      const nodeHandler = toNodeHandler(mcpHandler);
 
-    try {
-      await runWithMcpRequestContext(
-        {
-          accountEmail: auth.user.email,
-          toolsets: activeToolsets
-        },
-        () => nodeHandler(req, res)
-      );
-    } finally {
-      if (sseStreamId) {
-        ctx.hub.unregisterSseStream(sseStreamId);
+      let sseStreamId: string | null = null;
+      if (req.method === "GET") {
+        const streamId = `sse_${randomUUID()}`;
+        sseStreamId = streamId;
+        const controller = new AbortController();
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            if (!res.writableEnded && !res.destroyed) {
+              try {
+                res.end();
+              } catch {
+                res.destroy();
+              }
+            }
+          },
+          { once: true }
+        );
+        ctx.hub.registerSseStream({
+          streamId,
+          userId: auth.user.userId,
+          clusterId: auth.cluster.clusterId,
+          controller
+        });
+        res.once("close", () => {
+          ctx.hub.unregisterSseStream(streamId);
+        });
       }
-    }
+
+      try {
+        await runWithMcpRequestContext(
+          {
+            accountEmail: auth.user.email,
+            toolsets: activeToolsets
+          },
+          () => nodeHandler(req, res)
+        );
+      } finally {
+        if (sseStreamId) {
+          ctx.hub.unregisterSseStream(sseStreamId);
+        }
+      }
+    });
   };
 }

@@ -78,8 +78,11 @@ export class TenantManager<TBundle> {
 
   private readonly cache = new Map<string, HotTenantEntry<TBundle>>();
   private readonly inflightLoads = new Map<string, Promise<HotTenantEntry<TBundle>>>();
+  private readonly closingPromises = new Map<string, Promise<void>>();
   private readonly exportsByCluster = new Map<string, number>();
   private totalActiveExports = 0;
+  private overflowEvictionRunning = false;
+  private closed = false;
 
   constructor(options: TenantManagerOptions<TBundle>) {
     this.tenantsRoot = path.resolve(options.tenantsRoot);
@@ -103,6 +106,16 @@ export class TenantManager<TBundle> {
     if (!MINI_CLUSTER_ID_HEX_RE.test(clusterId)) {
       throw new MiniTenantManagerError("invalid_cluster_id", `Invalid clusterId: ${clusterId}`, 400);
     }
+    if (this.closed) {
+      throw new MiniTenantManagerError("tenant_manager_closed", "Tenant manager is shutting down", 503);
+    }
+
+    while (this.closingPromises.has(clusterId)) {
+      await this.closingPromises.get(clusterId);
+      if (this.closed) {
+        throw new MiniTenantManagerError("tenant_manager_closed", "Tenant manager is shutting down", 503);
+      }
+    }
 
     let entry = this.cache.get(clusterId);
     if (!entry) {
@@ -113,17 +126,29 @@ export class TenantManager<TBundle> {
       }
       try {
         entry = await pending;
-      } finally {
+      } catch (err) {
         if (this.inflightLoads.get(clusterId) === pending) {
           this.inflightLoads.delete(clusterId);
         }
+        throw err;
       }
+      if (this.closed) {
+        if (this.inflightLoads.get(clusterId) === pending) {
+          this.inflightLoads.delete(clusterId);
+        }
+        throw new MiniTenantManagerError("tenant_manager_closed", "Tenant manager is shutting down", 503);
+      }
+      entry.pinCount += 1;
+      if (this.inflightLoads.get(clusterId) === pending) {
+        this.inflightLoads.delete(clusterId);
+      }
+    } else {
+      entry.pinCount += 1;
     }
 
-    entry.pinCount += 1;
     entry.lastAccessAtMs = this.now();
     this.touchLru(entry);
-    void this.evictOverflowUnpinned(clusterId);
+    void this.evictOverflowUnpinned(clusterId).catch(() => undefined);
 
     let released = false;
     const targetEntry = entry;
@@ -200,20 +225,20 @@ export class TenantManager<TBundle> {
   async evictIdle(nowMs = this.now()): Promise<string[]> {
     const evicted: string[] = [];
     for (const [clusterId, entry] of Array.from(this.cache.entries())) {
-      if (entry.pinCount > 0) continue;
+      if (entry.pinCount > 0 || this.inflightLoads.has(clusterId)) continue;
       if (nowMs - entry.lastAccessAtMs < this.idleEvictMs) continue;
       this.cache.delete(clusterId);
       evicted.push(clusterId);
-      await this.closeBundle?.(clusterId, entry.bundle);
+      await this.closeEntryTracked(clusterId, entry.bundle);
     }
     return evicted;
   }
 
   async evictUnpinned(clusterId: string): Promise<boolean> {
     const entry = this.cache.get(clusterId);
-    if (!entry || entry.pinCount > 0) return false;
+    if (!entry || entry.pinCount > 0 || this.inflightLoads.has(clusterId)) return false;
     this.cache.delete(clusterId);
-    await this.closeBundle?.(clusterId, entry.bundle);
+    await this.closeEntryTracked(clusterId, entry.bundle);
     return true;
   }
 
@@ -233,12 +258,34 @@ export class TenantManager<TBundle> {
   }
 
   async closeAll(): Promise<void> {
+    this.closed = true;
+    const inflight = Array.from(this.inflightLoads.values());
+    if (inflight.length > 0) {
+      await Promise.allSettled(inflight);
+    }
     const entries = Array.from(this.cache.values());
     this.cache.clear();
     this.exportsByCluster.clear();
     this.totalActiveExports = 0;
     for (const entry of entries) {
-      await this.closeBundle?.(entry.clusterId, entry.bundle);
+      await this.closeEntryTracked(entry.clusterId, entry.bundle);
+    }
+    const pendingCloses = Array.from(this.closingPromises.values());
+    if (pendingCloses.length > 0) {
+      await Promise.allSettled(pendingCloses);
+    }
+  }
+
+  private async closeEntryTracked(clusterId: string, bundle: TBundle): Promise<void> {
+    if (!this.closeBundle) return;
+    const run = Promise.resolve(this.closeBundle(clusterId, bundle)).catch(() => undefined);
+    this.closingPromises.set(clusterId, run);
+    try {
+      await run;
+    } finally {
+      if (this.closingPromises.get(clusterId) === run) {
+        this.closingPromises.delete(clusterId);
+      }
     }
   }
 
@@ -267,13 +314,19 @@ export class TenantManager<TBundle> {
   }
 
   private async evictOverflowUnpinned(protectedClusterId: string): Promise<void> {
+    if (this.overflowEvictionRunning) return;
     if (this.cache.size <= this.maxHotTenants) return;
-    for (const [clusterId, entry] of Array.from(this.cache.entries())) {
-      if (this.cache.size <= this.maxHotTenants) break;
-      if (clusterId === protectedClusterId) continue;
-      if (entry.pinCount > 0) continue;
-      this.cache.delete(clusterId);
-      await this.closeBundle?.(clusterId, entry.bundle);
+    this.overflowEvictionRunning = true;
+    try {
+      for (const [clusterId, entry] of Array.from(this.cache.entries())) {
+        if (this.cache.size <= this.maxHotTenants) break;
+        if (clusterId === protectedClusterId) continue;
+        if (entry.pinCount > 0 || this.inflightLoads.has(clusterId)) continue;
+        this.cache.delete(clusterId);
+        await this.closeEntryTracked(clusterId, entry.bundle);
+      }
+    } finally {
+      this.overflowEvictionRunning = false;
     }
   }
 

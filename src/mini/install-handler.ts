@@ -821,7 +821,7 @@ export function renderMiniUnixInstallerSh(miniPublicUrl: string): string {
     "CONTROL_BIN=\"$INSTALL_DIR/NomsodMiniMenuBar\"",
     "TRAY_READY=0",
     "if [ \"$OS_NAME\" = 'Darwin' ] && [ \"$NO_TRAY\" -ne 1 ]; then",
-    "  curl -fsSL \"${MINI_BASE_URL}/favicon.png\" -o \"$INSTALL_DIR/mini-icon.png\" 2>/dev/null || true",
+    "  curl -fsSL \"${MINI_BASE_URL}/install/mini-icon.png\" -o \"$INSTALL_DIR/mini-icon.png\" 2>/dev/null || curl -fsSL \"${MINI_BASE_URL}/favicon.png\" -o \"$INSTALL_DIR/mini-icon.png\" 2>/dev/null || true",
     "  HOST_ARCH=\"$(uname -m 2>/dev/null || echo unknown)\"",
     "  PREBUILT_TMP=\"$STAGE_DIR/NomsodMiniMenuBar\"",
     "  if curl -fsSL \"${MINI_BASE_URL}/install/NomsodMiniMenuBar\" -o \"$PREBUILT_TMP\" 2>/dev/null && file \"$PREBUILT_TMP\" 2>/dev/null | grep -q \"$HOST_ARCH\"; then",
@@ -1072,6 +1072,19 @@ export function createMiniInstallHandler(
         "image/x-icon",
         "inline",
         "NomsodMiniControl.ico",
+        MAX_TRAY_ASSET_BYTES
+      );
+      return;
+    }
+
+    if (url.pathname === "/install/mini-icon.png") {
+      await sendRegularFile(
+        req,
+        res,
+        path.join(repoRoot, "assets", "nomsod-mini-transparent.png"),
+        "image/png",
+        "inline",
+        "mini-icon.png",
         MAX_TRAY_ASSET_BYTES
       );
       return;

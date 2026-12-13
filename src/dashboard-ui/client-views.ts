@@ -193,7 +193,10 @@ function renderDevicesView(box) {
 
         const foot = el("div", "item-foot");
         const parts = [];
-        if (d.platform || d.arch) parts.push((d.platform || "?") + "/" + (d.arch || "?"));
+        if (d.platform || d.arch) {
+          const cleanArch = d.arch && d.arch !== "unknown" ? d.arch : "";
+          parts.push(d.platform && cleanArch ? (d.platform + "/" + cleanArch) : (d.platform || cleanArch));
+        }
         if (d.version && d.category !== "ssh") parts.push((/^\\d/.test(String(d.version)) ? "v" : "") + d.version);
         if (d.hostname && d.hostname.toLowerCase() !== (d.displayName || "").toLowerCase()) {
           parts.push("host: " + d.hostname);
@@ -225,19 +228,26 @@ function renderDevicesView(box) {
 }
 
 function renderIntegrationsView(box) {
+  const isMini = BOOT.installMode === "mini";
   const rawMcps = Array.isArray(lastData && lastData.upstreamMcps) ? lastData.upstreamMcps : [];
-  const allMcps = BOOT.installMode === "mini"
+  const allMcps = isMini
     ? rawMcps.filter(m => m && m.transport !== "stdio")
     : rawMcps;
-  const allRelays = Array.isArray(lastData && lastData.relays) ? lastData.relays : [];
+  const allRelays = isMini ? [] : (Array.isArray(lastData && lastData.relays) ? lastData.relays : []);
   const q = document.getElementById("searchBox").value.trim().toLowerCase();
 
+  if (isMini && integrationFilter === "relay") {
+    integrationFilter = "all";
+  }
+
   const filterBar = el("div", "activity-bar");
-  const filterDefs = [
-    ["all", "All (" + (allMcps.length + allRelays.length) + ")"],
-    ["mcp", "MCP Servers (" + allMcps.length + ")"],
-    ["relay", "Relays (" + allRelays.length + ")"]
-  ];
+  const filterDefs = isMini
+    ? [["all", "HTTPS MCP Servers (" + allMcps.length + ")"]]
+    : [
+        ["all", "All (" + (allMcps.length + allRelays.length) + ")"],
+        ["mcp", "MCP Servers (" + allMcps.length + ")"],
+        ["relay", "Relays (" + allRelays.length + ")"]
+      ];
   for (const [mode, label] of filterDefs) {
     const b = el("button", "filter-pill" + (integrationFilter === mode ? " active" : ""), label);
     b.type = "button";
@@ -246,6 +256,13 @@ function renderIntegrationsView(box) {
       renderList();
     });
     filterBar.appendChild(b);
+  }
+  if (isMini) {
+    const addBtn = el("button", "status-btn status-btn-done", "+ Add HTTPS MCP");
+    addBtn.type = "button";
+    addBtn.style.marginLeft = "auto";
+    addBtn.addEventListener("click", () => openAddUpstreamMcpModal());
+    filterBar.appendChild(addBtn);
   }
   box.appendChild(filterBar);
 
@@ -259,7 +276,7 @@ function renderIntegrationsView(box) {
     (m.transport || "").toLowerCase().includes(q) ||
     "mcp".includes(q)
   );
-  const relays = (integrationFilter === "mcp" ? [] : allRelays).filter(r =>
+  const relays = (isMini || integrationFilter === "mcp" ? [] : allRelays).filter(r =>
     !q ||
     (r.id || "").toLowerCase().includes(q) ||
     (r.name || "").toLowerCase().includes(q) ||
@@ -268,7 +285,7 @@ function renderIntegrationsView(box) {
     "relay".includes(q)
   );
 
-  if (!mcps.length && !relays.length) {
+  if (!mcps.length && !relays.length && q) {
     box.appendChild(el("div", "empty", "No integrations matched."));
     return;
   }
@@ -281,7 +298,7 @@ function renderIntegrationsView(box) {
     sec.appendChild(el("div", "install-group-title", "UPSTREAM MCP SERVERS · " + enabledMcps + "/" + allMcps.length + " enabled"));
     if (!mcps.length) {
       const emptyCard = el("div", "install-card");
-      emptyCard.appendChild(el("div", "install-desc", "No upstream MCP servers configured yet."));
+      emptyCard.appendChild(el("div", "install-desc", isMini ? "No HTTPS upstream MCP servers configured yet. Click '+ Add HTTPS MCP' to connect one." : "No upstream MCP servers configured yet."));
       sec.appendChild(emptyCard);
     } else {
       for (const m of mcps) {
@@ -303,6 +320,15 @@ function renderIntegrationsView(box) {
           void toggleUpstreamMcp(m.id, !m.enabled);
         });
         right.appendChild(tbtn);
+        if (isMini) {
+          const dbtn = el("button", "status-btn status-btn-reopen", "Delete");
+          dbtn.type = "button";
+          dbtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void deleteUpstreamMcp(m.id, m.name || m.id);
+          });
+          right.appendChild(dbtn);
+        }
         mtop.appendChild(right);
         card.appendChild(mtop);
         if (m.description) card.appendChild(el("div", "item-desc", m.description));
@@ -315,7 +341,7 @@ function renderIntegrationsView(box) {
     wrap.appendChild(sec);
   }
 
-  if (integrationFilter !== "mcp" && (relays.length || (!q && integrationFilter === "all"))) {
+  if (!isMini && integrationFilter !== "mcp" && (relays.length || (!q && integrationFilter === "all"))) {
     const enabledRelays = allRelays.filter(r => r.enabled).length;
     const sec = el("div", "install-group");
     sec.appendChild(el("div", "install-group-title", "NOTIFICATION RELAYS · " + enabledRelays + "/" + allRelays.length + " enabled"));
@@ -497,7 +523,7 @@ function renderList() {
       ptop.appendChild(el("div", "item-title", "AGENTS.md"));
       ptop.appendChild(el("span", "tag", "Global Policy"));
       prow.appendChild(ptop);
-      prow.appendChild(el("div", "item-desc", "Cluster-synced global instructions & rules for all agents."));
+      prow.appendChild(el("div", "item-desc", BOOT.installMode === "mini" ? "Workspace-synced global instructions & rules for your devices." : "Cluster-synced global instructions & rules for all agents."));
       list.appendChild(prow);
     }
     for (const sk of items) {
@@ -648,12 +674,15 @@ async function loadOverview(opts) {
   const visibleMcps = BOOT.installMode === "mini"
     ? (data.upstreamMcps || []).filter(m => m && m.transport !== "stdio")
     : (data.upstreamMcps || []);
+  const integrationCount = BOOT.installMode === "mini"
+    ? visibleMcps.length
+    : (visibleMcps.length + (data.relays || []).length);
   const stats = [
     ["Devices", invOnline + "/" + inv.length, "devices"],
     ["Sessions", data.stores.sessions.activeSessions + "/" + data.stores.sessions.totalSessions, "sessions"],
     ["Memories", String(data.stores.memories.totalMemories), "memories"],
     ["Profile", String(data.stores.profile.skillCount + (data.stores.profile.policyExists ? 1 : 0)), "skills"],
-    ["Integrations", String(visibleMcps.length + (data.relays || []).length), "integrations"]
+    ["Integrations", String(integrationCount), "integrations"]
   ];
   for (const [k, v, tab] of stats) {
     const b = el("button", "stat-btn");
@@ -682,7 +711,7 @@ if (BOOT.capabilities.showClusterSync) {
 } else {
   statusChipEl.classList.add("static-chip");
   statusChipEl.removeAttribute("aria-haspopup");
-  statusChipEl.title = "Cluster status";
+  statusChipEl.title = BOOT.installMode === "mini" ? "Workspace status" : "Cluster status";
 }
 document.getElementById("refreshBtn").addEventListener("click", () => {
   void loadOverview();

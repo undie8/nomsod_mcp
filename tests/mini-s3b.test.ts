@@ -619,7 +619,19 @@ describe("Slice S3b mini-admin & mini-portal end-to-end", () => {
     );
     await fs.writeFile(
       path.join(tenantRoot, "upstreams", "safe.json"),
-      JSON.stringify({ id: "safe", name: "Safe HTTP", transport: "streamable-http", url: "https://mcp.example.org/rpc", enabled: true })
+      JSON.stringify({
+        version: 1,
+        id: "safe",
+        name: "Safe HTTP",
+        description: "",
+        transport: "http",
+        url: "https://mcp.example.org/rpc",
+        enabled: true,
+        tags: [],
+        originNode: cid,
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_000
+      })
     );
     await fs.writeFile(
       path.join(tenantRoot, "upstreams", "bad-stdio.json"),

@@ -136,7 +136,7 @@ function isTrustedProxyIp(raw: string | undefined): boolean {
   if (!raw) return false;
   const ip = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
   if (ip === "::1" || ip === "127.0.0.1" || ip.startsWith("127.")) return true;
-  if (ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+  // Docker bridge subnet (e.g. br-nomsod-mini for cloudflared sidecar).
   if (ip.startsWith("172.")) {
     const second = Number.parseInt(ip.split(".")[1] ?? "", 10);
     if (second >= 16 && second <= 31) return true;
