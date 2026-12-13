@@ -1287,13 +1287,14 @@ describe("MiniServer dual-origin isolation, invite-only OAuth, MCP binding, and 
     expect(oldCloseCode).toBe(4009);
 
     // Valid agent connects, receives welcome, then gets synchronously closed with 4003 on suspend.
+    const currentVersion = (await fs.readFile(path.resolve("VERSION"), "utf8")).trim();
     const liveWs = new WebSocket(`ws://127.0.0.1:${port}/agent`, {
       headers: { host: MINI_HOST, authorization: `Bearer ${bootJson.deviceToken}` }
     });
     activeSockets.push(liveWs);
     const welcome = await new Promise<Record<string, unknown>>((resolve, reject) => {
       liveWs.once("open", () => {
-        liveWs.send(JSON.stringify({ type: "hello", agentVersion: "0.4.147", protocolVersion: 1 }));
+        liveWs.send(JSON.stringify({ type: "hello", agentVersion: currentVersion, protocolVersion: 1 }));
       });
       liveWs.once("message", data => resolve(JSON.parse(data.toString("utf8")) as Record<string, unknown>));
       liveWs.once("error", reject);
