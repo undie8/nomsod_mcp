@@ -974,4 +974,53 @@ describe("release & updater script safety invariants", () => {
       );
     }
   );
+
+  it("supports Synology KKSM2 sudo -n docker, legacy scp -O, SHA-256 verification, and full Dockerfile archive parity in publish.ps1 -DeployMini", () => {
+    const src = fs.readFileSync(path.join(REPO_ROOT, "scripts/release/publish.ps1"), "utf8");
+    const dockerfile = fs.readFileSync(path.join(REPO_ROOT, "deploy/nomsod-mini/Dockerfile"), "utf8");
+
+    // Host resolution & path traversal guard without hardcoding Tailscale CGNAT IPs
+    expect(src).toContain("NOMSOD_MINI_SSH_HOST");
+    expect(src).toContain("function Resolve-MiniSshTargetFromCluster");
+    expect(src).toContain('"--path", "/ssh-targets"');
+    expect(src).toContain("(($MiniRemoteDir -split '/') -contains '..')");
+    expect(src).not.toMatch(/(?<![0-9.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![0-9.])/);
+
+    // Non-interactive Docker detection with strict switch mapping (direct -> sudo -n fallback)
+    expect(src).toContain("DOCKER_MODE=synology-direct");
+    expect(src).toContain("elif sudo -n /usr/local/bin/docker info >/dev/null 2>&1; then echo 'DOCKER_MODE=synology-sudo'");
+    expect(src).toContain("DOCKER_MODE=path-direct");
+    expect(src).toContain("DOCKER_MODE=path-sudo");
+    expect(src).toContain('"synology-sudo"   { "sudo -n /usr/local/bin/docker" }');
+
+    // Legacy SCP (-O) compatible with Synology DSM, plus safe fallback only when -O flag is unsupported
+    expect(src).toContain('$scpLegacyArgs = @("-O") + $scpBaseOpts + @("--", $miniLocalTar');
+    expect(src).toContain("unknown option -- O|invalid option -- O");
+
+    // Archive verification, rollback tag, legacy-builder compatibility (no --progress=plain), single-service recreate & cleanup
+    expect(src).toContain("sha256sum");
+    expect(src).toContain("shasum -a 256");
+    expect(src).toContain("nomsod-mini:rollback-");
+    expect(src).toContain("compose -f docker-compose.yml up -d --no-build --force-recreate --wait nomsod-mini");
+    expect(src).toContain('ServerAliveInterval=15');
+    expect(src).toContain('EXIT INT TERM');
+    expect(src).not.toContain("--progress=plain");
+
+    // Every builder-stage COPY source path in deploy/nomsod-mini/Dockerfile must be included in $miniArchivePaths
+    const listMatch = src.match(/\$miniArchivePaths\s*=\s*@\(([\s\S]*?)\)/);
+    expect(listMatch).not.toBeNull();
+    const archiveEntries = new Set(
+      Array.from(listMatch![1].matchAll(/"([^"]+)"/g), m => m[1])
+    );
+    expect(archiveEntries.has("deploy/nomsod-mini/Dockerfile")).toBe(true);
+    for (const rawLine of dockerfile.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith("COPY ") || line.startsWith("COPY --from=")) continue;
+      const tokens = line.replace(/^COPY\s+/, "").split(/\s+/);
+      const sources = tokens.slice(0, -1);
+      for (const source of sources) {
+        expect(archiveEntries.has(source)).toBe(true);
+      }
+    }
+  });
 });

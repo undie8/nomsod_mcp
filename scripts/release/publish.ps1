@@ -183,12 +183,87 @@ function Assert-VersionParity {
 
 Set-Location $Root
 
+function Resolve-MiniSshTargetFromCluster {
+  param(
+    [string]$TargetId,
+    [string]$RuntimeRoot,
+    [string]$ReleaseUtilsScript
+  )
+  if (-not $TargetId -or $TargetId.Contains("@") -or $TargetId.Contains(":")) {
+    return $null
+  }
+  if (-not $RuntimeRoot -or -not $ReleaseUtilsScript -or -not (Test-Path $ReleaseUtilsScript)) {
+    return $null
+  }
+  $res = Invoke-NativeQuiet -FilePath "node" -Arguments @(
+    $ReleaseUtilsScript, "control-call",
+    "--runtime-root", $RuntimeRoot,
+    "--method", "GET",
+    "--path", "/ssh-targets",
+    "--timeout", "4000"
+  )
+  if ($res.ExitCode -ne 0 -or -not $res.Output) {
+    return $null
+  }
+  try {
+    $parsed = $res.Output | ConvertFrom-Json
+  } catch {
+    return $null
+  }
+  if ($null -eq $parsed -or $parsed.ok -ne $true -or -not $parsed.PSObject.Properties['json'] -or $null -eq $parsed.json -or -not $parsed.json.PSObject.Properties['targets'] -or $null -eq $parsed.json.targets) {
+    return $null
+  }
+  $normalizedId = $TargetId -replace '^ssh_', ''
+  $match = $parsed.json.targets | Where-Object {
+    $null -ne $_ -and $_.PSObject.Properties['id'] -and (
+      [string]$_.id -ieq $TargetId -or [string]$_.id -ieq $normalizedId
+    )
+  } | Select-Object -First 1
+  if ($null -eq $match) {
+    return $null
+  }
+  $sshHost = if ($match.PSObject.Properties['host']) { ([string]$match.host).Trim() } else { "" }
+  $sshUser = if ($match.PSObject.Properties['username'] -and $match.username) {
+    ([string]$match.username).Trim()
+  } elseif ($match.PSObject.Properties['user'] -and $match.user) {
+    ([string]$match.user).Trim()
+  } else {
+    ""
+  }
+  $sshPort = 22
+  if ($match.PSObject.Properties['port'] -and $null -ne $match.port -and ([string]$match.port).Trim()) {
+    $parsedPort = 0
+    if (-not [int]::TryParse(([string]$match.port).Trim(), [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+      return $null
+    }
+    $sshPort = $parsedPort
+  }
+  if (-not $sshHost -or $sshHost.StartsWith("-") -or $sshHost -notmatch '^[A-Za-z0-9._:\[\]-]+$') {
+    return $null
+  }
+  if ($sshUser) {
+    if ($sshUser.StartsWith("-") -or $sshUser -notmatch '^[A-Za-z0-9._-]+$') {
+      return $null
+    }
+    $targetSpec = "${sshUser}@${sshHost}"
+  } else {
+    $targetSpec = $sshHost
+  }
+  return [pscustomobject]@{
+    Target = $targetSpec
+    Port = $sshPort
+  }
+}
+
 # Fail-fast preflight validation before touching node_modules, committing a version bump, or staging artifacts.
 if ($DeployMini) {
+  if (-not $PSBoundParameters.ContainsKey("MiniSshHost") -and $env:NOMSOD_MINI_SSH_HOST -and $env:NOMSOD_MINI_SSH_HOST.Trim()) {
+    $MiniSshHost = $env:NOMSOD_MINI_SSH_HOST.Trim()
+  }
   if (-not $MiniSshHost -or $MiniSshHost.StartsWith("-") -or $MiniSshHost -notmatch '^[A-Za-z0-9._@:\[\]-]+$') {
     throw "Invalid -MiniSshHost value: '$MiniSshHost'"
   }
-  if (-not $MiniRemoteDir -or $MiniRemoteDir -notmatch '^/[A-Za-z0-9._/@ -]+$') {
+  if (-not $MiniRemoteDir -or $MiniRemoteDir -notmatch '^/[A-Za-z0-9._/@ -]+$' -or (($MiniRemoteDir -split '/') -contains '..')) {
     throw "Invalid -MiniRemoteDir value: '$MiniRemoteDir'"
   }
 }
@@ -764,19 +839,181 @@ if (Test-Path $releaseUtilsScript) {
 }
 
 if ($DeployMini) {
+  $miniSshLabel = $MiniSshHost
+  $miniSshPort = 22
   Write-Host ""
-  Write-Host "Checking non-interactive Docker access on $MiniSshHost ($MiniRemoteDir)..."
+  Write-Host "Checking non-interactive Docker access on $miniSshLabel ($MiniRemoteDir)..."
   $escapedMiniDir = $MiniRemoteDir.Replace("'", "'\''")
-  $probeCmd = "test -f '$escapedMiniDir/docker-compose.yml' && /usr/local/bin/docker info >/dev/null 2>&1"
-  $probeRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", $MiniSshHost, $probeCmd)
-  if ($probeRes.ExitCode -ne 0) {
-    throw "Cannot deploy Nomsod Mini non-interactively on $MiniSshHost (Synology Docker requires interactive sudo or missing $MiniRemoteDir/docker-compose.yml). Run: /usr/local/bin/docker compose -f `"$MiniRemoteDir/docker-compose.yml`" up -d --build (interactively per deploy/nomsod-mini/README.md)."
+  $probeCmd = @(
+    "if [ ! -f '$escapedMiniDir/docker-compose.yml' ]; then echo 'MISSING_COMPOSE'; exit 42; fi"
+    "if /usr/local/bin/docker info >/dev/null 2>&1; then echo 'DOCKER_MODE=synology-direct'"
+    "elif sudo -n /usr/local/bin/docker info >/dev/null 2>&1; then echo 'DOCKER_MODE=synology-sudo'"
+    "elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then echo 'DOCKER_MODE=path-direct'"
+    "elif command -v docker >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then echo 'DOCKER_MODE=path-sudo'"
+    "else echo 'DOCKER_UNAVAILABLE'; exit 43; fi"
+  ) -join "`n"
+  $sshBaseOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
+  $probeRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments ($sshBaseOpts + @("--", $MiniSshHost, $probeCmd))
+  if ($probeRes.ExitCode -eq 255) {
+    $resolvedMini = Resolve-MiniSshTargetFromCluster -TargetId $MiniSshHost -RuntimeRoot $runtimeRoot -ReleaseUtilsScript $releaseUtilsScript
+    if ($null -ne $resolvedMini) {
+      $MiniSshHost = $resolvedMini.Target
+      $miniSshPort = [int]$resolvedMini.Port
+      if ($miniSshPort -ne 22) {
+        $sshBaseOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", [string]$miniSshPort)
+      }
+      Write-Host "Resolved SSH target '$miniSshLabel' via local cluster SSH registry (port $miniSshPort)."
+      $probeRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments ($sshBaseOpts + @("--", $MiniSshHost, $probeCmd))
+    }
   }
-  $deployCmd = "cd '$escapedMiniDir' && /usr/local/bin/docker compose -f docker-compose.yml up -d --build"
-  $deployRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments @("-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", $MiniSshHost, $deployCmd)
-  if ($deployRes.Output) { Write-Host $deployRes.Output }
-  if ($deployRes.ExitCode -ne 0) {
-    throw "Nomsod Mini compose deploy failed on $MiniSshHost (exit=$($deployRes.ExitCode))."
+  if ($probeRes.ExitCode -ne 0) {
+    if ($probeRes.Output -match '(?m)^MISSING_COMPOSE\r?$') {
+      throw "Cannot deploy Nomsod Mini on ${miniSshLabel}: missing $MiniRemoteDir/docker-compose.yml."
+    }
+    if ($probeRes.ExitCode -eq 255) {
+      throw "Cannot reach SSH target '$miniSshLabel' (exit=255). Configure an SSH host alias, set NOMSOD_MINI_SSH_HOST, or register the target in Nomsod Hub SSH Targets."
+    }
+    if ($probeRes.Output -match '(?m)^DOCKER_UNAVAILABLE\r?$') {
+      throw "Cannot deploy Nomsod Mini non-interactively on $miniSshLabel (neither direct docker nor passwordless 'sudo -n' docker succeeded). Check Docker daemon/sudoers or run compose interactively per deploy/nomsod-mini/README.md."
+    }
+    $probeDetail = if ($probeRes.Output) { $probeRes.Output } else { "exit=$($probeRes.ExitCode)" }
+    throw "Cannot deploy Nomsod Mini non-interactively on $miniSshLabel ($probeDetail)."
+  }
+  $dockerMode = ""
+  if ($probeRes.Output -match '(?m)^DOCKER_MODE=([a-z-]+)\r?$') {
+    $dockerMode = $Matches[1]
+  }
+  $remoteDockerCmd = switch ($dockerMode) {
+    "synology-direct" { "/usr/local/bin/docker" }
+    "synology-sudo"   { "sudo -n /usr/local/bin/docker" }
+    "path-direct"     { "docker" }
+    "path-sudo"       { "sudo -n docker" }
+    default           { "" }
+  }
+  if (-not $remoteDockerCmd) {
+    throw "Cannot deploy Nomsod Mini on ${miniSshLabel}: unexpected Docker mode returned by remote probe."
+  }
+  Write-Host "Detected remote Docker mode on ${miniSshLabel}: $dockerMode"
+
+  $headShaRes = Invoke-NativeQuiet -FilePath "git" -Arguments @("-C", $Root, "rev-parse", "--short=7", "HEAD")
+  if ($headShaRes.ExitCode -ne 0 -or $headShaRes.Output -notmatch '^[0-9a-f]{7,40}$') {
+    throw "Cannot resolve short git commit SHA for Nomsod Mini image tag."
+  }
+  $miniShortSha = $headShaRes.Output
+  $miniImageTag = "nomsod-mini:${version}-${miniShortSha}"
+  if ($miniImageTag -notmatch '^[a-z0-9._:/-]+$') {
+    throw "Invalid Nomsod Mini image tag: '$miniImageTag'"
+  }
+
+  $miniArchivePaths = @(
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "tsconfig.build.json",
+    "VERSION",
+    "src",
+    "scripts/mini",
+    "scripts/windows/NomsodMiniControl.cs",
+    "scripts/macos/NomsodMiniMenuBar.swift",
+    "assets/nomsod-mini-icon.ico",
+    "assets/nomsod-mini-icon.png",
+    "assets/nomsod-mini-transparent.ico",
+    "assets/nomsod-mini-transparent.png",
+    "deploy/nomsod-mini/Dockerfile"
+  )
+
+  $miniStamp = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+  $miniLocalTar = Join-Path ([IO.Path]::GetTempPath()) "nomsod-mini-src-${miniStamp}.tar.gz"
+  $miniRemoteStage = "/tmp/nomsod-mini-build-${miniStamp}"
+  $miniRemoteTar = "${miniRemoteStage}/src.tar.gz"
+  $remoteStageCreated = $false
+  $remoteDeployInvoked = $false
+  $deployRes = $null
+  try {
+    Write-Host "Packaging clean Nomsod Mini build context from HEAD ($miniShortSha)..."
+    $archiveRes = Invoke-NativeQuiet -FilePath "git" -Arguments (@("-C", $Root, "archive", "--format=tar.gz", "-o", $miniLocalTar, "HEAD", "--") + $miniArchivePaths)
+    if ($archiveRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $miniLocalTar)) {
+      $archiveErr = if ($archiveRes.Output) { $archiveRes.Output } else { "exit=$($archiveRes.ExitCode)" }
+      throw "Failed to create Nomsod Mini source archive: $archiveErr"
+    }
+    $miniTarSha = (Get-FileHash -LiteralPath $miniLocalTar -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($miniTarSha -notmatch '^[0-9a-f]{64}$') {
+      throw "Failed to compute SHA-256 for Nomsod Mini source archive."
+    }
+
+    $mkdirRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments ($sshBaseOpts + @("--", $MiniSshHost, "umask 077 && mkdir -p '$miniRemoteStage'"))
+    if ($mkdirRes.ExitCode -ne 0) {
+      $mkdirErr = if ($mkdirRes.Output) { $mkdirRes.Output } else { "exit=$($mkdirRes.ExitCode)" }
+      throw "Failed to create remote staging directory on $miniSshLabel ($mkdirErr)."
+    }
+    $remoteStageCreated = $true
+
+    $scpCmd = Get-Command "scp.exe" -ErrorAction SilentlyContinue
+    $scpExe = if ($scpCmd) { $scpCmd.Source } else { "scp" }
+    $scpBaseOpts = @("-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+    if ($miniSshPort -ne 22) {
+      $scpBaseOpts += @("-P", [string]$miniSshPort)
+    }
+    $scpDest = "${MiniSshHost}:${miniRemoteTar}"
+    Write-Host "Uploading Nomsod Mini source archive to $miniSshLabel (legacy SCP -O)..."
+    $scpLegacyArgs = @("-O") + $scpBaseOpts + @("--", $miniLocalTar, $scpDest)
+    $scpRes = Invoke-NativeQuiet -FilePath $scpExe -Arguments $scpLegacyArgs
+    if ($scpRes.ExitCode -ne 0 -and $scpRes.Output -match 'unknown option -- O|invalid option -- O') {
+      Write-Host "Local scp does not support -O; retrying with default SCP/SFTP mode..."
+      $scpFallbackArgs = $scpBaseOpts + @("--", $miniLocalTar, $scpDest)
+      $scpRes = Invoke-NativeQuiet -FilePath $scpExe -Arguments $scpFallbackArgs
+    }
+    if ($scpRes.ExitCode -ne 0) {
+      $scpErr = if ($scpRes.Output) { $scpRes.Output } else { "exit=$($scpRes.ExitCode)" }
+      throw "Failed to upload Nomsod Mini source archive to $miniSshLabel ($scpErr)."
+    }
+
+    # Build with inline POSIX sh (avoids executing files inside a noexec /tmp) and omit the BuildKit-only progress flag rejected by Synology Docker.
+    $deployCmd = @(
+      "set -eu"
+      "STAGE='$miniRemoteStage'"
+      "trap 'rm -rf `"`$STAGE`"' EXIT INT TERM"
+      "TAR=`"`$STAGE/src.tar.gz`""
+      "SRC=`"`$STAGE/src`""
+      "EXPECTED='$miniTarSha'"
+      "if command -v sha256sum >/dev/null 2>&1; then ACTUAL=`$(sha256sum `"`$TAR`" | awk '{print `$1}')"
+      "elif command -v shasum >/dev/null 2>&1; then ACTUAL=`$(shasum -a 256 `"`$TAR`" | awk '{print `$1}')"
+      "else echo 'MISSING_SHA256_TOOL' >&2; exit 44; fi"
+      "if [ `"`$ACTUAL`" != `"`$EXPECTED`" ]; then echo 'ARCHIVE_SHA256_MISMATCH' >&2; exit 45; fi"
+      "mkdir -p `"`$SRC`""
+      "tar -xzf `"`$TAR`" -C `"`$SRC`""
+      "PREV_ID=`$($remoteDockerCmd image inspect -f '{{.Id}}' nomsod-mini:local 2>/dev/null || true)"
+      "if [ -n `"`$PREV_ID`" ]; then"
+      "  PREV_SHORT=`$(printf '%s' `"`$PREV_ID`" | sed 's/^sha256://' | cut -c1-7)"
+      "  if [ -n `"`$PREV_SHORT`" ]; then $remoteDockerCmd tag nomsod-mini:local `"nomsod-mini:rollback-`$PREV_SHORT`" >/dev/null 2>&1 || true; fi"
+      "fi"
+      "$remoteDockerCmd build -f `"`$SRC/deploy/nomsod-mini/Dockerfile`" -t '$miniImageTag' -t nomsod-mini:local `"`$SRC`""
+      "cd '$escapedMiniDir'"
+      "$remoteDockerCmd compose -f docker-compose.yml up -d --no-build --force-recreate --wait nomsod-mini"
+    ) -join "`n"
+
+    $sshDeployOpts = $sshBaseOpts + @("-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=20")
+    Write-Host "Building $miniImageTag and recreating nomsod-mini on $miniSshLabel..."
+    $remoteDeployInvoked = $true
+    $deployRes = Invoke-NativeQuiet -FilePath "ssh" -Arguments ($sshDeployOpts + @("--", $MiniSshHost, $deployCmd))
+    if ($deployRes.Output) { Write-Host $deployRes.Output }
+    if ($deployRes.ExitCode -ne 0) {
+      throw "Nomsod Mini compose deploy failed on $miniSshLabel (exit=$($deployRes.ExitCode))."
+    }
+    if (Test-Path $releaseUtilsScript) {
+      $postDriftRes = Invoke-NativeQuiet -FilePath "node" -Arguments @($releaseUtilsScript, "mini-drift", "--root", $Root)
+      if ($postDriftRes.Output) {
+        Write-Host ""
+        Write-Host $postDriftRes.Output
+      }
+    }
+  } finally {
+    if ($miniLocalTar -and (Test-Path -LiteralPath $miniLocalTar)) {
+      Remove-Item -LiteralPath $miniLocalTar -Force -ErrorAction SilentlyContinue
+    }
+    if ($remoteStageCreated -and (-not $remoteDeployInvoked -or ($null -ne $deployRes -and $deployRes.ExitCode -eq 255))) {
+      [void](Invoke-NativeQuiet -FilePath "ssh" -Arguments ($sshBaseOpts + @("--", $MiniSshHost, "rm -rf '$miniRemoteStage'")))
+    }
   }
 }
 
