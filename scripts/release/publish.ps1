@@ -121,6 +121,16 @@ function Copy-SharedFiles([string]$stage) {
 
   Copy-Item (Join-Path $Root "src") (Join-Path $stage "src") -Recurse -Force
   Copy-Item (Join-Path $Root "assets") (Join-Path $stage "assets") -Recurse -Force
+  $extensionsSrc = Join-Path $Root "extensions"
+  if (Test-Path $extensionsSrc) {
+    $extensionsDst = Join-Path $stage "extensions"
+    New-Item -ItemType Directory -Force -Path $extensionsDst | Out-Null
+    & robocopy.exe $extensionsSrc $extensionsDst /E /XD node_modules .git data tmp __pycache__ /XF *.log *.pid /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+      throw "Failed to stage extensions directory (robocopy exit $LASTEXITCODE)."
+    }
+    $global:LASTEXITCODE = 0
+  }
   New-Item -ItemType Directory -Force -Path (Join-Path $stage "scripts") | Out-Null
   Copy-Item (Join-Path $Root "scripts\recovery") (Join-Path $stage "scripts\recovery") -Recurse -Force
   Copy-Item (Join-Path $Root "scripts\nas-bootstrap") (Join-Path $stage "scripts\nas-bootstrap") -Recurse -Force

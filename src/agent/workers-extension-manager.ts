@@ -24,13 +24,33 @@ export function resolveWorkersDashboardScript(root: string): string {
   return path.join(root, "extensions", "gemini-workers", "dashboard.mjs");
 }
 
-function probeLocalHealth(port: number, timeoutMs = 2_000): Promise<boolean> {
+interface LocalHealthProbe {
+  healthy: boolean;
+  pid?: number;
+  scriptPath?: string;
+  runtimeVersion?: string;
+}
+
+function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function readExpectedVersion(root: string): string {
+  try {
+    return fs.readFileSync(path.join(root, "VERSION"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function probeLocalHealth(port: number, timeoutMs = 2_000): Promise<LocalHealthProbe> {
   return new Promise(resolve => {
     let settled = false;
-    const finish = (ok: boolean) => {
+    const finish = (result: LocalHealthProbe) => {
       if (!settled) {
         settled = true;
-        resolve(ok);
+        resolve(result);
       }
     };
     const req = http.get(
@@ -41,16 +61,75 @@ function probeLocalHealth(port: number, timeoutMs = 2_000): Promise<boolean> {
         timeout: timeoutMs
       },
       res => {
-        res.resume();
-        finish((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300);
+        const healthy = (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300;
+        if (!healthy) {
+          res.resume();
+          finish({ healthy: false });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let overflowed = false;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes <= 65_536) {
+            chunks.push(buf);
+          } else {
+            overflowed = true;
+          }
+        });
+        res.on("end", () => {
+          if (overflowed || chunks.length === 0) {
+            finish({ healthy: true });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            finish({
+              healthy: true,
+              ...(typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0
+                ? { pid: parsed.pid }
+                : {}),
+              ...(typeof parsed.scriptPath === "string" && parsed.scriptPath.trim()
+                ? { scriptPath: parsed.scriptPath.trim() }
+                : {}),
+              ...(typeof parsed.runtimeVersion === "string" && parsed.runtimeVersion.trim()
+                ? { runtimeVersion: parsed.runtimeVersion.trim() }
+                : {})
+            });
+          } catch {
+            finish({ healthy: true });
+          }
+        });
+        res.on("error", () => finish({ healthy: true }));
       }
     );
     req.once("timeout", () => {
       req.destroy();
-      finish(false);
+      finish({ healthy: false });
     });
-    req.once("error", () => finish(false));
+    req.once("error", () => finish({ healthy: false }));
   });
+}
+
+async function stopStaleExternalDashboard(pid: number, port: number, timeoutMs = 3_000): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ESRCH") {
+      return false;
+    }
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const probe = await probeLocalHealth(port, 500);
+    if (!probe.healthy) return true;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  return !(await probeLocalHealth(port, 500)).healthy;
 }
 
 export class WorkersExtensionManager {
@@ -136,14 +215,32 @@ export class WorkersExtensionManager {
     if (!fs.existsSync(this.scriptPath)) return;
     this.ensureInFlight = true;
     try {
-      const alreadyHealthy = await probeLocalHealth(this.port);
-      if (alreadyHealthy) {
-        if (!this.externalAdoptedLogged) {
-          this.externalAdoptedLogged = true;
-          console.log(`[workers-ext] Gemini Workers Dashboard already healthy on :${this.port}; monitoring`);
+      const health = await probeLocalHealth(this.port);
+      if (health.healthy) {
+        const expectedVersion = readExpectedVersion(this.root);
+        const pathMismatch =
+          Boolean(health.scriptPath) && normalizeFsPath(health.scriptPath!) !== normalizeFsPath(this.scriptPath);
+        const versionMismatch =
+          Boolean(expectedVersion) && Boolean(health.runtimeVersion) && health.runtimeVersion !== expectedVersion;
+        if ((pathMismatch || versionMismatch) && health.pid) {
+          const reason = pathMismatch
+            ? `script path mismatch (${health.scriptPath} != ${this.scriptPath})`
+            : `version mismatch (${health.runtimeVersion} != ${expectedVersion})`;
+          console.log(`[workers-ext] replacing stale dashboard (pid ${health.pid}) on :${this.port} due to ${reason}`);
+          const stopped = await stopStaleExternalDashboard(health.pid, this.port);
+          if (!stopped) {
+            console.warn(`[workers-ext] stale dashboard (pid ${health.pid}) did not exit in time; will retry on next check`);
+            return;
+          }
+          if (this.stopping) return;
+        } else {
+          if (!this.externalAdoptedLogged) {
+            this.externalAdoptedLogged = true;
+            console.log(`[workers-ext] Gemini Workers Dashboard already healthy on :${this.port}; monitoring`);
+          }
+          this.restartAttempt = 0;
+          return;
         }
-        this.restartAttempt = 0;
-        return;
       }
       this.externalAdoptedLogged = false;
       const peerUrls = await this.resolvePeerUrlsEnv();

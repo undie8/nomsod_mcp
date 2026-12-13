@@ -53,7 +53,15 @@ import {
   upsertAccount,
 } from "./store.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const RUNTIME_VERSION = (() => {
+  try {
+    return fs.readFileSync(path.resolve(__dirname, "../../VERSION"), "utf8").trim();
+  } catch {
+    return "";
+  }
+})();
 const RUNNER_PATH = path.join(__dirname, "runner.mjs");
 const PORT = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT || process.env.NOMSOD_WORKERS_UI_PORT || 8771);
 const HOST = process.env.NOMSOD_WORKERS_DASHBOARD_HOST || "0.0.0.0";
@@ -2205,7 +2213,20 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/health") {
       reconcileStaleTasks();
       const stalledMs = Number(url.searchParams.get("stalledMs")) || 180_000;
-      sendJson(res, 200, { ok: true, hostNode: getLocalNodeName(), ...getWorkerHealthReport({ stalledMs }) });
+      const directLoopback =
+        isLoopback(req.socket?.remoteAddress || "") && !req.headers["x-forwarded-for"];
+      sendJson(res, 200, {
+        ok: true,
+        hostNode: getLocalNodeName(),
+        ...(directLoopback
+          ? {
+              pid: process.pid,
+              scriptPath: __filename,
+              ...(RUNTIME_VERSION ? { runtimeVersion: RUNTIME_VERSION } : {})
+            }
+          : {}),
+        ...getWorkerHealthReport({ stalledMs })
+      });
       return;
     }
 
