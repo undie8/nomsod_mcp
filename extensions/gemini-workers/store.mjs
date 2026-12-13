@@ -313,6 +313,9 @@ function initSchema(db) {
   if (!threadCols.includes("pinned")) {
     db.exec("ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0");
   }
+  if (!threadCols.includes("archived")) {
+    db.exec("ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+  }
   const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((c) => c.name);
   if (!taskCols.includes("started_at")) {
     db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT");
@@ -1389,6 +1392,7 @@ export function getThreadMeta(threadId) {
     activeTabUrl: th.active_tab_url || null,
     activeMode: th.active_mode === "chat" ? "chat" : "work",
     pinned: Boolean(th.pinned),
+    archived: Boolean(th.archived),
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -1412,6 +1416,21 @@ export function deleteThread(threadId) {
   });
 }
 
+export function deleteAllArchivedThreads() {
+  return withTransaction((db) => {
+    const now = new Date().toISOString();
+    const rows = db.prepare("SELECT thread_id FROM threads WHERE archived = 1").all();
+    const insTomb = db.prepare("INSERT OR REPLACE INTO deleted_threads (thread_id, deleted_at) VALUES (?, ?)");
+    for (const r of rows) {
+      insTomb.run(String(r.thread_id), now);
+    }
+    const info = db.prepare("DELETE FROM threads WHERE archived = 1").run();
+    const cutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    db.prepare("DELETE FROM deleted_threads WHERE deleted_at < ?").run(cutoff);
+    return info.changes;
+  });
+}
+
 function isTerminalMessageStatus(status) {
   return status === "done" || status === "failed" || status === "cancelled";
 }
@@ -1420,7 +1439,7 @@ export function exportThreadsSnapshot({ limitThreads = 100, limitMessagesPerThre
   const db = getDb();
   const threadRows = db
     .prepare(
-      `SELECT thread_id, title, active_account_id, active_tab_url, active_mode, pinned, rolling_summary,
+      `SELECT thread_id, title, active_account_id, active_tab_url, active_mode, pinned, archived, rolling_summary,
               summary_upto_seq, linked_session_id, origin, created_at, updated_at
        FROM threads
        ORDER BY pinned DESC, updated_at DESC
@@ -1465,6 +1484,7 @@ export function exportThreadsSnapshot({ limitThreads = 100, limitMessagesPerThre
       activeTabUrl: th.active_tab_url || null,
       activeMode: th.active_mode === "chat" ? "chat" : "work",
       pinned: Boolean(th.pinned),
+      archived: Boolean(th.archived),
       rollingSummary: th.rolling_summary || "",
       summaryUptoSeq: Number(th.summary_upto_seq || 0),
       linkedSessionId: th.linked_session_id || "",
@@ -1558,9 +1578,9 @@ export function mergeThreadsSnapshot(payload) {
       if (!localThread) {
         db.prepare(
           `INSERT INTO threads (
-             thread_id, title, active_account_id, active_tab_url, active_mode, pinned, rolling_summary,
+             thread_id, title, active_account_id, active_tab_url, active_mode, pinned, archived, rolling_summary,
              summary_upto_seq, linked_session_id, origin, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           threadId,
           String(rt.title || "แชทใหม่").slice(0, 120),
@@ -1568,6 +1588,7 @@ export function mergeThreadsSnapshot(payload) {
           rt.activeTabUrl || null,
           rt.activeMode === "chat" ? "chat" : "work",
           rt.pinned ? 1 : 0,
+          rt.archived ? 1 : 0,
           String(rt.rollingSummary || ""),
           Number(rt.summaryUptoSeq || 0),
           String(rt.linkedSessionId || ""),
@@ -1600,6 +1621,10 @@ export function mergeThreadsSnapshot(payload) {
           remoteIsNewer && typeof rt.pinned === "boolean"
             ? (rt.pinned ? 1 : 0)
             : Number(localThread.pinned || 0);
+        const nextArchived =
+          remoteIsNewer && typeof rt.archived === "boolean"
+            ? (rt.archived ? 1 : 0)
+            : Number(localThread.archived || 0);
         const nextRollingSummary =
           rt.rollingSummary && (!localThread.rolling_summary || remoteIsNewer)
             ? String(rt.rollingSummary)
@@ -1620,6 +1645,7 @@ export function mergeThreadsSnapshot(payload) {
           nextActiveTabUrl !== localThread.active_tab_url ||
           nextActiveMode !== (localThread.active_mode || "work") ||
           nextPinned !== Number(localThread.pinned || 0) ||
+          nextArchived !== Number(localThread.archived || 0) ||
           nextRollingSummary !== (localThread.rolling_summary || "") ||
           nextSummarySeq !== Number(localThread.summary_upto_seq || 0) ||
           nextLinkedSession !== (localThread.linked_session_id || "") ||
@@ -1628,7 +1654,7 @@ export function mergeThreadsSnapshot(payload) {
         if (changed) {
           db.prepare(
             `UPDATE threads
-             SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, rolling_summary = ?,
+             SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, archived = ?, rolling_summary = ?,
                  summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
              WHERE thread_id = ?`,
           ).run(
@@ -1637,6 +1663,7 @@ export function mergeThreadsSnapshot(payload) {
             nextActiveTabUrl,
             nextActiveMode,
             nextPinned,
+            nextArchived,
             nextRollingSummary,
             nextSummarySeq,
             nextLinkedSession,
@@ -1815,7 +1842,8 @@ export function updateThreadMeta(threadId, patch) {
     const nextAcc = patch.activeAccountId !== undefined ? patch.activeAccountId : th.active_account_id;
     const nextUrl = patch.activeTabUrl !== undefined ? patch.activeTabUrl : th.active_tab_url;
     const nextMode = patch.activeMode !== undefined ? (patch.activeMode === "chat" ? "chat" : "work") : (th.active_mode || "work");
-    const nextPinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : Number(th.pinned || 0);
+    const nextArchived = patch.archived !== undefined ? (patch.archived ? 1 : 0) : Number(th.archived || 0);
+    const nextPinned = nextArchived ? 0 : (patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : Number(th.pinned || 0));
     const nextSummary = patch.rollingSummary !== undefined ? String(patch.rollingSummary || "") : th.rolling_summary;
     const nextUpto = patch.summaryUptoSeq !== undefined ? Number(patch.summaryUptoSeq) : th.summary_upto_seq;
     const nextLinkedSession =
@@ -1825,9 +1853,9 @@ export function updateThreadMeta(threadId, patch) {
 
     db.prepare(`
       UPDATE threads
-      SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
+      SET title = ?, active_account_id = ?, active_tab_url = ?, active_mode = ?, pinned = ?, archived = ?, rolling_summary = ?, summary_upto_seq = ?, linked_session_id = ?, updated_at = ?
       WHERE thread_id = ?
-    `).run(nextTitle, nextAcc, nextUrl, nextMode, nextPinned, nextSummary, nextUpto, nextLinkedSession, now, threadId);
+    `).run(nextTitle, nextAcc, nextUrl, nextMode, nextPinned, nextArchived, nextSummary, nextUpto, nextLinkedSession, now, threadId);
 
     return {
       threadId,
@@ -1836,6 +1864,7 @@ export function updateThreadMeta(threadId, patch) {
       activeTabUrl: nextUrl,
       activeMode: nextMode,
       pinned: Boolean(nextPinned),
+      archived: Boolean(nextArchived),
       rollingSummary: nextSummary,
       summaryUptoSeq: nextUpto,
       linkedSessionId: nextLinkedSession,
@@ -2073,6 +2102,7 @@ export function getThreadWithLiveEvents(threadId, { limit = 30, beforeSeq = null
     activeTabUrl: th.active_tab_url || null,
     activeMode: th.active_mode === "chat" ? "chat" : "work",
     pinned: Boolean(th.pinned),
+    archived: Boolean(th.archived),
     rollingSummary: th.rolling_summary || "",
     summaryUptoSeq: Number(th.summary_upto_seq) || 0,
     linkedSessionId: th.linked_session_id || "",
@@ -2106,6 +2136,7 @@ export function listThreadsCompact(limit = 50) {
     threadId: r.thread_id,
     title: r.title,
     pinned: Boolean(r.pinned),
+    archived: Boolean(r.archived),
     activeAccountId: r.active_account_id || null,
     activeTabUrl: r.active_tab_url || null,
     linkedSessionId: r.linked_session_id || "",
@@ -2633,4 +2664,163 @@ export function getPoolBoard(limitTasks = 15, options = {}) {
     threads: listThreadsCompact(50),
     health: getWorkerHealthReport(),
   };
+}
+
+const IMAGE_ARTIFACT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const NOMSOD_PREVIEW_URL_RE = /https:\/\/mcp\.nomsod\.net\/(?:m|media)\/[A-Za-z0-9_-]{4,128}/g;
+const MIN_ARTIFACT_BYTES = 256;
+const MAX_ARTIFACT_BYTES = 20 * 1024 * 1024;
+
+function detectImageExtFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) return ".png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return ".jpg";
+  if (
+    buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) return ".gif";
+  if (
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) return ".webp";
+  return null;
+}
+
+export function buildSharedWorkerPrompt({
+  taskId,
+  prompt,
+  handoffContext = "",
+  nomsodSessionId = null,
+  mode = "work",
+  targetNode = getLocalNodeName(),
+}) {
+  if (mode === "chat") {
+    return handoffContext ? `${handoffContext}\n\n${prompt}` : prompt;
+  }
+  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
+  const deviceHint = targetNode ? ` (target device: "${targetNode}")` : "";
+  const parts = [
+    `[NOMSOD_WORKER_TASK:${taskId}]`,
+    "You are running as a background Gemini Web Worker dispatched by Nomsod.",
+    "Rules:",
+    "- Do NOT call worker_task_dispatch (no nested worker spawning).",
+    "- Execute the task directly using Nomsod MCP tools as needed.",
+    "- If the user asks for screenshots or images: (a) include any local saved image path(s) in artifactPaths AND keep any bare temporary https://mcp.nomsod.net/m/... previewUrl in resultSummary so the dashboard always ingests and renders them inline; (b) to also display screenshots/images inline inside this Gemini Web chat, download the previewUrl into your sandbox output folder and call show_file (include its returned [file-tag: ...] in your final reply); (c) for newly generated images, display them directly in this chat (do NOT upload to Google Drive).",
+    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report"${deviceHint} with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
+  ];
+  if (handoffContext) {
+    parts.push("", handoffContext);
+  }
+  parts.push("", "Task:", prompt);
+  return parts.join("\n");
+}
+
+export async function ingestTaskImages(
+  taskId,
+  resultSummary,
+  artifactPaths = [],
+  { maxImages = 4, onWarn = null } = {}
+) {
+  const baseSummary = String(resultSummary || "").trim();
+  const warnings = [];
+  const warn = (msg) => {
+    warnings.push(msg);
+    if (typeof onWarn === "function") {
+      try { onWarn(msg); } catch {}
+    }
+  };
+  if (baseSummary.includes("/api/uploads/")) {
+    return { summary: baseSummary, ingested: [], warnings };
+  }
+
+  const safeTaskId = String(taskId || "task").replace(/[^A-Za-z0-9_-]/g, "") || "task";
+  const uploadsDir = getUploadsDir();
+  const embeddedImgLines = [];
+  const ingested = [];
+  let imgIdx = 0;
+
+  // 1. Prefer verified local image files reported via artifactPaths.
+  if (Array.isArray(artifactPaths)) {
+    const seenPaths = new Set();
+    for (const rawPath of artifactPaths) {
+      if (imgIdx >= maxImages) break;
+      const p = String(rawPath || "").trim();
+      if (!p || seenPaths.has(p)) continue;
+      seenPaths.add(p);
+      const ext = path.extname(p).toLowerCase();
+      if (!IMAGE_ARTIFACT_EXTS.has(ext)) continue;
+      try {
+        if (!fs.existsSync(p)) {
+          warn(`Skipped missing image artifact (may reside on another node): ${p}`);
+          continue;
+        }
+        const st = fs.statSync(p);
+        if (!st.isFile() || st.size < MIN_ARTIFACT_BYTES || st.size > MAX_ARTIFACT_BYTES) {
+          warn(`Skipped image artifact outside size bounds (${st.size} bytes): ${p}`);
+          continue;
+        }
+        const buf = fs.readFileSync(p);
+        const detectedExt = detectImageExtFromBuffer(buf);
+        if (!detectedExt) {
+          warn(`Skipped invalid image artifact signature: ${p}`);
+          continue;
+        }
+        const storedName = `art_${safeTaskId}_${imgIdx}${detectedExt}`;
+        fs.writeFileSync(path.join(uploadsDir, storedName), buf);
+        const label = path.basename(p).replace(/[\[\]()\r\n]/g, " ").trim() || `image-${imgIdx + 1}`;
+        const url = `/api/uploads/${storedName}`;
+        embeddedImgLines.push(`![${label}](${url})`);
+        ingested.push({ source: "artifactPath", ref: p, storedName, url, bytes: buf.length });
+        imgIdx += 1;
+      } catch (err) {
+        warn(`Failed to ingest image artifact ${p}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  // 2. Fallback: fetch temporary Nomsod preview links (strictly pinned origin, no redirects).
+  if (imgIdx === 0 && baseSummary) {
+    const previewUrls = [...new Set(baseSummary.match(NOMSOD_PREVIEW_URL_RE) || [])];
+    for (const previewUrl of previewUrls) {
+      if (imgIdx >= maxImages) break;
+      try {
+        const res = await fetch(previewUrl, {
+          redirect: "manual",
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) {
+          warn(`Failed to fetch preview image (${res.status}): ${previewUrl}`);
+          continue;
+        }
+        const ab = await res.arrayBuffer();
+        const buf = Buffer.from(ab);
+        if (buf.length < MIN_ARTIFACT_BYTES || buf.length > MAX_ARTIFACT_BYTES) {
+          warn(`Skipped preview image outside size bounds (${buf.length} bytes): ${previewUrl}`);
+          continue;
+        }
+        const detectedExt = detectImageExtFromBuffer(buf);
+        if (!detectedExt) {
+          warn(`Skipped preview URL with non-image payload: ${previewUrl}`);
+          continue;
+        }
+        const storedName = `art_${safeTaskId}_${imgIdx}${detectedExt}`;
+        fs.writeFileSync(path.join(uploadsDir, storedName), buf);
+        const label = `screenshot-${imgIdx + 1}${detectedExt}`;
+        const url = `/api/uploads/${storedName}`;
+        embeddedImgLines.push(`![${label}](${url})`);
+        ingested.push({ source: "previewUrl", ref: previewUrl, storedName, url, bytes: buf.length });
+        imgIdx += 1;
+      } catch (err) {
+        warn(`Error fetching preview image ${previewUrl}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  const summary = embeddedImgLines.length
+    ? [embeddedImgLines.join("\n\n"), baseSummary].filter(Boolean).join("\n\n")
+    : baseSummary;
+  return { summary, ingested, warnings };
 }

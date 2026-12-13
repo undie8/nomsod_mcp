@@ -14,11 +14,13 @@ import { checkGeminiUsage, killPidTree, launchProfileBrowser } from "./cdp-drive
 import {
   acquireAccountForThread,
   appendThreadMessage,
+  buildSharedWorkerPrompt,
   buildThreadHandoffContext,
   collectThreadHandoffAttachments,
   countRunningTasks,
   createTask,
   createThread,
+  deleteAllArchivedThreads,
   deleteThread,
   exportAccountRegistry,
   exportThreadsSnapshot,
@@ -392,25 +394,14 @@ function assertConcurrencyCapacity() {
 }
 
 function buildWorkerPrompt({ taskId, prompt, handoffContext = "", nomsodSessionId = null, mode = "work" }) {
-  if (mode === "chat") {
-    return handoffContext ? `${handoffContext}\n\n${prompt}` : prompt;
-  }
-  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
-  const localNode = getLocalNodeName();
-  const parts = [
-    `[NOMSOD_WORKER_TASK:${taskId}]`,
-    "You are running as a background Gemini Web Worker dispatched by Nomsod.",
-    "Rules:",
-    "- Do NOT call worker_task_dispatch (no nested worker spawning).",
-    "- Execute the task directly using Nomsod MCP tools as needed.",
-    "- If the user asks for screenshots or images, include any local saved image path(s) in artifactPaths (or display generated images directly in this chat) — the worker automatically ingests and renders them inline in the dashboard.",
-    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" (target device: "${localNode}") with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
-  ];
-  if (handoffContext) {
-    parts.push("", handoffContext);
-  }
-  parts.push("", "Task:", prompt);
-  return parts.join("\n");
+  return buildSharedWorkerPrompt({
+    taskId,
+    prompt,
+    handoffContext,
+    nomsodSessionId,
+    mode,
+    targetNode: getLocalNodeName(),
+  });
 }
 
 function buildCompactHandoffPrompt({ taskId }) {
@@ -570,6 +561,29 @@ const HTML = `<!doctype html>
     .th-act-btn.pinned { opacity: 1; color: var(--text); }
     .th-act-btn:hover { color: var(--text); background: var(--subtle); }
     .th-act-btn.del:hover { color: var(--err); background: var(--subtle); }
+    .archive-section {
+      margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    }
+    .archive-toggle {
+      width: 100%; background: transparent; border: none; color: var(--text-3);
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 11.5px; font-weight: 500;
+      transition: background .12s, color .12s;
+    }
+    .archive-toggle:hover { background: var(--hover); color: var(--text); }
+    .archive-toggle-left { display: flex; align-items: center; gap: 6px; }
+    .archive-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 8px 6px; font-size: 11px; color: var(--text-3);
+    }
+    .archive-clear-btn {
+      background: transparent; border: 1px solid var(--border); color: var(--err);
+      border-radius: 5px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+      transition: background .12s, border-color .12s;
+    }
+    .archive-clear-btn:hover { background: var(--subtle); border-color: var(--err); }
+    .thread-item.archived { opacity: .78; }
+    .thread-item.archived:hover { opacity: 1; }
 
     .side-footer {
       border-top: 1px solid var(--border); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px;
@@ -928,6 +942,7 @@ const HTML = `<!doctype html>
     let isLoadingOlder = false;
     let userDraftingNewChat = false;
     let currentTab = "chat";
+    let archiveOpen = false;
     let isSending = false;
     let pendingAttachments = [];
 
@@ -1049,7 +1064,8 @@ const HTML = `<!doctype html>
       const threads = board.threads || [];
       const sig = JSON.stringify({
         activeThreadId,
-        t: threads.map(th => [th.threadId, th.title, th.pinned, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
+        archiveOpen,
+        t: threads.map(th => [th.threadId, th.title, th.pinned, th.archived, th.activeAccountId, th.messageCount, th.isRunning, th.origin, th.linkedSessionId]),
         a: board.accounts.map(a => [a.id, a.status, a.liveRole, a.usage?.currentUsedPct, a.nodeStates]),
       });
       if (sig === lastSidebarSig) return;
@@ -1075,18 +1091,43 @@ const HTML = `<!doctype html>
               <button class="th-act-btn" title="แก้ชื่อห้องแชท" onclick="event.stopPropagation(); renameThread('\${esc(th.threadId)}', '\${esc(th.title)}')">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
               </button>
-              <button class="th-act-btn del" title="ลบห้องนี้" onclick="event.stopPropagation(); removeThread('\${esc(th.threadId)}')">
+              <button class="th-act-btn" title="เก็บเข้าคลัง (Archive)" onclick="event.stopPropagation(); archiveThread('\${esc(th.threadId)}', true)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+              </button>
+            </div>
+          </div>
+        \`;
+
+      const renderArchivedItem = (th) => \`
+          <div class="thread-item archived \${th.threadId === activeThreadId ? "active" : ""}" onclick="selectThread('\${esc(th.threadId)}')">
+            <span class="dot"></span>
+            <div class="thread-body">
+              <div class="thread-title">\${esc(th.title)}</div>
+              <div class="thread-meta">
+                <span>\${esc(th.activeAccountId || "auto")}</span>
+                <span>·</span>
+                <span>\${th.messageCount} msg</span>
+              </div>
+            </div>
+            <div class="thread-actions">
+              <button class="th-act-btn" title="กู้คืนห้องแชท" onclick="event.stopPropagation(); archiveThread('\${esc(th.threadId)}', false)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+              </button>
+              <button class="th-act-btn del" title="ลบถาวร" onclick="event.stopPropagation(); removeThread('\${esc(th.threadId)}')">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
               </button>
             </div>
           </div>
         \`;
 
-      if (!threads.length) {
+      const activeThreads = threads.filter(th => !th.archived);
+      const archivedThreads = threads.filter(th => th.archived);
+
+      if (!activeThreads.length && !archivedThreads.length) {
         tlist.innerHTML = '<div style="padding:14px 8px;color:var(--text-3);font-size:12px;">ยังไม่มีห้องแชท กด "+ แชทใหม่" หรือพิมพ์ข้อความได้เลย</div>';
       } else {
-        const myThreads = threads.filter(th => th.origin !== "gemini_chat");
-        const delegatedThreads = threads.filter(th => th.origin === "gemini_chat");
+        const myThreads = activeThreads.filter(th => th.origin !== "gemini_chat");
+        const delegatedThreads = activeThreads.filter(th => th.origin === "gemini_chat");
         let html = "";
         if (myThreads.length) {
           html += '<div class="thread-section-hdr"><span>แชทของฉัน</span><span>' + myThreads.length + '</span></div>';
@@ -1095,6 +1136,24 @@ const HTML = `<!doctype html>
         if (delegatedThreads.length) {
           html += '<div class="thread-section-hdr"><span>จาก Gemini Chat</span><span>' + delegatedThreads.length + '</span></div>';
           html += delegatedThreads.map(renderThreadItem).join("");
+        }
+        if (!activeThreads.length) {
+          html += '<div style="padding:10px 8px;color:var(--text-3);font-size:12px;">ไม่มีแชทที่ใช้งานอยู่</div>';
+        }
+        if (archivedThreads.length) {
+          html += '<div class="archive-section">';
+          html += '<button type="button" class="archive-toggle" onclick="toggleArchiveSection()">'
+            + '<span class="archive-toggle-left">'
+            + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>'
+            + '<span>คลังเก็บ (Archive)</span>'
+            + '</span>'
+            + '<span>' + archivedThreads.length + (archiveOpen ? ' ▾' : ' ▸') + '</span>'
+            + '</button>';
+          if (archiveOpen) {
+            html += '<div class="archive-bar"><span>กู้คืนหรือลบได้ทันที</span><button type="button" class="archive-clear-btn" onclick="emptyArchive()">ลบทั้งหมด</button></div>';
+            html += archivedThreads.map(renderArchivedItem).join("");
+          }
+          html += '</div>';
         }
         tlist.innerHTML = html;
       }
@@ -1626,7 +1685,8 @@ const HTML = `<!doctype html>
         const board = await api("/api/board");
         boardData = board;
         if (!activeThreadId && !userDraftingNewChat && board.threads?.length) {
-          activeThreadId = board.threads[0].threadId;
+          const firstActive = board.threads.find(t => !t.archived);
+          if (firstActive) activeThreadId = firstActive.threadId;
         }
         renderSidebar(board);
         renderPool(board);
@@ -1651,12 +1711,50 @@ const HTML = `<!doctype html>
       await loadThread(id, { reset: true });
     };
 
-    window.removeThread = async (id) => {
-      const th = (boardData?.threads || []).find((t) => t.threadId === id);
-      const label = th?.title ? ('"' + th.title + '"') : "ห้องแชทนี้";
-      if (!confirm("ยืนยันการลบ " + label + " ?\\nข้อความในห้องนี้จะถูกลบถาวรและซิงก์ลบไปยังทุกเครื่อง")) {
+    window.toggleArchiveSection = () => {
+      archiveOpen = !archiveOpen;
+      lastSidebarSig = "";
+      if (boardData) renderSidebar(boardData);
+    };
+
+    window.archiveThread = async (threadId, nextArchived) => {
+      const res = await api("/api/threads/" + encodeURIComponent(threadId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: Boolean(nextArchived) }),
+      });
+      if (!res || res.ok === false) {
+        showToast("Error: " + (res?.error || "อัปเดตคลังไม่สำเร็จ"));
         return;
       }
+      if (nextArchived && activeThreadId === threadId) {
+        activeThreadId = null;
+        activeThreadMeta = null;
+        loadedMessages = [];
+      }
+      showToast(nextArchived ? "เก็บห้องแชทเข้าคลังแล้ว" : "กู้คืนห้องแชทแล้ว");
+      lastSidebarSig = "";
+      await refresh();
+    };
+
+    window.emptyArchive = async () => {
+      const res = await api("/api/threads/archived", { method: "DELETE" });
+      if (!res || res.ok === false) {
+        showToast("Error: " + (res?.error || "ลบคลังไม่สำเร็จ"));
+        return;
+      }
+      if (activeThreadMeta?.archived) {
+        activeThreadId = null;
+        activeThreadMeta = null;
+        loadedMessages = [];
+      }
+      archiveOpen = false;
+      showToast("ลบห้องแชทในคลังทั้งหมดแล้ว (" + (res.deleted || 0) + " ห้อง)");
+      lastSidebarSig = "";
+      await refresh();
+    };
+
+    window.removeThread = async (id) => {
       const res = await api("/api/threads/" + encodeURIComponent(id), { method: "DELETE" });
       if (!res || res.ok === false) {
         showToast("Error: " + (res?.error || "ลบห้องไม่สำเร็จ"));
@@ -1667,7 +1765,8 @@ const HTML = `<!doctype html>
         activeThreadMeta = null;
         loadedMessages = [];
       }
-      showToast("ลบห้องแชทแล้ว");
+      showToast("ลบห้องแชทถาวรแล้ว");
+      lastSidebarSig = "";
       await refresh();
     };
 
@@ -2261,6 +2360,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "DELETE" && pathname === "/api/threads/archived") {
+      const deleted = deleteAllArchivedThreads();
+      sendJson(res, 200, { ok: true, deleted });
+      return;
+    }
+
     const threadPatchMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
     if (req.method === "PATCH" && threadPatchMatch) {
       const threadId = decodeURIComponent(threadPatchMatch[1]);
@@ -2271,6 +2376,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (typeof body.pinned === "boolean") {
         patch.pinned = body.pinned;
+      }
+      if (typeof body.archived === "boolean") {
+        patch.archived = body.archived;
       }
       if (!Object.keys(patch).length) {
         return sendJson(res, 400, { ok: false, error: "No valid fields to update" });
