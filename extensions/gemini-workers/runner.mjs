@@ -12,6 +12,7 @@ import { runGeminiWebWorker } from "./cdp-driver.mjs";
 import {
   addTaskEvent,
   appendThreadMessage,
+  buildSharedWorkerPrompt,
   buildThreadHandoffContext,
   countRunningTasksForAccount,
   getAccount,
@@ -21,6 +22,7 @@ import {
   getTaskRaw,
   getThreadMeta,
   getUploadsDir,
+  ingestTaskImages,
   listAccounts,
   pickAvailableAccount,
   recordAccountUsage,
@@ -94,24 +96,7 @@ async function notifyUserEvent({ title, text, sessionId = null, accountEmail = n
 }
 
 function buildFailoverPrompt({ taskId: tid, prompt, handoffContext = "", nomsodSessionId = null, mode = "work" }) {
-  if (mode === "chat") {
-    return handoffContext ? `${handoffContext}\n\n${prompt}` : prompt;
-  }
-  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
-  const parts = [
-    `[NOMSOD_WORKER_TASK:${tid}]`,
-    "You are running as a background Gemini Web Worker dispatched by Nomsod.",
-    "Rules:",
-    "- Do NOT call worker_task_dispatch (no nested worker spawning).",
-    "- Execute the task directly using Nomsod MCP tools as needed.",
-    "- If the user asks to generate images, generate and display them directly in this chat (do NOT upload to Google Drive or inspect dashboard source code — the worker captures and renders inline images automatically).",
-    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${tid}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
-  ];
-  if (handoffContext) {
-    parts.push("", handoffContext);
-  }
-  parts.push("", "Task:", prompt);
-  return parts.join("\n");
+  return buildSharedWorkerPrompt({ taskId: tid, prompt, handoffContext, nomsodSessionId, mode });
 }
 
 function extFromMime(mime) {
@@ -454,6 +439,23 @@ try {
       patchReported.resultSummary = [savedImgs.markdownBlock, String(latestBefore.resultSummary || "").trim()]
         .filter(Boolean)
         .join("\n\n");
+    } else if (latestBefore && !String(latestBefore.resultSummary || "").includes("/api/uploads/")) {
+      const ingestRes = await ingestTaskImages(
+        taskId,
+        latestBefore.resultSummary || "",
+        latestBefore.artifactPaths || [],
+        {
+          onWarn: (msg) => {
+            log(`[artifact_warn] ${msg}`);
+            addTaskEvent(taskId, "artifact_warn", msg);
+          },
+        }
+      );
+      if (ingestRes.ingested.length > 0) {
+        log(`Ingested ${ingestRes.ingested.length} image(s) after report: ${ingestRes.ingested.map((x) => x.url).join(", ")}`);
+        addTaskEvent(taskId, "images_ingested", `Ingested ${ingestRes.ingested.length} image(s) post-report`);
+        patchReported.resultSummary = ingestRes.summary;
+      }
     }
     updateTask(taskId, patchReported);
     releaseAccountAfterBrowserClosed(res.usage, null);
@@ -475,7 +477,20 @@ try {
   }
 
   if (res.outcome === "dom_done") {
-    const finalAnswer = mergeOrderedAnswerWithImages(res.answer, savedImgs);
+    let finalAnswer = mergeOrderedAnswerWithImages(res.answer, savedImgs);
+    if (finalAnswer && !finalAnswer.includes("/api/uploads/")) {
+      const ingestRes = await ingestTaskImages(taskId, finalAnswer, [], {
+        onWarn: (msg) => {
+          log(`[artifact_warn] ${msg}`);
+          addTaskEvent(taskId, "artifact_warn", msg);
+        },
+      });
+      if (ingestRes.ingested.length > 0) {
+        log(`Ingested ${ingestRes.ingested.length} preview image(s) in DOM fallback: ${ingestRes.ingested.map((x) => x.url).join(", ")}`);
+        addTaskEvent(taskId, "images_ingested", `Ingested ${ingestRes.ingested.length} preview image(s) from DOM fallback`);
+        finalAnswer = ingestRes.summary;
+      }
+    }
     // Final guard against narrow race with worker_task_report
     if (!isExternallyCompleted()) {
       updateTask(

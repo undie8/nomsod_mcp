@@ -1571,16 +1571,19 @@ export async function runGeminiWebWorker({
       }
       if (isExternallyCompleted?.()) {
         emit("reported", "Worker reported completion directly via worker_task_report");
-        // Wait briefly for Gemini Web to finish rendering its final response & any generated <img> in the DOM
-        const settleDeadline = Date.now() + 14_000;
+        // Wait for Gemini Web to finish rendering its final response & any generated/show_file <img> in the DOM
+        const settleDeadline = Date.now() + 18_000;
+        let idleTicks = 0;
         while (Date.now() < settleDeadline) {
           const cur = await browser.cdp.evalJs(buildReadStateJs()).catch(() => null);
           if (cur?.url) lastTabUrl = cur.url;
           if (cur && !cur.isGenerating) {
-            await sleep(900);
-            break;
+            idleTicks += 1;
+            if (idleTicks >= 2) break;
+          } else {
+            idleTicks = 0;
           }
-          await sleep(800);
+          await sleep(900);
         }
         const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
         const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);
@@ -1688,15 +1691,18 @@ export async function runGeminiWebWorker({
     }
 
     if (isExternallyCompleted?.()) {
-      const settleDeadline = Date.now() + 14_000;
+      const settleDeadline = Date.now() + 18_000;
+      let idleTicks = 0;
       while (Date.now() < settleDeadline) {
         const cur = await browser.cdp.evalJs(buildReadStateJs()).catch(() => null);
         if (cur?.url) lastTabUrl = cur.url;
         if (cur && !cur.isGenerating) {
-          await sleep(900);
-          break;
+          idleTicks += 1;
+          if (idleTicks >= 2) break;
+        } else {
+          idleTicks = 0;
         }
-        await sleep(800);
+        await sleep(900);
       }
       const structured = await browser.cdp.evalJs(buildExtractLastBubbleStructuredJs(), 20_000).catch(() => null);
       const usageRes = await readUsageFromOpenCdp(browser.cdp, 12_000).catch(() => null);

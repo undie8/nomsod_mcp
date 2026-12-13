@@ -14,7 +14,9 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { checkGeminiUsage, killPidTree, launchProfileBrowser } from "./cdp-driver.mjs";
 import {
+  addTaskEvent,
   appendThreadMessage,
+  buildSharedWorkerPrompt,
   countRunningTasks,
   createTask,
   findOrCreateDelegatedThread,
@@ -24,7 +26,7 @@ import {
   getTaskCompact,
   getTaskRaw,
   getThreadMeta,
-  getUploadsDir,
+  ingestTaskImages,
   isProcessAlive,
   listAccounts,
   pickAvailableAccount,
@@ -230,18 +232,7 @@ const TOOLS = [
 ];
 
 function buildWorkerPrompt({ taskId, prompt, nomsodSessionId }) {
-  const sessionHint = nomsodSessionId ? `\n- Linked Nomsod sessionId: ${nomsodSessionId}` : "";
-  return [
-    `[NOMSOD_WORKER_TASK:${taskId}]`,
-    "You are running as a background Gemini Web Worker dispatched by Nomsod.",
-    "Rules:",
-    "- Do NOT call worker_task_dispatch (no nested worker spawning).",
-    "- Execute the task directly using Nomsod MCP tools as needed.",
-    `- When finished (or blocked), report your full, complete result by calling upstream MCP "gemini-workers" tool "worker_task_report" with { taskId: "${taskId}", status: "done" | "blocked", resultSummary: "...", artifactPaths: [...] }.${sessionHint}`,
-    "",
-    "Task:",
-    prompt,
-  ].join("\n");
+  return buildSharedWorkerPrompt({ taskId, prompt, nomsodSessionId, mode: "work" });
 }
 
 function jsonText(obj) {
@@ -449,32 +440,18 @@ async function handleToolCall(name, args = {}) {
         ? args.artifactPaths.map((p) => String(p).trim()).filter(Boolean)
         : [];
 
-      // Auto-ingest local image artifacts (e.g. screenshots, charts) into /api/uploads/ so dashboard renders them inline!
-      const embeddedImgLines = [];
-      if (!resultSummary.includes("/api/uploads/")) {
-        const uploadsDir = getUploadsDir();
-        let imgIdx = 0;
-        for (const p of artifactPaths) {
-          if (imgIdx >= 4) break;
-          const ext = path.extname(p).toLowerCase();
-          if (![".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) continue;
-          try {
-            if (!fs.existsSync(p)) continue;
-            const st = fs.statSync(p);
-            if (!st.isFile() || st.size < 256 || st.size > 20 * 1024 * 1024) continue;
-            const storedName = `art_${taskId}_${imgIdx}${ext}`;
-            fs.copyFileSync(p, path.join(uploadsDir, storedName));
-            const label = path.basename(p).replace(/[\[\]()\r\n]/g, " ");
-            embeddedImgLines.push(`![${label}](/api/uploads/${storedName})`);
-            imgIdx += 1;
-          } catch {
-            // ignore unreadable artifact
-          }
-        }
+      // Auto-ingest local image artifacts or temporary Nomsod preview links into /api/uploads/ so dashboard renders them inline.
+      const ingestRes = await ingestTaskImages(taskId, resultSummary, artifactPaths, {
+        onWarn: (msg) => addTaskEvent(taskId, "artifact_warn", msg),
+      });
+      if (ingestRes.ingested.length > 0) {
+        addTaskEvent(
+          taskId,
+          "images_ingested",
+          `Ingested ${ingestRes.ingested.length} image(s) via ${[...new Set(ingestRes.ingested.map((x) => x.source))].join(",")}`
+        );
       }
-      const enrichedSummary = embeddedImgLines.length
-        ? [embeddedImgLines.join("\n\n"), resultSummary].filter(Boolean).join("\n\n")
-        : resultSummary;
+      const enrichedSummary = ingestRes.summary;
 
       const updated = updateTask(
         taskId,
