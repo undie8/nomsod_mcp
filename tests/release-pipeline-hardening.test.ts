@@ -13,6 +13,7 @@ import { buildLocalNodeNames, matchesLocalNode, renderConvergenceText } from "..
 import { callLocalControlApi, classifyMiniDrift, computeNativeCrateHash, computeNormalizedLockfileHash, countPorcelainZRecords, parseGitLogFilesAfter, parsePorcelainZ, resolveRuntimeControlConfig, stripCargoLockSelfVersion, stripCargoTomlPackageVersion } from "../scripts/release/release-utils.mjs";
 import { signClusterToken } from "../src/shared/cluster-token.js";
 import { PEER_SYNC_TOKEN_PREFIX, sha256Utf8, verifyPeerResponseSig } from "../src/supervisor/cluster-sync-utils.js";
+import { createDistributionPeerResolver } from "../src/supervisor/distribution-peers.js";
 import { UpdateLeaseCoordinator, createClusterUpdateService } from "../src/supervisor/update-coordinator.js";
 
 const execFileAsync = promisify(execFile);
@@ -824,8 +825,115 @@ describe("release & updater script safety invariants", () => {
     expect(src).toContain('/bin/launchctl print "system/com.nomsod.mcp.supervisor"');
     expect(src).toContain("ensure_tunnel_running");
     expect(src).toContain("wait_for_tunnel_ready");
+    expect(src).toContain("HEALTH_DEADLINE=$(( $(date +%s) + 40 ))");
+    expect(src).toContain("within 40s after restart");
     expect(src).toContain("195");
     expect(src).toContain("--body-base64");
+  });
+
+  it("retains recently verified peers in createDistributionPeerResolver across brief restarts until maxAgeMs expires", async () => {
+    let clock = 1_000_000;
+    let peerOnline = true;
+    const resolver = createDistributionPeerResolver(34105, "cluster-test", 5_000, "secret-key", {
+      requireProof: true,
+      now: () => clock,
+      discoverAddresses: async () => ["100.64.0.2"],
+      probePeer: async () => peerOnline
+    });
+
+    expect(await resolver()).toEqual(["http://100.64.0.2:34105"]);
+    expect(resolver.getRecentPeers(180_000)).toEqual(["http://100.64.0.2:34105"]);
+
+    // Peer stops during Supervisor restart and the 5s reachability cache expires.
+    peerOnline = false;
+    clock += 6_000;
+    expect(await resolver()).toEqual([]);
+    resolver.invalidate();
+    expect(await resolver()).toEqual([]);
+    expect(resolver.getRecentPeers(180_000)).toEqual(["http://100.64.0.2:34105"]);
+
+    // Once past maxAgeMs since last verification, peer ages out.
+    clock += 180_001;
+    expect(resolver.getRecentPeers(180_000)).toEqual([]);
+  });
+
+  it("keeps configuredPeers from collapsing to 0 during brief peer restart and expires after TTL", async () => {
+    let clock = 2_000_000;
+    let reachablePeers: string[] = [];
+    let resolverRecentPeers: string[] = ["http://mac-peer:34105"];
+    const peerCalls: Array<{ peer: string; target: string; timeoutMs?: number }> = [];
+
+    const svc = createClusterUpdateService({
+      root: REPO_ROOT,
+      nodeName: "Undie",
+      clusterId: "cluster-test",
+      clusterKey: "secret-key",
+      getPeerUrls: () => reachablePeers,
+      getRecentPeerUrls: () => resolverRecentPeers,
+      getReadyTunnelPeers: () => 0,
+      knownPeerTtlMs: 180_000,
+      now: () => clock,
+      peerJsonRequest: async (peer, _method, target, _body, timeoutMs) => {
+        peerCalls.push({ peer, target, timeoutMs });
+        return null;
+      }
+    });
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      void svc.serveControlHttp(req, res, url).then(handled => {
+        if (!handled) {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const readStatus = async () => {
+        const resp = await fetch(`http://127.0.0.1:${port}/cluster/update-lease`);
+        return (await resp.json()) as { configuredPeers: number; reachablePeers: number };
+      };
+
+      expect(await readStatus()).toMatchObject({ configuredPeers: 1, reachablePeers: 0 });
+
+      const acq = await svc.acquireAcrossCluster("0.4.152");
+      expect(acq.granted).toBe(false);
+      expect(acq.reason).toBe("peer_unreachable");
+      expect(acq.configuredPeers).toBe(1);
+      expect(acq.unreachablePeers).toBe(1);
+      expect(peerCalls).toEqual([
+        { peer: "http://mac-peer:34105", target: "/internal/update-lease/acquire", timeoutMs: 1_500 }
+      ]);
+
+      peerCalls.length = 0;
+      const rel = await svc.releaseAcrossCluster();
+      expect(rel.configuredPeers).toBe(1);
+      expect(rel.peersNotified).toBe(0);
+      expect(peerCalls).toEqual([
+        { peer: "http://mac-peer:34105", target: "/internal/update-lease/release", timeoutMs: 1_500 }
+      ]);
+
+      // External getRecentPeerUrls snapshots must not be re-stamped into an immortal local entry.
+      resolverRecentPeers = [];
+      expect(await readStatus()).toMatchObject({ configuredPeers: 0, reachablePeers: 0 });
+      const grantedAfterExpiry = await svc.acquireAcrossCluster("0.4.152");
+      expect(grantedAfterExpiry.granted).toBe(true);
+      expect(grantedAfterExpiry.configuredPeers).toBe(0);
+
+      // Peers observed directly via getPeerUrls remain retained until knownPeerTtlMs passes.
+      reachablePeers = ["http://mac-peer:34105"];
+      expect(await readStatus()).toMatchObject({ configuredPeers: 1, reachablePeers: 1 });
+      reachablePeers = [];
+      clock += 60_000;
+      expect(await readStatus()).toMatchObject({ configuredPeers: 1, reachablePeers: 0 });
+      clock += 120_001;
+      expect(await readStatus()).toMatchObject({ configuredPeers: 0, reachablePeers: 0 });
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 
   it("relaxes ErrorActionPreference around native git calls in Sync-NomsodDevRepo", () => {

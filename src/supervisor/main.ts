@@ -48,7 +48,7 @@ import { resolveToolAuditPath } from "../gateway/audit-log.js";
 import { SupportRateLimiter, SupportSessionStore } from "./support-sessions.js";
 import type { SupportSessionRecord } from "../shared/support-types.js";
 import { startMacHousekeeping, type MacHousekeepingHandle } from "./mac-housekeeping.js";
-import { createClusterUpdateService } from "./update-coordinator.js";
+import { createClusterUpdateService, DEFAULT_UPDATE_LEASE_TTL_MS } from "./update-coordinator.js";
 import {
   buildVirtualSshDevices as buildVirtualSshDevicesHelper,
   createPeerJsonRequester,
@@ -692,6 +692,7 @@ const updateCoordinator = createClusterUpdateService({
   clusterId,
   clusterKey,
   getPeerUrls: () => resolveAuthenticatedPeersRef().catch(() => [] as string[]),
+  getRecentPeerUrls: () => resolveAuthenticatedPeers.getRecentPeers(DEFAULT_UPDATE_LEASE_TTL_MS),
   peerJsonRequest,
   getReadyTunnelPeers: () => clusterMonitor.current().peers.filter(p => p.reachable && p.tunnelReady).length
 });

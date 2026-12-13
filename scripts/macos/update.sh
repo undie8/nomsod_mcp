@@ -462,7 +462,7 @@ drain_tunnel_for_supervisor_restart() {
 }
 
 wait_for_supervisor_health() {
-  HEALTH_DEADLINE=$(( $(date +%s) + 20 ))
+  HEALTH_DEADLINE=$(( $(date +%s) + 40 ))
   while [ "$(date +%s)" -lt "$HEALTH_DEADLINE" ]; do
     if /usr/bin/curl -fsS --connect-timeout 1 --max-time 2 "http://${GW_HOST}:${GW_PORT}/health" >/dev/null 2>&1; then
       return 0
@@ -700,7 +700,7 @@ case "$ROLE" in
       restart_user_launch_agent com.nomsod.mcp.supervisor "$ROOT/dist/bootstrap/supervisor.js"
     fi
     if ! wait_for_supervisor_health; then
-      log "WARN Supervisor /health did not respond within 20s after restart"
+      log "WARN Supervisor /health did not respond within 40s after restart"
     fi
     ensure_tunnel_running "$TUNNEL_PLIST_CHANGED"
     if [ "${TUNNEL_RESTORED:-0}" = "1" ] && [ "$HUB_LEASE_HELD" = "1" ]; then

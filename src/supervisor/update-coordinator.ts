@@ -17,6 +17,7 @@ const MAX_UPDATE_LEASE_TTL_MS = 600_000;
 const TIE_BREAK_WINDOW_MS = 15_000;
 const DEFAULT_NUDGE_COOLDOWN_MS = 15_000;
 const PEER_REQUEST_TIMEOUT_MS = 3_000;
+const RECENT_PEER_REQUEST_TIMEOUT_MS = 1_500;
 const PEER_BODY_MAX_BYTES = 16 * 1024;
 const CONTROL_BODY_MAX_BYTES = 16 * 1024;
 const MAX_NODE_NAME_LEN = 128;
@@ -178,6 +179,10 @@ export interface ClusterUpdateServiceDeps {
   clusterId: string;
   clusterKey: string;
   getPeerUrls: () => Promise<string[]> | string[];
+  /** Optional snapshot of recently authenticated peer URLs so brief restarts do not collapse peer counts to 0. */
+  getRecentPeerUrls?: () => string[];
+  /** Retention window for peer URLs observed via getPeerUrls (defaults to DEFAULT_UPDATE_LEASE_TTL_MS). */
+  knownPeerTtlMs?: number;
   peerJsonRequest: PeerJsonRequestFn;
   getReadyTunnelPeers: () => number;
   triggerLocalUpdater?: () => { triggered: boolean; reason: string };
@@ -220,8 +225,52 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
   const coordinator = new UpdateLeaseCoordinator({ now });
   const nudgeCooldownMs = deps.nudgeCooldownMs ?? DEFAULT_NUDGE_COOLDOWN_MS;
   const triggerLocal = deps.triggerLocalUpdater ?? (() => defaultTriggerLocalUpdater(deps.root));
+  const knownPeerTtlMs =
+    typeof deps.knownPeerTtlMs === "number" && Number.isFinite(deps.knownPeerTtlMs) && deps.knownPeerTtlMs >= 0
+      ? deps.knownPeerTtlMs
+      : DEFAULT_UPDATE_LEASE_TTL_MS;
+  const knownPeers = new Map<string, number>();
   let lastNudgeAtMs = 0;
   let acquireQueue: Promise<void> = Promise.resolve();
+
+  const resolveLeasePeers = async (): Promise<{
+    reachable: string[];
+    reachableSet: Set<string>;
+    known: string[];
+  }> => {
+    const currentMs = now();
+    const rawReachable = await deps.getPeerUrls();
+    const reachableSet = new Set<string>();
+    for (const entry of rawReachable) {
+      const clean = typeof entry === "string" ? entry.trim() : "";
+      if (clean) reachableSet.add(clean);
+    }
+    for (const [peer, seenAt] of knownPeers) {
+      if (knownPeerTtlMs === 0 || currentMs - seenAt > knownPeerTtlMs) {
+        knownPeers.delete(peer);
+      }
+    }
+    if (knownPeerTtlMs > 0) {
+      for (const peer of reachableSet) {
+        knownPeers.set(peer, currentMs);
+      }
+    }
+    const knownSet = new Set<string>(reachableSet);
+    for (const peer of knownPeers.keys()) {
+      knownSet.add(peer);
+    }
+    if (knownPeerTtlMs > 0 && deps.getRecentPeerUrls) {
+      for (const entry of deps.getRecentPeerUrls()) {
+        const clean = typeof entry === "string" ? entry.trim() : "";
+        if (clean) knownSet.add(clean);
+      }
+    }
+    return {
+      reachable: [...reachableSet],
+      reachableSet,
+      known: [...knownSet]
+    };
+  };
 
   const triggerLocalWithCooldown = (): { triggered: boolean; reason: string; cooldownRemainingMs?: number } => {
     const currentMs = now();
@@ -242,7 +291,7 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
 
   const acquireAcrossClusterInner = async (rawTargetVersion: string, ttlMs?: number) => {
     const targetVersion = sanitizeTextField(rawTargetVersion, MAX_VERSION_LEN) || "unknown";
-    const peerUrls = await deps.getPeerUrls();
+    const { known: peerUrls, reachableSet } = await resolveLeasePeers();
     const configuredPeers = peerUrls.length;
     const acquiredAtMs = now();
     const localAttempt = coordinator.tryAcquire({
@@ -318,16 +367,21 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
         };
         const settledResponses = await Promise.allSettled(
           peerUrls.map(async peer => {
+            const isCurrentlyReachable = reachableSet.has(peer);
+            const reqTimeoutMs = isCurrentlyReachable ? PEER_REQUEST_TIMEOUT_MS : RECENT_PEER_REQUEST_TIMEOUT_MS;
             const res = await deps.peerJsonRequest(
               peer,
               "POST",
               "/internal/update-lease/acquire",
               payload,
-              PEER_REQUEST_TIMEOUT_MS,
+              reqTimeoutMs,
               64 * 1024
             );
             if (res !== null) {
               return { peer, res, isLegacy: false };
+            }
+            if (!isCurrentlyReachable) {
+              return { peer, res: null, isLegacy: false };
             }
             // Older authenticated hubs return an unsigned 404 for unknown routes, which
             // peerJsonRequest discards as null. Probe a known signed route and retry acquire
@@ -549,24 +603,29 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
 
   const releaseAcrossClusterInner = async () => {
     const localResult = coordinator.release(deps.nodeName);
-    const peerUrls = await deps.getPeerUrls();
+    const { known: peerUrls, reachableSet } = await resolveLeasePeers();
     const configuredPeers = peerUrls.length;
     let peersNotified = 0;
     let legacyPeers = 0;
     if (configuredPeers > 0 && deps.clusterKey) {
       const results = await Promise.all(
         peerUrls.map(async peer => {
+          const isCurrentlyReachable = reachableSet.has(peer);
+          const reqTimeoutMs = isCurrentlyReachable ? PEER_REQUEST_TIMEOUT_MS : RECENT_PEER_REQUEST_TIMEOUT_MS;
           const res = await deps.peerJsonRequest(
             peer,
             "POST",
             "/internal/update-lease/release",
             { nodeName: deps.nodeName },
-            PEER_REQUEST_TIMEOUT_MS,
+            reqTimeoutMs,
             32 * 1024
           );
           if (res !== null) {
             if (res.status === 200) return "notified" as const;
             if (res.status === 404) return "legacy" as const;
+            return "failed" as const;
+          }
+          if (!isCurrentlyReachable) {
             return "failed" as const;
           }
           const legacyProbe = await deps.peerJsonRequest(
@@ -613,15 +672,16 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
   const releaseAcrossCluster = () => enqueueLeaseOp(() => releaseAcrossClusterInner());
 
   const nudgePeers = async (reason?: string) => {
-    const peerUrls = await deps.getPeerUrls();
+    const { known: peerUrls, reachableSet } = await resolveLeasePeers();
     const results = await Promise.all(
       peerUrls.map(async peer => {
+        const reqTimeoutMs = reachableSet.has(peer) ? PEER_REQUEST_TIMEOUT_MS : RECENT_PEER_REQUEST_TIMEOUT_MS;
         const res = await deps.peerJsonRequest(
           peer,
           "POST",
           "/internal/update-lease/nudge",
           { fromNode: deps.nodeName, reason: reason || "release_published" },
-          PEER_REQUEST_TIMEOUT_MS,
+          reqTimeoutMs,
           32 * 1024
         );
         if (!res) {
@@ -757,13 +817,14 @@ export function createClusterUpdateService(deps: ClusterUpdateServiceDeps) {
     url: URL
   ): Promise<boolean> => {
     if (req.method === "GET" && url.pathname === "/cluster/update-lease") {
-      const peerUrls = await deps.getPeerUrls();
+      const { known, reachable } = await resolveLeasePeers();
       sendJson(res, 200, {
         ok: true,
         nodeName: deps.nodeName,
         lease: coordinator.current(),
         readyTunnelPeers: deps.getReadyTunnelPeers(),
-        configuredPeers: peerUrls.length
+        configuredPeers: known.length,
+        reachablePeers: reachable.length
       });
       return true;
     }

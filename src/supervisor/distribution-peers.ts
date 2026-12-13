@@ -11,6 +11,12 @@ export interface PeerResolverOptions {
   requireProof?: boolean;
   /** Local hubId to reject self-reflection probes. */
   localHubId?: string;
+  /** Optional clock override for deterministic caching/tests. */
+  now?: () => number;
+  /** Optional peer address discovery override for tests. */
+  discoverAddresses?: () => Promise<string[]>;
+  /** Optional peer authentication probe override for tests. */
+  probePeer?: (base: string) => Promise<boolean>;
 }
 
 export async function isClusterPeer(
@@ -65,8 +71,13 @@ export async function isClusterPeer(
   }
 }
 
+const MAX_RECENT_PEER_RETENTION_MS = 600_000;
+const DEFAULT_RECENT_PEER_MAX_AGE_MS = 180_000;
+
 export type DistributionPeerResolver = (() => Promise<string[]>) & {
   invalidate: () => void;
+  /** Return peer URLs that passed verification within maxAgeMs (even if briefly restarting). */
+  getRecentPeers: (maxAgeMs?: number) => string[];
 };
 
 export function createDistributionPeerResolver(
@@ -76,33 +87,48 @@ export function createDistributionPeerResolver(
   clusterKey?: string,
   options?: PeerResolverOptions
 ): DistributionPeerResolver {
+  const now = options?.now ?? (() => Date.now());
+  const discoverAddresses = options?.discoverAddresses ?? discoverTailscalePeerAddresses;
+  const probePeer =
+    options?.probePeer ?? ((base: string) => isClusterPeer(base, clusterId, clusterKey, options));
   let cached: string[] = [];
   let validUntil = 0;
   let refreshing: Promise<string[]> | undefined;
+  const recentlySeen = new Map<string, number>();
 
   const resolver = (async () => {
-    if (Date.now() < validUntil) return cached;
+    if (now() < validUntil) return cached;
     if (refreshing) return refreshing;
 
     refreshing = (async () => {
       if (options?.requireProof && (!clusterKey || !clusterId)) {
         cached = [];
-        validUntil = Date.now() + cacheMs;
+        recentlySeen.clear();
+        validUntil = now() + cacheMs;
         return cached;
       }
 
-      const bases = (await discoverTailscalePeerAddresses()).map(
+      const bases = (await discoverAddresses()).map(
         address => "http://" + address + ":" + peerPort
       );
 
       const checks = await Promise.all(
-        bases.map(async base =>
-          (await isClusterPeer(base, clusterId, clusterKey, options)) ? base : undefined
-        )
+        bases.map(async base => ((await probePeer(base)) ? base : undefined))
       );
 
-      cached = checks.filter((value): value is string => !!value);
-      validUntil = Date.now() + cacheMs;
+      const verified = checks.filter((value): value is string => !!value);
+      const seenAt = now();
+      for (const [base, ts] of recentlySeen) {
+        if (seenAt - ts > MAX_RECENT_PEER_RETENTION_MS) {
+          recentlySeen.delete(base);
+        }
+      }
+      for (const base of verified) {
+        recentlySeen.set(base, seenAt);
+      }
+
+      cached = verified;
+      validUntil = seenAt + cacheMs;
       return cached;
     })().finally(() => {
       refreshing = undefined;
@@ -113,6 +139,21 @@ export function createDistributionPeerResolver(
 
   resolver.invalidate = () => {
     validUntil = 0;
+  };
+
+  resolver.getRecentPeers = (maxAgeMs = DEFAULT_RECENT_PEER_MAX_AGE_MS): string[] => {
+    if (options?.requireProof && (!clusterKey || !clusterId)) {
+      return [];
+    }
+    const clampedAge = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? maxAgeMs : 0;
+    const cutoff = now() - clampedAge;
+    const result: string[] = [];
+    for (const [base, ts] of recentlySeen) {
+      if (ts >= cutoff) {
+        result.push(base);
+      }
+    }
+    return result.sort();
   };
 
   return resolver;
