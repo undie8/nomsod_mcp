@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import type { BrowserKeyModifier } from "../shared/browser-types.js";
 
 export type FrameTreeNode = {
   frame: { id: string; name?: string; url?: string };
@@ -25,6 +26,15 @@ export function flattenFrameTree(
     }
   }
   return out;
+}
+
+export function safeDiagnosticText(raw: string): string {
+  return String(raw || "").slice(0, 1500)
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, "$1[REDACTED]")
+    .replace(/(Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]")
+    .replace(/((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|authorization|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[SECRET REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[JWT REDACTED]");
 }
 
 export function isTextualMimeType(mimeType: string | undefined, resourceType: string | undefined): boolean {
@@ -55,12 +65,36 @@ const NAMED_BROWSER_KEYS: Record<string, string> = {
   backspace: "Backspace",
   delete: "Delete",
   del: "Delete",
+  insert: "Insert",
+  ins: "Insert",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pgup: "PageUp",
+  pagedown: "PageDown",
+  pgdn: "PageDown",
   arrowleft: "ArrowLeft",
+  left: "ArrowLeft",
   arrowup: "ArrowUp",
+  up: "ArrowUp",
   arrowright: "ArrowRight",
+  right: "ArrowRight",
   arrowdown: "ArrowDown",
+  down: "ArrowDown",
   space: "Space",
-  spacebar: "Space"
+  spacebar: "Space",
+  f1: "F1",
+  f2: "F2",
+  f3: "F3",
+  f4: "F4",
+  f5: "F5",
+  f6: "F6",
+  f7: "F7",
+  f8: "F8",
+  f9: "F9",
+  f10: "F10",
+  f11: "F11",
+  f12: "F12"
 };
 
 export function normalizeBrowserKey(rawKey: string): string {
@@ -70,6 +104,16 @@ export function normalizeBrowserKey(rawKey: string): string {
     return NAMED_BROWSER_KEYS[lower];
   }
   return rawKey;
+}
+
+export function resolveBrowserModifier(
+  modifier: BrowserKeyModifier,
+  platform: NodeJS.Platform = process.platform
+): "Alt" | "Control" | "Meta" | "Shift" {
+  if (modifier === "Mod" || modifier === "Primary") {
+    return platform === "darwin" ? "Meta" : "Control";
+  }
+  return modifier;
 }
 
 export function resolveBrowserSelector(selector: string): string {

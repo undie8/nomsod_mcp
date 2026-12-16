@@ -173,7 +173,18 @@ describe("Centralized owner-trusted Auto Approve policy", () => {
 describe("Published MCP tools/list approval annotations", () => {
   async function inspectTools(autoApproveTools: boolean) {
     const handler = createNomsodMcpHandler(
-      { listDevices: async () => [], request: async () => ({}) },
+      {
+        listDevices: async () => [],
+        request: async () => ({}),
+        createTempMedia: async ({ mimeType, ttlSeconds }) => ({
+          token: "tok_annotation_check_1234",
+          url: "https://mcp.local.test/m/tok_annotation_check_1234",
+          mimeType,
+          bytes: 1,
+          expiresAt: Date.now() + (ttlSeconds ?? 600) * 1000,
+          ttlSeconds: ttlSeconds ?? 600
+        })
+      },
       { autoApproveTools }
     );
     try {
@@ -233,6 +244,7 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(tools.map(t => t.name)).toContain("list_file_backups");
     expect(tools.map(t => t.name)).toContain("restore_file_backup");
     expect(tools.map(t => t.name)).toContain("transfer_file");
+    expect(tools.map(t => t.name)).toContain("create_file_download_link");
     expect(tools.map(t => t.name)).toContain("read_multiple_files");
     expect(tools.map(t => t.name)).toContain("get_file_info");
     expect(tools.map(t => t.name)).toContain("create_directory");
@@ -322,6 +334,8 @@ describe("Published MCP tools/list approval annotations", () => {
     expect(byName.get("restore_file_backup")?.destructiveHint).toBe(true);
     expect(byName.get("transfer_file")?.readOnlyHint).toBe(false);
     expect(byName.get("transfer_file")?.destructiveHint).toBe(true);
+    expect(byName.get("create_file_download_link")?.readOnlyHint).toBe(false);
+    expect(byName.get("create_file_download_link")?.destructiveHint).toBe(false);
     expect(byName.get("read_multiple_files")?.readOnlyHint).toBe(true);
     expect(byName.get("read_multiple_files")?.destructiveHint).toBe(false);
     expect(byName.get("get_file_info")?.readOnlyHint).toBe(true);
@@ -367,6 +381,14 @@ describe("Published MCP tools/list approval annotations", () => {
       {
         listDevices: async () => [],
         request: async () => ({}),
+        createTempMedia: async ({ mimeType, ttlSeconds }) => ({
+          token: "tok_schema_check_12345678",
+          url: "https://mcp.local.test/m/tok_schema_check_12345678",
+          mimeType,
+          bytes: 1,
+          expiresAt: Date.now() + (ttlSeconds ?? 600) * 1000,
+          ttlSeconds: ttlSeconds ?? 600
+        }),
         runtimeStatus: async () => ({}),
         reloadRuntime: async () => ({}),
         rollbackRuntime: async () => ({}),

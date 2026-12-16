@@ -15,6 +15,7 @@ import {
 } from "./browser-profiles.js";
 import type { BrowserRecorder } from "./browser-recorder.js";
 import type { BrowserTargetInfo } from "./browser-chrome-discovery.js";
+import { withExecutionContextRetry } from "./browser-cdp-connection.js";
 import { asCdpRecord, type CdpSendFn } from "./browser-cdp-types.js";
 
 export interface ManagedBrowserLaunchOptions {
@@ -58,13 +59,15 @@ export async function readCurrentUrlAndTitleHelper(
   ctx: Pick<BrowserManagedSessionContext, "send" | "safeUrl">
 ): Promise<{ rawUrl: string; safeUrl: string; title: string }> {
   try {
-    const res = await ctx.send(
-      "Runtime.evaluate",
-      {
-        expression: "({ url: location.href, title: document.title })",
-        returnByValue: true
-      },
-      5000
+    const res = await withExecutionContextRetry(() =>
+      ctx.send(
+        "Runtime.evaluate",
+        {
+          expression: "({ url: location.href, title: document.title })",
+          returnByValue: true
+        },
+        5000
+      )
     );
     const val = asCdpRecord(res?.result?.value);
     const rawUrl = typeof val.url === "string" ? val.url : "about:blank";
@@ -316,8 +319,8 @@ export function executeBrowserRecord(
       return { ...recorder.clear(), action: "clear" };
     case "export":
       return params.format === "skill_md"
-        ? { ...recorder.exportSkillMd(params.skillName), action: "export" }
-        : { ...recorder.exportStepsJson(), action: "export" };
+        ? { ...recorder.exportSkillMd(params.skillName, { includeHttpSteps: params.includeHttpSteps }), action: "export" }
+        : { ...recorder.exportStepsJson({ includeHttpSteps: params.includeHttpSteps }), action: "export" };
     default:
       throw new Error(`Unsupported browser_record action: ${String((params as { action?: unknown })?.action)}`);
   }

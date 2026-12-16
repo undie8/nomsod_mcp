@@ -333,6 +333,188 @@ export function registerFilesystemTools(ctx: ToolRegistrationContext): void {
   );
 
   server.registerTool(
+    "wait_for_screen_change",
+    securedToolConfig(
+      {
+        title: "Wait for screen change",
+        description:
+          "Wait for the screen to visually change using the persistent native capture ring buffer (DXGI on Windows, ScreenCaptureKit on macOS) and optionally return the updated JPEG frame plus dirtyBox/change metrics.",
+        inputSchema: z.object({
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          sinceSeq: z.number().int().min(0).optional().describe("Wait for a frame with seq > sinceSeq (default 0 returns the first captured frame immediately)."),
+          timeoutMs: z.number().int().min(50).max(30000).optional().describe("Maximum time to wait for a visual change in milliseconds (50-30000, default 2000)."),
+          minChangeRatio: z.number().min(0).max(1).optional().describe("Minimum tile change ratio (0.0-1.0) required to trigger (default 0.0015)."),
+          includeImage: z.boolean().optional().describe("If true (default), return standard MCP image content when changed."),
+          displayIndex: z.number().int().min(0).max(16).optional().describe("Optional display index (defaults to primary display)."),
+          maxHeight: z.number().int().min(0).max(4320).optional().describe("Optional max height in pixels for downscaling (0 keeps native resolution; default 900)."),
+          jpegQuality: z.number().int().min(20).max(98).optional().describe("JPEG quality (20-98, default 80)."),
+          ...previewLinkInputFields
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({
+      deviceId,
+      sinceSeq,
+      timeoutMs,
+      minChangeRatio,
+      includeImage,
+      displayIndex,
+      maxHeight,
+      jpegQuality,
+      previewTtlSeconds,
+      oneTimeView,
+      previewMaxViews
+    }) => {
+      const requestTimeoutMs = Math.max(15_000, (timeoutMs ?? 2_000) + 10_000);
+      const res = (await hub.request(
+        deviceId,
+        "desktop.wait_for_screen_change",
+        {
+          sinceSeq,
+          timeoutMs,
+          minChangeRatio,
+          includeImage,
+          displayIndex,
+          maxHeight,
+          jpegQuality
+        },
+        requestTimeoutMs
+      )) as {
+        changed: boolean;
+        seq: number;
+        timedOut?: boolean;
+        waiting?: boolean;
+        capturedAtMs?: number;
+        displayIndex?: number;
+        width?: number;
+        height?: number;
+        originalWidth?: number;
+        originalHeight?: number;
+        hash64?: string;
+        changedTiles?: number;
+        changedRatio?: number;
+        dirtyRectCount?: number;
+        dirtyBox?: { x: number; y: number; w: number; h: number } | null;
+        jpegBytes?: number;
+        mimeType?: string;
+        imageBase64?: string;
+      };
+
+      const { imageBase64, ...meta } = res;
+      if (typeof imageBase64 === "string" && imageBase64.length > 0) {
+        const mimeType = res.mimeType || "image/jpeg";
+        const preview = await tryCreatePreviewLink(
+          imageBase64,
+          mimeType,
+          "screen-change.jpg",
+          { previewTtlSeconds, oneTimeView, previewMaxViews }
+        );
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({ ...meta, ...preview }, null, 2)
+            },
+            {
+              type: "image" as const,
+              data: imageBase64,
+              mimeType
+            }
+          ]
+        };
+      }
+
+      return textResult(meta);
+    }
+  );
+
+  server.registerTool(
+    "crop_screen",
+    securedToolConfig(
+      {
+        title: "Crop region from latest screen frame",
+        description:
+          "Crop a normalized region (0..1000 coordinates) directly from the latest full-resolution raw frame in the native capture ring buffer without re-capturing the screen, returning high-detail JPEG MCP image content.",
+        inputSchema: z.object({
+          deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
+          x: z.number().int().min(0).max(999).describe("Left edge in normalized 0..1000 screen coordinates."),
+          y: z.number().int().min(0).max(999).describe("Top edge in normalized 0..1000 screen coordinates."),
+          w: z.number().int().min(1).max(1000).describe("Width in normalized 0..1000 screen coordinates."),
+          h: z.number().int().min(1).max(1000).describe("Height in normalized 0..1000 screen coordinates."),
+          jpegQuality: z.number().int().min(20).max(98).optional().describe("JPEG quality (20-98, default 85)."),
+          displayIndex: z.number().int().min(0).max(16).optional().describe("Optional display index (defaults to active/primary display)."),
+          ...previewLinkInputFields
+        })
+      },
+      readOnlyAnnotations
+    ),
+    async ({
+      deviceId,
+      x,
+      y,
+      w,
+      h,
+      jpegQuality,
+      displayIndex,
+      previewTtlSeconds,
+      oneTimeView,
+      previewMaxViews
+    }) => {
+      const res = (await hub.request(deviceId, "desktop.crop_screen", {
+        x,
+        y,
+        w,
+        h,
+        jpegQuality,
+        displayIndex
+      })) as {
+        seq: number;
+        width: number;
+        height: number;
+        jpegBytes: number;
+        mimeType: string;
+        imageBase64: string;
+      };
+      if (typeof res?.imageBase64 !== "string" || res.imageBase64.length === 0) {
+        throw new Error("Invalid crop_screen response (missing imageBase64).");
+      }
+      const mimeType = res.mimeType || "image/jpeg";
+      const preview = await tryCreatePreviewLink(
+        res.imageBase64,
+        mimeType,
+        "screen-crop.jpg",
+        { previewTtlSeconds, oneTimeView, previewMaxViews }
+      );
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(
+              {
+                seq: res.seq,
+                rect: { x, y, w, h },
+                width: res.width,
+                height: res.height,
+                jpegBytes: res.jpegBytes,
+                mimeType,
+                ...preview
+              },
+              null,
+              2
+            )
+          },
+          {
+            type: "image" as const,
+            data: res.imageBase64,
+            mimeType
+          }
+        ]
+      };
+    }
+  );
+
+  server.registerTool(
     "patch_text_file",
     securedToolConfig(
       {

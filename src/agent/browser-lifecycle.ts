@@ -1,9 +1,11 @@
 import type {
   BrowserDialogInfo,
   BrowserDialogParams,
-  BrowserDialogResult
+  BrowserDialogResult,
+  BrowserWebVitals
 } from "../shared/browser-types.js";
 import { buildAuditExpression } from "./browser-cdp-scripts.js";
+import { withExecutionContextRetry } from "./browser-cdp-connection.js";
 import type { CdpSendFn } from "./browser-cdp-types.js";
 import type { BrowserTargetInfo } from "./browser-chrome-discovery.js";
 import { launchBrowser, type LaunchedBrowser } from "./browser-launcher.js";
@@ -16,6 +18,7 @@ export interface BrowserAuditResult {
   unlabeledInputs: number;
   unlabeledButtons: number;
   navigationTiming: Record<string, number> | null;
+  webVitals?: BrowserWebVitals;
 }
 
 export interface BrowserEnsureContext {
@@ -110,7 +113,9 @@ export async function executeBrowserAudit(
 ): Promise<BrowserAuditResult> {
   await ensureBrowser();
   const expression = buildAuditExpression();
-  const result = await send("Runtime.evaluate", { expression, returnByValue: true });
+  const result = await withExecutionContextRetry(() =>
+    send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })
+  );
   if (result?.exceptionDetails) throw new Error("Browser audit failed");
   return result.result?.value as BrowserAuditResult;
 }

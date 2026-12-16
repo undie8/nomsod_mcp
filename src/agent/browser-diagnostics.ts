@@ -1,6 +1,8 @@
 import type { BrowserConsoleLog, BrowserDialogInfo } from "../shared/browser-types.js";
 import { safeUrl } from "./browser-chrome-discovery.js";
-import { isTextualMimeType } from "./browser-helpers.js";
+import { isTextualMimeType, safeDiagnosticText } from "./browser-helpers.js";
+import { buildHar12Export, type Har12Export } from "./browser-network-mock.js";
+export { safeDiagnosticText };
 
 export type BrowserNetworkRecord = {
   requestId: string;
@@ -14,15 +16,6 @@ export type BrowserNetworkRecord = {
   body?: string;
   bodyTruncated?: boolean;
 };
-
-export function safeDiagnosticText(raw: string): string {
-  return String(raw || "").slice(0, 1500)
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, "$1[REDACTED]")
-    .replace(/(Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]")
-    .replace(/((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|authorization|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[SECRET REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[JWT REDACTED]");
-}
 
 type CdpRecord = Record<string, unknown>;
 
@@ -40,6 +33,22 @@ export interface BrowserDiagnosticsSink {
   deleteInflightRequest(requestId: string): void;
   touchNetworkActivity(now: number): void;
   rememberRequest(requestId: string, change: Record<string, unknown>): void;
+  onHttpRequestCaptured?(req: {
+    requestId: string;
+    method: string;
+    url: string;
+    type?: string;
+    headers?: Record<string, string>;
+    postData?: string;
+  }): void;
+  onHttpResponseCaptured?(res: {
+    requestId: string;
+    url: string;
+    status?: number;
+    mimeType?: string;
+  }): void;
+  onHttpLoadingFinished?(requestId: string): void;
+  onHttpLoadingFailed?(requestId: string): void;
   pushConsoleLog(entry: BrowserConsoleLog, isError: boolean): void;
 }
 
@@ -103,23 +112,52 @@ export function bindBrowserDiagnostics(sink: BrowserDiagnosticsSink): void {
     const request = asRecord(params.request);
     sink.setInflightRequest(requestId, now);
     sink.touchNetworkActivity(now);
+    const rawUrl = String(request?.url || "");
+    const method = typeof request?.method === "string" ? request.method : "GET";
+    const reqType = typeof params.type === "string" ? params.type : "Other";
     sink.rememberRequest(requestId, {
-      url: safeUrl(String(request?.url || "")),
-      method: typeof request?.method === "string" ? request.method : "GET",
-      type: typeof params.type === "string" ? params.type : "Other",
+      url: safeUrl(rawUrl),
+      method,
+      type: reqType,
       timestamp: now
     });
+    if (sink.onHttpRequestCaptured && (reqType === "Fetch" || reqType === "XHR")) {
+      const rawHeaders = asRecord(request?.headers);
+      const headers: Record<string, string> = {};
+      if (rawHeaders) {
+        for (const [k, v] of Object.entries(rawHeaders)) {
+          if (typeof v === "string") headers[k] = v;
+        }
+      }
+      sink.onHttpRequestCaptured({
+        requestId,
+        method,
+        url: rawUrl,
+        type: reqType,
+        headers,
+        ...(typeof request?.postData === "string" ? { postData: request.postData } : {})
+      });
+    }
   });
   sink.on("Network.responseReceived", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
     const response = asRecord(params.response);
     sink.touchNetworkActivity(Date.now());
+    const rawUrl = String(response?.url || "");
+    const status = typeof response?.status === "number" ? response.status : undefined;
+    const mimeType = typeof response?.mimeType === "string" ? response.mimeType : undefined;
     sink.rememberRequest(requestId, {
-      url: safeUrl(String(response?.url || "")),
-      status: typeof response?.status === "number" ? response.status : undefined,
-      mimeType: typeof response?.mimeType === "string" ? response.mimeType : undefined,
+      url: safeUrl(rawUrl),
+      status,
+      mimeType,
       type: typeof params.type === "string" ? params.type : "Other"
+    });
+    sink.onHttpResponseCaptured?.({
+      requestId,
+      url: rawUrl,
+      status,
+      mimeType
     });
   });
   sink.on("Network.loadingFinished", (params) => {
@@ -127,12 +165,14 @@ export function bindBrowserDiagnostics(sink: BrowserDiagnosticsSink): void {
     if (!requestId) return;
     sink.deleteInflightRequest(requestId);
     sink.touchNetworkActivity(Date.now());
+    sink.onHttpLoadingFinished?.(requestId);
   });
   sink.on("Network.loadingFailed", (params) => {
     const requestId = String(params.requestId || "");
     if (!requestId) return;
     sink.deleteInflightRequest(requestId);
     sink.touchNetworkActivity(Date.now());
+    sink.onHttpLoadingFailed?.(requestId);
     sink.rememberRequest(requestId, {
       error: safeDiagnosticText(String(params.errorText || "Network loading failed")).slice(0, 250)
     });
@@ -146,9 +186,10 @@ export async function collectNetworkMessages(
     limit?: number;
     includeBodies?: boolean;
     maxBodyBytes?: number;
+    format?: "json" | "har";
   },
   send: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>
-): Promise<{ count: number; requests: BrowserNetworkRecord[] }> {
+): Promise<{ count: number; requests: BrowserNetworkRecord[]; har?: Har12Export }> {
   const requests = params.failuresOnly
     ? networkRequests.filter(x => (x.status ?? 0) >= 400 || Boolean(x.error))
     : networkRequests;
@@ -182,6 +223,24 @@ export async function collectNetworkMessages(
         // Response body may have been evicted by Chromium or unavailable for redirects/preflights.
       }
     }
+  }
+
+  if (params.format === "har") {
+    let pageTitle = "";
+    try {
+      const titleRes = asRecord(await send("Runtime.evaluate", { expression: "document.title", returnByValue: true }, 2000));
+      const titleVal = asRecord(titleRes?.result)?.value;
+      if (typeof titleVal === "string") {
+        pageTitle = titleVal;
+      }
+    } catch {
+      // Best-effort page title lookup for HAR metadata
+    }
+    return {
+      count: requests.length,
+      requests: sliced,
+      har: buildHar12Export(sliced, pageTitle)
+    };
   }
 
   return { count: requests.length, requests: sliced };

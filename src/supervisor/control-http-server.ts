@@ -426,7 +426,8 @@ export function createControlHttpServer(deps: ControlHttpServerDeps): http.Serve
       }
 
       if (req.method === "POST" && url.pathname === "/temp-media") {
-        const body = await readJsonBody(req, 20 * 1024 * 1024);
+        // 15 MiB binary encodes to 20 MiB base64 exactly; allow 1 MiB headroom for JSON framing.
+        const body = await readJsonBody(req, 21 * 1024 * 1024);
         const created = tempMedia.create({
           base64: String(body.base64 || ""),
           mimeType: String(body.mimeType || "image/png"),

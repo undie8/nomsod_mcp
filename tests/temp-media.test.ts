@@ -182,6 +182,61 @@ describe("TempMediaStore", () => {
     const secondGet = await fetch(`${localBase}/m/${created.token}`);
     expect(secondGet.status).toBe(404);
   });
+
+  it("emits RFC 5987 UTF-8 filename* alongside ASCII fallback for Thai PDFs directly and across peer proxy", async () => {
+    const peerStore = new TempMediaStore({
+      publicBase: TEST_PUBLIC_BASE,
+      sweepIntervalMs: 0
+    });
+    const localStore = new TempMediaStore({
+      publicBase: TEST_PUBLIC_BASE,
+      sweepIntervalMs: 0
+    });
+    cleanup.push(() => peerStore.stop(), () => localStore.stop());
+
+    const thaiName = "สรุปผลการแข่งขัน_ศิลปหัตถกรรม74_2569.pdf";
+    const created = peerStore.create({
+      base64: Buffer.from("%PDF-1.7-test").toString("base64"),
+      mimeType: "application/pdf",
+      filename: thaiName
+    });
+    const pureThai = peerStore.create({
+      base64: Buffer.from("%PDF-1.7-pure").toString("base64"),
+      mimeType: "application/pdf",
+      filename: "รายงาน.pdf"
+    });
+    const hostile = peerStore.create({
+      base64: Buffer.from("data").toString("base64"),
+      mimeType: "application/octet-stream",
+      filename: "../../evil;\r\n\"bad'name\".zip"
+    });
+
+    const peerBase = await startTempMediaServer(peerStore);
+    const localBase = await startTempMediaServer(localStore, async () => [peerBase]);
+
+    const expectedEncoded = encodeURIComponent(thaiName);
+    const directRes = await fetch(`${peerBase}/m/${created.token}`);
+    expect(directRes.status).toBe(200);
+    expect(directRes.headers.get("content-type")).toBe("application/pdf");
+    const directDisp = directRes.headers.get("content-disposition") || "";
+    expect(directDisp).toBe(`attachment; filename="74_2569.pdf"; filename*=UTF-8''${expectedEncoded}`);
+
+    const proxiedRes = await fetch(`${localBase}/m/${created.token}`);
+    expect(proxiedRes.status).toBe(200);
+    expect(proxiedRes.headers.get("content-disposition")).toBe(directDisp);
+
+    const pureThaiRes = await fetch(`${peerBase}/m/${pureThai.token}`);
+    expect(pureThaiRes.headers.get("content-disposition")).toBe(
+      `attachment; filename="download.pdf"; filename*=UTF-8''${encodeURIComponent("รายงาน.pdf")}`
+    );
+
+    const hostileRes = await fetch(`${peerBase}/m/${hostile.token}`);
+    const hostileDisp = hostileRes.headers.get("content-disposition") || "";
+    expect(hostileDisp).toContain("attachment; filename=");
+    expect(hostileDisp).toContain(".zip");
+    expect(hostileDisp).not.toMatch(/[\r\n/\\]/);
+    expect(hostileDisp).not.toContain("..");
+  });
 });
 
 describe("MCP visual tools temporary preview links", () => {

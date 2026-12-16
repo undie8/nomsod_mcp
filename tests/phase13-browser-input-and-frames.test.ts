@@ -134,7 +134,7 @@ describe("Phase 13: Extracted browser frame, snapshot & input action modules", (
     expect(keyRes).toEqual({ ok: true, key: "Enter" });
     expect(sent[0]).toEqual({
       method: "Input.dispatchKeyEvent",
-      params: { type: "keyDown", key: "Enter", modifiers: 10, windowsVirtualKeyCode: 13 }
+      params: { type: "keyDown", key: "Enter", code: "Enter", modifiers: 10, windowsVirtualKeyCode: 13 }
     });
     expect(recordStep).toHaveBeenCalledWith({ action: "keypress", key: "Enter", modifiers: ["Control", "Shift"] });
 

@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { WorkersExtensionManager } from "../src/agent/workers-extension-manager.js";
+import { resolveDashboardNodeExecutable, WorkersExtensionManager } from "../src/agent/workers-extension-manager.js";
 
 const tempDirs: string[] = [];
 const managers: WorkersExtensionManager[] = [];
@@ -150,5 +150,35 @@ describe("WorkersExtensionManager", () => {
     await new Promise(resolve => setTimeout(resolve, 400));
     const afterSame = await fetchHealth(port);
     expect(afterSame?.pid).toBe(newHealth.pid);
+  });
+});
+
+describe("resolveDashboardNodeExecutable", () => {
+  const versionedWinExec = "C:\\Users\\test\\AppData\\Local\\Nomsod MCP\\.runtime\\roles\\0.4.154\\Nomsod MCP Agent.exe";
+
+  it("prefers system node.exe on Windows when present and respects ProgramFiles", () => {
+    const expectedDefault = "C:\\Program Files\\nodejs\\node.exe";
+    expect(
+      resolveDashboardNodeExecutable("win32", {}, target => target === expectedDefault, versionedWinExec)
+    ).toBe(expectedDefault);
+
+    const expectedCustom = "D:\\Program Files\\nodejs\\node.exe";
+    expect(
+      resolveDashboardNodeExecutable(
+        "win32",
+        { ProgramFiles: "D:\\Program Files" },
+        target => target === expectedCustom,
+        versionedWinExec
+      )
+    ).toBe(expectedCustom);
+  });
+
+  it("falls back to execPath on Windows when system node.exe is absent", () => {
+    expect(resolveDashboardNodeExecutable("win32", {}, () => false, versionedWinExec)).toBe(versionedWinExec);
+  });
+
+  it("always returns execPath on non-Windows platforms", () => {
+    expect(resolveDashboardNodeExecutable("darwin", {}, () => true, "/opt/nomsod/node")).toBe("/opt/nomsod/node");
+    expect(resolveDashboardNodeExecutable("linux", {}, () => true, "/usr/local/bin/node")).toBe("/usr/local/bin/node");
   });
 });

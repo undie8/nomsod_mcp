@@ -1,3 +1,8 @@
+import {
+  cropScreenAction,
+  triggerCaptureBurstBestEffort,
+  waitForScreenChangeAction
+} from "./capture-helper.js";
 import { cuaManager } from "./cua-helper.js";
 import {
   desktopClick,
@@ -46,6 +51,9 @@ export interface DesktopActionDeps {
   getImageDimensionsFromBase64: typeof getImageDimensionsFromBase64;
   extractAnnotatableBoxes: typeof extractAnnotatableBoxes;
   annotateImageWithBoxes: typeof annotateImageWithBoxes;
+  triggerCaptureBurst?: (durationMs?: number) => void;
+  waitForScreenChange?: typeof waitForScreenChangeAction;
+  cropScreen?: typeof cropScreenAction;
 }
 
 const defaultDesktopActionDeps: DesktopActionDeps = {
@@ -61,7 +69,10 @@ const defaultDesktopActionDeps: DesktopActionDeps = {
   mapImageToDesktopCoords,
   getImageDimensionsFromBase64,
   extractAnnotatableBoxes,
-  annotateImageWithBoxes
+  annotateImageWithBoxes,
+  triggerCaptureBurst: triggerCaptureBurstBestEffort,
+  waitForScreenChange: waitForScreenChangeAction,
+  cropScreen: cropScreenAction
 };
 
 export async function executeDesktopAction(
@@ -76,6 +87,61 @@ export async function executeDesktopAction(
       const format = params.format === "jpeg" ? "jpeg" : params.format === "png" ? "png" : undefined;
       const quality = typeof params.quality === "number" ? params.quality : undefined;
       return deps.captureScreenshot({ screenMode, maxEdge, format, quality });
+    }
+
+    case "desktop.wait_for_screen_change": {
+      const sinceSeq = typeof params.sinceSeq === "number" ? Math.trunc(params.sinceSeq) : 0;
+      const timeoutMs = typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined;
+      const minChangeRatio =
+        typeof params.minChangeRatio === "number" && Number.isFinite(params.minChangeRatio)
+          ? params.minChangeRatio
+          : undefined;
+      const includeImage = typeof params.includeImage === "boolean" ? params.includeImage : true;
+      const displayIndex =
+        typeof params.displayIndex === "number" && Number.isFinite(params.displayIndex)
+          ? Math.max(0, Math.trunc(params.displayIndex))
+          : undefined;
+      const maxHeight =
+        typeof params.maxHeight === "number" && Number.isFinite(params.maxHeight)
+          ? Math.max(0, Math.trunc(params.maxHeight))
+          : undefined;
+      const jpegQuality =
+        typeof params.jpegQuality === "number" && Number.isFinite(params.jpegQuality)
+          ? Math.trunc(params.jpegQuality)
+          : undefined;
+      const waitFn = deps.waitForScreenChange ?? waitForScreenChangeAction;
+      return waitFn({
+        sinceSeq,
+        timeoutMs,
+        minChangeRatio,
+        includeImage,
+        displayIndex,
+        maxHeight,
+        jpegQuality
+      });
+    }
+
+    case "desktop.crop_screen": {
+      const x = typeof params.x === "number" && Number.isFinite(params.x) ? Math.trunc(params.x) : NaN;
+      const y = typeof params.y === "number" && Number.isFinite(params.y) ? Math.trunc(params.y) : NaN;
+      const w = typeof params.w === "number" && Number.isFinite(params.w) ? Math.trunc(params.w) : NaN;
+      const h = typeof params.h === "number" && Number.isFinite(params.h) ? Math.trunc(params.h) : NaN;
+      if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(w) || !Number.isInteger(h)) {
+        throw new Error("x, y, w, and h must be integers in normalized 0..1000 screen coordinates");
+      }
+      if (w < 1 || h < 1) {
+        throw new Error("w and h must be >= 1");
+      }
+      const jpegQuality =
+        typeof params.jpegQuality === "number" && Number.isFinite(params.jpegQuality)
+          ? Math.trunc(params.jpegQuality)
+          : undefined;
+      const displayIndex =
+        typeof params.displayIndex === "number" && Number.isFinite(params.displayIndex)
+          ? Math.max(0, Math.trunc(params.displayIndex))
+          : undefined;
+      const cropFn = deps.cropScreen ?? cropScreenAction;
+      return cropFn({ x, y, w, h, jpegQuality, displayIndex });
     }
 
     case "desktop.click": {
@@ -142,7 +208,7 @@ export async function executeDesktopAction(
             : undefined;
         const action =
           explicitAction ?? (params.double === true ? "double_click" : "click");
-        return deps.cua.click({
+        const res = await deps.cua.click({
           pid,
           windowId,
           targetKind,
@@ -154,11 +220,14 @@ export async function executeDesktopAction(
           deliveryMode,
           session: typeof params.session === "string" && params.session ? params.session : undefined
         });
+        deps.triggerCaptureBurst?.(1_500);
+        return res;
       }
 
       const button = params.button === "right" || params.button === "middle" ? params.button : "left";
       const double = Boolean(params.double);
       const clickResult = await deps.desktopClick({ x: mappedX, y: mappedY, button, double });
+      deps.triggerCaptureBurst?.(1_500);
       return mappedCoordinates ? { ...clickResult, mappedCoordinates } : clickResult;
     }
 
@@ -231,7 +300,7 @@ export async function executeDesktopAction(
         params.engine !== "legacy" &&
         (Boolean(elementToken) || pid !== undefined || windowId !== undefined || deliveryMode !== undefined || params.engine === "background");
       if (useBackgroundEngine) {
-        return deps.cua.typeText({
+        const res = await deps.cua.typeText({
           text,
           pid,
           windowId,
@@ -239,8 +308,12 @@ export async function executeDesktopAction(
           deliveryMode,
           session: typeof params.session === "string" && params.session ? params.session : undefined
         });
+        deps.triggerCaptureBurst?.(1_500);
+        return res;
       }
-      return deps.desktopType({ text, delayMs });
+      const typeResult = await deps.desktopType({ text, delayMs });
+      deps.triggerCaptureBurst?.(1_500);
+      return typeResult;
     }
 
     case "desktop.key_press": {
@@ -265,7 +338,7 @@ export async function executeDesktopAction(
         params.engine !== "legacy" &&
         (Boolean(elementToken) || pid !== undefined || windowId !== undefined || deliveryMode !== undefined || params.engine === "background");
       if (useBackgroundEngine) {
-        return deps.cua.keyPress({
+        const res = await deps.cua.keyPress({
           key,
           modifiers,
           pid,
@@ -274,8 +347,12 @@ export async function executeDesktopAction(
           deliveryMode,
           session: typeof params.session === "string" && params.session ? params.session : undefined
         });
+        deps.triggerCaptureBurst?.(1_500);
+        return res;
       }
-      return deps.desktopKeyPress({ key, modifiers });
+      const keyResult = await deps.desktopKeyPress({ key, modifiers });
+      deps.triggerCaptureBurst?.(1_500);
+      return keyResult;
     }
 
     case "desktop.list_windows": {
@@ -346,7 +423,9 @@ export async function executeDesktopAction(
       const id = typeof params.id === "number" || typeof params.id === "string" ? params.id : undefined;
       const title = typeof params.title === "string" ? params.title : undefined;
       const processName = typeof params.processName === "string" ? params.processName : undefined;
-      return deps.desktopFocusWindow({ id, title, processName });
+      const focusResult = await deps.desktopFocusWindow({ id, title, processName });
+      deps.triggerCaptureBurst?.(1_500);
+      return focusResult;
     }
 
     case "desktop.status":
@@ -503,7 +582,7 @@ export async function executeDesktopAction(
         params.observe && typeof params.observe === "object" && !Array.isArray(params.observe)
           ? (params.observe as Record<string, unknown>)
           : undefined;
-      return deps.cua.runSteps({
+      const res = await deps.cua.runSteps({
         steps,
         app: typeof params.app === "string" && params.app ? params.app : undefined,
         window: typeof params.window === "string" && params.window ? params.window : undefined,
@@ -517,6 +596,8 @@ export async function executeDesktopAction(
         session: typeof params.session === "string" && params.session ? params.session : undefined,
         timeoutMs: typeof params.timeoutMs === "number" ? Math.trunc(params.timeoutMs) : undefined
       });
+      deps.triggerCaptureBurst?.(2_000);
+      return res;
     }
 
     case "desktop.run_script":

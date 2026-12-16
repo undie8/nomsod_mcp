@@ -1,8 +1,20 @@
 import path from "node:path";
-import type { BrowserSemanticTarget, BrowserStep } from "../shared/browser-types.js";
+import type {
+  BrowserRecordedHttpStep,
+  BrowserSemanticTarget,
+  BrowserStep
+} from "../shared/browser-types.js";
 import type { RefSnapshotMeta } from "./browser-dom-helpers.js";
 
 const MAX_RECORDED_STEPS = 32;
+const MAX_RECORDED_HTTP_STEPS = 32;
+const ALLOWED_RECORDED_HEADERS = new Set([
+  "content-type",
+  "accept",
+  "accept-language",
+  "x-requested-with"
+]);
+const STATIC_ASSET_URL_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|woff2?|ttf|eot|map|mp4|webm|mp3)(?:\?|$)/i;
 
 const SENSITIVE_FIELD_RE =
   /pass(?:word|wd|code|phrase)?|pwd|otp|totp|2fa|mfa|pin|secret|token|api[_-]?key|cvv|cvc|card|ssn/i;
@@ -119,6 +131,7 @@ export class BrowserRecorder {
   private redactAllInputs = false;
   private startedAt: string | null = null;
   private entries: RecordedStepMeta[] = [];
+  private httpSteps: BrowserRecordedHttpStep[] = [];
 
   public isActive(): boolean {
     return this.active;
@@ -129,16 +142,19 @@ export class BrowserRecorder {
     recording: boolean;
     redactAllInputs: boolean;
     stepCount: number;
+    httpStepCount: number;
   } {
     this.active = true;
     this.redactAllInputs = options.redactAllInputs === true;
     this.startedAt = new Date().toISOString();
     this.entries = [];
+    this.httpSteps = [];
     return {
       ok: true,
       recording: true,
       redactAllInputs: this.redactAllInputs,
-      stepCount: 0
+      stepCount: 0,
+      httpStepCount: 0
     };
   }
 
@@ -146,6 +162,7 @@ export class BrowserRecorder {
     ok: boolean;
     recording: boolean;
     stepCount: number;
+    httpStepCount: number;
     fragileCount: number;
   } {
     this.active = false;
@@ -153,13 +170,15 @@ export class BrowserRecorder {
       ok: true,
       recording: false,
       stepCount: this.entries.length,
+      httpStepCount: this.httpSteps.length,
       fragileCount: this.entries.filter(e => e.fragile).length
     };
   }
 
-  public clear(): { ok: boolean; recording: boolean; stepCount: number } {
+  public clear(): { ok: boolean; recording: boolean; stepCount: number; httpStepCount: number } {
     this.entries = [];
-    return { ok: true, recording: this.active, stepCount: 0 };
+    this.httpSteps = [];
+    return { ok: true, recording: this.active, stepCount: 0, httpStepCount: 0 };
   }
 
   public status(): {
@@ -168,6 +187,7 @@ export class BrowserRecorder {
     redactAllInputs: boolean;
     startedAt: string | null;
     stepCount: number;
+    httpStepCount: number;
     maxSteps: number;
     fragileCount: number;
   } {
@@ -177,9 +197,118 @@ export class BrowserRecorder {
       redactAllInputs: this.redactAllInputs,
       startedAt: this.startedAt,
       stepCount: this.entries.length,
+      httpStepCount: this.httpSteps.length,
       maxSteps: MAX_RECORDED_STEPS,
       fragileCount: this.entries.filter(e => e.fragile).length
     };
+  }
+
+  private sanitizeJsonBodyTemplate(value: unknown, depth = 0): unknown {
+    if (depth > 6) return "[redacted-depth-limit]";
+    if (typeof value === "string") {
+      return this.redactAllInputs || looksLikeSecretValue(value) ? "{{SECRET:value}}" : value;
+    }
+    if (Array.isArray(value)) {
+      return value.slice(0, 50).map(item => this.sanitizeJsonBodyTemplate(item, depth + 1));
+    }
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (isSensitiveFieldHint(k)) {
+          out[k] = `{{SECRET:${sanitizeFieldToken(k)}}}`;
+        } else {
+          out[k] = this.sanitizeJsonBodyTemplate(v, depth + 1);
+        }
+      }
+      return out;
+    }
+    return value;
+  }
+
+  public recordHttpRequest(raw: {
+    method?: string;
+    url: string;
+    headers?: Record<string, string>;
+    postData?: string;
+    status?: number;
+    responseBody?: string;
+  }): void {
+    if (!this.active) return;
+    const rawUrl = (raw.url || "").trim();
+    if (!/^https?:\/\//i.test(rawUrl) || STATIC_ASSET_URL_RE.test(rawUrl)) return;
+    const clean = sanitizeRecordedUrl(rawUrl);
+    const method = (raw.method || "GET").trim().toUpperCase();
+
+    const safeHeaders: Record<string, string> = {};
+    if (raw.headers) {
+      for (const [k, v] of Object.entries(raw.headers)) {
+        const lower = k.toLowerCase();
+        if (!ALLOWED_RECORDED_HEADERS.has(lower)) continue;
+        if (typeof v !== "string" || !v.trim() || looksLikeSecretValue(v)) continue;
+        safeHeaders[lower] = v.trim().slice(0, 256);
+      }
+    }
+
+    let bodyTemplate: unknown;
+    if (typeof raw.postData === "string" && raw.postData.trim().length > 0 && raw.postData.length <= 32_768) {
+      const contentType = (safeHeaders["content-type"] || "").toLowerCase();
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        const parsedForm = new URLSearchParams(raw.postData);
+        const sanitizedForm = new URLSearchParams();
+        for (const [k, v] of parsedForm.entries()) {
+          if (this.redactAllInputs || isSensitiveFieldHint(k) || looksLikeSecretValue(v)) {
+            sanitizedForm.append(k, `{{SECRET:${sanitizeFieldToken(k)}}}`);
+          } else {
+            sanitizedForm.append(k, v);
+          }
+        }
+        bodyTemplate = sanitizedForm.toString().slice(0, 2048);
+      } else {
+        try {
+          const parsed = JSON.parse(raw.postData) as unknown;
+          bodyTemplate = this.sanitizeJsonBodyTemplate(parsed);
+        } catch {
+          // Drop unrecognized non-JSON payloads when redacting all inputs or when sensitive patterns appear
+          if (
+            !this.redactAllInputs &&
+            !looksLikeSecretValue(raw.postData) &&
+            !isSensitiveFieldHint(raw.postData)
+          ) {
+            bodyTemplate = raw.postData.slice(0, 1024);
+          }
+        }
+      }
+    }
+
+    const expectedStatusClass =
+      typeof raw.status === "number" && Number.isInteger(raw.status) && raw.status >= 100 && raw.status <= 599
+        ? Math.floor(raw.status / 100)
+        : undefined;
+
+    let expectedTopLevelKeys: string[] | undefined;
+    if (typeof raw.responseBody === "string" && raw.responseBody.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw.responseBody) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const keys = Object.keys(parsed as Record<string, unknown>).slice(0, 32);
+          if (keys.length > 0) expectedTopLevelKeys = keys;
+        }
+      } catch {}
+    }
+
+    const step: BrowserRecordedHttpStep = {
+      method,
+      urlTemplate: clean.url,
+      ...(Object.keys(safeHeaders).length > 0 ? { headers: safeHeaders } : {}),
+      ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
+      ...(expectedStatusClass !== undefined ? { expectedStatusClass } : {}),
+      ...(expectedTopLevelKeys ? { expectedTopLevelKeys } : {})
+    };
+
+    if (this.httpSteps.length >= MAX_RECORDED_HTTP_STEPS) {
+      this.httpSteps.shift();
+    }
+    this.httpSteps.push(step);
   }
 
   public recordStep(rawStep: BrowserStep, ctx: RecordCaptureContext = {}): void {
@@ -356,29 +485,38 @@ export class BrowserRecorder {
     this.entries.push({ step, fragile, redacted });
   }
 
-  public exportStepsJson(): {
+  public exportStepsJson(options: { includeHttpSteps?: boolean } = {}): {
     ok: boolean;
     format: "steps_json";
     stepCount: number;
+    httpStepCount?: number;
     fragileCount: number;
     redactedCount: number;
     steps: BrowserStep[];
+    httpSteps?: BrowserRecordedHttpStep[];
   } {
+    const includeHttp = options.includeHttpSteps !== false && this.httpSteps.length > 0;
     return {
       ok: true,
       format: "steps_json",
       stepCount: this.entries.length,
+      ...(includeHttp ? { httpStepCount: this.httpSteps.length } : {}),
       fragileCount: this.entries.filter(e => e.fragile).length,
       redactedCount: this.entries.filter(e => e.redacted).length,
-      steps: this.entries.map(e => e.step)
+      steps: this.entries.map(e => e.step),
+      ...(includeHttp ? { httpSteps: [...this.httpSteps] } : {})
     };
   }
 
-  public exportSkillMd(rawSkillName?: string): {
+  public exportSkillMd(
+    rawSkillName?: string,
+    options: { includeHttpSteps?: boolean } = {}
+  ): {
     ok: boolean;
     format: "skill_md";
     skillName: string;
     stepCount: number;
+    httpStepCount?: number;
     fragileCount: number;
     redactedCount: number;
     content: string;
@@ -390,7 +528,11 @@ export class BrowserRecorder {
       .slice(0, 48) || "recorded-browser-workflow";
 
     const steps = this.entries.map(e => e.step);
-    const jsonBlock = JSON.stringify({ steps, observe: "compact" }, null, 2).replace(/```/g, "\\`\\`\\`");
+    const includeHttp = options.includeHttpSteps !== false && this.httpSteps.length > 0;
+    const payload = includeHttp
+      ? { httpSteps: this.httpSteps, browserSteps: steps, observe: "compact" }
+      : { steps, observe: "compact" };
+    const jsonBlock = JSON.stringify(payload, null, 2).replace(/```/g, "\\`\\`\\`");
     const fragileCount = this.entries.filter(e => e.fragile).length;
     const redactedCount = this.entries.filter(e => e.redacted).length;
 
@@ -402,7 +544,9 @@ export class BrowserRecorder {
       "",
       `# ${safeName}`,
       "",
-      "Replay this workflow with `browser_run_steps` after replacing any `{{SECRET:...}}` or `{{FILE:...}}` placeholders with real values at runtime.",
+      includeHttp
+        ? "Replay this workflow with `browser_replay_flow` (HTTP-first with browser fallback) or `browser_run_steps` after replacing any `{{SECRET:...}}` or `{{FILE:...}}` placeholders with real values at runtime."
+        : "Replay this workflow with `browser_run_steps` after replacing any `{{SECRET:...}}` or `{{FILE:...}}` placeholders with real values at runtime.",
       ...(fragileCount > 0
         ? ["", `> Note: ${fragileCount} step(s) use viewport coordinates (\`clickAt\`) and may need semantic \`target\` selectors if layout changes.`]
         : []),
@@ -418,6 +562,7 @@ export class BrowserRecorder {
       format: "skill_md",
       skillName: safeName,
       stepCount: steps.length,
+      ...(includeHttp ? { httpStepCount: this.httpSteps.length } : {}),
       fragileCount,
       redactedCount,
       content: lines.join("\n")

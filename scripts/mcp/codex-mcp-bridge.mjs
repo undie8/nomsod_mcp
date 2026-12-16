@@ -7,7 +7,7 @@
  * `codex exec resume`, and `codex login status` as standard MCP tools so
  * Nomsod Hub can call Codex CLI on any connected macOS or Windows node.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,23 +20,69 @@ const SERVER_INFO = {
 
 const PROTOCOL_VERSION = "2024-11-05";
 
+function resolveWindowsCodexBinary(home) {
+  const codexHome = process.env.CODEX_HOME || path.join(home, ".codex");
+  const configPath = path.join(codexHome, "config.toml");
+  try {
+    const raw = fs.readFileSync(configPath, "utf8");
+    const match = raw.match(/^\s*CODEX_CLI_PATH\s*=\s*(['"])([^'"\r\n]+codex\.exe)\1/im);
+    if (match) {
+      const candidate = match[1] === '"' ? match[2].replace(/\\\\/g, "\\") : match[2];
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore missing or unreadable config.toml
+  }
+
+  try {
+    const installLocation = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "(Get-AppxPackage OpenAI.Codex | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1 -ExpandProperty InstallLocation)",
+      ],
+      { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }
+    ).trim();
+    if (installLocation) {
+      const candidate = path.join(installLocation, "app", "resources", "codex.exe");
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore Appx lookup failure
+  }
+
+  const fallbacks = [
+    path.join(home, "AppData", "Roaming", "npm", "codex.cmd"),
+    path.join(codexHome, "plugins", ".plugin-appserver", "codex.exe"),
+  ];
+  for (const candidate of fallbacks) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return "codex";
+}
+
 function resolveCodexBinary() {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
     return process.env.CODEX_BIN;
   }
   const home = os.homedir();
-  const candidates =
-    process.platform === "win32"
-      ? [
-          path.join(home, ".codex", "plugins", ".plugin-appserver", "codex.exe"),
-          path.join(home, "AppData", "Roaming", "npm", "codex.cmd"),
-        ]
-      : [
-          path.join(home, ".local", "bin", "codex"),
-          "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-          "/opt/homebrew/bin/codex",
-          "/usr/local/bin/codex",
-        ];
+  if (process.platform === "win32") {
+    return resolveWindowsCodexBinary(home);
+  }
+  const candidates = [
+    path.join(home, ".local", "bin", "codex"),
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+  ];
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {

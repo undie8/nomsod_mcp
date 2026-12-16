@@ -10,8 +10,9 @@ function makeBrowserMock(): BrowserActionManager {
   return {
     connect: vi.fn(async opts => ({ ok: true, opts })) as any,
     listTabs: vi.fn(async () => ({ ok: true, tabs: [] })) as any,
-    selectTab: vi.fn(async id => ({ ok: true, id })) as any,
+    selectTab: vi.fn(async (id, opts) => ({ ok: true, id, opts })) as any,
     newTab: vi.fn(async opts => ({ ok: true, opts })) as any,
+    closeTab: vi.fn(async opts => ({ ok: true, opts })) as any,
     hover: vi.fn(async opts => ({ ok: true, opts })) as any,
     keypress: vi.fn(async opts => ({ ok: true, opts })) as any,
     resize: vi.fn(async opts => ({ ok: true, opts })) as any,
@@ -30,7 +31,13 @@ function makeBrowserMock(): BrowserActionManager {
     runSteps: vi.fn(async opts => ({ ok: true, opts })) as any,
     profile: vi.fn(async opts => ({ ok: true, opts })) as any,
     takeover: vi.fn(async opts => ({ ok: true, opts })) as any,
-    record: vi.fn(async opts => ({ ok: true, opts })) as any
+    record: vi.fn(async opts => ({ ok: true, opts })) as any,
+    networkMock: vi.fn(async opts => ({ ok: true, opts })) as any,
+    emulate: vi.fn(async opts => ({ ok: true, opts })) as any,
+    highlightElement: vi.fn(async opts => ({ ok: true, opts })) as any,
+    screencast: vi.fn(async opts => ({ ok: true, opts })) as any,
+    webMcp: vi.fn(async opts => ({ ok: true, opts })) as any,
+    replayFlow: vi.fn(async opts => ({ ok: true, opts })) as any
   };
 }
 

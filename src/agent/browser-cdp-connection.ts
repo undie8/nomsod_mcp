@@ -8,6 +8,31 @@ import {
   type BrowserTargetInfo
 } from "./browser-chrome-discovery.js";
 
+const TRANSIENT_EXEC_CONTEXT_RE =
+  /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/i;
+
+export function isTransientExecutionContextError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return TRANSIENT_EXEC_CONTEXT_RE.test(msg);
+}
+
+export async function withExecutionContextRetry<T>(
+  fn: () => Promise<T>,
+  delayMs = 120
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isTransientExecutionContextError(err)) {
+      throw err;
+    }
+    if (delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+    return await fn();
+  }
+}
+
 export interface PendingCdpRequest {
   resolve: (val: unknown) => void;
   reject: (err: unknown) => void;
@@ -76,6 +101,13 @@ export interface BrowserCdpConnectionContext {
   getLaunchPromise: () => Promise<void> | null;
   setLaunchPromise: (p: Promise<void> | null) => void;
   getClosePromise: () => Promise<BrowserCloseResult> | null;
+  onOopifAttached?: (info: { sessionId: string; targetId: string; url: string; title: string; parentSessionId?: string }) => void;
+  onOopifDetached?: (sessionId: string) => void;
+  onPopupCreated?: (info: { targetId: string; openerId?: string; url: string; title: string }) => void;
+  onTargetDestroyed?: (targetId: string) => void;
+  onBeforeTargetSwitch?: () => Promise<void>;
+  onConnectionClosed?: () => void;
+  onWebMcpEnable?: () => Promise<void>;
 }
 
 export function closeCurrentWsHelper(
@@ -164,6 +196,7 @@ export async function connectTargetHelper(
   port: number
 ): Promise<void> {
   const gen = ctx.getCloseGeneration();
+  await ctx.onBeforeTargetSwitch?.().catch(() => {});
   const browserWsUrl = ctx.getBrowserWsUrl();
   if (target.viaBrowserSession && browserWsUrl) {
     const endpoint = ctx.assertLoopbackWsUrl(browserWsUrl, port);
@@ -196,7 +229,14 @@ export async function connectTargetHelper(
       ctx.send("Page.enable"),
       ctx.send("Runtime.enable"),
       ctx.send("DOM.enable"),
-      ctx.send("Network.enable", { maxTotalBufferSize: 1000000 })
+      ctx.send("Network.enable", { maxTotalBufferSize: 1000000 }),
+      ctx.send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true
+      }).catch(() => {}),
+      ctx.sendRaw("Target.setDiscoverTargets", { discover: true }, 5000).catch(() => {}),
+      ctx.onWebMcpEnable?.().catch(() => {})
     ]);
     return;
   }
@@ -217,7 +257,14 @@ export async function connectTargetHelper(
     ctx.send("Page.enable"),
     ctx.send("Runtime.enable"),
     ctx.send("DOM.enable"),
-    ctx.send("Network.enable", { maxTotalBufferSize: 1000000 })
+    ctx.send("Network.enable", { maxTotalBufferSize: 1000000 }),
+    ctx.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true
+    }).catch(() => {}),
+    ctx.send("Target.setDiscoverTargets", { discover: true }, 5000).catch(() => {}),
+    ctx.onWebMcpEnable?.().catch(() => {})
   ]);
 }
 
@@ -285,6 +332,7 @@ export async function connectWsHelper(
       ctx.setWs(null);
       ctx.setActiveSessionId(null);
       ctx.setActiveTargetId(null);
+      ctx.onConnectionClosed?.();
     });
   });
 }
@@ -320,9 +368,75 @@ export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: s
   }
 
   if (msg.method) {
+    if (msg.method === "Target.attachedToTarget") {
+      const childSessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "";
+      const targetInfo =
+        msg.params?.targetInfo && typeof msg.params.targetInfo === "object"
+          ? (msg.params.targetInfo as Record<string, unknown>)
+          : null;
+      const targetType = typeof targetInfo?.type === "string" ? targetInfo.type : "";
+      const targetId = typeof targetInfo?.targetId === "string" ? targetInfo.targetId : "";
+      const url = typeof targetInfo?.url === "string" ? targetInfo.url : "";
+      const title = typeof targetInfo?.title === "string" ? targetInfo.title : "";
+      const openerId = typeof targetInfo?.openerId === "string" ? targetInfo.openerId : undefined;
+      if (childSessionId && targetId && targetType === "iframe") {
+        ctx.onOopifAttached?.({
+          sessionId: childSessionId,
+          targetId,
+          url,
+          title,
+          parentSessionId: msg.sessionId
+        });
+        void Promise.all([
+          ctx.sendRaw("Runtime.enable", {}, 5000, childSessionId).catch(() => {}),
+          ctx.sendRaw("DOM.enable", {}, 5000, childSessionId).catch(() => {}),
+          ctx.sendRaw("Page.enable", {}, 5000, childSessionId).catch(() => {}),
+          ctx.sendRaw("Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true
+          }, 5000, childSessionId).catch(() => {})
+        ]);
+      } else if (targetId && targetType === "page" && openerId) {
+        ctx.onPopupCreated?.({ targetId, openerId, url, title });
+      }
+    }
+    if (msg.method === "Target.targetCreated") {
+      const targetInfo =
+        msg.params?.targetInfo && typeof msg.params.targetInfo === "object"
+          ? (msg.params.targetInfo as Record<string, unknown>)
+          : null;
+      const targetType = typeof targetInfo?.type === "string" ? targetInfo.type : "";
+      const targetId = typeof targetInfo?.targetId === "string" ? targetInfo.targetId : "";
+      const openerId = typeof targetInfo?.openerId === "string" ? targetInfo.openerId : undefined;
+      if (targetId && targetType === "page" && openerId) {
+        ctx.onPopupCreated?.({
+          targetId,
+          openerId,
+          url: typeof targetInfo?.url === "string" ? targetInfo.url : "",
+          title: typeof targetInfo?.title === "string" ? targetInfo.title : ""
+        });
+      }
+    }
+    if (msg.method === "Target.targetDestroyed") {
+      const destroyedTargetId = typeof msg.params?.targetId === "string" ? msg.params.targetId : "";
+      if (destroyedTargetId) {
+        ctx.onTargetDestroyed?.(destroyedTargetId);
+      }
+    }
     if (msg.method === "Target.detachedFromTarget") {
       const detachedSessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : null;
       const detachedTargetId = typeof msg.params?.targetId === "string" ? msg.params.targetId : null;
+      if (detachedSessionId) {
+        ctx.onOopifDetached?.(detachedSessionId);
+        for (const [id, pending] of pendingRequests.entries()) {
+          if (pending.sessionId === detachedSessionId) {
+            clearTimeout(pending.timer);
+            pendingRequests.delete(id);
+            pending.reject(new Error(`CDP target detached while waiting for ${pending.method}`));
+          }
+        }
+      }
       const currentSessionId = ctx.getActiveSessionId();
       const matchesSession = Boolean(detachedSessionId && detachedSessionId === currentSessionId);
       const matchesTarget = Boolean(detachedTargetId && detachedTargetId === ctx.getActiveTargetId());
@@ -334,7 +448,7 @@ export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: s
         ctx.clearInflightRequests();
         for (const [id, pending] of pendingRequests.entries()) {
           const belongsToDetachedSession = matchedSessionId
-            ? pending.sessionId === matchedSessionId || (detachedSessionId !== null && pending.sessionId === detachedSessionId)
+            ? pending.sessionId === matchedSessionId
             : ctx.getBrowserWsUrl() === null;
           if (belongsToDetachedSession) {
             clearTimeout(pending.timer);
@@ -345,7 +459,7 @@ export function handleCdpMessageHelper(ctx: BrowserCdpConnectionContext, data: s
       }
     }
     const activeSessionId = ctx.getActiveSessionId();
-    if (activeSessionId && msg.sessionId && msg.sessionId !== activeSessionId) {
+    if (msg.sessionId && msg.sessionId !== activeSessionId) {
       return;
     }
     const listeners = ctx.getEventListeners().get(msg.method);

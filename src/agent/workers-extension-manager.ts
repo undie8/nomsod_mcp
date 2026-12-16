@@ -24,6 +24,24 @@ export function resolveWorkersDashboardScript(root: string): string {
   return path.join(root, "extensions", "gemini-workers", "dashboard.mjs");
 }
 
+// Prefer the stable system Node.js binary on Windows so versioned Nomsod MCP Agent.exe paths
+// do not trigger a new Windows Defender Firewall prompt on every release.
+export function resolveDashboardNodeExecutable(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  existsSync: (targetPath: string) => boolean = fs.existsSync,
+  execPath: string = process.execPath
+): string {
+  if (platform === "win32") {
+    const programFiles = (env.ProgramFiles || "C:\\Program Files").trim() || "C:\\Program Files";
+    const stableNode = path.win32.join(programFiles, "nodejs", "node.exe");
+    if (existsSync(stableNode)) {
+      return stableNode;
+    }
+  }
+  return execPath;
+}
+
 interface LocalHealthProbe {
   healthy: boolean;
   pid?: number;
@@ -255,7 +273,7 @@ export class WorkersExtensionManager {
         env.NOMSOD_WORKERS_PEERS = peerUrls;
       }
 
-      const child = spawn(process.execPath, [this.scriptPath], {
+      const child = spawn(resolveDashboardNodeExecutable(), [this.scriptPath], {
         cwd: this.root,
         env,
         stdio: ["ignore", "pipe", "pipe"],

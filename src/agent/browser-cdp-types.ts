@@ -46,13 +46,15 @@ export interface CdpResponse {
   base64Encoded?: boolean;
   frameId?: string;
   errorText?: string;
+  nodes?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
 
 export type CdpSendFn = (
   method: string,
   params?: CdpRecord,
-  timeoutMs?: number
+  timeoutMs?: number,
+  sessionId?: string
 ) => Promise<CdpResponse>;
 
 export type CdpSendRawFn = (

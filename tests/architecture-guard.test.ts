@@ -227,6 +227,10 @@ describe("Architecture guardrails (AGENTS.md)", () => {
     const cargoLock = readFileSync(path.join(REPO_ROOT, "native", "nomsod-native", "Cargo.lock"), "utf8");
     const cargoMatch = cargo.match(/^\s*version\s*=\s*"([^"]+)"/m);
     const cargoLockMatch = cargoLock.match(/name\s*=\s*"nomsod-native"\r?\nversion\s*=\s*"([^"]+)"/);
+    const captureCargo = readFileSync(path.join(REPO_ROOT, "native", "nomsod-capture", "Cargo.toml"), "utf8");
+    const captureCargoLock = readFileSync(path.join(REPO_ROOT, "native", "nomsod-capture", "Cargo.lock"), "utf8");
+    const captureCargoMatch = captureCargo.match(/^\s*version\s*=\s*"([^"]+)"/m);
+    const captureCargoLockMatch = captureCargoLock.match(/name\s*=\s*"nomsod-capture"\r?\nversion\s*=\s*"([^"]+)"/);
 
     expect(version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.version).toBe(version);
@@ -234,5 +238,7 @@ describe("Architecture guardrails (AGENTS.md)", () => {
     expect(lock.packages?.[""]?.version).toBe(version);
     expect(cargoMatch?.[1]).toBe(version);
     expect(cargoLockMatch?.[1]).toBe(version);
+    expect(captureCargoMatch?.[1]).toBe(version);
+    expect(captureCargoLockMatch?.[1]).toBe(version);
   });
 });

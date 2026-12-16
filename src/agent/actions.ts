@@ -32,6 +32,7 @@ import { executeBrowserAction } from "./actions-browser.js";
 import { executeDesktopAction } from "./actions-desktop.js";
 import { executeBinaryFsAction, isBinaryFsAction } from "./actions-binary.js";
 import { cuaManager } from "./cua-helper.js";
+import { shutdownCaptureHelper } from "./capture-helper.js";
 import { executeWindowsAutoLogon } from "./windows-autologon.js";
 import { captureFileBackup, listFileBackups, restoreFileBackup } from "./file-backup.js";
 import { isEphemeralSupportMode } from "./temp-dir.js";
@@ -54,7 +55,8 @@ export async function shutdownActions(): Promise<void> {
   await Promise.allSettled([
     closeUpstreamMcpManager(),
     browserManager.close(),
-    cuaManager.close()
+    cuaManager.close(),
+    shutdownCaptureHelper()
   ]);
 }
 

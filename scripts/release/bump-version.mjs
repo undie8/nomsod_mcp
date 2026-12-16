@@ -11,7 +11,9 @@ export const VERSION_FILE_PATHS = [
   "package.json",
   "package-lock.json",
   "native/nomsod-native/Cargo.toml",
-  "native/nomsod-native/Cargo.lock"
+  "native/nomsod-native/Cargo.lock",
+  "native/nomsod-capture/Cargo.toml",
+  "native/nomsod-capture/Cargo.lock"
 ];
 
 export function bumpSemver(current, kind) {
@@ -273,6 +275,18 @@ export function readVersionParity(rootDir) {
     found["native/nomsod-native/Cargo.lock"] = readCargoLockSelfVersion(fs.readFileSync(cargoLockPath, "utf8")) || "";
   }
 
+  const captureCargoTomlPath = path.join(resolved, "native/nomsod-capture/Cargo.toml");
+  if (fs.existsSync(captureCargoTomlPath)) {
+    found["native/nomsod-capture/Cargo.toml"] =
+      readCargoTomlPackageVersion(fs.readFileSync(captureCargoTomlPath, "utf8")) || "";
+  }
+
+  const captureCargoLockPath = path.join(resolved, "native/nomsod-capture/Cargo.lock");
+  if (fs.existsSync(captureCargoLockPath)) {
+    found["native/nomsod-capture/Cargo.lock"] =
+      readCargoLockSelfVersion(fs.readFileSync(captureCargoLockPath, "utf8"), "nomsod-capture") || "";
+  }
+
   const unique = Array.from(new Set(Object.values(found)));
   return {
     ok: unique.length === 1 && SEMVER_RE.test(unique[0]),
@@ -351,6 +365,8 @@ export function updateVersionFiles(rootDir, targetKindOrVersion) {
   addPlan("package-lock.json", raw => replaceLockfileVersions(raw, before.version, nextVersion));
   addPlan("native/nomsod-native/Cargo.toml", raw => replaceCargoTomlPackageVersion(raw, nextVersion));
   addPlan("native/nomsod-native/Cargo.lock", raw => replaceCargoLockSelfVersion(raw, nextVersion));
+  addPlan("native/nomsod-capture/Cargo.toml", raw => replaceCargoTomlPackageVersion(raw, nextVersion));
+  addPlan("native/nomsod-capture/Cargo.lock", raw => replaceCargoLockSelfVersion(raw, nextVersion, "nomsod-capture"));
 
   const written = [];
   try {

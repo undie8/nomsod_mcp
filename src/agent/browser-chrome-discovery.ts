@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import WebSocket from "ws";
+import { classifySsrfHost } from "../shared/ssrf-ip.js";
 import { devToolsActivePortCandidates, parseDevToolsActivePort } from "./browser-helpers.js";
 import { cuaManager } from "./cua-helper.js";
 
@@ -27,7 +28,7 @@ export function safeUrl(raw: string): string {
 
 export function assertNavigableUrl(
   raw: string,
-  opts?: { attachedPort?: number | null }
+  opts?: { attachedPort?: number | null; allowPrivateNetwork?: boolean }
 ): void {
   const trimmed = String(raw || "").trim();
   if (!trimmed) {
@@ -44,6 +45,22 @@ export function assertNavigableUrl(
   }
   const protocol = parsed.protocol.toLowerCase();
   if (protocol === "http:" || protocol === "https:") {
+    const classification = classifySsrfHost(parsed.hostname);
+    if (classification.kind === "metadata") {
+      throw new Error(
+        `Blocked navigation to cloud metadata / link-local endpoint: ${safeUrl(trimmed)} (${classification.reason ?? "blocked"})`
+      );
+    }
+    if (classification.kind === "private") {
+      const blockPrivate =
+        opts?.allowPrivateNetwork === false ||
+        (opts?.allowPrivateNetwork !== true && process.env.NOMSOD_BROWSER_BLOCK_PRIVATE_NET === "1");
+      if (blockPrivate) {
+        throw new Error(
+          `Blocked navigation to private/loopback network address: ${safeUrl(trimmed)} (${classification.reason ?? "private network blocked"})`
+        );
+      }
+    }
     return;
   }
   if (protocol === "data:") {

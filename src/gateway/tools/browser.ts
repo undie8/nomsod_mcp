@@ -1,102 +1,9 @@
 import { z } from "zod";
 import { previewLinkInputFields, textResult, type ToolRegistrationContext } from "../tool-security.js";
+import { registerBrowserAdvancedTools } from "./browser-advanced.js";
+import { browserStepSchema, frameTargetSchema, semanticTargetSchema } from "./browser-schemas.js";
 
-const semanticTargetSchema = z.object({
-  selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref."),
-  text: z.string().min(1).max(500).optional().describe("Visible text content to match (max 500 chars)."),
-  role: z.string().min(1).max(64).optional().describe("ARIA role to match (e.g. 'button', 'textbox', 'link')."),
-  label: z.string().min(1).max(500).optional().describe("Accessible label or aria-label to match (max 500 chars)."),
-  placeholder: z.string().min(1).max(500).optional().describe("Input placeholder text to match (max 500 chars)."),
-  exact: z.boolean().optional().describe("If true, require exact text/label match instead of substring."),
-  index: z.number().int().min(0).max(500).optional().describe("Zero-based match index when multiple elements match (0-500).")
-});
-
-const frameTargetSchema = z.union([z.string().min(1).max(500), z.number().int().min(0).max(100)]);
-
-const browserStepSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("navigate").describe("Navigate the active tab to a URL."),
-    url: z.string().min(1).max(8192).describe("Destination URL (max 8192 chars)."),
-    timeoutMs: z.number().int().min(100).max(300_000).optional().describe("Navigation timeout in ms (100-300000).")
-  }),
-  z.object({
-    action: z.literal("click").describe("Click an element or viewport coordinate."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher (text/role/label/placeholder)."),
-    frame: frameTargetSchema.optional().describe("Target iframe selector/URL substring or zero-based index (0-100)."),
-    x: z.number().optional().describe("Optional viewport X coordinate in CSS pixels."),
-    y: z.number().optional().describe("Optional viewport Y coordinate in CSS pixels."),
-    button: z.enum(["left", "right", "middle"]).optional().describe("Mouse button ('left', 'right', or 'middle')."),
-    clickCount: z.number().int().min(1).max(3).optional().describe("Click count (1-3, default 1)."),
-    synthetic: z.boolean().optional().describe("If true, dispatch DOM click() instead of trusted CDP pointer input."),
-    timeoutMs: z.number().int().min(100).max(300_000).optional().describe("Element wait timeout in ms (100-300000).")
-  }),
-  z.object({
-    action: z.literal("clickAt").describe("Click explicit viewport coordinates."),
-    x: z.number().describe("Viewport X coordinate in CSS pixels."),
-    y: z.number().describe("Viewport Y coordinate in CSS pixels."),
-    button: z.enum(["left", "right", "middle"]).optional().describe("Mouse button ('left', 'right', or 'middle')."),
-    clickCount: z.number().int().min(1).max(3).optional().describe("Click count (1-3, default 1).")
-  }),
-  z.object({
-    action: z.literal("type").describe("Type text into an input or contenteditable element."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher."),
-    frame: frameTargetSchema.optional().describe("Target iframe selector/URL substring or zero-based index."),
-    text: z.string().max(100_000).describe("Text to enter (max 100000 chars)."),
-    clearFirst: z.boolean().optional().describe("If true, clear existing field value before typing."),
-    pressEnter: z.boolean().optional().describe("If true, press Enter after typing."),
-    inputMode: z.enum(["auto", "insertText", "dom"]).optional().describe("Typing strategy ('auto', 'insertText', or 'dom').")
-  }),
-  z.object({
-    action: z.literal("keypress").describe("Send a keyboard key or shortcut."),
-    key: z.string().min(1).describe("Key name (e.g. 'Enter', 'Escape', 'Tab', 'a')."),
-    modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).optional().describe("Optional modifier keys held during keypress.")
-  }),
-  z.object({
-    action: z.literal("hover").describe("Move the pointer over an element."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher.")
-  }),
-  z.object({
-    action: z.literal("scroll").describe("Scroll the page or a scrollable container."),
-    selector: z.string().min(1).optional().describe("Optional container CSS selector or @eN ref."),
-    target: semanticTargetSchema.optional().describe("Optional semantic target matcher for scroll container."),
-    direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction ('up', 'down', 'left', or 'right')."),
-    amount: z.number().int().min(10).max(10_000).optional().describe("Scroll distance in pixels (10-10000)."),
-    deltaX: z.number().optional().describe("Explicit horizontal scroll delta in pixels."),
-    deltaY: z.number().optional().describe("Explicit vertical scroll delta in pixels.")
-  }),
-  z.object({
-    action: z.literal("select").describe("Select an option in a <select> element."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher."),
-    value: z.string().optional().describe("Option value attribute to select."),
-    label: z.string().optional().describe("Visible option label text to select.")
-  }),
-  z.object({
-    action: z.literal("wait").describe("Wait for a selector, text, URL, network idle, or sleep duration."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN ref to wait for."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher to wait for."),
-    text: z.string().min(1).max(500).optional().describe("Visible text substring to wait to appear (max 500 chars)."),
-    textGone: z.string().min(1).max(500).optional().describe("Visible text substring to wait to disappear (max 500 chars)."),
-    urlContains: z.string().min(1).max(1024).optional().describe("URL substring to wait for (max 1024 chars)."),
-    hidden: z.boolean().optional().describe("If true, wait until the target element is hidden or detached."),
-    visible: z.boolean().optional().describe("If true, require the target element to be visible."),
-    networkIdleMs: z.number().int().min(100).max(15_000).optional().describe("Wait until network is idle for this duration in ms (100-15000)."),
-    timeoutMs: z.number().int().min(200).max(30_000).optional().describe("Condition wait timeout in ms (200-30000)."),
-    sleepMs: z.number().int().min(10).max(15_000).optional().describe("Fixed sleep duration in ms (10-15000).")
-  }),
-  z.object({
-    action: z.literal("upload").describe("Attach local files to a file input or chooser."),
-    selector: z.string().min(1).optional().describe("CSS selector or @eN ref for <input type=file>."),
-    target: semanticTargetSchema.optional().describe("Semantic target matcher for <input type=file>."),
-    triggerSelector: z.string().min(1).optional().describe("CSS selector or @eN ref of button that opens a file chooser."),
-    triggerTarget: semanticTargetSchema.optional().describe("Semantic target matcher of button that opens a file chooser."),
-    files: z.array(z.string().min(1).max(4096)).min(1).max(20).describe("1-20 absolute local file paths on the target computer."),
-    timeoutMs: z.number().int().min(500).max(30_000).optional().describe("File chooser wait timeout in ms (500-30000).")
-  })
-]);
+export { browserStepSchema };
 
 export function registerBrowserTools(ctx: ToolRegistrationContext): void {
   const {
@@ -149,7 +56,9 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         description: "Select an existing Chrome tab by target ID returned by browser_list_tabs.",
         inputSchema: z.object({
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
-          targetId: z.string().min(1).describe("Chrome tab targetId returned by browser_list_tabs.")
+          targetId: z.string().min(1).describe("Chrome tab targetId returned by browser_list_tabs."),
+          ownerId: z.string().min(1).max(128).optional().describe("Optional agent/session ownerId claiming or accessing the tab."),
+          force: z.boolean().optional().describe("If true, override an existing tab owner claim.")
         })
       },
       writeAnnotations
@@ -169,18 +78,19 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
           url: z.string().min(1).max(8192).optional().describe("Optional initial URL to load in the new tab (max 8192 chars)."),
           select: z.boolean().optional().describe("If true, switch active focus to the newly created tab."),
-          timeoutMs: z.number().int().min(100).max(300_000).optional().describe("Page load timeout in milliseconds (100-300000, default 30000).")
+          timeoutMs: z.number().int().min(100).max(300_000).optional().describe("Page load timeout in milliseconds (100-300000, default 30000)."),
+          ownerId: z.string().min(1).max(128).optional().describe("Optional agent/session ownerId to claim ownership of the new tab.")
         })
       },
       writeAnnotations
     ),
-    async ({ deviceId, url, select, timeoutMs }) => {
+    async ({ deviceId, url, select, timeoutMs, ownerId }) => {
       const effectiveTimeout = timeoutMs ?? 30_000;
       return textResult(
         await hub.request(
           deviceId,
           "browser.new_tab",
-          { url, select, timeoutMs: effectiveTimeout },
+          { url, select, timeoutMs: effectiveTimeout, ownerId },
           Math.min(315_000, Math.max(45_000, effectiveTimeout + 15_000))
         )
       );
@@ -196,7 +106,10 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         inputSchema: z.object({
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
           selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref to hover."),
-          target: semanticTargetSchema.optional().describe("Semantic target matcher (text/role/label/placeholder).")
+          target: semanticTargetSchema.optional().describe("Semantic target matcher (text/role/label/placeholder)."),
+          frame: frameTargetSchema.optional().describe("Target iframe selector/URL substring or zero-based index (0-100)."),
+          force: z.boolean().optional().describe("If true, bypass visibility and bounding-box stability checks."),
+          actionTimeoutMs: z.number().int().min(0).max(15_000).optional().describe("Actionability polling timeout in milliseconds (0-15000, default 1200).")
         })
       },
       writeAnnotations
@@ -213,8 +126,8 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         description: "Send a key or key combination to the active browser tab for interaction testing.",
         inputSchema: z.object({
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
-          key: z.string().min(1).describe("Key name to press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown')."),
-          modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift"])).optional().describe("Optional modifier keys held during the keypress.")
+          key: z.string().min(1).describe("Key name to press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown', 'F5', 'Home')."),
+          modifiers: z.array(z.enum(["Alt", "Control", "Meta", "Shift", "Mod", "Primary"])).optional().describe("Optional modifier keys held during the keypress ('Mod'/'Primary' resolves to Meta on macOS, Control elsewhere).")
         })
       },
       writeAnnotations
@@ -253,6 +166,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
           selector: z.string().min(1).optional().describe("CSS selector or @eN snapshot ref to wait for."),
           target: semanticTargetSchema.optional().describe("Semantic target matcher to wait for."),
+          frame: frameTargetSchema.optional().describe("Target iframe selector/URL substring or zero-based index (0-100)."),
           text: z.string().min(1).max(500).optional().describe("Visible text substring to wait to appear (max 500 chars)."),
           textGone: z.string().min(1).max(500).optional().describe("Visible text substring to wait to disappear (max 500 chars)."),
           urlContains: z.string().min(1).max(1024).optional().describe("URL substring to wait for (max 1024 chars)."),
@@ -304,7 +218,8 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           failuresOnly: z.boolean().optional().describe("If true, return only failed or >=400 HTTP requests."),
           limit: z.number().int().min(1).max(200).optional().describe("Maximum network entries to return (1-200)."),
           includeBodies: z.boolean().optional().describe("If true, attach bounded redacted text/JSON response bodies."),
-          maxBodyBytes: z.number().int().min(256).max(16384).optional().describe("Maximum response body bytes per entry (256-16384).")
+          maxBodyBytes: z.number().int().min(256).max(16384).optional().describe("Maximum response body bytes per entry (256-16384)."),
+          format: z.enum(["json", "har"]).optional().describe("Output format: 'json' (default) or 'har' (HAR 1.2 archive).")
         })
       },
       readOnlyAnnotations
@@ -374,6 +289,8 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           button: z.enum(["left", "right", "middle"]).optional().describe("Mouse button ('left', 'right', or 'middle'; default 'left')."),
           clickCount: z.number().int().min(1).max(3).optional().describe("Number of clicks (1-3, default 1; use 2 for double-click)."),
           synthetic: z.boolean().optional().describe("If true, dispatch DOM element.click() instead of trusted CDP pointer events."),
+          force: z.boolean().optional().describe("If true, bypass occlusion hit-testing, disabled, and 0x0 box checks."),
+          actionTimeoutMs: z.number().int().min(0).max(15_000).optional().describe("Actionability polling timeout in milliseconds (0-15000, default 1200)."),
           timeoutMs: z.number().int().min(100).max(300_000).optional().describe("Element wait timeout in milliseconds (100-300000, default 10000).")
         })
       },
@@ -405,12 +322,14 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           text: z.string().max(100_000).describe("Text to type into the element (max 100000 chars)."),
           clearFirst: z.boolean().optional().describe("If true, clear existing text before typing (default true)."),
           pressEnter: z.boolean().optional().describe("If true, send an Enter key after typing."),
-          inputMode: z.enum(["auto", "insertText", "dom"]).optional().describe("Typing strategy: 'auto' (default), 'insertText' (CDP), or 'dom'.")
+          inputMode: z.enum(["auto", "insertText", "dom"]).optional().describe("Typing strategy: 'auto' (default), 'insertText' (CDP), or 'dom'."),
+          force: z.boolean().optional().describe("If true, bypass visibility, disabled, and bounding-box stability checks."),
+          actionTimeoutMs: z.number().int().min(0).max(15_000).optional().describe("Actionability polling timeout in milliseconds (0-15000, default 1200).")
         })
       },
       writeAnnotations
     ),
-    async ({ deviceId, selector, target, frame, text, clearFirst, pressEnter, inputMode }) =>
+    async ({ deviceId, selector, target, frame, text, clearFirst, pressEnter, inputMode, force, actionTimeoutMs }) =>
       textResult(
         await hub.request(deviceId, "browser.type", {
           selector,
@@ -419,7 +338,9 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           text,
           clearFirst: clearFirst ?? true,
           pressEnter,
-          inputMode
+          inputMode,
+          force,
+          actionTimeoutMs
         })
       )
   );
@@ -441,7 +362,10 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           mode: z.enum(["compact", "interactive", "full"]).optional().describe("Snapshot density mode ('compact', 'interactive', or 'full')."),
           diff: z.boolean().optional().describe("If true, mark changes since the previous snapshot with [new] markers."),
           query: z.string().min(1).max(500).optional().describe("Optional case-insensitive filter query across snapshot lines (max 500 chars)."),
-          includeConsole: z.boolean().optional().describe("If true, include recent console entries in the response (default false).")
+          includeConsole: z.boolean().optional().describe("If true, include recent console entries in the response (default false)."),
+          contentBoundaries: z.boolean().optional().describe("If true, wrap untrusted page content in prompt-injection boundary markers."),
+          modalScope: z.boolean().optional().describe("If true, scope the snapshot to the active aria-modal dialog when present (default true; pass false to include background page elements)."),
+          useAxTree: z.boolean().optional().describe("If false, bypass CDP Accessibility.getFullAXTree and force legacy DOM snapshot mode.")
         })
       },
       readOnlyAnnotations
@@ -458,18 +382,33 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       {
         title: "Take browser web page screenshot",
         description:
-          "Take a screenshot of the current browser web page (viewport or full-page) and return standard MCP image content.",
+          "Take a screenshot of the current browser web page (viewport, full-page, or clipped region in PNG/JPEG/WebP) and return standard MCP image content.",
         inputSchema: z.object({
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
           fullPage: z.boolean().optional().describe("If true, capture the entire scrollable page instead of the viewport (default false)."),
+          format: z.enum(["png", "jpeg", "webp"]).optional().describe("Image format ('png', 'jpeg', or 'webp'; default 'png')."),
+          quality: z.number().int().min(1).max(100).optional().describe("Compression quality (1-100) for JPEG or WebP screenshots."),
+          clip: z
+            .object({
+              x: z.number().min(0).describe("Clip region left offset in CSS pixels."),
+              y: z.number().min(0).describe("Clip region top offset in CSS pixels."),
+              width: z.number().positive().max(16_384).describe("Clip region width in CSS pixels (1-16384)."),
+              height: z.number().positive().max(16_384).describe("Clip region height in CSS pixels (1-16384)."),
+              scale: z.number().min(0.1).max(4).optional().describe("Optional clip scale factor (0.1-4, default 1).")
+            })
+            .optional()
+            .describe("Optional clip rectangle to capture a sub-region of the page."),
           ...previewLinkInputFields
         })
       },
       readOnlyAnnotations
     ),
-    async ({ deviceId, fullPage, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
+    async ({ deviceId, fullPage, format, quality, clip, previewTtlSeconds, oneTimeView, previewMaxViews }) => {
       const res = (await hub.request(deviceId, "browser.screenshot", {
-        fullPage: fullPage ?? false
+        fullPage: fullPage ?? false,
+        format,
+        quality,
+        clip
       })) as {
         base64: string;
         mimeType?: string;
@@ -478,10 +417,11 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
         height?: number;
       };
       const mimeType = res.mimeType || "image/png";
+      const ext = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
       const preview = await tryCreatePreviewLink(
         res.base64,
         mimeType,
-        "browser-screenshot.png",
+        `browser-screenshot.${ext}`,
         { previewTtlSeconds, oneTimeView, previewMaxViews }
       );
       return {
@@ -491,6 +431,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
             text: JSON.stringify(
               {
                 fullPage: fullPage ?? false,
+                format: format ?? "png",
                 bytes: res.bytes,
                 width: res.width,
                 height: res.height,
@@ -561,6 +502,7 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
           selector: z.string().min(1).optional().describe("CSS selector or @eN ref for the <input type=file> element."),
           target: semanticTargetSchema.optional().describe("Semantic target matcher for the <input type=file> element."),
+          frame: frameTargetSchema.optional().describe("Target iframe selector/URL substring or zero-based index (0-100)."),
           triggerSelector: z.string().min(1).optional().describe("CSS selector or @eN ref of the button that triggers a file chooser."),
           triggerTarget: semanticTargetSchema.optional().describe("Semantic target matcher of the button that triggers a file chooser."),
           files: z.array(z.string().min(1).max(4096)).min(1).max(20).describe("1-20 absolute local file paths on the target computer."),
@@ -581,13 +523,16 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
       {
         title: "Run batched browser steps in one round-trip",
         description:
-          "Execute 1 to 32 ordered browser actions (navigate, click, clickAt, type, keypress, hover, scroll, select, wait, upload) sequentially in a single call, optionally returning a compact, interactive, or diff snapshot at the end.",
+          "Execute 1 to 32 ordered browser actions (navigate, click, clickAt, type, keypress, hover, drag, scroll, select, wait, upload) sequentially in a single call, optionally returning a compact, interactive, or diff snapshot at the end.",
         inputSchema: z.object({
           deviceId: z.string().min(1).describe("Connected computer deviceId from list_computers."),
-          steps: z.array(browserStepSchema).min(1).max(32).describe("Ordered list of 1-32 browser actions to execute sequentially."),
+          steps: z.array(browserStepSchema).min(1).max(32).optional().describe("Ordered list of 1-32 browser actions to execute sequentially (omit when resuming via continuationToken)."),
           stopOnError: z.boolean().optional().describe("If true, abort remaining steps on the first error (default true)."),
           observe: z.enum(["none", "compact", "interactive", "diff"]).optional().describe("Optional post-batch DOM snapshot mode ('none', 'compact', 'interactive', or 'diff')."),
-          observeMaxChars: z.number().int().min(200).max(100_000).optional().describe("Max characters for the trailing observe snapshot (200-100000).")
+          observeMaxChars: z.number().int().min(200).max(100_000).optional().describe("Max characters for the trailing observe snapshot (200-100000)."),
+          chunkTimeoutMs: z.number().int().min(1_000).max(55_000).optional().describe("Per-call chunk budget in ms before pausing with status='partial' and a continuationToken (1000-55000, default 50000)."),
+          continuationToken: z.string().min(1).max(256).optional().describe("Continuation token from a prior partial browser_run_steps response to resume remaining steps."),
+          autoJudge: z.boolean().optional().describe("If true (default when observe!='none'), run deterministic auto-judge for CAPTCHA/bot-blocks, prompt injection, and auth walls.")
         })
       },
       destructiveAnnotations
@@ -667,7 +612,8 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
           action: z.enum(["start", "stop", "status", "export", "clear"]).describe("Workflow recorder lifecycle action."),
           format: z.enum(["steps_json", "skill_md"]).optional().describe("Export format when action='export' ('steps_json' or 'skill_md')."),
           skillName: z.string().min(1).max(64).optional().describe("Optional skill slug name when exporting as 'skill_md' (1-64 chars)."),
-          redactAllInputs: z.boolean().optional().describe("If true, redact every typed input value instead of only detected secrets.")
+          redactAllInputs: z.boolean().optional().describe("If true, redact every typed input value instead of only detected secrets."),
+          includeHttpSteps: z.boolean().optional().describe("If true (default), include captured XHR/Fetch httpSteps in exported workflows for HTTP-first replay.")
         })
       },
       writeAnnotations
@@ -675,4 +621,6 @@ export function registerBrowserTools(ctx: ToolRegistrationContext): void {
     async ({ deviceId, ...params }) =>
       textResult(await hub.request(deviceId, "browser.record", params))
   );
+
+  registerBrowserAdvancedTools(ctx);
 }

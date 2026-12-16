@@ -23,6 +23,7 @@ export interface BrowserNewTabParams {
   url?: string;
   select?: boolean;
   timeoutMs?: number;
+  ownerId?: string;
 }
 
 export interface BrowserNewTabResult {
@@ -31,7 +32,35 @@ export interface BrowserNewTabResult {
   url: string;
   title: string;
   selected: boolean;
+  ownerId?: string;
 }
+
+export interface BrowserCloseTabParams {
+  targetId?: string;
+  ownerId?: string;
+  force?: boolean;
+}
+
+export interface BrowserCloseTabResult {
+  ok: boolean;
+  targetId: string;
+  closed: boolean;
+  activeTargetId: string | null;
+}
+
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  selected: boolean;
+  ownerId?: string;
+  isPopup?: boolean;
+  openerId?: string;
+}
+
+export type BrowserTabOwnershipErrorCode = "tab-taken" | "tab-closed";
+
+export type BrowserKeyModifier = "Alt" | "Control" | "Meta" | "Shift" | "Mod" | "Primary";
 
 export interface BrowserClickParams {
   selector?: string;
@@ -42,6 +71,8 @@ export interface BrowserClickParams {
   button?: "left" | "right" | "middle";
   clickCount?: number;
   synthetic?: boolean;
+  force?: boolean;
+  actionTimeoutMs?: number;
   timeoutMs?: number;
 }
 
@@ -62,6 +93,8 @@ export interface BrowserTypeParams {
   clearFirst?: boolean;
   pressEnter?: boolean;
   inputMode?: "auto" | "insertText" | "dom";
+  force?: boolean;
+  actionTimeoutMs?: number;
 }
 
 export interface BrowserTypeResult {
@@ -90,6 +123,9 @@ export interface BrowserSnapshotParams {
   diff?: boolean;
   query?: string;
   includeConsole?: boolean;
+  contentBoundaries?: boolean;
+  modalScope?: boolean;
+  useAxTree?: boolean;
 }
 
 export interface BrowserSnapshotDiffStats {
@@ -113,11 +149,16 @@ export interface BrowserSnapshotResult {
   consoleCount?: number;
   hasErrors: boolean;
   frame?: { id: string; name?: string; url: string };
+  contentBoundaryId?: string;
+  snapshotSource?: "axtree" | "dom";
+  modalScoped?: boolean;
+  webMcpTools?: BrowserWebMcpTool[];
 }
 
 export interface BrowserWaitParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   text?: string;
   textGone?: string;
   urlContains?: string;
@@ -137,23 +178,49 @@ export interface BrowserWaitResult {
 export interface BrowserScrollParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   direction?: "up" | "down" | "left" | "right";
   amount?: number;
   deltaX?: number;
   deltaY?: number;
+  useMouseWheel?: boolean;
 }
 
 export interface BrowserScrollResult {
   ok: boolean;
   deltaX: number;
   deltaY: number;
+  healedRef?: boolean;
+  mouseWheel?: boolean;
+}
+
+export interface BrowserDragParams {
+  fromSelector?: string;
+  fromTarget?: BrowserSemanticTarget;
+  toSelector?: string;
+  toTarget?: BrowserSemanticTarget;
+  fromX?: number;
+  fromY?: number;
+  toX?: number;
+  toY?: number;
+  steps?: number;
+}
+
+export interface BrowserDragResult {
+  ok: boolean;
+  from: { x: number; y: number };
+  to: { x: number; y: number };
+  steps: number;
 }
 
 export interface BrowserSelectParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   value?: string;
   label?: string;
+  force?: boolean;
+  actionTimeoutMs?: number;
 }
 
 export interface BrowserSelectResult {
@@ -163,13 +230,26 @@ export interface BrowserSelectResult {
   label: string;
 }
 
+export interface BrowserScreenshotClip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale?: number;
+}
+
+export type BrowserScreenshotFormat = "png" | "jpeg" | "webp";
+
 export interface BrowserScreenshotParams {
   fullPage?: boolean;
+  format?: BrowserScreenshotFormat;
+  quality?: number;
+  clip?: BrowserScreenshotClip;
 }
 
 export interface BrowserScreenshotResult {
   base64: string;
-  mimeType: "image/png";
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
   bytes: number;
   width?: number;
   height?: number;
@@ -205,6 +285,7 @@ export interface BrowserDialogResult {
 export interface BrowserUploadFilesParams {
   selector?: string;
   target?: BrowserSemanticTarget;
+  frame?: string | number;
   triggerSelector?: string;
   triggerTarget?: BrowserSemanticTarget;
   files: string[];
@@ -230,6 +311,8 @@ export type BrowserStep =
       button?: "left" | "right" | "middle";
       clickCount?: number;
       synthetic?: boolean;
+      force?: boolean;
+      actionTimeoutMs?: number;
       timeoutMs?: number;
     }
   | {
@@ -248,37 +331,60 @@ export type BrowserStep =
       clearFirst?: boolean;
       pressEnter?: boolean;
       inputMode?: "auto" | "insertText" | "dom";
+      force?: boolean;
+      actionTimeoutMs?: number;
     }
   | {
       action: "keypress";
       key: string;
-      modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift">;
+      modifiers?: BrowserKeyModifier[];
     }
   | {
       action: "hover";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
+      force?: boolean;
+      actionTimeoutMs?: number;
+    }
+  | {
+      action: "drag";
+      fromSelector?: string;
+      fromTarget?: BrowserSemanticTarget;
+      toSelector?: string;
+      toTarget?: BrowserSemanticTarget;
+      fromX?: number;
+      fromY?: number;
+      toX?: number;
+      toY?: number;
+      steps?: number;
     }
   | {
       action: "scroll";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       direction?: "up" | "down" | "left" | "right";
       amount?: number;
       deltaX?: number;
       deltaY?: number;
+      useMouseWheel?: boolean;
     }
   | {
       action: "select";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       value?: string;
       label?: string;
+      force?: boolean;
+      actionTimeoutMs?: number;
     }
   | {
       action: "wait";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       text?: string;
       textGone?: string;
       urlContains?: string;
@@ -292,6 +398,7 @@ export type BrowserStep =
       action: "upload";
       selector?: string;
       target?: BrowserSemanticTarget;
+      frame?: string | number;
       triggerSelector?: string;
       triggerTarget?: BrowserSemanticTarget;
       files: string[];
@@ -299,10 +406,13 @@ export type BrowserStep =
     };
 
 export interface BrowserRunStepsParams {
-  steps: BrowserStep[];
+  steps?: BrowserStep[];
   stopOnError?: boolean;
   observe?: "none" | "compact" | "interactive" | "diff";
   observeMaxChars?: number;
+  chunkTimeoutMs?: number;
+  continuationToken?: string;
+  autoJudge?: boolean;
 }
 
 export interface BrowserStepOutcome {
@@ -316,11 +426,15 @@ export interface BrowserStepOutcome {
 
 export interface BrowserRunStepsResult {
   ok: boolean;
+  status?: "completed" | "partial" | "failed";
   totalSteps: number;
   completedSteps: number;
+  remainingCount?: number;
+  continuationToken?: string;
   elapsedMs: number;
   steps: BrowserStepOutcome[];
   snapshot?: BrowserSnapshotResult;
+  judgeReport?: BrowserJudgeReport;
 }
 
 export interface BrowserProfileInfo {
@@ -369,4 +483,225 @@ export interface BrowserRecordParams {
   format?: "steps_json" | "skill_md";
   skillName?: string;
   redactAllInputs?: boolean;
+  includeHttpSteps?: boolean;
 }
+
+export type BrowserNetworkAbortReason =
+  | "Failed"
+  | "Aborted"
+  | "TimedOut"
+  | "AccessDenied"
+  | "ConnectionClosed"
+  | "ConnectionReset"
+  | "ConnectionRefused"
+  | "ConnectionAborted"
+  | "ConnectionFailed"
+  | "NameNotResolved"
+  | "InternetDisconnected"
+  | "AddressUnreachable"
+  | "BlockedByClient"
+  | "BlockedByResponse";
+
+export interface BrowserNetworkMockRule {
+  id: string;
+  urlPattern: string;
+  method?: string;
+  status?: number;
+  headers?: Record<string, string>;
+  body?: string;
+  contentType?: string;
+  abortReason?: BrowserNetworkAbortReason;
+}
+
+export interface BrowserNetworkMockParams {
+  action: "add" | "remove" | "clear" | "list";
+  id?: string;
+  urlPattern?: string;
+  method?: string;
+  status?: number;
+  headers?: Record<string, string>;
+  body?: string;
+  contentType?: string;
+  abortReason?: BrowserNetworkAbortReason;
+}
+
+export interface BrowserNetworkMockResult {
+  ok: boolean;
+  action: BrowserNetworkMockParams["action"];
+  rules: BrowserNetworkMockRule[];
+  removed?: boolean;
+  matchedCount?: number;
+}
+
+export type BrowserNetworkPreset = "none" | "offline" | "slow-3g" | "fast-3g" | "4g";
+
+export interface BrowserEmulateParams {
+  cpuThrottlingRate?: number;
+  networkPreset?: BrowserNetworkPreset;
+  offline?: boolean;
+  latencyMs?: number;
+  downloadThroughput?: number;
+  uploadThroughput?: number;
+  geolocation?: { latitude: number; longitude: number; accuracy?: number } | null;
+  timezoneId?: string;
+}
+
+export interface BrowserEmulateResult {
+  ok: boolean;
+  applied: Record<string, unknown>;
+}
+
+export interface BrowserScreencastParams {
+  action: "start" | "latest" | "stop" | "status";
+  format?: "jpeg" | "png";
+  quality?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  everyNthFrame?: number;
+  bufferSize?: number;
+}
+
+export interface BrowserScreencastFrame {
+  data: string;
+  mimeType: "image/jpeg" | "image/png";
+  bytes: number;
+  sessionId: number;
+  timestamp: number;
+  deviceWidth?: number;
+  deviceHeight?: number;
+  sequence: number;
+}
+
+export interface BrowserWebVitals {
+  lcpMs: number | null;
+  cls: number | null;
+  inpMs: number | null;
+  ttfbMs: number | null;
+}
+
+export interface BrowserHighlightParams {
+  selector?: string;
+  backendNodeId?: number;
+  durationMs?: number;
+  color?: { r: number; g: number; b: number; a?: number };
+}
+
+export type BrowserWebMcpOriginScope = "origin" | "cross-origin";
+
+export interface BrowserWebMcpAnnotations {
+  readOnlyHint?: boolean;
+  consequentialHint?: boolean;
+  untrustedContentHint?: boolean;
+}
+
+export interface BrowserWebMcpTool {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  origin?: string;
+  originScope: BrowserWebMcpOriginScope;
+  source: "cdp" | "declarative_form";
+  annotations?: BrowserWebMcpAnnotations;
+  formSelector?: string;
+}
+
+export interface BrowserWebMcpParams {
+  action: "list" | "invoke";
+  name?: string;
+  arguments?: Record<string, unknown>;
+  allowConsequential?: boolean;
+  allowCrossOrigin?: boolean;
+  timeoutMs?: number;
+}
+
+export interface BrowserWebMcpListResult {
+  ok: boolean;
+  action: "list";
+  cdpSupported: boolean;
+  pageOrigin: string;
+  count: number;
+  tools: BrowserWebMcpTool[];
+}
+
+export interface BrowserWebMcpInvokeResult {
+  ok: boolean;
+  action: "invoke";
+  name: string;
+  source: "cdp" | "declarative_form";
+  originScope: BrowserWebMcpOriginScope;
+  untrustedWrapped?: boolean;
+  contentBoundaryId?: string;
+  result: unknown;
+}
+
+export interface BrowserRecordedHttpStep {
+  method: string;
+  urlTemplate: string;
+  headers?: Record<string, string>;
+  bodyTemplate?: unknown;
+  expectedStatusClass?: number;
+  expectedTopLevelKeys?: string[];
+}
+
+export type BrowserReplayTier = "direct_http" | "in_page_fetch" | "browser_steps";
+
+export interface BrowserReplayFlowParams {
+  httpSteps?: BrowserRecordedHttpStep[];
+  browserSteps?: BrowserStep[];
+  params?: Record<string, string | number | boolean>;
+  allowWrite?: boolean;
+  allowPrivateNetwork?: boolean;
+  allowInPageFallback?: boolean;
+  timeoutMs?: number;
+  observe?: "none" | "compact" | "interactive" | "diff";
+}
+
+export interface BrowserReplayHttpStepResult {
+  index: number;
+  method: string;
+  url: string;
+  status: number;
+  ok: boolean;
+  tierUsed: "direct_http" | "in_page_fetch";
+  driftDetected: boolean;
+  driftReason?: string;
+  responseSummary?: string;
+  topLevelKeys?: string[];
+}
+
+export interface BrowserReplayFlowResult {
+  ok: boolean;
+  tierUsed: BrowserReplayTier;
+  driftDetected: boolean;
+  fallbackReason?: string;
+  steps: BrowserReplayHttpStepResult[];
+  browserResult?: BrowserRunStepsResult;
+  elapsedMs: number;
+}
+
+export type BrowserGotchaCategory =
+  | "bot_block"
+  | "captcha"
+  | "prompt_injection"
+  | "auth_wall"
+  | "cookie_banner"
+  | "selector_quirk"
+  | "other";
+
+export interface BrowserSiteGotcha {
+  host: string;
+  category: BrowserGotchaCategory;
+  selector?: string;
+  summary: string;
+  recordedAt: string;
+}
+
+export interface BrowserJudgeReport {
+  ok: boolean;
+  botBlockOrCaptchaDetected: boolean;
+  promptInjectionDetected: boolean;
+  authWallDetected: boolean;
+  signals: string[];
+  extractedGotchas: BrowserSiteGotcha[];
+}
+

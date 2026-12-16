@@ -22,6 +22,7 @@ import {
 import { registerClusterContextTools } from "./tools/cluster-context.js";
 import { registerDeviceInfoTools } from "./tools/device-info.js";
 import { registerFilesystemTools } from "./tools/filesystem.js";
+import { registerTempFileLinkTool } from "./tools/temp-file-link.js";
 import { registerBrowserTools } from "./tools/browser.js";
 import { registerDesktopTools } from "./tools/desktop.js";
 import { registerCommandsRuntimeTools } from "./tools/commands-runtime.js";
@@ -271,7 +272,10 @@ export function createNomsodMcpHandler(
 
     if (includeToolset("cluster-context")) registerClusterContextTools(ctx);
     if (includeToolset("device-info")) registerDeviceInfoTools(ctx, auditLogger);
-    if (includeToolset("filesystem")) registerFilesystemTools(ctx);
+    if (includeToolset("filesystem")) {
+      registerFilesystemTools(ctx);
+      registerTempFileLinkTool(ctx);
+    }
     if (includeToolset("browser")) registerBrowserTools(ctx);
     if (includeToolset("desktop")) registerDesktopTools(ctx);
     if (includeToolset("commands-runtime")) registerCommandsRuntimeTools(ctx);

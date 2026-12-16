@@ -1,40 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import WebSocket from "ws";
-import type {
-  BrowserClickParams,
-  BrowserClickResult,
-  BrowserCloseResult,
-  BrowserConsoleLog,
-  BrowserDialogInfo,
-  BrowserDialogParams,
-  BrowserDialogResult,
-  BrowserNavigateParams,
-  BrowserNavigateResult,
-  BrowserNewTabParams,
-  BrowserNewTabResult,
-  BrowserProfileParams,
-  BrowserRecordParams,
-  BrowserRunStepsParams,
-  BrowserRunStepsResult,
-  BrowserScreenshotParams,
-  BrowserScreenshotResult,
-  BrowserScrollParams,
-  BrowserScrollResult,
-  BrowserSelectParams,
-  BrowserSelectResult,
-  BrowserSemanticTarget,
-  BrowserSnapshotParams,
-  BrowserSnapshotResult,
-  BrowserStep,
-  BrowserTakeoverParams,
-  BrowserTakeoverResult,
-  BrowserTypeParams,
-  BrowserTypeResult,
-  BrowserUploadFilesParams,
-  BrowserUploadFilesResult,
-  BrowserWaitParams,
-  BrowserWaitResult
-} from "../shared/browser-types.js";
+import type * as BT from "../shared/browser-types.js";
 import type { LaunchedBrowser } from "./browser-launcher.js";
 import type { CdpEventListener, CdpResponse } from "./browser-cdp-types.js";
 import {
@@ -58,7 +24,7 @@ import {
   tryAutoApproveRemoteDebuggingDialog as tryAutoApproveRemoteDebuggingDialogHelper,
   type BrowserTargetInfo
 } from "./browser-chrome-discovery.js";
-import { executeBrowserSteps } from "./browser-workflow-runner.js";
+import { clearWorkflowContinuations, executeBrowserSteps, type BrowserWorkflowDriver } from "./browser-workflow-runner.js";
 import {
   bindBrowserDiagnostics,
   collectNetworkMessages,
@@ -83,6 +49,7 @@ import {
 import {
   dispatchTrustedMouseClick as dispatchTrustedMouseClickHelper,
   executeBrowserClick,
+  executeBrowserDrag,
   executeBrowserHover,
   executeBrowserKeypress,
   executeBrowserResize,
@@ -90,12 +57,23 @@ import {
   type BrowserInputActionsContext
 } from "./browser-input-actions.js";
 import {
+  executeBrowserCloseTab,
   executeBrowserListTabs,
   executeBrowserNavigate,
   executeBrowserNewTab,
   executeBrowserSelectTab,
   type BrowserNavigationAndTabsContext
 } from "./browser-navigation-and-tabs.js";
+import { clearPendingHighlightTimer, hideOverlayHighlight, highlightBackendNodeViaOverlay } from "./browser-axtree.js";
+import {
+  BrowserNetworkMockController,
+  executeBrowserEmulate,
+  type Har12Export
+} from "./browser-network-mock.js";
+import { BrowserScreencastBuffer } from "./browser-screencast.js";
+import { BrowserTabSessionRegistry } from "./browser-tab-ownership.js";
+import { BrowserWebMcpController } from "./browser-webmcp.js";
+import { executeHttpFirstReplay } from "./browser-http-replay.js";
 import {
   executeBrowserProfile,
   executeBrowserRecord,
@@ -135,15 +113,15 @@ export class BrowserManager {
   private readonly actionLockStorage = new AsyncLocalStorage<boolean>();
   private actionQueue: Promise<void> = Promise.resolve();
   private eventListeners = new Map<string, Set<CdpEventListener>>();
-  private consoleLogs: BrowserConsoleLog[] = [];
+  private consoleLogs: BT.BrowserConsoleLog[] = [];
   private hasErrors = false;
-  private activeDialog: BrowserDialogInfo | null = null;
+  private activeDialog: BT.BrowserDialogInfo | null = null;
 
   private attachedPort: number | null = null;
   private activeTargetId: string | null = null;
   private browserWsUrl: string | null = null;
   private launchPromise: Promise<void> | null = null;
-  private closePromise: Promise<BrowserCloseResult> | null = null;
+  private closePromise: Promise<BT.BrowserCloseResult> | null = null;
   private activeSessionId: string | null = null;
   private networkRequests: BrowserNetworkRecord[] = [];
   private inflightRequests = new Map<string, number>();
@@ -167,8 +145,13 @@ export class BrowserManager {
   private recorder = new BrowserRecorder();
   private recordSuppressDepth = 0;
   private closeGeneration = 0;
+  private tabRegistry = new BrowserTabSessionRegistry();
+  private networkMockController = new BrowserNetworkMockController();
+  private screencastBuffer = new BrowserScreencastBuffer();
+  private webMcpController = new BrowserWebMcpController();
+  private pendingRecordedHttp = new Map<string, { method: string; url: string; headers?: Record<string, string>; postData?: string; status?: number; mimeType?: string }>();
 
-  private recordStep(rawStep: BrowserStep, ctx?: RecordCaptureContext): void {
+  private recordStep(rawStep: BT.BrowserStep, ctx?: RecordCaptureContext): void {
     if (this.recordSuppressDepth > 0) return;
     this.recorder.recordStep(rawStep, ctx);
   }
@@ -255,14 +238,10 @@ export class BrowserManager {
     }
   }
 
-  private async discoverBrowserWsUrl(port: number): Promise<string | null> {
-    return discoverBrowserWsUrlHelper(port);
-  }
-
-  private async tryAutoApproveRemoteDebuggingDialog(signal: AbortSignal): Promise<boolean> {
-    return tryAutoApproveRemoteDebuggingDialogHelper(signal);
-  }
-
+  private discoverBrowserWsUrl(port: number): Promise<string | null> { return discoverBrowserWsUrlHelper(port); }
+  private tryAutoApproveRemoteDebuggingDialog(signal: AbortSignal): Promise<boolean> { return tryAutoApproveRemoteDebuggingDialogHelper(signal); }
+  private createTargetViaBrowserWs(wsUrl: string, url: string): Promise<string> { return createTargetViaBrowserWsHelper(wsUrl, url); }
+  private targetsViaBrowserWs(browserWsUrl: string): Promise<BrowserTargetInfo[]> { return targetsViaBrowserWsHelper(this.getConnectionContext(), browserWsUrl); }
   private connectionContextCache: BrowserCdpConnectionContext | null = null;
 
   private getConnectionContext(): BrowserCdpConnectionContext {
@@ -309,14 +288,21 @@ export class BrowserManager {
         this.lastSnapshotLines = [];
         this.hasErrors = false;
         this.activeDialog = null;
+        this.tabRegistry.reset();
+        this.networkMockController.reset();
+        this.screencastBuffer.reset();
+        this.webMcpController.reset();
+        this.pendingRecordedHttp.clear();
+        clearPendingHighlightTimer();
+        clearWorkflowContinuations();
       },
       clearIdleTimer: () => this.clearIdleTimer(),
       registerDiagnostics: () => this.registerDiagnostics(),
       discoverBrowserWsUrl: port => this.discoverBrowserWsUrl(port),
       tryAutoApproveRemoteDebuggingDialog: signal => this.tryAutoApproveRemoteDebuggingDialog(signal),
-      assertLoopbackWsUrl: (wsUrl, port) => this.assertLoopbackWsUrl(wsUrl, port),
-      safeUrl: raw => this.safeUrl(raw),
-      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      assertLoopbackWsUrl: (wsUrl, port) => assertLoopbackWsUrlHelper(wsUrl, port),
+      safeUrl: raw => safeUrlHelper(raw),
+      send: (method, params, timeoutMs, sessionId) => this.send(method, params, timeoutMs, sessionId),
       sendRaw: (method, params, timeoutMs, sessionId) => this.sendRaw(method, params, timeoutMs, sessionId),
       closeCurrentWs: reason => this.closeCurrentWs(reason),
       connectWs: (url, timeoutMs) => this.connectWs(url, timeoutMs),
@@ -326,29 +312,42 @@ export class BrowserManager {
       close: () => this.close(),
       getLaunchPromise: () => this.launchPromise,
       setLaunchPromise: p => { this.launchPromise = p; },
-      getClosePromise: () => this.closePromise
+      getClosePromise: () => this.closePromise,
+      onOopifAttached: info => this.tabRegistry.registerOopifSession(info),
+      onOopifDetached: sessionId => this.tabRegistry.removeOopifSession(sessionId),
+      onPopupCreated: info => this.tabRegistry.recordPopup({ ...info, createdAt: Date.now() }),
+      onTargetDestroyed: targetId => this.tabRegistry.markTabClosed(targetId),
+      onBeforeTargetSwitch: async () => {
+        this.webMcpController.reset();
+        this.pendingRecordedHttp.clear();
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          await this.screencastBuffer.stopScreencast((m, p, t, s) => this.send(m, p, t, s));
+          await hideOverlayHighlight((m, p, t, s) => this.send(m, p, t, s));
+        } else {
+          this.screencastBuffer.reset();
+          clearPendingHighlightTimer();
+        }
+      },
+      onConnectionClosed: () => {
+        this.tabRegistry.clearOopifSessions();
+        this.screencastBuffer.reset();
+        this.webMcpController.reset();
+        this.pendingRecordedHttp.clear();
+        clearPendingHighlightTimer();
+      },
+      onWebMcpEnable: async () => {
+        await this.webMcpController.enable((m, p, t, s) => this.send(m, p, t, s));
+      }
     };
     return this.connectionContextCache;
-  }
-
-  private async targetsViaBrowserWs(browserWsUrl: string): Promise<BrowserTargetInfo[]> {
-    return targetsViaBrowserWsHelper(this.getConnectionContext(), browserWsUrl);
   }
 
   private async targets(port: number): Promise<BrowserTargetInfo[]> {
     return fetchTargetsHelper(this.getConnectionContext(), port);
   }
 
-  private safeUrl(raw: string): string {
-    return safeUrlHelper(raw);
-  }
-
   private assertNavigableUrl(raw: string): void {
     assertNavigableUrlHelper(raw, { attachedPort: this.attachedPort });
-  }
-
-  private assertLoopbackWsUrl(wsUrl: string, port: number): URL {
-    return assertLoopbackWsUrlHelper(wsUrl, port);
   }
 
   private requireActivePort(context: string): number {
@@ -365,10 +364,6 @@ export class BrowserManager {
         `An active JavaScript ${this.activeDialog.type} dialog ("${this.activeDialog.message.slice(0, 120)}") is blocking the page. Handle it first with browser_dialog.`
       );
     }
-  }
-
-  private safeDiagnosticText(raw: string): string {
-    return safeDiagnosticTextHelper(raw);
   }
 
   private rememberRequest(requestId: string, change: Record<string, unknown>): void {
@@ -392,6 +387,13 @@ export class BrowserManager {
     this.lastSnapshotUrl = null;
     this.lastSnapshotLines = [];
     this.activeDialog = null;
+    this.tabRegistry.clearOopifSessions();
+    this.networkMockController.reset();
+    this.screencastBuffer.reset();
+    this.webMcpController.reset();
+    this.pendingRecordedHttp.clear();
+    clearPendingHighlightTimer();
+    this.webMcpController.bind((method, cb) => this.on(method, cb));
     bindBrowserDiagnostics({
       on: (method, cb) => this.on(method, cb),
       setActiveDialog: dialog => { this.activeDialog = dialog; },
@@ -412,6 +414,42 @@ export class BrowserManager {
       deleteInflightRequest: id => { this.inflightRequests.delete(id); },
       touchNetworkActivity: now => { this.lastNetworkActivityAt = now; },
       rememberRequest: (id, change) => this.rememberRequest(id, change),
+      onHttpRequestCaptured: req => {
+        if (!this.recorder.isActive()) return;
+        this.pendingRecordedHttp.set(req.requestId, {
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          postData: req.postData
+        });
+        if (this.pendingRecordedHttp.size > 100) {
+          const oldest = this.pendingRecordedHttp.keys().next().value;
+          if (oldest !== undefined) this.pendingRecordedHttp.delete(oldest);
+        }
+      },
+      onHttpResponseCaptured: res => {
+        const pending = this.pendingRecordedHttp.get(res.requestId);
+        if (!pending) return;
+        pending.status = res.status;
+        pending.mimeType = res.mimeType;
+        if (!/json/i.test(res.mimeType || "")) {
+          this.pendingRecordedHttp.delete(res.requestId);
+          if (this.recorder.isActive()) this.recorder.recordHttpRequest(pending);
+        }
+      },
+      onHttpLoadingFinished: requestId => {
+        const pending = this.pendingRecordedHttp.get(requestId);
+        if (!pending) return;
+        this.pendingRecordedHttp.delete(requestId);
+        if (!this.recorder.isActive()) return;
+        void this.send("Network.getResponseBody", { requestId }, 2000)
+          .then(bodyRes => {
+            const body = bodyRes && !bodyRes.base64Encoded && typeof bodyRes.body === "string" ? bodyRes.body : undefined;
+            this.recorder.recordHttpRequest({ ...pending, responseBody: body });
+          })
+          .catch(() => { this.recorder.recordHttpRequest(pending); });
+      },
+      onHttpLoadingFailed: requestId => { this.pendingRecordedHttp.delete(requestId); },
       pushConsoleLog: (entry, isError) => {
         if (isError) this.hasErrors = true;
         this.consoleLogs.push(entry);
@@ -493,8 +531,15 @@ export class BrowserManager {
     handleCdpMessageHelper(this.getConnectionContext(), data);
   }
 
-  private async send(method: string, params: Record<string, unknown> = {}, timeoutMs = 30000): Promise<CdpResponse> {
-    return this.withActiveOperation(() => this.sendRaw(method, params, timeoutMs, this.activeSessionId ?? undefined));
+  private async send(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30000,
+    sessionId?: string
+  ): Promise<CdpResponse> {
+    return this.withActiveOperation(() =>
+      this.sendRaw(method, params, timeoutMs, sessionId ?? (this.activeSessionId ?? undefined))
+    );
   }
 
   private async sendRaw(
@@ -552,9 +597,9 @@ export class BrowserManager {
   private getNavigationAndTabsContext(): BrowserNavigationAndTabsContext {
     return {
       assertNavigableUrl: url => this.assertNavigableUrl(url),
-      assertLoopbackWsUrl: (rawWsUrl, expectedPort) => this.assertLoopbackWsUrl(rawWsUrl, expectedPort),
-      safeUrl: raw => this.safeUrl(raw),
-      safeDiagnosticText: raw => this.safeDiagnosticText(raw),
+      assertLoopbackWsUrl: (rawWsUrl, expectedPort) => assertLoopbackWsUrlHelper(rawWsUrl, expectedPort),
+      safeUrl: raw => safeUrlHelper(raw),
+      safeDiagnosticText: raw => safeDiagnosticTextHelper(raw),
       ensureBrowser: () => this.ensureBrowser(),
       requireActivePort: context => this.requireActivePort(context),
       getWs: () => this.ws,
@@ -569,21 +614,26 @@ export class BrowserManager {
         this.activeTargetId = null;
       },
       on: (event, listener) => this.on(event, listener),
-      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
-      sendRaw: (method, params, timeoutMs) => this.sendRaw(method, params, timeoutMs),
+      send: (method, params, timeoutMs, sessionId) => this.send(method, params, timeoutMs, sessionId),
+      sendRaw: (method, params, timeoutMs, sessionId) => this.sendRaw(method, params, timeoutMs, sessionId),
       targets: port => this.targets(port),
       connectTarget: (target, port) => this.connectTarget(target, port),
       discoverBrowserWsUrl: port => this.discoverBrowserWsUrl(port),
       createTargetViaBrowserWs: (wsUrl, url) => this.createTargetViaBrowserWs(wsUrl, url),
       navigate: p => this.navigate(p),
-      recordStep: step => this.recordStep(step)
+      recordStep: step => this.recordStep(step),
+      tabRegistry: this.tabRegistry,
+      clearActiveTarget: () => {
+        this.activeSessionId = null;
+        this.activeTargetId = null;
+      }
     };
   }
 
   private getManagedSessionContext(): BrowserManagedSessionContext {
     return {
       assertNavigableUrl: url => this.assertNavigableUrl(url),
-      safeUrl: raw => this.safeUrl(raw),
+      safeUrl: raw => safeUrlHelper(raw),
       getCloseGeneration: () => this.closeGeneration,
       getLaunchPromise: () => this.launchPromise,
       setLaunchPromise: p => { this.launchPromise = p; },
@@ -611,16 +661,16 @@ export class BrowserManager {
     };
   }
 
-  public async navigate(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
+  public async navigate(params: BT.BrowserNavigateParams): Promise<BT.BrowserNavigateResult> {
     this.assertNavigableUrl(params.url);
     return this.withActionMutex(() =>
       this.withActiveOperation(() => executeBrowserNavigate(params, this.getNavigationAndTabsContext()))
     );
   }
 
-  private buildTargetSpecWithHealing(selector?: string, target?: BrowserSemanticTarget) {
+  private buildTargetSpecWithHealing(selector?: string, target?: BT.BrowserSemanticTarget) {
     const spec = normalizeTargetSpec(selector, target, resolveBrowserSelector);
-    let fallbackSemantic: BrowserSemanticTarget | undefined;
+    let fallbackSemantic: BT.BrowserSemanticTarget | undefined;
     if (spec.isRef && spec.refId) {
       const meta = this.refMetadata.get(spec.refId);
       if (meta && (meta.name || meta.placeholder)) {
@@ -638,8 +688,8 @@ export class BrowserManager {
     return {
       ensureBrowser: () => this.ensureBrowser(),
       assertNoActiveDialog: () => this.assertNoActiveDialog(),
-      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
-      safeUrl: raw => this.safeUrl(raw),
+      send: (method, params, timeoutMs, sessionId) => this.send(method, params, timeoutMs, sessionId),
+      safeUrl: raw => safeUrlHelper(raw),
       isAttachedMode: () => this.attachedPort !== null,
       getRefMetadata: () => this.refMetadata,
       getHasErrors: () => this.hasErrors,
@@ -648,7 +698,10 @@ export class BrowserManager {
       setLastSnapshot: (url, lines) => {
         this.lastSnapshotUrl = url;
         this.lastSnapshotLines = lines;
-      }
+      },
+      getOopifSessions: () => this.tabRegistry.getOopifSessions(),
+      getWebMcpTools: pageUrl =>
+        this.webMcpController.getCompactToolsForSnapshot((m, p, t, s) => this.send(m, p, t, s), pageUrl)
     };
   }
 
@@ -656,7 +709,7 @@ export class BrowserManager {
     return {
       ensureBrowser: () => this.ensureBrowser(),
       assertNoActiveDialog: () => this.assertNoActiveDialog(),
-      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      send: (method, params, timeoutMs, sessionId) => this.send(method, params, timeoutMs, sessionId),
       on: (method, cb) => this.on(method, cb),
       resolveFrameContext: frame => this.resolveFrameContext(frame),
       buildTargetSpecWithHealing: (s, t) => this.buildTargetSpecWithHealing(s, t),
@@ -685,90 +738,44 @@ export class BrowserManager {
     return resolveBrowserFrameContext(frame, this.getFrameAndSnapshotContext());
   }
 
-  public async click(params: BrowserClickParams): Promise<BrowserClickResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserClick(params, this.getInputActionsContext()))
-    );
+  private runLocked<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withActionMutex(() => this.withActiveOperation(fn));
   }
 
-  public async type(params: BrowserTypeParams): Promise<BrowserTypeResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserType(params, this.getInputActionsContext()))
-    );
-  }
-
-  public async snapshot(params: BrowserSnapshotParams = {}): Promise<BrowserSnapshotResult> {
-    return this.withActiveOperation(() => executeBrowserSnapshot(params, this.getFrameAndSnapshotContext()));
-  }
-
-  public async screenshot(params: BrowserScreenshotParams = {}): Promise<BrowserScreenshotResult> {
-    return this.withActiveOperation(() => executeBrowserScreenshot(params, this.getFrameAndSnapshotContext()));
-  }
+  public async click(params: BT.BrowserClickParams): Promise<BT.BrowserClickResult> { return this.runLocked(() => executeBrowserClick(params, this.getInputActionsContext())); }
+  public async type(params: BT.BrowserTypeParams): Promise<BT.BrowserTypeResult> { return this.runLocked(() => executeBrowserType(params, this.getInputActionsContext())); }
+  public async snapshot(params: BT.BrowserSnapshotParams = {}): Promise<BT.BrowserSnapshotResult> { return this.withActiveOperation(() => executeBrowserSnapshot(params, this.getFrameAndSnapshotContext())); }
+  public async screenshot(params: BT.BrowserScreenshotParams = {}): Promise<BT.BrowserScreenshotResult> { return this.withActiveOperation(() => executeBrowserScreenshot(params, this.getFrameAndSnapshotContext())); }
 
   /** Attach only to a user-enabled local debugging port. Does not read cookies or passwords. */
-  public async connect(params: { port: number; urlContains?: string }): Promise<{
-    ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string;
-  }> {
+  public async connect(params: { port: number; urlContains?: string }): Promise<{ ok: boolean; mode: "attached"; port: number; targetId: string; url: string; title: string }> {
     return this.withActionMutex(() => connectAttachedChromeHelper(this.getConnectionContext(), params));
   }
 
-  public async listTabs(): Promise<{
-    mode: "attached" | "headless";
-    tabs: Array<{ id: string; title: string; url: string; selected: boolean }>;
-  }> {
-    return this.withActiveOperation(() => executeBrowserListTabs(this.getNavigationAndTabsContext()));
-  }
+  public async listTabs(): Promise<{ mode: "attached" | "headless"; tabs: BT.BrowserTabInfo[] }> { return this.withActiveOperation(() => executeBrowserListTabs(this.getNavigationAndTabsContext())); }
+  public async selectTab(targetId: string, options?: { ownerId?: string; force?: boolean }): Promise<{ ok: boolean; targetId: string; url: string; ownerId?: string }> { return this.runLocked(() => executeBrowserSelectTab(targetId, this.getNavigationAndTabsContext(), options)); }
+  public async closeTab(params: BT.BrowserCloseTabParams = {}): Promise<BT.BrowserCloseTabResult> { return this.runLocked(() => executeBrowserCloseTab(params, this.getNavigationAndTabsContext())); }
 
-  public async selectTab(targetId: string): Promise<{ ok: boolean; targetId: string; url: string }> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserSelectTab(targetId, this.getNavigationAndTabsContext()))
-    );
-  }
-
-  private async createTargetViaBrowserWs(wsUrl: string, url: string): Promise<string> {
-    return createTargetViaBrowserWsHelper(wsUrl, url);
-  }
-
-  public async newTab(params: BrowserNewTabParams = {}): Promise<BrowserNewTabResult> {
+  public async newTab(params: BT.BrowserNewTabParams = {}): Promise<BT.BrowserNewTabResult> {
     const targetUrl = typeof params.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
     this.assertNavigableUrl(targetUrl);
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserNewTab(params, this.getNavigationAndTabsContext()))
-    );
+    return this.runLocked(() => executeBrowserNewTab(params, this.getNavigationAndTabsContext()));
   }
 
-  public async hover(
-    rawSelectorOrParams: string | { selector?: string; target?: BrowserSemanticTarget }
-  ): Promise<{ ok: boolean; selector: string }> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserHover(rawSelectorOrParams, this.getInputActionsContext()))
-    );
-  }
-
-  public async keypress(params: { key: string; modifiers?: Array<"Alt" | "Control" | "Meta" | "Shift"> }): Promise<{
-    ok: boolean; key: string;
-  }> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserKeypress(params, this.getInputActionsContext()))
-    );
-  }
-
-  public async resize(params: { width: number; height: number; mobile?: boolean; deviceScaleFactor?: number }): Promise<{
-    ok: boolean; width: number; height: number; mobile: boolean;
-  }> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserResize(params, this.getInputActionsContext()))
-    );
-  }
+  public async hover(rawSelectorOrParams: string | { selector?: string; target?: BT.BrowserSemanticTarget; frame?: string | number; force?: boolean; actionTimeoutMs?: number }): Promise<{ ok: boolean; selector: string }> { return this.runLocked(() => executeBrowserHover(rawSelectorOrParams, this.getInputActionsContext())); }
+  public async drag(params: BT.BrowserDragParams): Promise<BT.BrowserDragResult> { return this.runLocked(() => executeBrowserDrag(params, this.getInputActionsContext())); }
+  public async keypress(params: { key: string; modifiers?: BT.BrowserKeyModifier[] }): Promise<{ ok: boolean; key: string }> { return this.runLocked(() => executeBrowserKeypress(params, this.getInputActionsContext())); }
+  public async resize(params: { width: number; height: number; mobile?: boolean; deviceScaleFactor?: number }): Promise<{ ok: boolean; width: number; height: number; mobile: boolean }> { return this.runLocked(() => executeBrowserResize(params, this.getInputActionsContext())); }
 
   private getPageActionsContext(): BrowserPageActionsContext {
     return {
       ensureBrowser: () => this.ensureBrowser(),
       assertNoActiveDialog: () => this.assertNoActiveDialog(),
-      send: (method, params, timeoutMs) => this.send(method, params, timeoutMs),
+      send: (method, params, timeoutMs, sessionId) => this.send(method, params, timeoutMs, sessionId),
       on: (method, cb) => this.on(method, cb),
       getActiveWs: () => this.ws,
       click: p => this.click(p),
+      resolveFrameContext: frame => this.resolveFrameContext(frame),
       withRecordingSuppressed: fn => this.withRecordingSuppressed(fn),
       buildTargetSpecWithHealing: (s, t) => this.buildTargetSpecWithHealing(s, t),
       getRefMeta: refId => (refId ? this.refMetadata.get(refId) : undefined),
@@ -779,24 +786,12 @@ export class BrowserManager {
     };
   }
 
-  public async waitFor(params: BrowserWaitParams): Promise<BrowserWaitResult> {
-    return this.withActiveOperation(() => executeBrowserWaitFor(params, this.getPageActionsContext()));
-  }
-
-  public async scroll(params: BrowserScrollParams = {}): Promise<BrowserScrollResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserScroll(params, this.getPageActionsContext()))
-    );
-  }
-
-  public async selectOption(params: BrowserSelectParams): Promise<BrowserSelectResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserSelectOption(params, this.getPageActionsContext()))
-    );
-  }
+  public async waitFor(params: BT.BrowserWaitParams): Promise<BT.BrowserWaitResult> { return this.withActiveOperation(() => executeBrowserWaitFor(params, this.getPageActionsContext())); }
+  public async scroll(params: BT.BrowserScrollParams = {}): Promise<BT.BrowserScrollResult> { return this.runLocked(() => executeBrowserScroll(params, this.getPageActionsContext())); }
+  public async selectOption(params: BT.BrowserSelectParams): Promise<BT.BrowserSelectResult> { return this.runLocked(() => executeBrowserSelectOption(params, this.getPageActionsContext())); }
 
   public async consoleMessages(params: { errorsOnly?: boolean; limit?: number } = {}): Promise<{
-    count: number; messages: BrowserConsoleLog[];
+    count: number; messages: BT.BrowserConsoleLog[];
   }> {
     await this.ensureBrowser();
     const messages = params.errorsOnly ? this.consoleLogs.filter(x => x.type === "error") : this.consoleLogs;
@@ -809,19 +804,112 @@ export class BrowserManager {
     limit?: number;
     includeBodies?: boolean;
     maxBodyBytes?: number;
+    format?: "json" | "har";
   } = {}): Promise<{
-    count: number; requests: BrowserNetworkRecord[];
+    count: number;
+    requests: BrowserNetworkRecord[];
+    har?: Har12Export;
   }> {
     await this.ensureBrowser();
     return collectNetworkMessages(this.networkRequests, params, (m, p, t) => this.send(m, p, t));
   }
 
-  /** Lightweight, read-only accessibility, responsive and navigation performance check. */
-  public async audit(): Promise<BrowserAuditResult> {
-    return executeBrowserAudit(() => this.ensureBrowser(), (m, p, t) => this.send(m, p, t));
+  public async networkMock(params: BT.BrowserNetworkMockParams): Promise<BT.BrowserNetworkMockResult> {
+    return this.runLocked(async () => {
+      await this.ensureBrowser();
+      return this.networkMockController.execute(params, {
+        send: (m, p, t, s) => this.send(m, p, t, s),
+        on: (m, cb) => this.on(m, cb)
+      });
+    });
   }
 
-  public async dialog(params: BrowserDialogParams): Promise<BrowserDialogResult> {
+  public async emulate(params: BT.BrowserEmulateParams): Promise<BT.BrowserEmulateResult> {
+    return this.runLocked(async () => {
+      await this.ensureBrowser();
+      return executeBrowserEmulate(params, (m, p, t, s) => this.send(m, p, t, s));
+    });
+  }
+
+  public async highlightElement(params: BT.BrowserHighlightParams): Promise<{
+    ok: boolean;
+    backendNodeId: number;
+    highlighted: boolean;
+  }> {
+    return this.withActiveOperation(async () => {
+      await this.ensureBrowser();
+      let backendNodeId = params.backendNodeId;
+      let sessionId: string | undefined;
+      if (typeof backendNodeId !== "number" && params.selector) {
+        const refMatch = /^@(e\d+)$/i.exec(params.selector.trim());
+        if (refMatch) {
+          const meta = this.refMetadata.get(refMatch[1].toLowerCase());
+          backendNodeId = meta?.backendNodeId;
+          sessionId = meta?.sessionId;
+        }
+      }
+      if (typeof backendNodeId !== "number") {
+        throw new Error("highlightElement requires a valid backendNodeId or an AXTree @eN snapshot ref");
+      }
+      return highlightBackendNodeViaOverlay({ ...params, backendNodeId, sessionId }, (m, p, t, s) =>
+        this.send(m, p, t, s)
+      );
+    });
+  }
+
+  public async screencast(params: BT.BrowserScreencastParams): Promise<Record<string, unknown>> {
+    return this.runLocked(async () => {
+      await this.ensureBrowser();
+      return this.screencastBuffer.execute(params, {
+        send: (m, p, t, s) => this.send(m, p, t, s),
+        on: (m, cb) => this.on(m, cb)
+      });
+    });
+  }
+
+  public getTabRegistry(): BrowserTabSessionRegistry { return this.tabRegistry; }
+  public getScreencastBuffer(): BrowserScreencastBuffer { return this.screencastBuffer; }
+  public getWebMcpController(): BrowserWebMcpController { return this.webMcpController; }
+
+  private getWorkflowDriver(): BrowserWorkflowDriver {
+    return {
+      ensureBrowser: () => this.ensureBrowser(),
+      navigate: p => this.navigate(p),
+      click: p => this.click(p),
+      type: p => this.type(p),
+      keypress: p => this.keypress(p),
+      hover: p => this.hover(p),
+      drag: p => this.drag(p),
+      scroll: p => this.scroll(p),
+      selectOption: p => this.selectOption(p),
+      waitFor: p => this.waitFor(p),
+      uploadFiles: p => this.uploadFiles(p),
+      snapshot: p => this.snapshot(p)
+    };
+  }
+
+  public async webMcp(params: BT.BrowserWebMcpParams): Promise<BT.BrowserWebMcpListResult | BT.BrowserWebMcpInvokeResult> {
+    return this.runLocked(async () => {
+      await this.ensureBrowser();
+      this.assertNoActiveDialog();
+      return this.webMcpController.execute(params, (m, p, t, s) => this.send(m, p, t, s));
+    });
+  }
+
+  public async replayFlow(params: BT.BrowserReplayFlowParams): Promise<BT.BrowserReplayFlowResult> {
+    return this.runLocked(() =>
+      executeHttpFirstReplay(params, {
+        send: (m, p, t, s) => this.send(m, p, t, s),
+        hasReadySession: () => this.hasReadyPageSession(),
+        driver: this.getWorkflowDriver()
+      })
+    );
+  }
+
+  /** Lightweight, read-only accessibility, responsive and navigation performance check. */
+  public async audit(): Promise<BrowserAuditResult> { return executeBrowserAudit(() => this.ensureBrowser(), (m, p, t) => this.send(m, p, t)); }
+
+  public async dialog(params: BT.BrowserDialogParams): Promise<BT.BrowserDialogResult> {
     return executeBrowserDialog(params, {
       ensureBrowser: () => this.ensureBrowser(),
       getActiveDialog: () => this.activeDialog,
@@ -830,41 +918,14 @@ export class BrowserManager {
     });
   }
 
-  public async uploadFiles(params: BrowserUploadFilesParams): Promise<BrowserUploadFilesResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() => executeBrowserUploadFiles(params, this.getPageActionsContext()))
-    );
-  }
-
-  public async runSteps(params: BrowserRunStepsParams): Promise<BrowserRunStepsResult> {
-    return this.withActionMutex(() =>
-      this.withActiveOperation(() =>
-        executeBrowserSteps(params, {
-          ensureBrowser: () => this.ensureBrowser(),
-          navigate: p => this.navigate(p),
-          click: p => this.click(p),
-          type: p => this.type(p),
-          keypress: p => this.keypress(p),
-          hover: p => this.hover(p),
-          scroll: p => this.scroll(p),
-          selectOption: p => this.selectOption(p),
-          waitFor: p => this.waitFor(p),
-          uploadFiles: p => this.uploadFiles(p),
-          snapshot: p => this.snapshot(p)
-        })
-      )
-    );
-  }
+  public async uploadFiles(params: BT.BrowserUploadFilesParams): Promise<BT.BrowserUploadFilesResult> { return this.runLocked(() => executeBrowserUploadFiles(params, this.getPageActionsContext())); }
+  public async runSteps(params: BT.BrowserRunStepsParams): Promise<BT.BrowserRunStepsResult> { return this.runLocked(() => executeBrowserSteps(params, this.getWorkflowDriver())); }
 
   private async readCurrentUrlAndTitle(): Promise<{ rawUrl: string; safeUrl: string; title: string }> {
     return readCurrentUrlAndTitleHelper({
       send: (m, p, t) => this.send(m, p, t),
-      safeUrl: raw => this.safeUrl(raw)
+      safeUrl: raw => safeUrlHelper(raw)
     });
-  }
-
-  private resolveNavigableCarryoverUrl(rawUrl?: string | null): string {
-    return resolveNavigableCarryoverUrlHelper(rawUrl, url => this.assertNavigableUrl(url));
   }
 
   private async launchAndConnectManagedBrowser(
@@ -873,18 +934,18 @@ export class BrowserManager {
     return launchAndConnectManagedBrowserHelper(options, this.getManagedSessionContext());
   }
 
-  public async profile(params: BrowserProfileParams): Promise<Record<string, unknown>> {
+  public async profile(params: BT.BrowserProfileParams): Promise<Record<string, unknown>> {
     return this.withActionMutex(() =>
       this.withActiveOperation(() => executeBrowserProfile(params, this.getManagedSessionContext()))
     );
   }
 
-  public async takeover(params: BrowserTakeoverParams): Promise<BrowserTakeoverResult> {
+  public async takeover(params: BT.BrowserTakeoverParams): Promise<BT.BrowserTakeoverResult> {
     return this.withActionMutex(() =>
       this.withActiveOperation(() =>
         executeBrowserTakeover(params, {
           assertNavigableUrl: url => this.assertNavigableUrl(url),
-          safeUrl: raw => this.safeUrl(raw),
+          safeUrl: raw => safeUrlHelper(raw),
           getHeadlessMode: () => this.headlessMode,
           getActiveProfileName: () => this.activeProfileName,
           getAttachedPort: () => this.attachedPort,
@@ -895,7 +956,7 @@ export class BrowserManager {
           setTakeoverState: s => { this.takeoverState = s; },
           hasReadyPageSession: () => this.hasReadyPageSession(),
           readCurrentUrlAndTitle: () => this.readCurrentUrlAndTitle(),
-          resolveNavigableCarryoverUrl: raw => this.resolveNavigableCarryoverUrl(raw),
+          resolveNavigableCarryoverUrl: raw => resolveNavigableCarryoverUrlHelper(raw, url => this.assertNavigableUrl(url)),
           send: (m, p, t) => this.send(m, p, t),
           navigate: p => this.navigate(p),
           close: () => this.close(),
@@ -908,11 +969,11 @@ export class BrowserManager {
     );
   }
 
-  public async record(params: BrowserRecordParams): Promise<Record<string, unknown>> {
+  public async record(params: BT.BrowserRecordParams): Promise<Record<string, unknown>> {
     return executeBrowserRecord(params, this.recorder);
   }
 
-  public async close(): Promise<BrowserCloseResult> {
+  public async close(): Promise<BT.BrowserCloseResult> {
     if (this.closePromise) {
       return this.closePromise;
     }

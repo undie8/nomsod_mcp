@@ -5,6 +5,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { tryFastPrimaryJpegScreenshot } from "./capture-helper.js";
 import { findWindowsDesktopBinary } from "./desktop-helper.js";
 import { resolveAgentTempDir } from "./temp-dir.js";
 import { dispatchSecureDesktopBridge } from "./windows-secure-desktop.js";
@@ -202,6 +203,33 @@ export async function captureScreenshot(params: ScreenshotParams = {}): Promise<
   };
 
   try {
+    // Fast path: persistent Rust DXGI/ScreenCaptureKit ring buffer for primary JPEG screenshots.
+    if (screenMode === "primary" && format === "jpeg") {
+      const fast = await tryFastPrimaryJpegScreenshot({ maxEdge, quality });
+      if (fast) {
+        const fastGeometry: DesktopGeometry = {
+          originX: fast.originX,
+          originY: fast.originY,
+          desktopWidth: fast.originalWidth,
+          desktopHeight: fast.originalHeight,
+          imageWidth: fast.width,
+          imageHeight: fast.height,
+          scaleX: Math.round((fast.originalWidth / fast.width) * 10000) / 10000,
+          scaleY: Math.round((fast.originalHeight / fast.height) * 10000) / 10000
+        };
+        lastScreenshotGeometry = fastGeometry;
+        return {
+          base64: fast.base64,
+          mimeType: fast.mimeType,
+          bytes: fast.bytes,
+          width: fast.width,
+          height: fast.height,
+          capturedAt: fast.capturedAtMs,
+          desktopGeometry: fastGeometry
+        };
+      }
+    }
+
     if (process.platform === "win32") {
       let winCaptured = false;
       let winSecureBlocked = false;

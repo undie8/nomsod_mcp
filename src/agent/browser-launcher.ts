@@ -189,6 +189,30 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boole
   });
 }
 
+export function buildBrowserLaunchArgs(opts: {
+  headless: boolean;
+  userDataDir: string;
+  cacheBytes?: number;
+  extraArgs?: string[];
+}): string[] {
+  return [
+    opts.headless ? "--headless=new" : "",
+    "--remote-debugging-port=0",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-features=Translate",
+    "--disable-blink-features=AutomationControlled",
+    !opts.headless ? "--window-size=1280,900" : "",
+    opts.cacheBytes ? `--disk-cache-size=${opts.cacheBytes}` : "",
+    `--user-data-dir=${opts.userDataDir}`,
+    ...(opts.extraArgs || [])
+  ].filter(Boolean);
+}
+
 export async function launchBrowser(options: BrowserLauncherOptions = {}): Promise<LaunchedBrowser> {
   const executablePath = await locateBrowser(options);
   const headless = options.headless !== false;
@@ -205,21 +229,12 @@ export async function launchBrowser(options: BrowserLauncherOptions = {}): Promi
         ? undefined
         : 52_428_800;
 
-  const args = [
-    headless ? "--headless=new" : "",
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-sync",
-    "--disable-default-apps",
-    "--disable-extensions",
-    "--disable-features=Translate",
-    !headless ? "--window-size=1280,900" : "",
-    cacheBytes ? `--disk-cache-size=${cacheBytes}` : "",
-    `--user-data-dir=${userDataDir}`,
-    ...(options.extraArgs || [])
-  ].filter(Boolean);
+  const args = buildBrowserLaunchArgs({
+    headless,
+    userDataDir,
+    cacheBytes,
+    extraArgs: options.extraArgs
+  });
 
   const child = spawn(executablePath, args, {
     detached: false,

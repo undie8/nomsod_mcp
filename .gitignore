@@ -12,3 +12,5 @@ Thumbs.db
 build/
 native/nomsod-native/target/
 native/nomsod-native/.nomsod-native.sha256
+native/nomsod-capture/target/
+native/nomsod-capture/.nomsod-capture.sha256

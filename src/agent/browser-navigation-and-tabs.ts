@@ -1,14 +1,18 @@
 import WebSocket from "ws";
 import type {
+  BrowserCloseTabParams,
+  BrowserCloseTabResult,
   BrowserNavigateParams,
   BrowserNavigateResult,
   BrowserNewTabParams,
   BrowserNewTabResult,
-  BrowserStep
+  BrowserStep,
+  BrowserTabInfo
 } from "../shared/browser-types.js";
 import type { LaunchedBrowser } from "./browser-launcher.js";
 import type { BrowserTargetInfo } from "./browser-chrome-discovery.js";
 import { asCdpRecord, type CdpEventListener, type CdpSendFn } from "./browser-cdp-types.js";
+import type { BrowserTabSessionRegistry } from "./browser-tab-ownership.js";
 
 export interface BrowserNavigationAndTabsContext {
   assertNavigableUrl: (url: string) => void;
@@ -33,6 +37,8 @@ export interface BrowserNavigationAndTabsContext {
   createTargetViaBrowserWs: (wsUrl: string, url: string) => Promise<string>;
   navigate: (params: BrowserNavigateParams) => Promise<BrowserNavigateResult>;
   recordStep: (step: BrowserStep) => void;
+  tabRegistry?: BrowserTabSessionRegistry;
+  clearActiveTarget?: () => void;
 }
 
 export async function executeBrowserNavigate(
@@ -139,7 +145,7 @@ export async function executeBrowserListTabs(
   ctx: BrowserNavigationAndTabsContext
 ): Promise<{
   mode: "attached" | "headless";
-  tabs: Array<{ id: string; title: string; url: string; selected: boolean }>;
+  tabs: BrowserTabInfo[];
 }> {
   const gen = ctx.getCloseGeneration();
   if (ctx.getAttachedPort() === null && !ctx.getBrowser()) await ctx.ensureBrowser();
@@ -155,36 +161,125 @@ export async function executeBrowserListTabs(
   const activeTargetId = ctx.getActiveTargetId();
   return {
     mode: ctx.getAttachedPort() !== null ? "attached" : "headless",
-    tabs: tabs.map(t => ({
-      id: t.id,
-      title: t.title,
-      url: ctx.safeUrl(t.url),
-      selected: t.id === activeTargetId
-    }))
+    tabs: tabs.map(t => {
+      const ownerId = ctx.tabRegistry?.getOwner(t.id);
+      const popup = ctx.tabRegistry?.getPopup(t.id);
+      return {
+        id: t.id,
+        title: t.title,
+        url: ctx.safeUrl(t.url),
+        selected: t.id === activeTargetId,
+        ...(ownerId ? { ownerId } : {}),
+        ...(popup ? { isPopup: true, ...(popup.openerId ? { openerId: popup.openerId } : {}) } : {})
+      };
+    })
   };
 }
 
 export async function executeBrowserSelectTab(
   targetId: string,
-  ctx: BrowserNavigationAndTabsContext
-): Promise<{ ok: boolean; targetId: string; url: string }> {
+  ctx: BrowserNavigationAndTabsContext,
+  options?: { ownerId?: string; force?: boolean }
+): Promise<{ ok: boolean; targetId: string; url: string; ownerId?: string }> {
   const gen = ctx.getCloseGeneration();
   if (ctx.getAttachedPort() === null && !ctx.getBrowser()) {
     throw new Error("Connect to Chrome or navigate first");
   }
+  ctx.tabRegistry?.assertTabAccess(targetId, options?.ownerId, options?.force);
   const port = ctx.requireActivePort("selectTab");
   const target = (await ctx.targets(port)).find(t => t.id === targetId);
   if (ctx.getCloseGeneration() !== gen) {
     ctx.resetActiveSessionOnClose("Browser session closed during selectTab");
     throw new Error("Browser session closed during tab selection");
   }
-  if (!target) throw new Error("Requested tab not found");
+  if (!target) {
+    ctx.tabRegistry?.markTabClosed(targetId);
+    throw new Error(`[tab-closed] Requested tab not found: ${targetId}`);
+  }
+  ctx.tabRegistry?.claimTab(targetId, options?.ownerId, options?.force);
   await ctx.connectTarget(target, port);
   if (ctx.getCloseGeneration() !== gen) {
     ctx.resetActiveSessionOnClose("Browser session closed during selectTab");
     throw new Error("Browser session closed during tab selection");
   }
-  return { ok: true, targetId, url: ctx.safeUrl(target.url) };
+  const ownerId = ctx.tabRegistry?.getOwner(targetId);
+  return {
+    ok: true,
+    targetId,
+    url: ctx.safeUrl(target.url),
+    ...(ownerId ? { ownerId } : {})
+  };
+}
+
+export async function executeBrowserCloseTab(
+  params: BrowserCloseTabParams,
+  ctx: BrowserNavigationAndTabsContext
+): Promise<BrowserCloseTabResult> {
+  const gen = ctx.getCloseGeneration();
+  if (ctx.getAttachedPort() === null && !ctx.getBrowser()) {
+    throw new Error("Connect to Chrome or navigate first");
+  }
+  const targetId = (params.targetId && params.targetId.trim()) || ctx.getActiveTargetId();
+  if (!targetId) {
+    throw new Error("No targetId provided and no active tab selected");
+  }
+  ctx.tabRegistry?.assertTabAccess(targetId, params.ownerId, params.force);
+
+  const port = ctx.requireActivePort("closeTab");
+  const availableBefore = await ctx.targets(port);
+  if (ctx.getCloseGeneration() !== gen) {
+    throw new Error("Browser session closed during closeTab");
+  }
+  const exists = availableBefore.some(t => t.id === targetId);
+  if (!exists) {
+    ctx.tabRegistry?.markTabClosed(targetId);
+    throw new Error(`[tab-closed] Tab ${targetId} is already closed or not found`);
+  }
+
+  const wasActive = ctx.getActiveTargetId() === targetId;
+
+  let closed = false;
+  const activeWs = ctx.getWs();
+  if (ctx.getBrowserWsUrl() && activeWs && activeWs.readyState === WebSocket.OPEN) {
+    const res = await ctx.sendRaw("Target.closeTarget", { targetId }, 10_000);
+    closed = res?.success !== false;
+  } else {
+    try {
+      const res = await ctx.send("Target.closeTarget", { targetId }, 10_000);
+      closed = res?.success !== false;
+    } catch {
+      const closeRes = await fetch(`http://127.0.0.1:${port}/json/close/${encodeURIComponent(targetId)}`, {
+        signal: AbortSignal.timeout(5000)
+      }).catch(() => null);
+      closed = Boolean(closeRes?.ok);
+    }
+  }
+
+  if (closed) {
+    ctx.tabRegistry?.markTabClosed(targetId);
+  }
+
+  let activeTargetId = ctx.getActiveTargetId();
+  if (closed && (wasActive || activeTargetId === targetId)) {
+    ctx.clearActiveTarget?.();
+    activeTargetId = null;
+    try {
+      const remaining = (await ctx.targets(port)).filter(t => t.id !== targetId);
+      if (remaining.length > 0 && ctx.getCloseGeneration() === gen) {
+        await ctx.connectTarget(remaining[0], port);
+        activeTargetId = remaining[0].id;
+      }
+    } catch {
+      // No remaining page targets or reconnect deferred to next ensureBrowser()
+    }
+  }
+
+  return {
+    ok: closed,
+    targetId,
+    closed,
+    activeTargetId
+  };
 }
 
 export async function executeBrowserNewTab(
@@ -260,13 +355,19 @@ export async function executeBrowserNewTab(
     throw new Error("Target.createTarget did not return a targetId");
   }
 
+  ctx.tabRegistry?.markTabOpened(targetId);
+  if (params.ownerId) {
+    ctx.tabRegistry?.claimTab(targetId, params.ownerId, true);
+  }
+
   if (!shouldSelect) {
     return {
       ok: true,
       targetId,
       url: ctx.safeUrl(targetUrl),
       title: "",
-      selected: false
+      selected: false,
+      ...(params.ownerId ? { ownerId: params.ownerId } : {})
     };
   }
 
@@ -295,7 +396,8 @@ export async function executeBrowserNewTab(
       targetId,
       url: nav.url,
       title: nav.title,
-      selected: true
+      selected: true,
+      ...(params.ownerId ? { ownerId: params.ownerId } : {})
     };
   }
 
@@ -304,6 +406,7 @@ export async function executeBrowserNewTab(
     targetId,
     url: "about:blank",
     title: "",
-    selected: true
+    selected: true,
+    ...(params.ownerId ? { ownerId: params.ownerId } : {})
   };
 }

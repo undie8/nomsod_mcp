@@ -105,11 +105,25 @@ export async function runDoctor(options = {}) {
     const cargoLockMatch = hasCargoLock
       ? readFileSync(cargoLockPath, "utf8").match(/name\s*=\s*"nomsod-native"\r?\nversion\s*=\s*"([^"]+)"/)
       : null;
+    const captureCargoPath = path.join(repoRoot, "native", "nomsod-capture", "Cargo.toml");
+    const hasCaptureCargoToml = existsSync(captureCargoPath);
+    const captureCargoMatch = hasCaptureCargoToml
+      ? readFileSync(captureCargoPath, "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)
+      : null;
+    const captureCargoLockPath = path.join(repoRoot, "native", "nomsod-capture", "Cargo.lock");
+    const hasCaptureCargoLock = existsSync(captureCargoLockPath);
+    const captureCargoLockMatch = hasCaptureCargoLock
+      ? readFileSync(captureCargoLockPath, "utf8").match(/name\s*=\s*"nomsod-capture"\r?\nversion\s*=\s*"([^"]+)"/)
+      : null;
     const pkgVer = String(pkg.version || "").trim();
     const lockVer = lock ? String(lock.version || "").trim() : verFile;
     const lockRootVer = lock?.packages?.[""]?.version ? String(lock.packages[""].version).trim() : lockVer;
     const cargoVer = hasCargoToml ? (cargoMatch ? cargoMatch[1].trim() : "") : verFile;
     const cargoLockVer = hasCargoLock ? (cargoLockMatch ? cargoLockMatch[1].trim() : "") : verFile;
+    const captureCargoVer = hasCaptureCargoToml ? (captureCargoMatch ? captureCargoMatch[1].trim() : "") : verFile;
+    const captureCargoLockVer = hasCaptureCargoLock
+      ? (captureCargoLockMatch ? captureCargoLockMatch[1].trim() : "")
+      : verFile;
 
     if (
       verFile &&
@@ -117,14 +131,20 @@ export async function runDoctor(options = {}) {
       verFile === lockVer &&
       verFile === lockRootVer &&
       verFile === cargoVer &&
-      verFile === cargoLockVer
+      verFile === cargoLockVer &&
+      verFile === captureCargoVer &&
+      verFile === captureCargoLockVer
     ) {
-      push("version-parity", "pass", `VERSION, package.json, package-lock.json, Cargo.toml, and Cargo.lock all match (${verFile})`);
+      push(
+        "version-parity",
+        "pass",
+        `VERSION, package.json, package-lock.json, and Rust Cargo manifests/locks all match (${verFile})`
+      );
     } else {
       push(
         "version-parity",
         "fail",
-        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}, Cargo.toml=${cargoVer}, Cargo.lock=${cargoLockVer}`
+        `Version mismatch: VERSION=${verFile}, package.json=${pkgVer}, lock=${lockVer}/${lockRootVer}, nomsod-native=${cargoVer}/${cargoLockVer}, nomsod-capture=${captureCargoVer}/${captureCargoLockVer}`
       );
     }
   } catch (err) {

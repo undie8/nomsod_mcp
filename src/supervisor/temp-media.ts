@@ -43,6 +43,7 @@ interface TempMediaEntry {
   views: number;
   maxViews?: number;
   filename?: string;
+  utf8Filename?: string;
 }
 
 const INLINE_IMAGE_MIME_TYPES = new Set([
@@ -54,12 +55,59 @@ const INLINE_IMAGE_MIME_TYPES = new Set([
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 
-function sanitizeFilename(raw?: string): string {
-  const cleaned = (raw || "image")
+function extractBasename(raw?: string): string {
+  if (!raw) return "";
+  const parts = raw.split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+
+function sanitizeAsciiFilename(raw?: string, fallback = "download"): string {
+  const base = extractBasename(raw);
+  const extMatch = base.match(/(\.[A-Za-z0-9]{1,16})$/);
+  const ext = extMatch ? extMatch[1] : "";
+  const rawStem = ext ? base.slice(0, -ext.length) : base;
+  const stem = rawStem
     .replace(/[^A-Za-z0-9._-]/g, "_")
-    .replace(/^_+/, "")
-    .slice(0, 80);
-  return cleaned || "image";
+    .replace(/_+/g, "_")
+    .replace(/^[._]+|[._]+$/g, "");
+  const safeStem = (stem || fallback).slice(0, Math.max(1, 80 - ext.length));
+  return `${safeStem}${ext}`;
+}
+
+function sanitizeUtf8Filename(raw?: string): string | undefined {
+  const base = extractBasename(raw)
+    .replace(/[\u0000-\u001f\u007f-\u009f"'\\;]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "");
+  if (!base) return undefined;
+  const chars = Array.from(base);
+  if (chars.length <= 160) return base;
+  const extMatch = base.match(/(\.[A-Za-z0-9]{1,16})$/);
+  const ext = extMatch ? extMatch[1] : "";
+  const stemChars = Array.from(ext ? base.slice(0, -ext.length) : base);
+  const clippedStem = stemChars.slice(0, Math.max(1, 160 - ext.length)).join("").trim();
+  return clippedStem ? `${clippedStem}${ext}` : undefined;
+}
+
+function encodeRfc5987ValueChars(value: string): string {
+  return encodeURIComponent(value).replace(
+    /['()*]/g,
+    ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
+function buildContentDisposition(
+  dispositionType: "inline" | "attachment",
+  asciiFilename?: string,
+  utf8Filename?: string
+): string {
+  const safeAscii = sanitizeAsciiFilename(asciiFilename || utf8Filename, "download");
+  const safeUtf8 = sanitizeUtf8Filename(utf8Filename);
+  if (safeUtf8 && safeUtf8 !== safeAscii) {
+    return `${dispositionType}; filename="${safeAscii}"; filename*=UTF-8''${encodeRfc5987ValueChars(safeUtf8)}`;
+  }
+  return `${dispositionType}; filename="${safeAscii}"`;
 }
 
 function normalizeMimeType(raw: string): string {
@@ -132,14 +180,25 @@ function proxyPeerMedia(
         const rawDisposition = upstreamRes.headers["content-disposition"];
         if (rawDisposition) {
           const dispStr = String(rawDisposition).replace(/[\r\n]/g, "");
-          const filenameMatch = dispStr.match(/filename="([^"\\;\r\n]{1,120})"/i);
+          const filenameMatch = dispStr.match(/(?:^|;)\s*filename="([^"\\;\r\n]{1,120})"/i);
           const safeFilename = filenameMatch
-            ? filenameMatch[1].replace(/[^A-Za-z0-9._ -]/g, "_").trim() || "download"
+            ? sanitizeAsciiFilename(filenameMatch[1], "download")
             : "download";
+          const extMatch = dispStr.match(/(?:^|;)\s*filename\*=utf-8''([A-Za-z0-9!#$&+\-.^_`|~%]{1,640})/i);
+          let safeUtf8: string | undefined;
+          if (extMatch) {
+            try {
+              safeUtf8 = sanitizeUtf8Filename(decodeURIComponent(extMatch[1]));
+            } catch {
+              safeUtf8 = undefined;
+            }
+          }
           const isInline = INLINE_IMAGE_MIME_TYPES.has(contentType) && /^\s*inline\b/i.test(dispStr);
-          headers["content-disposition"] = isInline
-            ? `inline; filename="${safeFilename}"`
-            : `attachment; filename="${safeFilename}"`;
+          headers["content-disposition"] = buildContentDisposition(
+            isInline ? "inline" : "attachment",
+            safeFilename,
+            safeUtf8
+          );
         } else if (!INLINE_IMAGE_MIME_TYPES.has(contentType)) {
           headers["content-disposition"] = "attachment; filename=\"download\"";
         }
@@ -269,6 +328,8 @@ export class TempMediaStore {
     const expiresAt = createdAt + ttlSeconds * 1000;
     const mimeType = normalizeMimeType(input.mimeType);
 
+    const utf8Filename = input.filename ? sanitizeUtf8Filename(input.filename) : undefined;
+    const asciiFallback = INLINE_IMAGE_MIME_TYPES.has(mimeType) ? "image" : "download";
     this.entries.set(token, {
       token,
       data,
@@ -278,7 +339,8 @@ export class TempMediaStore {
       expiresAt,
       views: 0,
       maxViews,
-      filename: input.filename ? sanitizeFilename(input.filename) : undefined
+      filename: input.filename ? sanitizeAsciiFilename(input.filename, asciiFallback) : undefined,
+      utf8Filename
     });
     this.totalBytes += data.length;
 
@@ -292,7 +354,7 @@ export class TempMediaStore {
     };
   }
 
-  get(token: string, consumeView = true): { data: Buffer; mimeType: string; bytes: number; expiresAt: number; filename?: string } | null {
+  get(token: string, consumeView = true): { data: Buffer; mimeType: string; bytes: number; expiresAt: number; filename?: string; utf8Filename?: string } | null {
     if (!TOKEN_PATTERN.test(token)) return null;
     const entry = this.entries.get(token);
     if (!entry) return null;
@@ -314,7 +376,8 @@ export class TempMediaStore {
       mimeType: entry.mimeType,
       bytes: entry.bytes,
       expiresAt: entry.expiresAt,
-      filename: entry.filename
+      filename: entry.filename,
+      utf8Filename: entry.utf8Filename
     };
   }
 
@@ -373,8 +436,11 @@ export class TempMediaStore {
     };
 
     if (!isInlineSafe) {
-      const filename = item.filename || "download";
-      headers["content-disposition"] = `attachment; filename="${filename}"`;
+      headers["content-disposition"] = buildContentDisposition(
+        "attachment",
+        item.filename || "download",
+        item.utf8Filename
+      );
     }
 
     res.writeHead(200, headers);

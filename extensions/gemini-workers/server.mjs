@@ -43,6 +43,19 @@ const RUNNER_PATH = path.join(__dirname, "runner.mjs");
 const DASHBOARD_PATH = path.join(__dirname, "dashboard.mjs");
 const DEFAULT_DASHBOARD_PORT = Number(process.env.NOMSOD_WORKERS_DASHBOARD_PORT) || 8771;
 
+// Prefer the stable system Node.js binary on Windows so versioned runtime executables
+// do not trigger a new Windows Defender Firewall prompt on every release.
+function resolveDashboardNodeExecutable() {
+  if (process.platform === "win32") {
+    const programFiles = (process.env.ProgramFiles || "C:\\Program Files").trim() || "C:\\Program Files";
+    const stableNode = path.win32.join(programFiles, "nodejs", "node.exe");
+    if (fs.existsSync(stableNode)) {
+      return stableNode;
+    }
+  }
+  return process.execPath;
+}
+
 const SERVER_INFO = {
   name: "nomsod-gemini-workers",
   version: "0.3.0",
@@ -566,7 +579,7 @@ async function handleToolCall(name, args = {}) {
         return jsonText({ ok: true, url, started: false, alreadyRunning: true });
       }
 
-      const child = spawn(process.execPath, [DASHBOARD_PATH], {
+      const child = spawn(resolveDashboardNodeExecutable(), [DASHBOARD_PATH], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,

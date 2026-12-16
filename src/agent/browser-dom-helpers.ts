@@ -6,6 +6,10 @@ export interface RefSnapshotMeta {
   tag?: string;
   name?: string;
   placeholder?: string;
+  hint?: string;
+  backendNodeId?: number;
+  frameId?: string;
+  sessionId?: string;
 }
 
 export interface NormalizedTargetSpec {

@@ -183,3 +183,188 @@ export function isIpv6Multicast(rawHost: string): boolean {
   if (!groups) return false;
   return (groups[0]! & 0xff00) === 0xff00;
 }
+
+function parseIpv4Octets(rawIp: string): number[] | null {
+  if (!net.isIPv4(rawIp)) return null;
+  const octets = rawIp.split(".").map(Number);
+  if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return octets;
+}
+
+/**
+ * Returns true if an IPv4 literal is in the link-local range `169.254.0.0/16`
+ * (AWS/GCP/Azure IMDS `169.254.169.254`, ECS `169.254.170.2`) or Alibaba Cloud
+ * metadata IP `100.100.100.200`.
+ */
+export function isIpv4LinkLocalOrMetadata(rawHost: string): boolean {
+  const octets = parseIpv4Octets(stripHostFormatting(rawHost));
+  if (!octets) return false;
+  if (octets[0] === 169 && octets[1] === 254) return true;
+  if (octets[0] === 100 && octets[1] === 100 && octets[2] === 100 && octets[3] === 200) return true;
+  return false;
+}
+
+/**
+ * Returns true if an IPv4 literal belongs to a loopback, private (RFC 1918),
+ * CGNAT (`100.64.0.0/10`), link-local, unspecified (`0.0.0.0/8`), multicast, or reserved range.
+ */
+export function isIpv4PrivateOrLoopback(rawHost: string): boolean {
+  const octets = parseIpv4Octets(stripHostFormatting(rawHost));
+  if (!octets) return false;
+  const [a, b] = octets as [number, number, number, number];
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isAwsIpv6Metadata(rawHost: string): boolean {
+  const groups = parseIpv6Groups(stripHostFormatting(rawHost));
+  if (!groups) return false;
+  return (
+    groups[0] === 0xfd00 &&
+    groups[1] === 0x0ec2 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 0x0254
+  );
+}
+
+const CLOUD_METADATA_HOSTS = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.aws.internal",
+  "metadata.azure.internal",
+  "instance-data"
+]);
+
+export type SsrfHostClassification = {
+  kind: "metadata" | "private" | "public";
+  reason?: string;
+};
+
+/**
+ * Classifies a URL hostname/IP literal for SSRF protection:
+ * - `"metadata"`: cloud instance metadata endpoints, link-local ranges (`169.254.0.0/16`, `fe80::/10`),
+ *   or IPv6 transition/tunneling prefixes that can smuggle metadata targets (always blocked).
+ * - `"private"`: loopback (`localhost`, `127.0.0.0/8`, `::1`), RFC 1918/CGNAT, ULA (`fc00::/7`),
+ *   or local hostnames (`*.localhost`, `*.local`, `*.internal`) (blocked when private net is disallowed).
+ * - `"public"`: public hostname or public IP literal.
+ */
+function parseNonCanonicalIpv4Part(part: string): number | null {
+  if (!part) return null;
+  if (/^0x[0-9a-f]+$/i.test(part)) {
+    const val = Number.parseInt(part.slice(2), 16);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  if (/^0[0-7]+$/.test(part)) {
+    const val = Number.parseInt(part, 8);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) {
+    const val = Number.parseInt(part, 10);
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null;
+  }
+  return null;
+}
+
+/**
+ * Normalizes canonical or non-canonical IPv4 literals (single 32-bit integer, hex `0x...`,
+ * octal `0...`, or 2/3/4-part dotted forms per WHATWG URL / inet_aton) into dotted-quad `a.b.c.d`.
+ */
+export function normalizeNonCanonicalIpv4(rawHost: string): string | null {
+  const host = stripHostFormatting(rawHost);
+  if (!host || host.includes(":")) return null;
+  if (net.isIPv4(host)) return host;
+  const parts = host.split(".");
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    const parsed = parseNonCanonicalIpv4Part(part);
+    if (parsed === null) return null;
+    nums.push(parsed);
+  }
+  for (let i = 0; i < nums.length - 1; i++) {
+    if (nums[i]! > 255) return null;
+  }
+  const last = nums[nums.length - 1]!;
+  const maxLast = 256 ** (5 - nums.length) - 1;
+  if (last > maxLast) return null;
+
+  let ipv4Int = last;
+  for (let i = 0; i < nums.length - 1; i++) {
+    ipv4Int += nums[i]! * 256 ** (3 - i);
+  }
+  const a = (ipv4Int >>> 24) & 0xff;
+  const b = (ipv4Int >>> 16) & 0xff;
+  const c = (ipv4Int >>> 8) & 0xff;
+  const d = ipv4Int & 0xff;
+  return `${a}.${b}.${c}.${d}`;
+}
+
+export function classifySsrfHost(rawHost: string): SsrfHostClassification {
+  const host = stripHostFormatting(rawHost);
+  if (!host) return { kind: "private", reason: "empty hostname" };
+
+  if (CLOUD_METADATA_HOSTS.has(host) || host.endsWith(".metadata.google.internal")) {
+    return { kind: "metadata", reason: `cloud metadata host ${host}` };
+  }
+
+  const normalizedV4 = normalizeNonCanonicalIpv4(host);
+  if (normalizedV4) {
+    if (isIpv4LinkLocalOrMetadata(normalizedV4)) {
+      return { kind: "metadata", reason: `link-local/metadata IPv4 ${normalizedV4}` };
+    }
+    if (isIpv4PrivateOrLoopback(normalizedV4)) {
+      return { kind: "private", reason: `private/loopback IPv4 ${normalizedV4}` };
+    }
+    return { kind: "public" };
+  }
+
+  if (host.includes(":")) {
+    const mappedV4 = extractMappedIpv4(host);
+    if (mappedV4) {
+      if (isIpv4LinkLocalOrMetadata(mappedV4)) {
+        return { kind: "metadata", reason: `IPv4-mapped metadata IP ${mappedV4}` };
+      }
+      if (isIpv4PrivateOrLoopback(mappedV4)) {
+        return { kind: "private", reason: `IPv4-mapped private/loopback IP ${mappedV4}` };
+      }
+      return { kind: "public" };
+    }
+    if (isAwsIpv6Metadata(host)) {
+      return { kind: "metadata", reason: "AWS IPv6 IMDS endpoint" };
+    }
+    if (isIpv6LinkLocal(host)) {
+      return { kind: "metadata", reason: "IPv6 link-local range fe80::/10" };
+    }
+    if (isBlockedTransitionIpv6(host)) {
+      return { kind: "metadata", reason: "IPv6 transition/tunneling prefix" };
+    }
+    if (isIpv6Loopback(host) || isIpv6Unspecified(host) || isIpv6UniqueLocal(host) || isIpv6Multicast(host)) {
+      return { kind: "private", reason: `private/loopback IPv6 ${host}` };
+    }
+    return { kind: "public" };
+  }
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return { kind: "private", reason: `local hostname ${host}` };
+  }
+
+  return { kind: "public" };
+}
