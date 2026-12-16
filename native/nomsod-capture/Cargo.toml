@@ -1,6 +1,6 @@
 [package]
 name = "nomsod-capture"
-version = "0.4.153"
+version = "0.4.154"
 edition = "2021"
 license = "MIT"
 description = "Isolated Rust persistent screen capture daemon with delta deduplication and ring buffer for Nomsod MCP"
